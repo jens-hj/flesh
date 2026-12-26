@@ -3,7 +3,9 @@
 # Usage:
 #   curl -fsSL https://flesh.sh/install.sh | sh
 #   curl -fsSL https://flesh.sh/install.sh | sh -s -- 'flesh-pair://v1/...'
-#   FLESH_VERSION=0.1.0 curl -fsSL https://flesh.sh/install.sh | sh
+#   curl -fsSL https://flesh.sh/install.sh | sh -s -- --yes
+#   curl -fsSL https://flesh.sh/install.sh | sh -s -- --uninstall
+#   FLESH_VERSION=0.1.1 curl -fsSL https://flesh.sh/install.sh | sh
 set -eu
 
 REPO="${FLESH_REPO:-jens-hj/flesh}"
@@ -12,6 +14,8 @@ BIN_DIR="${FLESH_BIN_DIR:-$HOME/.local/bin}"
 PORT="${FLESH_PORT:-8787}"
 PAIR_URI=""
 SERVER_URL=""
+NONINTERACTIVE="${FLESH_NONINTERACTIVE:-0}"
+REQUESTED_ACTION=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -27,15 +31,38 @@ while [ "$#" -gt 0 ]; do
       FLESH_VERSION="${2:-}"
       shift 2
       ;;
+    --port)
+      PORT="${2:-8787}"
+      shift 2
+      ;;
+    -y|--yes|--force)
+      NONINTERACTIVE=1
+      shift
+      ;;
+    --update)
+      REQUESTED_ACTION="update"
+      NONINTERACTIVE=1
+      shift
+      ;;
+    --reinstall)
+      REQUESTED_ACTION="reinstall"
+      NONINTERACTIVE=1
+      shift
+      ;;
+    --uninstall)
+      REQUESTED_ACTION="uninstall"
+      shift
+      ;;
     *)
       shift
       ;;
   esac
 done
 
-say() { printf '\033[1;37m==>\033[0m %s\n' "$*"; }
+say()  { printf '\033[1;37m==>\033[0m %s\n' "$*"; }
+note() { printf '    \033[0;37m%s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33mwarn:\033[0m %s\n' "$*" >&2; }
-die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -58,6 +85,135 @@ esac
 command -v curl >/dev/null 2>&1 || die "curl is required"
 command -v tar >/dev/null 2>&1 || die "tar is required"
 
+can_prompt() {
+  [ "$NONINTERACTIVE" != "1" ] && [ -r /dev/tty ] && [ -w /dev/tty ]
+}
+
+prompt_tty() {
+  # Usage: prompt_tty "Prompt text: " -> echoes answer to stdout
+  _p="$1"
+  _ans=""
+  printf '%s' "$_p" >/dev/tty
+  IFS= read -r _ans </dev/tty || _ans=""
+  printf '%s' "$_ans"
+}
+
+run_uninstall() {
+  say "Uninstalling FLESH..."
+  if [ "$OS" = "Darwin" ]; then
+    UID_NUM="$(id -u)"
+    launchctl bootout "gui/${UID_NUM}/sh.flesh.daemon" >/dev/null 2>&1 || true
+    rm -f "$HOME/Library/LaunchAgents/sh.flesh.daemon.plist"
+    pkill -x flesh-desktop >/dev/null 2>&1 || true
+    pkill -x flesh-daemon >/dev/null 2>&1 || true
+    rm -rf "/Applications/FLESH.app" "$HOME/Applications/FLESH.app"
+  else
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user disable --now flesh-daemon.service >/dev/null 2>&1 || true
+      rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/flesh-daemon.service"
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+    pkill -x flesh-daemon >/dev/null 2>&1 || true
+    rm -f "$HOME/.local/share/applications/flesh.desktop"
+    rm -f "$HOME/.local/share/icons/hicolor/scalable/apps/flesh.svg" \
+          "$HOME/.local/share/icons/hicolor/512x512/apps/flesh.png"
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$FLESH_HOME" "$HOME/.local/share/flesh"
+  rm -f "$BIN_DIR/flesh" "$BIN_DIR/flesh-daemon" "$BIN_DIR/flesh-desktop"
+
+  if [ -d "$HOME/.config/flesh" ] && can_prompt; then
+    _wipe="$(prompt_tty "Also delete saved config, projects & Ed25519 mesh keys in ~/.config/flesh? [y/N]: ")"
+    case "$_wipe" in
+      y|Y|yes|YES)
+        rm -rf "$HOME/.config/flesh" "$HOME/.cache/flesh"
+        say "Removed ~/.config/flesh and ~/.cache/flesh."
+        ;;
+      *)
+        note "Kept ~/.config/flesh (projects, settings, and Ed25519 keys preserved)."
+        ;;
+    esac
+  else
+    note "Kept ~/.config/flesh (projects, settings, and Ed25519 keys preserved)."
+  fi
+  say "FLESH uninstalled."
+  exit 0
+}
+
+if [ "$REQUESTED_ACTION" = "uninstall" ]; then
+  run_uninstall
+fi
+
+# ---------------------------------------------------------------------------
+# Detect existing FLESH installation (full or partial) before downloading
+# ---------------------------------------------------------------------------
+EXISTING_FOUND=0
+EXISTING_PARTIAL=0
+EXISTING_VER=""
+EXISTING_APP=""
+EXISTING_CLI=0
+EXISTING_DAEMON=0
+EXISTING_SERVICE=0
+EXISTING_DESKTOP_ENTRY=0
+EXISTING_RUNNING=0
+EXISTING_CONFIG=0
+
+if [ -f "$FLESH_HOME/.version" ]; then
+  EXISTING_VER="$(tr -d ' \r\n' < "$FLESH_HOME/.version" 2>/dev/null || true)"
+  EXISTING_VER="${EXISTING_VER#v}"
+fi
+
+if [ -x "$BIN_DIR/flesh" ] || [ -L "$BIN_DIR/flesh" ]; then
+  EXISTING_CLI=1
+  EXISTING_FOUND=1
+fi
+
+if [ "$OS" = "Darwin" ]; then
+  if [ -d "/Applications/FLESH.app" ]; then
+    EXISTING_APP="/Applications/FLESH.app"
+    EXISTING_FOUND=1
+  elif [ -d "$HOME/Applications/FLESH.app" ]; then
+    EXISTING_APP="$HOME/Applications/FLESH.app"
+    EXISTING_FOUND=1
+  fi
+  if [ -n "$EXISTING_APP" ] && [ -z "$EXISTING_VER" ] && [ -f "$EXISTING_APP/Contents/Info.plist" ]; then
+    EXISTING_VER="$(sed -n '/CFBundleShortVersionString/{n;s/.*<string>\(.*\)<\/string>.*/\1/p;}' "$EXISTING_APP/Contents/Info.plist" 2>/dev/null | head -n 1 || true)"
+  fi
+  if [ -n "$EXISTING_APP" ] && [ -x "$EXISTING_APP/Contents/MacOS/flesh-daemon" ]; then
+    EXISTING_DAEMON=1
+  fi
+  if [ -f "$HOME/Library/LaunchAgents/sh.flesh.daemon.plist" ]; then
+    EXISTING_SERVICE=1
+    EXISTING_FOUND=1
+  fi
+  if [ "$EXISTING_FOUND" = "1" ] && { [ -z "$EXISTING_APP" ] || [ "$EXISTING_CLI" != "1" ] || [ "$EXISTING_SERVICE" != "1" ]; }; then
+    EXISTING_PARTIAL=1
+  fi
+else
+  if [ -x "$FLESH_HOME/bin/flesh-daemon" ]; then
+    EXISTING_DAEMON=1
+    EXISTING_FOUND=1
+  fi
+  if [ -f "$HOME/.local/share/applications/flesh.desktop" ]; then
+    EXISTING_DESKTOP_ENTRY=1
+    EXISTING_FOUND=1
+  fi
+  if [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/flesh-daemon.service" ]; then
+    EXISTING_SERVICE=1
+    EXISTING_FOUND=1
+  fi
+  if [ "$EXISTING_FOUND" = "1" ] && { [ "$EXISTING_DAEMON" != "1" ] || [ "$EXISTING_CLI" != "1" ] || [ "$EXISTING_DESKTOP_ENTRY" != "1" ] || [ "$EXISTING_SERVICE" != "1" ]; }; then
+    EXISTING_PARTIAL=1
+  fi
+fi
+
+if curl -sf "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
+  EXISTING_RUNNING=1
+fi
+if [ -d "$HOME/.config/flesh" ]; then
+  EXISTING_CONFIG=1
+fi
+
 # Resolve latest release version from GitHub Releases unless pinned via FLESH_VERSION
 VER="${FLESH_VERSION:-}"
 if [ -z "$VER" ]; then
@@ -68,8 +224,87 @@ if [ -z "$VER" ]; then
   [ -n "$TAG" ] || die "Could not determine latest release for ${REPO}. Check https://github.com/${REPO}/releases"
   VER="${TAG#v}"
 fi
-
 TAG="v${VER}"
+
+# Report existing install and ask the user what they want to do
+ACTION="install"
+if [ "$EXISTING_FOUND" = "1" ]; then
+  echo ""
+  if [ "$EXISTING_PARTIAL" = "1" ]; then
+    say "Partial FLESH installation detected:"
+  elif [ -n "$EXISTING_VER" ] && [ "$EXISTING_VER" != "$VER" ]; then
+    say "FLESH v${EXISTING_VER} is already installed (update available: v${EXISTING_VER} -> ${TAG}):"
+  elif [ -n "$EXISTING_VER" ]; then
+    say "FLESH v${EXISTING_VER} is already installed (matches target ${TAG}):"
+  else
+    say "Existing FLESH installation detected (target: ${TAG}):"
+  fi
+
+  if [ "$OS" = "Darwin" ]; then
+    if [ -n "$EXISTING_APP" ]; then note "[present] App bundle:  ${EXISTING_APP}"; else note "[missing] App bundle:  /Applications/FLESH.app"; fi
+    if [ "$EXISTING_CLI" = "1" ]; then note "[present] CLI:         ${BIN_DIR}/flesh"; else note "[missing] CLI:         ${BIN_DIR}/flesh"; fi
+    if [ "$EXISTING_SERVICE" = "1" ]; then note "[present] LaunchAgent: ~/Library/LaunchAgents/sh.flesh.daemon.plist"; else note "[missing] LaunchAgent: ~/Library/LaunchAgents/sh.flesh.daemon.plist"; fi
+  else
+    if [ "$EXISTING_DAEMON" = "1" ]; then note "[present] Daemon bin:  ${FLESH_HOME}/bin/flesh-daemon"; else note "[missing] Daemon bin:  ${FLESH_HOME}/bin/flesh-daemon"; fi
+    if [ "$EXISTING_CLI" = "1" ]; then note "[present] CLI:         ${BIN_DIR}/flesh"; else note "[missing] CLI:         ${BIN_DIR}/flesh"; fi
+    if [ "$EXISTING_DESKTOP_ENTRY" = "1" ]; then note "[present] Launcher:    ~/.local/share/applications/flesh.desktop"; else note "[missing] Launcher:    ~/.local/share/applications/flesh.desktop"; fi
+    if [ "$EXISTING_SERVICE" = "1" ]; then note "[present] Service:     ~/.config/systemd/user/flesh-daemon.service"; else note "[missing] Service:     ~/.config/systemd/user/flesh-daemon.service"; fi
+  fi
+  if [ "$EXISTING_RUNNING" = "1" ]; then note "[active]  Daemon:      http://127.0.0.1:${PORT} is currently running"; fi
+  if [ "$EXISTING_CONFIG" = "1" ]; then note "[kept]    Config/mesh: ~/.config/flesh (preserved on update/reinstall)"; fi
+  echo ""
+
+  IS_UPDATE=0
+  if [ -n "$EXISTING_VER" ] && [ "$EXISTING_VER" != "$VER" ]; then
+    IS_UPDATE=1
+  fi
+
+  if [ -n "$REQUESTED_ACTION" ]; then
+    ACTION="$REQUESTED_ACTION"
+  elif can_prompt; then
+    if [ "$IS_UPDATE" = "1" ]; then
+      printf 'What would you like to do?\n' >/dev/tty
+      printf '  1) Update FLESH v%s -> %s (Recommended, keeps config & mesh)\n' "$EXISTING_VER" "$TAG" >/dev/tty
+      printf '  2) Clean reinstall %s (keeps config & mesh)\n' "$TAG" >/dev/tty
+      printf '  3) Uninstall FLESH\n' >/dev/tty
+      printf '  4) Cancel\n' >/dev/tty
+      _choice="$(prompt_tty 'Choose [1-4] (default 1): ')"
+      case "$_choice" in
+        ""|1) ACTION="update" ;;
+        2) ACTION="reinstall" ;;
+        3) run_uninstall ;;
+        4|q|Q) say "Cancelled — no changes made."; exit 0 ;;
+        *) die "Invalid selection: $_choice" ;;
+      esac
+    else
+      printf 'What would you like to do?\n' >/dev/tty
+      if [ "$EXISTING_PARTIAL" = "1" ]; then
+        printf '  1) Repair / complete installation with %s (Recommended, keeps config & mesh)\n' "$TAG" >/dev/tty
+      else
+        printf '  1) Reinstall %s (Recommended, keeps config & mesh)\n' "$TAG" >/dev/tty
+      fi
+      printf '  2) Uninstall FLESH\n' >/dev/tty
+      printf '  3) Cancel\n' >/dev/tty
+      _choice="$(prompt_tty 'Choose [1-3] (default 1): ')"
+      case "$_choice" in
+        ""|1) ACTION="reinstall" ;;
+        2) run_uninstall ;;
+        3|q|Q) say "Cancelled — no changes made."; exit 0 ;;
+        *) die "Invalid selection: $_choice" ;;
+      esac
+    fi
+    echo ""
+  else
+    if [ "$IS_UPDATE" = "1" ]; then
+      ACTION="update"
+      say "Non-interactive mode: updating FLESH v${EXISTING_VER} -> ${TAG}..."
+    else
+      ACTION="reinstall"
+      say "Non-interactive mode: reinstalling / repairing FLESH ${TAG}..."
+    fi
+  fi
+fi
+
 ARCHIVE="flesh-${VER}-${TARGET}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 
@@ -102,6 +337,9 @@ if [ "$OS" = "Darwin" ]; then
   if [ ! -w "/Applications" ]; then
     mkdir -p "$HOME/Applications"
     APP_DST="$HOME/Applications/FLESH.app"
+  fi
+  if [ "$ACTION" = "update" ] || [ "$ACTION" = "reinstall" ]; then
+    pkill -x flesh-desktop >/dev/null 2>&1 || true
   fi
   say "Installing native Metal GPU app to ${APP_DST}..."
   rm -rf "$APP_DST"
@@ -208,6 +446,9 @@ EOF
   fi
 fi
 
+# Record installed version for future update/reinstall detection
+printf '%s\n' "$VER" > "$FLESH_HOME/.version"
+
 # Save remote server preference if requested
 if [ -n "$SERVER_URL" ]; then
   printf '{"server_url":"%s"}\n' "$SERVER_URL" > "$HOME/.config/flesh/desktop.json"
@@ -249,11 +490,15 @@ case ":${PATH}:" in
 esac
 
 echo ""
-say "FLESH ${TAG} installed!"
+case "$ACTION" in
+  update)    say "FLESH updated to ${TAG}!" ;;
+  reinstall) say "FLESH ${TAG} reinstalled!" ;;
+  *)         say "FLESH ${TAG} installed!" ;;
+esac
 if [ "$OS" = "Darwin" ]; then
   echo "  App:      ${APP_DST}  (open from Spotlight, Dock, or run 'flesh')"
 else
-  echo "  Launch:   flesh"
+  echo "  Launch:   flesh  (or open FLESH from your app launcher)"
 fi
 echo "  Daemon:   http://127.0.0.1:${PORT}"
 echo "  Pair:     flesh invite  |  flesh join 'flesh-pair://v1/...'"
