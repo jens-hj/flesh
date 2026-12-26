@@ -158,27 +158,36 @@ else
   if [ -x "$TMP_DIR/extract/bin/flesh-desktop" ]; then
     install -m 755 "$TMP_DIR/extract/bin/flesh-desktop" "$FLESH_HOME/bin/flesh-desktop"
     ln -sfn "$FLESH_HOME/bin/flesh-desktop" "$BIN_DIR/flesh-desktop"
-    mkdir -p "$HOME/.local/share/applications"
-    cat >"$HOME/.local/share/applications/flesh.desktop" <<EOF
+  fi
+
+  # Always install Linux XDG desktop entry + hicolor icons so launchers (Vicinae, Rofi, GNOME, KDE) find FLESH
+  mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps" "$HOME/.local/share/icons/hicolor/512x512/apps"
+  cp "$FLESH_HOME/icon.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/flesh.svg"
+  if [ -f "$FLESH_HOME/web/icons/icon-512.png" ]; then
+    cp "$FLESH_HOME/web/icons/icon-512.png" "$HOME/.local/share/icons/hicolor/512x512/apps/flesh.png"
+  fi
+  cat >"$HOME/.local/share/applications/flesh.desktop" <<EOF
 [Desktop Entry]
 Name=FLESH
-Comment=Dynamic Multi-Device A2UI Agent Orchestrator
+GenericName=Agent Orchestrator
+Comment=Dynamic Multi-Device Agent Orchestrator
 Exec=${BIN_DIR}/flesh %u
 Icon=${FLESH_HOME}/icon.svg
 Terminal=false
 Type=Application
 Categories=Development;Utility;
+Keywords=ai;agent;orchestrator;claude;codex;flesh;
 MimeType=x-scheme-handler/flesh-pair;
 StartupWMClass=flesh-desktop
 EOF
-  fi
+  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
 
   if command -v systemctl >/dev/null 2>&1; then
     UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     mkdir -p "$UNIT_DIR"
     cat >"$UNIT_DIR/flesh-daemon.service" <<EOF
 [Unit]
-Description=FLESH Dynamic A2UI Agent Orchestrator Daemon
+Description=FLESH Dynamic Agent Orchestrator Daemon
 After=network-online.target
 
 [Service]
@@ -193,7 +202,8 @@ RestartSec=1
 WantedBy=default.target
 EOF
     systemctl --user daemon-reload >/dev/null 2>&1 || true
-    systemctl --user enable --now flesh-daemon.service >/dev/null 2>&1 || true
+    systemctl --user enable flesh-daemon.service >/dev/null 2>&1 || true
+    systemctl --user restart flesh-daemon.service >/dev/null 2>&1 || true
     say "Started Linux systemd user service (flesh-daemon.service)"
   fi
 fi
