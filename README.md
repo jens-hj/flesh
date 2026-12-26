@@ -1,39 +1,155 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<div align="center">
 
-# flesh
+<a href="https://flesh.sh">
+  <img src="assets/readme-banner.svg" alt="FLESH — Dynamic multi-device agent orchestrator" width="100%" />
+</a>
 
-A dynamic, multi-device **A2UI** agent orchestrator written in **Blood** (`v0.0.23`), where each project automatically adapts its workspace UI and live CLI agents (**Claude Code**, **Antigravity (`agy`)**, **OpenCode**, **Codex**, and shell tasks) can emit new A2UI surfaces on the fly.
+<br />
+<br />
+
+<a href="https://flesh.sh"><img src="https://img.shields.io/badge/site-flesh.sh-0B0A0B?style=flat-square&labelColor=181416&color=9E2638" alt="flesh.sh" /></a>
+<a href="https://github.com/jens-hj/flesh/releases/latest"><img src="https://img.shields.io/github/v/release/jens-hj/flesh?style=flat-square&label=release&labelColor=181416&color=EFE8DF" alt="Latest release" /></a>
+<a href="https://blood-lang.org"><img src="https://img.shields.io/badge/engine-Blood%20v0.0.23-0B0A0B?style=flat-square&labelColor=181416&color=2A2326" alt="Blood v0.0.23" /></a>
+<img src="https://img.shields.io/badge/targets-macOS%20Metal%20%C2%B7%20Linux%20%C2%B7%20WebGPU-0B0A0B?style=flat-square&labelColor=181416&color=2A2326" alt="Targets" />
+
+<br />
+<br />
+
+**An adaptive workspace where every project shapes its own UI — orchestrated across all your machines from one native GPU app and zero-import WASM surface.**
+
+<p>
+  <a href="https://flesh.sh"><strong>flesh.sh</strong></a> ·
+  <a href="#install">Install</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#cli">CLI</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#development">Development</a>
+</p>
+
+</div>
+
+<p align="center">
+  <img src="assets/readme-divider.svg" alt="" width="100%" />
+</p>
+
+## Install
+
+One command installs the native desktop app (`FLESH.app` on Apple Silicon macOS), background `flesh-daemon` service, and the `flesh` CLI:
+
+```sh
+curl -fsSL https://flesh.sh/install.sh | sh
+```
+
+| Platform | Delivered artifact | Runtime |
+|---|---|---|
+| **macOS (Apple Silicon)** | `/Applications/FLESH.app` + `flesh` CLI + `LaunchAgent` | Native Blood Metal GPU app + local daemon + mobile/web surface |
+| **Linux (`x86_64`)** | `flesh-daemon` + `surface.wasm` + `flesh` CLI + `systemd --user` | Native daemon + WebGPU/Canvas2D PWA surface |
+| **Phone / Tablet / Browser** | Served directly from your daemon (LAN or Tailscale HTTPS) | Responsive zero-import WASM PWA (`manifest.webmanifest` + icons) |
+
+<p align="center">
+  <img src="assets/readme-divider.svg" alt="" width="100%" />
+</p>
+
+## Features
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Adaptive Project Workspaces</strong><br />
+      Detects project stacks (<code>Blood</code>, <code>Rust</code>, <code>TypeScript</code>, <code>Python</code>, <code>Nix</code>, <code>Generic</code>) and synthesizes live, persistent workspaces that agents evolve incrementally as you work.
+    </td>
+    <td width="50%" valign="top">
+      <strong>Multi-Harness Agent Orchestration</strong><br />
+      Runs <strong>Claude Code</strong>, <strong>Antigravity (<code>agy</code>)</strong>, <strong>Codex</strong>, <strong>OpenCode</strong>, and shell tasks side by side with inline model switching, skills (<code>$skill</code>), slash commands, and file attachments.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Steer-First Composer &amp; Live Curation</strong><br />
+      <code>Enter</code> interrupts and steers the active run immediately; <code>Ctrl/Cmd+Enter</code> queues FIFO. Edit Mode lets you <strong>Lock</strong>, <strong>Like</strong>, <strong>Change</strong> (<code>@ui[...]</code>), or <strong>Remove</strong> any workspace element.
+    </td>
+    <td width="50%" valign="top">
+      <strong>Zero-Account Ed25519 Peer Mesh</strong><br />
+      Pair unlimited laptops, desktops, and servers with single-use 256-bit key-pinned <code>flesh-pair://</code> invites and constant-time HMAC-SHA256 authentication — no cloud account required.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Pure Native GPU + Zero-Import WASM</strong><br />
+      One shared Blood UI codebase compiles straight to Apple Metal (<code>FLESH.app</code>) and a zero-import WebGPU/Canvas2D WASM surface (<code>surface.wasm</code>) with real-time Oklab viscous fluid dynamics.
+    </td>
+    <td width="50%" valign="top">
+      <strong>Built-In Usage, Subagents &amp; Approvals</strong><br />
+      Track provider limits and pace with Bayer-dithered gauges, spawn isolated worktree subagents, schedule recurring prompts, and gate high-risk actions with human-in-the-loop approvals.
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="assets/readme-divider.svg" alt="" width="100%" />
+</p>
+
+## CLI
+
+```sh
+flesh                     # Open FLESH (native app on macOS, browser on Linux)
+flesh .                   # Open the current directory as a project
+flesh status              # Inspect daemon health, agents, and mesh peers
+flesh invite              # Generate a single-use flesh-pair://v1/... invite URI
+flesh join <uri>          # Pair this machine with another FLESH node
+flesh daemon logs         # Tail background daemon logs
+flesh uninstall           # Cleanly remove FLESH binaries and service units
+```
+
+<p align="center">
+  <img src="assets/readme-divider.svg" alt="" width="100%" />
+</p>
 
 ## Architecture
 
-- [`pkg/a2ui/`](pkg/a2ui/model.blood) (`flesh.a2ui`, `caps: []`) — Pure-Blood A2UI v0.8/v0.9 streaming JSONL parser/encoder, RFC 6901 JSON-Pointer data model, reactive multi-surface store, and `userAction` resolution.
-- [`pkg/project/`](pkg/project/detect.blood) (`flesh.project`, `caps: []`) — Project stack detector (`Blood`, `Rust`, `TypeScript`, `Python`, `Nix`, `Generic`) and project-adaptive A2UI workspace synthesizer + A2UI agent system prompt generator.
-- [`pkg/agents/`](pkg/agents/protocol.blood) (`flesh.agents`, `caps: []`) — Effect-isolated `service AgentRunner` with `AgentRunner.Live` (spawns real `claude`, `agy`, `opencode`, `codex`, and `sh` processes and extracts fenced ```` ```a2ui ```` JSONL blocks) and `AgentRunner.Stub` for deterministic tests, plus the multi-project `Orchestrator`.
-- [`pkg/ui/`](pkg/ui/app.blood) (`flesh.ui`, `caps: []`) — Shared multi-device Blood `pkg/ui` MVU app + recursive A2UI catalog renderer (`Column`, `Row`, `Grid`, `Card`, `Tabs`, `Divider`, `Heading`, `Text`, `Badge`, `Metric`, `CodeBlock`, `LogView`, `Progress`, `Button`, `Switch`, `TextField`).
-- [`apps/daemon/`](apps/daemon/main.blood) (`flesh.daemon`) — Native Blood HTTP server (`http.serve`) serving `/api/*`, running live CLI agents, and serving the WebAssembly UI to any device on LAN/localhost.
-- [`apps/web/`](apps/web/main.blood) (`flesh.web`) — Zero-import WebAssembly (`ui.web.Surface`) build of `flesh.ui`, hosted via WebGPU/Canvas2D (`apps/web/index.html` + `apps/web/ui-web/`), synced bidirectionally with `flesh-daemon`.
-- [`apps/desktop/`](apps/desktop/main.blood) (`flesh.desktop`) — Native GPU desktop shell (`ui.app.run`) sharing the exact same `flesh.ui` core.
+FLESH is structured as an 8-package **Blood** workspace with strict capability isolation (`caps: []` on all core libraries):
 
-## Quick start (NixOS / Linux)
+| Package | Crate | Role |
+|---|---|---|
+| [`pkg/a2ui`](pkg/a2ui/model.blood) | `flesh.a2ui` | Streaming JSONL UI protocol parser/encoder, RFC 6901 JSON Pointer store, and lock/like curation guards. |
+| [`pkg/project`](pkg/project/detect.blood) | `flesh.project` | Stack detector, starter workspace synthesizer (`adaptive`, `minimal`, `agent-first`), and curation-aware prompts. |
+| [`pkg/agents`](pkg/agents/protocol.blood) | `flesh.agents` | Effect-isolated `AgentRunner`, process-group cancelable steer/queue `Orchestrator`, subagents, schedules, usage, and skills. |
+| [`pkg/mesh`](pkg/mesh/store.blood) | `flesh.mesh` | Zero-account peer mesh (`flesh-pair://v1/...`), Ed25519 identity, constant-time HMAC-SHA256 request signing. |
+| [`pkg/ui`](pkg/ui/app.blood) | `flesh.ui` | Shared responsive MVU app, workspace renderer, Environments map/list, Usage view, radial menus, and pure-Blood Oklab fluid sim. |
+| [`apps/daemon`](apps/daemon/main.blood) | `flesh.daemon` | Native HTTP + MCP + static server (`flesh-daemon`), async worker pool, persistent per-project workspaces, and mesh API. |
+| [`apps/web`](apps/web/main.blood) | `flesh.web` | Zero-import WASM cdylib (`surface.wasm`) bridged to WebGPU/Canvas2D + WebGL2 fluid (`apps/web/ui-web/`). |
+| [`apps/desktop`](apps/desktop/main.blood) | `flesh.desktop` | Native Metal GPU desktop app (`FLESH.app`) with bundled fonts, unified titlebar, and live daemon sync. |
+
+<p align="center">
+  <img src="assets/readme-divider.svg" alt="" width="100%" />
+</p>
+
+## Development
+
+Enter the Nix FHS shell (provides Clang 21, `lld`/`wasm-ld`, OpenSSL, and `wgpu-native`) or install [Blood `v0.0.23`](https://blood-lang.org):
 
 ```sh
-# Enter the FHS dev environment (Clang 21, lld/wasm-ld, wgpu-native v29, Wayland/XCB/FreeType/HarfBuzz/Fontconfig)
 nix develop
 
-# Check & run tests
+# Typecheck, lint, and run all unit & loopback tests
 blood check
-blood test pkg/a2ui pkg/project pkg/agents apps/daemon
+blood lint
+blood test pkg/a2ui pkg/project pkg/agents pkg/mesh apps/daemon
 
-# Build native orchestrator daemon + multi-device WebGPU/WASM UI
+# Build daemon + WebAssembly surface
 blood build flesh.daemon.main -o ./flesh-daemon
 blood build flesh.web --emit cdylib --target wasm32-unknown-unknown -o apps/web/surface.wasm
 
-# Start the daemon pointing at one or more project directories
-./flesh-daemon --port 8787 --web-root apps/web /home/j/.t3/projects/relay-blood
+# macOS Apple Silicon native Metal GPU app
+blood build flesh.desktop.main -o ./flesh-desktop
+./scripts/package-macos-app.sh ./flesh-desktop ./flesh-daemon ./apps/web ./dist 0.1.1
 ```
 
-Then open **http://127.0.0.1:8787/** on desktop, phone, or tablet (same LAN) to interact with the live A2UI workspace and trigger live **Claude Code**, **OpenCode**, **Codex**, or shell tasks.
+> **Note on Linux native `apps/desktop`:** `apps/desktop` passes `blood check` everywhere, and macOS Apple Silicon builds cleanly into `FLESH.app`. Native Linux linking currently awaits an upstream Blood `v0.0.23` fix (`-fno-gnu-inline-asm` vs `pkg/ui/linux/ui_linux.h`'s `__asm__` `.deplibs`), so Linux ships the native daemon + WebGPU/WASM PWA in the meantime.
 
-## Upstream Blood v0.0.23 note (Linux native `apps/desktop`)
-
-`apps/desktop` type-checks cleanly under `blood check`, and macOS Metal / Windows D3D12 / Web WASM (`apps/web`) do not hit this issue. On Linux, Blood `v0.0.23` passes `-fno-gnu-inline-asm` to external `.Blood` FFI dependencies while Blood's own `pkg/ui/linux/ui_linux.h` uses `__asm__` for `UI_LINUX_DEP_LIB` ELF `.deplibs`, which blocks linking `apps/desktop` outside an `anomalyco/blood` monorepo checkout until fixed upstream.
+<div align="center">
+  <br />
+  <img src="assets/icon.svg" width="36" height="36" alt="FLESH" />
+  <br />
+  <sub>Obsidian · Boney White · Arterial Crimson — <a href="https://flesh.sh">flesh.sh</a></sub>
+</div>
