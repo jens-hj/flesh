@@ -23,7 +23,7 @@ fn run_sh_stdout(script: str, arg1: str, arg2: str) -> str needs { std.sys.Proce
     s.trim()
 }
 
-pub layer Crypto.Live: Crypto needs { std.sys.Process } {
+pub layer Crypto.Live: Crypto needs { std.sys.Process, std.sys.Clock } {
     fn random_hex(num_bytes: u64) -> str {
         let n = if num_bytes == 0u64 { 32u64 } else { num_bytes }
         run_sh_stdout(r#"openssl rand -hex "$1" </dev/null"#, "$n", "")
@@ -35,17 +35,54 @@ pub layer Crypto.Live: Crypto needs { std.sys.Process } {
 
     fn hmac_sha256_hex(secret_hex: str, message: str) -> str {
         run_sh_stdout(
-            r#"printf '%s' "$2" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$1" -r | awk '{print $1}'"#,
+            r#"OSSL=""
+for c in /opt/homebrew/opt/openssl@3/bin/openssl /opt/homebrew/bin/openssl /usr/local/opt/openssl@3/bin/openssl /usr/local/bin/openssl; do
+  if [ -x "$c" ]; then OSSL="$c"; break; fi
+done
+[ -n "$OSSL" ] || OSSL="openssl"
+out=$(printf '%s' "$2" | "$OSSL" dgst -sha256 -mac HMAC -macopt "hexkey:$1" -r 2>/dev/null | awk '{print $1}')
+if [ -n "$out" ]; then
+  printf '%s' "$out"
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c 'import hmac,hashlib,sys; print(hmac.new(bytes.fromhex(sys.argv[1]), sys.argv[2].encode(), hashlib.sha256).hexdigest())' "$1" "$2"
+fi"#,
             secret_hex,
             message,
         )
     }
 
     fn ensure_ed25519_pubkey(key_dir: str) -> str {
-        // Generates a persistent 0600 Ed25519 private key via OpenSSL if missing,
-        // and prints the base64 public key DER body.
+        // Generates a persistent 0600 Ed25519 private key via OpenSSL 3+ when available,
+        // falling back cleanly to stock macOS/POSIX `ssh-keygen -t ed25519` when `/usr/bin/openssl`
+        // is LibreSSL without Ed25519 support.
         run_sh_stdout(
-            r#"mkdir -p "$1" && chmod 700 "$1" && if [ ! -f "$1/ed25519.pem" ]; then umask 077 && openssl genpkey -algorithm ED25519 -out "$1/ed25519.pem" 2>/dev/null; fi && openssl pkey -in "$1/ed25519.pem" -pubout 2>/dev/null | grep -v '^-----' | tr -d '\n'"#,
+            r#"mkdir -p "$1" && chmod 700 "$1"
+OSSL=""
+for c in /opt/homebrew/opt/openssl@3/bin/openssl /opt/homebrew/bin/openssl /usr/local/opt/openssl@3/bin/openssl /usr/local/bin/openssl; do
+  if [ -x "$c" ]; then OSSL="$c"; break; fi
+done
+[ -n "$OSSL" ] || OSSL="openssl"
+if [ -f "$1/ed25519.pem" ]; then
+  pub=$("$OSSL" pkey -in "$1/ed25519.pem" -pubout 2>/dev/null | grep -v '^-----' | tr -d '\n')
+  if [ -n "$pub" ]; then printf '%s' "$pub"; exit 0; fi
+fi
+if [ -f "$1/ed25519_ssh.pub" ]; then
+  awk '{print $2}' "$1/ed25519_ssh.pub" | tr -d '\n'
+  exit 0
+fi
+umask 077
+if "$OSSL" genpkey -algorithm ED25519 -out "$1/ed25519.pem" 2>/dev/null; then
+  "$OSSL" pkey -in "$1/ed25519.pem" -pubout 2>/dev/null | grep -v '^-----' | tr -d '\n'
+  exit 0
+fi
+rm -f "$1/ed25519.pem"
+if command -v ssh-keygen >/dev/null 2>&1; then
+  ssh-keygen -t ed25519 -N "" -C "flesh-mesh" -f "$1/ed25519_ssh" >/dev/null 2>&1 || true
+  if [ -f "$1/ed25519_ssh.pub" ]; then
+    awk '{print $2}' "$1/ed25519_ssh.pub" | tr -d '\n'
+    exit 0
+  fi
+fi"#,
             key_dir,
             "",
         )
@@ -57,8 +94,8 @@ pub layer Crypto.Live: Crypto needs { std.sys.Process } {
     }
 
     fn now_unix_sec() -> u64 {
-        let s = run_sh_stdout("date +%s", "", "")
-        std.num.parse_u64(s) ?? 0u64
+        let ns = std.sys.Clock.wall().ns
+        if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
     }
 }
 

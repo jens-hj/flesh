@@ -37,6 +37,12 @@ const FACES = {
   17: `600 {s}px ${DISPLAY_STACK}`,
   18: `italic 400 {s}px ${BODY_FONT_STACKS['ibm-plex-sans']}`,
   19: `italic 600 {s}px ${BODY_FONT_STACKS['ibm-plex-sans']}`,
+  20: `400 {s}px ${BODY_FONT_STACKS['ibm-plex-sans']}`,
+  21: `500 {s}px ${BODY_FONT_STACKS['ibm-plex-sans']}`,
+  22: `600 {s}px ${BODY_FONT_STACKS['ibm-plex-sans']}`,
+  23: `700 {s}px ${BODY_FONT_STACKS['ibm-plex-sans']}`,
+  24: `400 {s}px ${MONO_FONT_STACKS['jetbrains-mono']}`,
+  25: `600 {s}px ${MONO_FONT_STACKS['jetbrains-mono']}`,
 }
 
 export function getFaceFont(face, size) {
@@ -58,6 +64,12 @@ export function setFontStacks(bodyKey = 'ibm-plex-sans', monoKey = 'jetbrains-mo
   FACES[17] = `600 {s}px ${DISPLAY_STACK}`
   FACES[18] = `italic 400 {s}px ${b}`
   FACES[19] = `italic 600 {s}px ${b}`
+  FACES[20] = `400 {s}px ${b}`
+  FACES[21] = `500 {s}px ${b}`
+  FACES[22] = `600 {s}px ${b}`
+  FACES[23] = `700 {s}px ${b}`
+  FACES[24] = `400 {s}px ${m}`
+  FACES[25] = `600 {s}px ${m}`
   capHeightCache.clear()
   return { display: DISPLAY_STACK, body: b, mono: m }
 }

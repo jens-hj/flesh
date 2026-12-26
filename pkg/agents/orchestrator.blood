@@ -1718,9 +1718,6 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orc
     if migrated_projects && !projects.is_empty() {
         save_projects_disk(home_dir, projects)
     }
-    if projects.is_empty() {
-        projects.push(flesh.project.sample_profile("flesh", ".", flesh.project.Kind.Blood))
-    }
     let avail = probe_agents()
     let active_agent = if avail.contains("claude") {
         AgentKind.Claude
@@ -1733,11 +1730,17 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orc
     } else {
         AgentKind.Shell
     }
-    let skills = discover_skills(projects[0].path.clone(), home_dir)
+    let init_proj_path = if !projects.is_empty() { projects[0].path.clone() } else { "" }
+    let skills = discover_skills(init_proj_path, home_dir)
     let model_lbl = settings_model_label(settings, active_agent, settings_model_for(settings, active_agent))
+    let first_proj_log = if !projects.is_empty() {
+        "Detected project: ${projects[0].name} (${flesh.project.project_kind_label(projects[0].kind)})"
+    } else {
+        "No projects added yet — click + in the sidebar to add a folder or repository"
+    }
     let logs: Vec<str> = [
         "flesh orchestrator online (A2UI v${flesh.a2ui.version()})"
-        "Detected project: ${projects[0].name} (${flesh.project.project_kind_label(projects[0].kind)})"
+        first_proj_log
         "Available vessels: ${std.text.join(avail, ", ")} · default model: $model_lbl"
         "Discovered ${skills.len()} skills (invoke with $$skill or /skill:<name>)"
     ]
@@ -1750,14 +1753,34 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orc
     let init_template = "adaptive"
     let init_ui_prefs: Vec<flesh.a2ui.UiElementPref> = []
     let init_removed_ui_ids: Vec<str> = []
-    let store = match lookup_project_workspace_mem(project_workspaces, projects[0].id) {
-        .Some(saved0) => {
-            if restore_store_from_saved_ws(saved0, 0u64, "Ready") is .Some(restored) {
-                init_template = if saved0.active_template.is_empty() { "adaptive" } else { saved0.active_template }
-                init_ui_prefs = saved0.ui_prefs
-                init_removed_ui_ids = saved0.removed_ui_ids
-                move restored
-            } else {
+    let store = if projects.is_empty() {
+        flesh.a2ui.store_new()
+    } else {
+        match lookup_project_workspace_mem(project_workspaces, projects[0].id) {
+            .Some(saved0) => {
+                if restore_store_from_saved_ws(saved0, 0u64, "Ready") is .Some(restored) {
+                    init_template = if saved0.active_template.is_empty() { "adaptive" } else { saved0.active_template }
+                    init_ui_prefs = saved0.ui_prefs
+                    init_removed_ui_ids = saved0.removed_ui_ids
+                    move restored
+                } else {
+                    let s0 = flesh.project.synthesize_workspace_store(
+                        projects[0].clone(),
+                        "${agent_label(active_agent)} · $model_lbl",
+                        "Ready",
+                        logs,
+                    )
+                    upsert_project_workspace_mem(mut project_workspaces, ProjectWorkspaceState {
+                        project_id: projects[0].id.clone()
+                        a2ui_jsonl: flesh.a2ui.store_export_jsonl(s0)
+                        active_template: "adaptive"
+                        ui_prefs: []
+                        removed_ui_ids: []
+                    })
+                    move s0
+                }
+            }
+            .None => {
                 let s0 = flesh.project.synthesize_workspace_store(
                     projects[0].clone(),
                     "${agent_label(active_agent)} · $model_lbl",
@@ -1773,22 +1796,6 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orc
                 })
                 move s0
             }
-        }
-        .None => {
-            let s0 = flesh.project.synthesize_workspace_store(
-                projects[0].clone(),
-                "${agent_label(active_agent)} · $model_lbl",
-                "Ready",
-                logs,
-            )
-            upsert_project_workspace_mem(mut project_workspaces, ProjectWorkspaceState {
-                project_id: projects[0].id.clone()
-                a2ui_jsonl: flesh.a2ui.store_export_jsonl(s0)
-                active_template: "adaptive"
-                ui_prefs: []
-                removed_ui_ids: []
-            })
-            move s0
         }
     }
     let att_dir = if !home_dir.is_empty() {
@@ -2097,7 +2104,7 @@ pub fn orchestrator_open_project(mut o: Orchestrator, raw_input: str) needs { st
 }
 
 pub fn orchestrator_remove_project(mut o: Orchestrator, path: str) -> bool needs { std.sys.Fs } {
-    if o.projects.len() <= 1u64 {
+    if o.projects.is_empty() {
         return false
     }
     let resolved = expand_user_path(path, o.home_dir)
@@ -2113,7 +2120,7 @@ pub fn orchestrator_remove_project(mut o: Orchestrator, path: str) -> bool needs
             next.push(o.projects[i].clone())
         }
     }
-    if !removed || next.is_empty() {
+    if !removed {
         return false
     }
     o.projects = move next
@@ -2134,11 +2141,17 @@ pub fn orchestrator_remove_project(mut o: Orchestrator, path: str) -> bool needs
     o.active_idx = next_active
     save_projects_disk(o.home_dir, o.projects)
     save_archived_projects_disk(o.home_dir, o.archived_paths)
-    let prof = orchestrator_active_profile(o)
-    o.skills = discover_skills(prof.path, o.home_dir)
-    o.logs.push("Removed project from sidebar: $resolved")
-    if was_active {
-        restore_or_init_workspace_with_disk(mut o, "Ready")
+    if o.projects.is_empty() {
+        o.skills = discover_skills("", o.home_dir)
+        o.store = flesh.a2ui.store_new()
+        o.logs.push("Removed project from sidebar: $resolved")
+    } else {
+        let prof = orchestrator_active_profile(o)
+        o.skills = discover_skills(prof.path, o.home_dir)
+        o.logs.push("Removed project from sidebar: $resolved")
+        if was_active {
+            restore_or_init_workspace_with_disk(mut o, "Ready")
+        }
     }
     true
 }

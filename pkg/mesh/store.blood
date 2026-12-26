@@ -35,17 +35,61 @@ fn short_fp(full_sha: str) -> str {
     }
 }
 
+pub fn detect_os_arch() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", "uname -s; uname -m"]
+    cmd.timeout_ns = 2_000_000_000u64
+    let res = try { std.sys.run_bytes(cmd, 256u64)? } catch { std.sys.IoError { .. } => return "unknown/unknown" }
+    let txt = (std.text.from_utf8(res.stdout) ?? "").trim()
+    let lines = txt.lines()
+    let os_raw = if lines.len() >= 1u64 { lines[0].trim().lower() } else { "unknown" }
+    let arch_raw = if lines.len() >= 2u64 { lines[1].trim().lower() } else { "unknown" }
+    let os = if os_raw == "darwin" {
+        "darwin"
+    } else if os_raw == "linux" {
+        "linux"
+    } else {
+        os_raw
+    }
+    let arch = if arch_raw == "aarch64" || arch_raw == "arm64" {
+        "arm64"
+    } else if arch_raw == "x86_64" || arch_raw == "amd64" {
+        "x86_64"
+    } else {
+        arch_raw
+    }
+    "$os/$arch"
+}
+
 fn detect_local_endpoint(port: u16) -> str needs { std.sys.Process } {
-    // Prefer Tailscale IPv4 if present, else primary LAN IPv4, else 127.0.0.1
+    // Only advertise a Tailscale URL when Tailscale is actually running AND `tailscale serve`
+    // is actively proxying this port (since flesh-daemon binds 127.0.0.1:$port).
+    // Otherwise accurately report local loopback `http://127.0.0.1:$port`.
     let cmd = std.sys.command("sh")
     cmd.args = [
         "-c",
-        "(tailscale ip -4 2>/dev/null | head -n 1) || (ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($$i==\"src\") {print $$(i+1); exit}}') || echo 127.0.0.1",
+        r#"PORT="$1"
+TS=""
+if command -v tailscale >/dev/null 2>&1; then
+  TS="tailscale"
+elif [ -x "/Applications/Tailscale.app/Contents/MacOS/Tailscale" ]; then
+  TS="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+fi
+if [ -n "$TS" ] && "$TS" status >/dev/null 2>&1; then
+  serve_url=$("$TS" serve status 2>/dev/null | grep -Eo "https://[A-Za-z0-9._-]+:${PORT}" | head -n 1)
+  if [ -n "$serve_url" ]; then
+    printf '%s' "$serve_url"
+    exit 0
+  fi
+fi
+printf 'http://127.0.0.1:%s' "$PORT""#,
+        "flesh-ep",
+        "$port",
     ]
     cmd.timeout_ns = 2_000_000_000u64
     let res = try { std.sys.run_bytes(cmd, 4096u64)? } catch { std.sys.IoError { .. } => return "http://127.0.0.1:$port" }
-    let ip = (std.text.from_utf8(res.stdout) ?? "").trim()
-    if ip.is_empty() { "http://127.0.0.1:$port" } else { "http://$ip:$port" }
+    let ep = (std.text.from_utf8(res.stdout) ?? "").trim()
+    if ep.is_empty() { "http://127.0.0.1:$port" } else { ep }
 }
 
 pub fn mesh_init(key_dir: str, endpoint_override: str, port: u16) -> State needs { std.sys.Fs, Crypto } {
