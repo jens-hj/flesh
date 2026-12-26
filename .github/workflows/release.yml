@@ -120,7 +120,7 @@ jobs:
           path: artifacts/*
 
   build-linux-x86_64:
-    name: Linux x86_64 (Native Vulkan/Wayland App + Daemon + Web)
+    name: Linux x86_64 (Desktop + Daemon + Web)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -161,13 +161,30 @@ jobs:
           blood test pkg/a2ui pkg/project pkg/agents pkg/mesh apps/daemon
           blood build flesh.daemon.main -o dist-linux/flesh-daemon
           blood build flesh.web --emit cdylib --target wasm32-unknown-unknown -o apps/web/surface.wasm
-          # Native Linux flesh.desktop linking is currently blocked upstream by Blood v0.0.23
-          # (-fno-gnu-inline-asm vs ui_linux.h); will automatically produce flesh-desktop once fixed upstream.
-          if blood build flesh.desktop.main -o dist-linux/flesh-desktop; then
-            echo "Built native Linux flesh-desktop!"
-          else
-            echo "::notice::Native Linux flesh-desktop skipped (upstream Blood v0.0.23 ui_linux.h)"
+
+      - name: Try the native Blood Linux desktop first
+        id: desktop
+        run: |
+          # Blood v0.0.23 rejects inline assembly in ui_linux.h.
+          if ! blood build flesh.desktop.main -o dist-linux/flesh-desktop; then
+            echo "fallback=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.desktop.outputs.fallback == 'true'
+
+      - name: Build the GTK and WebKit Linux desktop fallback
+        if: steps.desktop.outputs.fallback == 'true'
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+          export FLESH_VERSION="${TAG#v}"
+          cargo test --release --locked --manifest-path apps/linux-shell/Cargo.toml
+          cargo build --release --locked --manifest-path apps/linux-shell/Cargo.toml
+          install -m755 apps/linux-shell/target/release/flesh-desktop dist-linux/flesh-desktop
+          dist-linux/flesh-desktop --version
 
       - name: Package Linux Tarball
         run: |
@@ -176,9 +193,7 @@ jobs:
           VER="${TAG#v}"
           mkdir -p stage/linux-x86_64/bin stage/linux-x86_64/web
           cp dist-linux/flesh-daemon stage/linux-x86_64/bin/flesh-daemon
-          if [ -x dist-linux/flesh-desktop ]; then
-            cp dist-linux/flesh-desktop stage/linux-x86_64/bin/flesh-desktop
-          fi
+          cp dist-linux/flesh-desktop stage/linux-x86_64/bin/flesh-desktop
           cp scripts/flesh stage/linux-x86_64/bin/flesh
           chmod +x stage/linux-x86_64/bin/*
           cp -R apps/web/. stage/linux-x86_64/web/

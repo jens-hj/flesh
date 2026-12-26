@@ -43,7 +43,7 @@ curl -fsSL https://flesh.sh/install.sh | sh
 | Platform | Delivered artifact | Runtime |
 |---|---|---|
 | **macOS (Apple Silicon)** | `/Applications/FLESH.app` + `flesh` CLI + `LaunchAgent` | Native Blood Metal GPU app + local daemon + mobile/web surface |
-| **Linux (`x86_64`)** | `flesh-daemon` + `surface.wasm` + `flesh` CLI + `systemd --user` | Native daemon + WebGPU/Canvas2D PWA surface |
+| **Linux (`x86_64`)** | `flesh-desktop` + `flesh-daemon` + `surface.wasm` + `flesh` CLI + `systemd --user` | Wayland/X11 window with GTK 3 and WebKitGTK 4.1 |
 | **Phone / Tablet / Browser** | Served directly from your daemon (LAN or Tailscale HTTPS) | Responsive zero-import WASM PWA (`manifest.webmanifest` + icons) |
 
 <p align="center">
@@ -92,7 +92,7 @@ curl -fsSL https://flesh.sh/install.sh | sh
 ## CLI
 
 ```sh
-flesh                     # Open FLESH (native app on macOS, browser on Linux)
+flesh                     # Open the FLESH desktop app
 flesh .                   # Open the current directory as a project
 flesh status              # Inspect daemon health, agents, and mesh peers
 flesh invite              # Generate a single-use flesh-pair://v1/... invite URI
@@ -145,7 +145,18 @@ blood build flesh.desktop.main -o ./flesh-desktop
 ./scripts/package-macos-app.sh ./flesh-desktop ./flesh-daemon ./apps/web ./dist 0.1.1
 ```
 
-> **Note on Linux native `apps/desktop`:** `apps/desktop` passes `blood check` everywhere, and macOS Apple Silicon builds cleanly into `FLESH.app`. Native Linux linking currently awaits an upstream Blood `v0.0.23` fix (`-fno-gnu-inline-asm` vs `pkg/ui/linux/ui_linux.h`'s `__asm__` `.deplibs`), so Linux ships the native daemon + WebGPU/WASM PWA in the meantime.
+### Linux desktop
+
+Linux releases try the Blood desktop first. While Blood v0.0.23 rejects inline assembly in `ui_linux.h`, CI builds [the Rust shell](apps/linux-shell) with Tao and Wry. It displays the daemon's WASM UI in a native window. Ubuntu 24.04 needs `libwebkit2gtk-4.1-0`, `libgtk-3-0t64` and `xdg-utils` at runtime.
+
+From the repository root, outside the Blood FHS shell, build and run against an existing daemon with
+
+```sh
+nix develop .#linux-shell -c cargo build --release --locked --manifest-path apps/linux-shell/Cargo.toml
+apps/linux-shell/target/release/flesh-desktop
+```
+
+`--server URL` saves the server in `~/.config/flesh/desktop.json`. Set `FLESH_SERVER_URL` for a temporary override or `FLESH_DEVTOOLS=1` to enable WebKit developer tools.
 
 <div align="center">
   <br />

@@ -111,6 +111,13 @@
               export PATH="$HOME/.blood/bin:$PATH"
             '';
           };
+      } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        linux-shell = pkgs.mkShell {
+          nativeBuildInputs = with pkgs; [ cargo rustc rustfmt clippy pkg-config ];
+          buildInputs = with pkgs; [ gtk3 webkitgtk_4_1 libsoup_3 ];
+          # GIO discovers its HTTPS backend at runtime, independently of RPATH.
+          FLESH_GIO_MODULES = "${pkgs.glib-networking}/lib/gio/modules";
+        };
       });
     };
 }

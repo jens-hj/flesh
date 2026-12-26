@@ -1,0 +1,240 @@
+use crate::Result;
+use serde_json::{Value, json};
+use soup::{
+    Message, MessageFlags, Session, gio,
+    glib::{Bytes, translate::IntoGlib},
+    prelude::SessionExt,
+};
+use std::{
+    env, fs,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
+    path::{self, Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use url::Url;
+
+const DEFAULT_SERVER: &str = "http://127.0.0.1:8787";
+
+pub fn configure(home: &Path, cli: Option<String>, environment: Option<String>) -> Result<Url> {
+    let config = home.join(".config/flesh/desktop.json");
+    let save = cli.is_some();
+    let raw = cli
+        .or(environment)
+        .or_else(|| {
+            let data = fs::read(&config).ok()?;
+            let saved: Value = serde_json::from_slice(&data).ok()?;
+            Some(saved["server_url"].as_str()?.to_owned())
+        })
+        .unwrap_or_default();
+    let raw = raw.trim();
+    let url = Url::parse(if raw.is_empty() { DEFAULT_SERVER } else { raw })?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "Expected an HTTP(S) server base URL without credentials, query or fragment".into(),
+        );
+    }
+    if save {
+        fs::create_dir_all(home.join(".config/flesh"))?;
+        let data = json!({"server_url": url.as_str().trim_end_matches('/')});
+        fs::write(config, data.to_string())?;
+    }
+    Ok(url)
+}
+
+fn is_local(url: &Url) -> bool {
+    matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
+fn start_daemon(home: &Path, port: u16) -> Result<()> {
+    let bin = env::current_exe()?.with_file_name("flesh-daemon");
+    let install = env::var_os("FLESH_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".flesh"));
+    let daemon = env::var_os("FLESH_DAEMON_BIN")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([
+            install.join("bin/flesh-daemon"),
+            home.join(".local/bin/flesh-daemon"),
+            PathBuf::from("./flesh-daemon"),
+            bin,
+        ])
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .ok_or("Cannot find flesh-daemon. Set FLESH_DAEMON_BIN to its executable path.")?;
+
+    let web = env::var_os("FLESH_WEB_ROOT")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([
+            install.join("web"),
+            home.join(".local/share/flesh/web"),
+            PathBuf::from("apps/web"),
+            daemon.with_file_name("../web"),
+        ])
+        .find(|p| p.join("index.html").is_file());
+
+    let mut cmd = Command::new(daemon);
+    cmd.arg("--port").arg(port.to_string());
+    if let Some(web) = web {
+        cmd.arg("--web-root").arg(web);
+    }
+
+    fs::create_dir_all(home.join(".cache/flesh"))?;
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join(".cache/flesh/daemon.log"))?;
+    let mut child = cmd
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .spawn()?;
+    // The daemon outlives the window. Reap it if it exits first.
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn action(arg: &str) -> Result<(&'static str, Value)> {
+    if arg.starts_with("flesh-pair://") {
+        return Ok(("mesh/join", json!({"uri": arg})));
+    }
+    let path = if arg.starts_with("file://") {
+        Url::parse(arg)?
+            .to_file_path()
+            .map_err(|_| "Expected a local file URI")?
+    } else {
+        path::absolute(arg)?
+    };
+    Ok((
+        "projects/open",
+        json!({"path": path.to_str().ok_or("Invalid UTF-8 path")?}),
+    ))
+}
+
+pub fn connect(home: &Path, url: &Url, actions: Vec<String>) -> Result<()> {
+    let api = format!("{}/api", url.as_str().trim_end_matches('/'));
+    let session = Session::builder().timeout(1).build();
+    if is_local(url) {
+        let healthy = || -> Result<bool> {
+            let req = Message::new("GET", &format!("{api}/health"))?;
+            req.set_flags(MessageFlags::NO_REDIRECT);
+            session.send_and_read(&req, gio::Cancellable::NONE)?;
+            Ok(req.status() == soup::Status::Ok)
+        };
+        if !healthy().unwrap_or(false) {
+            start_daemon(
+                home,
+                url.port_or_known_default().ok_or("Missing server port")?,
+            )?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !healthy().unwrap_or(false) {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "Daemon unavailable at {url}. Check ~/.cache/flesh/daemon.log"
+                    )
+                    .into());
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    session.set_timeout(15);
+    for arg in actions {
+        let (endpoint, body) = action(&arg)?;
+        let req = Message::new("POST", &format!("{api}/{endpoint}"))?;
+        // Never forward a pairing invite or project path to a redirect target.
+        req.set_flags(MessageFlags::NO_REDIRECT);
+        req.set_request_body_from_bytes(
+            Some("application/json"),
+            Some(&Bytes::from_owned(serde_json::to_vec(&body)?)),
+        );
+        session.send_and_read(&req, gio::Cancellable::NONE)?;
+        let status = req.status().into_glib();
+        if !(200..300).contains(&status) {
+            return Err(format!("POST /api/{endpoint} returned HTTP {status}").into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_hosts_are_matched_exactly() {
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            assert!(is_local(
+                &Url::parse(&format!("http://{host}:8787")).unwrap()
+            ));
+        }
+        for host in [
+            "127.0.0.10",
+            "localhost.example.org",
+            "127.0.0.1.example.org",
+        ] {
+            assert!(!is_local(
+                &Url::parse(&format!("http://{host}:8787")).unwrap()
+            ));
+        }
+    }
+
+    #[test]
+    fn only_cli_selection_replaces_saved_server() {
+        let home = env::temp_dir().join(format!("flesh-desktop-test-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let cli = "https://example.org:8787/";
+        let other = "http://localhost:9000/";
+        let config = home.join(".config/flesh/desktop.json");
+        assert_eq!(
+            configure(&home, None, None).unwrap().as_str(),
+            "http://127.0.0.1:8787/"
+        );
+        assert!(!config.exists());
+        assert_eq!(
+            configure(&home, Some(cli.into()), Some(other.into()))
+                .unwrap()
+                .as_str(),
+            cli
+        );
+        assert_eq!(
+            configure(&home, None, Some(other.into())).unwrap().as_str(),
+            other
+        );
+        assert!(configure(&home, Some("file:///tmp".into()), None).is_err());
+        assert_eq!(configure(&home, None, None).unwrap().as_str(), cli);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn launcher_arguments_are_json_encoded() {
+        let uri = "flesh-pair://v1/test";
+        assert_eq!(action(uri).unwrap(), ("mesh/join", json!({"uri": uri})));
+        let name = "project \"A\"";
+        assert_eq!(
+            action(name).unwrap(),
+            (
+                "projects/open",
+                json!({"path": env::current_dir().unwrap().join(name)})
+            )
+        );
+        assert_eq!(
+            action("file:///tmp/project%20A").unwrap(),
+            ("projects/open", json!({"path": "/tmp/project A"}))
+        );
+    }
+}
