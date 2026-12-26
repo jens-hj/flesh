@@ -1187,3 +1187,158 @@ test "approval gates with project allowlist, daemon schedules with cron, and use
         assert tab_s.title == "Diff Review"
     }
 }
+
+test "dynamic A2UI workspaces persist per project across switches, mid-run switch, reload, and reset" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let home = "/home/ws-persist"
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        std.sys.Fs.make_dir_all("/work/beta")?
+        std.sys.write_text("/work/alpha/Cargo.toml", "[package]\nname = \"alpha\"\n")?
+        std.sys.write_text("/work/beta/package.json", "{\"name\":\"beta\"}")?
+
+        let o = orchestrator_new_with_home(["/work/alpha"], home)
+        assert orchestrator_active_profile(o).id == "alpha"
+
+        // 1. Agent dynamically adapts Project A (new surface + injected component + curation + mutate)
+        let _ = orchestrator_submit_message(mut o, PromptReq {
+            prompt: "Build custom telemetry workspace"
+            agent: "claude"
+            mode: "steer"
+        })
+        let .Some(prep_a) = orchestrator_begin_next_job(mut o) else { assert false }
+        let res_a = AgentRunner.run(prep_a.req)
+        orchestrator_finish_job(mut o, prep_a.job, res_a)
+        assert flesh.a2ui.store_get_surface(o.store, "agent-proposal").is_some()
+
+        let .Ok(n_inj) = orchestrator_inject_ui(mut o, flesh.a2ui.UiInjectSpec {
+            surface_id: "workspace"
+            position: "below"
+            components_json: r#"[{"id":"alpha_tree","component":"Card","label":{"literalString":"Alpha File Tree"}}]"#
+        }) else { assert false }
+        assert n_inj == 1u64
+        orchestrator_set_ui_pref(mut o, "workspace", "alpha_tree", "locked")
+        assert orchestrator_remove_ui_element(mut o, "workspace", "files_card")
+        orchestrator_mutate(mut o, MutateReq {
+            surface_id: "workspace"
+            path: "/custom/banner"
+            value_json: "\"Alpha Persisted\""
+        })
+
+        // Verify disk file exists under ~/.config/flesh/workspaces/alpha.jsonl
+        let alpha_file = "$home/.config/flesh/workspaces/alpha.jsonl"
+        assert std.sys.Fs.exists(alpha_file)?
+        let raw_alpha = std.sys.Fs.read_text(alpha_file)?
+        assert raw_alpha.contains("agent-proposal")
+        assert raw_alpha.contains("alpha_tree")
+        assert raw_alpha.contains("Alpha Persisted")
+
+        // Clicking already-active project must NOT wipe workspace
+        orchestrator_open_project(mut o, "/work/alpha")
+        assert flesh.a2ui.store_get_surface(o.store, "agent-proposal").is_some()
+
+        // 2. Open Project B -> gets its own clean starter workspace; adapt Project B separately
+        orchestrator_open_project(mut o, "/work/beta")
+        assert orchestrator_active_profile(o).id == "beta"
+        assert flesh.a2ui.store_get_surface(o.store, "agent-proposal").is_none()
+        assert o.ui_prefs.is_empty()
+
+        let .Ok(_) = orchestrator_inject_ui(mut o, flesh.a2ui.UiInjectSpec {
+            surface_id: "beta-tab"
+            title: "Beta Metrics"
+            position: "new_tab"
+            components_json: r#"[{"id":"beta_card","component":"Card","label":{"literalString":"Beta Panel"}}]"#
+        }) else { assert false }
+        assert flesh.a2ui.store_get_surface(o.store, "beta-tab").is_some()
+
+        // 3. Switch back to Project A via orchestrator_open_project -> Project A's dynamic workspace is intact!
+        orchestrator_open_project(mut o, "/work/alpha")
+        assert orchestrator_active_profile(o).id == "alpha"
+        assert flesh.a2ui.store_get_surface(o.store, "agent-proposal").is_some()
+        assert flesh.a2ui.store_get_surface(o.store, "beta-tab").is_none()
+        let .Some(ws_a) = flesh.a2ui.store_get_surface(o.store, "workspace") else { assert false }
+        assert flesh.a2ui.surface_find_component(ws_a, "alpha_tree").is_some()
+        assert flesh.a2ui.surface_find_component(ws_a, "files_card").is_none()
+        let .Some(bv) = flesh.a2ui.json_get_path(ws_a.data, "/custom/banner") else { assert false }
+        assert flesh.a2ui.json_val_display(bv) == "Alpha Persisted"
+        assert orchestrator_ui_pref_status(o, "workspace", "alpha_tree") == "locked"
+        assert o.removed_ui_ids.contains("workspace:files_card")
+
+        // 4. Switch using pure orchestrator_select_project (B -> A) -> both stay intact!
+        orchestrator_select_project(mut o, 1u64)
+        assert orchestrator_active_profile(o).id == "beta"
+        assert flesh.a2ui.store_get_surface(o.store, "beta-tab").is_some()
+        assert flesh.a2ui.store_get_surface(o.store, "agent-proposal").is_none()
+
+        orchestrator_select_project(mut o, 0u64)
+        assert orchestrator_active_profile(o).id == "alpha"
+        assert flesh.a2ui.store_get_surface(o.store, "agent-proposal").is_some()
+
+        // 5. Mid-run project switch: start job on Alpha, switch to Beta before finish -> Alpha gets update, Beta stays clean
+        let _ = orchestrator_submit_message(mut o, PromptReq {
+            prompt: "Add mid-run surface"
+            agent: "claude"
+            mode: "steer"
+        })
+        let .Some(prep_mid) = orchestrator_begin_next_job(mut o) else { assert false }
+        orchestrator_open_project(mut o, "/work/beta")
+        assert orchestrator_active_profile(o).id == "beta"
+        orchestrator_finish_job(mut o, prep_mid.job, AgentRunResult {
+            ok: true
+            exit_code: 0i32
+            stdout: "Added mid-run tab"
+            stderr: ""
+            extracted_a2ui: [
+                "{\"createSurface\":{\"surfaceId\":\"alpha-midrun\",\"title\":\"Midrun\",\"root\":\"root\"}}",
+                "{\"updateComponents\":{\"surfaceId\":\"alpha-midrun\",\"components\":[{\"id\":\"root\",\"component\":\"Column\",\"children\":[\"m_txt\"]},{\"id\":\"m_txt\",\"component\":\"Text\",\"text\":\"Done\"}]}}",
+                "{\"beginRendering\":{\"surfaceId\":\"alpha-midrun\",\"root\":\"root\"}}",
+            ]
+            summary: "Added mid-run tab"
+        })
+        // Beta must NOT receive Alpha's surface
+        assert flesh.a2ui.store_get_surface(o.store, "alpha-midrun").is_none()
+        // Switching back to Alpha reveals the mid-run surface
+        orchestrator_open_project(mut o, "/work/alpha")
+        assert flesh.a2ui.store_get_surface(o.store, "alpha-midrun").is_some()
+
+        // 6. Simulate full daemon restart: brand-new Orchestrator from the same home_dir!
+        let o2 = orchestrator_new_with_home(["/work/alpha"], home)
+        assert orchestrator_active_profile(o2).id == "alpha"
+        assert flesh.a2ui.store_get_surface(o2.store, "agent-proposal").is_some()
+        assert flesh.a2ui.store_get_surface(o2.store, "alpha-midrun").is_some()
+        let .Some(ws_a2) = flesh.a2ui.store_get_surface(o2.store, "workspace") else { assert false }
+        assert flesh.a2ui.surface_find_component(ws_a2, "alpha_tree").is_some()
+        assert flesh.a2ui.surface_find_component(ws_a2, "files_card").is_none()
+        let .Some(bv2) = flesh.a2ui.json_get_path(ws_a2.data, "/custom/banner") else { assert false }
+        assert flesh.a2ui.json_val_display(bv2) == "Alpha Persisted"
+        assert orchestrator_ui_pref_status(o2, "workspace", "alpha_tree") == "locked"
+        assert o2.removed_ui_ids.contains("workspace:files_card")
+
+        // Beta's saved workspace also survived daemon restart!
+        orchestrator_open_project(mut o2, "/work/beta")
+        assert flesh.a2ui.store_get_surface(o2.store, "beta-tab").is_some()
+
+        // 7. Explicit Apply Starter Template & Reset Workspace replace and persist across restart!
+        orchestrator_open_project(mut o2, "/work/alpha")
+        orchestrator_apply_template(mut o2, "minimal")
+        assert o2.active_template == "minimal"
+        assert flesh.a2ui.store_get_surface(o2.store, "agent-proposal").is_none()
+        assert o2.ui_prefs.is_empty()
+
+        let o3 = orchestrator_new_with_home(["/work/alpha"], home)
+        assert o3.active_template == "minimal"
+        assert flesh.a2ui.store_get_surface(o3.store, "agent-proposal").is_none()
+        let .Some(ws_min) = flesh.a2ui.store_get_surface(o3.store, "workspace") else { assert false }
+        assert flesh.a2ui.surface_find_component(ws_min, "metrics_grid").is_none()
+
+        orchestrator_reset_workspace(mut o3)
+        assert o3.active_template == "adaptive"
+        let .Some(ws_rst) = flesh.a2ui.store_get_surface(o3.store, "workspace") else { assert false }
+        assert flesh.a2ui.surface_find_component(ws_rst, "metrics_grid").is_some()
+
+        let o4 = orchestrator_new_with_home(["/work/alpha"], home)
+        assert o4.active_template == "adaptive"
+        let .Some(ws_rst2) = flesh.a2ui.store_get_surface(o4.store, "workspace") else { assert false }
+        assert flesh.a2ui.surface_find_component(ws_rst2, "metrics_grid").is_some()
+        assert flesh.a2ui.store_get_surface(o4.store, "agent-proposal").is_none()
+    }
+}

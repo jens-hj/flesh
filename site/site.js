@@ -1,4 +1,4 @@
-import { createBloodFluid } from './blood_fluid.js'
+import { createBloodFluid } from './blood_fluid.js?v=3'
 
 const BAYER4 = [
    0,  8,  2, 10,
@@ -16,18 +16,38 @@ const prefersReducedMotion =
 // 1. Live WebGL2 Blood Fluid Background + Mouse Wake + Click Swells
 // ---------------------------------------------------------------------------
 const fluidCanvas = document.getElementById('blood-fluid')
-const blood = fluidCanvas ? createBloodFluid(fluidCanvas) : null
-if (typeof window !== 'undefined') window.__fleshBlood = blood
-
 const logoAnchor = document.getElementById('flesh-logo-trigger')
 
-function syncLogoSeepOrigin() {
-  if (!blood?.setConfig || !logoAnchor) return
+function measureLogoEmitter() {
+  if (!logoAnchor) return null
   const r = logoAnchor.getBoundingClientRect()
-  if (r.width <= 0 || r.height <= 0) return
-  const cx = Math.max(16, Math.min(window.innerWidth * 0.45, r.left + r.width * 0.5))
-  const cy = Math.max(16, Math.min(window.innerHeight * 0.35, r.top + r.height * 0.5))
-  blood.setConfig({ seepX: cx, seepY: cy })
+  if (r.width <= 0 || r.height <= 0) return null
+  const vw = Math.max(1, window.innerWidth)
+  const vh = Math.max(1, window.innerHeight)
+  const cx = r.left + r.width * 0.5
+  const cy = r.top + r.height * 0.5
+  return {
+    cx,
+    cy,
+    nx: cx / vw,
+    ny: 1 - cy / vh,
+  }
+}
+
+const initialLogoPos = measureLogoEmitter()
+const blood = fluidCanvas
+  ? createBloodFluid(
+      fluidCanvas,
+      initialLogoPos ? { emitterU: initialLogoPos.nx, emitterV: initialLogoPos.ny } : undefined,
+    )
+  : null
+if (typeof window !== 'undefined') window.__fleshBlood = blood
+
+function syncLogoSeepOrigin() {
+  if (!blood?.setEmitter) return
+  const pos = measureLogoEmitter()
+  if (!pos) return
+  blood.setEmitter(pos.nx, pos.ny)
 }
 
 let lastPtrX = NaN
@@ -69,18 +89,19 @@ document.addEventListener('pointerdown', (e) => {
 }, { passive: true })
 
 if (logoAnchor) {
-  logoAnchor.addEventListener('click', (e) => {
-    const r = logoAnchor.getBoundingClientRect()
-    triggerSwell(
-      Number.isFinite(e.clientX) && e.clientX > 0 ? e.clientX : r.left + r.width * 0.5,
-      Number.isFinite(e.clientY) && e.clientY > 0 ? e.clientY : r.top + r.height * 0.5,
-      { strength: 1.35, radius: 1.15 },
-    )
+  logoAnchor.addEventListener('click', () => {
+    const pos = measureLogoEmitter()
+    if (!pos) return
+    blood?.setEmitter?.(pos.nx, pos.ny)
+    triggerSwell(pos.cx, pos.cy, { strength: 1.4, radius: 1.18 })
   })
 }
 
 syncLogoSeepOrigin()
-window.addEventListener('resize', syncLogoSeepOrigin, { passive: true })
+window.addEventListener('load', syncLogoSeepOrigin, { passive: true })
+if (document.fonts && document.fonts.ready) {
+  document.fonts.ready.then(syncLogoSeepOrigin).catch(() => {})
+}
 
 // ---------------------------------------------------------------------------
 // 2. Exact 2-Row 4px-Aligned Bayer 4x4 Dither Dividers (matches pkg/ui/theme.blood)
@@ -214,27 +235,64 @@ const startAgents = initUrl.hash === '#agents' || initUrl.searchParams.get('mode
 setMode(startAgents ? 'agents' : 'humans', { instant: true, silent: true, updateUrl: false })
 
 // ---------------------------------------------------------------------------
-// 4. Install Mode Inner Tabs (Native Blood Daemon | Zero-Build Mesh Node)
+// 4. Install Mode Sliding Pill Selector (Native App & CLI | Zero-Build Peer | From Source)
 // ---------------------------------------------------------------------------
+const installToggle = document.getElementById('install-toggle')
 const installTabs = Array.from(document.querySelectorAll('[data-install-tab]'))
 const installPanels = Array.from(document.querySelectorAll('[data-install-panel]'))
+const installOrder = installTabs.map((t) => t.dataset.installTab)
+let currentInstallTab = installOrder[0] || 'native'
 
-function setInstallTab(name, e) {
+function setInstallTab(name, opts = {}) {
+  const prevIdx = installOrder.indexOf(currentInstallTab)
+  const nextIdx = installOrder.indexOf(name)
+  if (nextIdx === -1) return
+  const changed = name !== currentInstallTab
+  currentInstallTab = name
+
+  if (installToggle) {
+    installToggle.dataset.active = name
+  }
+
   for (const t of installTabs) {
     const active = t.dataset.installTab === name
     t.classList.toggle('is-active', active)
     t.setAttribute('aria-selected', active ? 'true' : 'false')
+    t.tabIndex = active ? 0 : -1
   }
   for (const p of installPanels) {
     p.hidden = p.dataset.installPanel !== name
   }
-  if (e && Number.isFinite(e.clientX) && e.clientX > 0) {
-    triggerSwell(e.clientX, e.clientY, { strength: 0.78, radius: 0.85 })
+
+  if (changed && !opts.silent && installToggle) {
+    const r = installToggle.getBoundingClientRect()
+    const frac = (nextIdx + 0.5) / Math.max(1, installOrder.length)
+    const cx = Number.isFinite(opts.clientX) && opts.clientX > 0
+      ? opts.clientX
+      : r.left + r.width * frac
+    const cy = Number.isFinite(opts.clientY) && opts.clientY > 0
+      ? opts.clientY
+      : r.top + r.height * 0.5
+    const dirX = nextIdx > prevIdx ? 0.85 : -0.85
+    triggerSwell(cx, cy, { strength: 0.85, radius: 0.9, dirX })
   }
 }
 
 for (const t of installTabs) {
-  t.addEventListener('click', (e) => setInstallTab(t.dataset.installTab, e))
+  t.addEventListener('click', (e) => {
+    setInstallTab(t.dataset.installTab, { clientX: e.clientX, clientY: e.clientY })
+  })
+  t.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault()
+      const idx = installOrder.indexOf(currentInstallTab)
+      const delta = e.key === 'ArrowRight' ? 1 : -1
+      const next = installOrder[(idx + delta + installOrder.length) % installOrder.length]
+      setInstallTab(next)
+      const nextBtn = installTabs.find((b) => b.dataset.installTab === next)
+      nextBtn?.focus()
+    }
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -314,7 +372,7 @@ if (seepSlider) {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Resize Handling for Sharp Canvases
+// 7. Resize & Scroll Handling for Sharp Canvases + Live Hero Seep Tracking
 // ---------------------------------------------------------------------------
 let resizeRaf = 0
 function handleResize() {
@@ -326,5 +384,15 @@ function handleResize() {
   })
 }
 
+let scrollRaf = 0
+function handleScroll() {
+  if (scrollRaf) return
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0
+    syncLogoSeepOrigin()
+  })
+}
+
 window.addEventListener('resize', handleResize, { passive: true })
+window.addEventListener('scroll', handleScroll, { passive: true })
 redrawAllDividers()

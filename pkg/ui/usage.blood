@@ -68,9 +68,10 @@ fn usage_provider_glyph(mut v: ui.View<Msg>, key: str, provider: str) {
     v.image(key, ui.Size { w: 20.0f32, h: 20.0f32 }, ui.ImageId.external(ui.ExternalSlot { raw: slot }))
 }
 
-/// GPU-drawn FLESH dithered gradient usage bar (stays well below 256-stroke budget):
+/// GPU-drawn FLESH fixed-pitch Bayer-dithered usage bar (stays well below 256-stroke budget):
+///   - Fixed world-space pixel pitch Bayer 4x4 dither matrix (never squished on small percentages!)
 ///   - Subtle diagonal obsidian hatch on the empty portion
-///   - Smooth 12-band arterial gradient fill + Bayer 4x4 ordered dither stipple & feathered dissolve edge
+///   - Subtle arterial crimson bleed in the background whenever usage is ahead of the bone pace marker
 ///   - Reversible direction: `% left` shows remaining quota + remaining-time pace tick;
 ///     `% used` shows consumed quota + elapsed-time pace tick
 ///   - Floating translucent reset countdown pill on the right
@@ -90,171 +91,245 @@ pub fn flesh_usage_bar(
     let fill_frac = (fill_pct / 100.0).to_f32()
     let bw = if bar_w < 140.0f32 { 140.0f32 } else { bar_w }
     let bh = 28.0f32
+    // Ahead of pace = burning faster than elapsed window time (progress crossed past the bone marker)
+    let is_ahead = clamped_pace > 1.0 && clamped_pace < 99.0 && clamped_used > clamped_pace + 0.8
 
     let (c_deep, c_mid, c_hi) = usage_provider_colors(provider)
+    let track_bg = if is_ahead {
+        ui.Color.from_rgb(0x160E11u32, 1.0)
+    } else {
+        ui.Color.from_rgb(0x110E10u32, 1.0)
+    }
+    let track_border = if is_ahead {
+        ui.Color.over_srgb(col_border_soft(), col_crimson(), 0.32f32)
+    } else {
+        col_border_soft()
+    }
     let track_st = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x110E10u32, 1.0))
-        border: .Some(col_border_soft())
+        bg: .Some(track_bg)
+        border: .Some(track_border)
         border_w: 1.0
         radius: 8.0
         clip_children: true
     })
 
     let reset_pill_st = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x0B0A0Bu32, 0.84))
+        bg: .Some(ui.Color.from_rgb(0x0B0A0Bu32, 0.88))
         border: .Some(col_border())
         border_w: 1.0
         radius: 5.0
         pad: ui.Insets.xy(7.0, 2.0)
     })
     let reset_txt_st = v.style(ui.Style {
-        color: .Some(ui.Color.with_alpha(col_bone(), 0.86f32))
+        color: .Some(ui.Color.over_srgb(col_bg_app(), col_bone(), 0.88f32))
         font: ui.Font.sized(11.0, 1u8)
         text_trim: .Cap
     })
 
-    v.stack(key, ui.Box { w: .Fixed(bw), h: .Fixed(bh), style: track_st }) { mut v =>
-        v.canvas_static("g", ui.Size { w: bw, h: bh }, { mut ctx =>
-            // 1. Subtle diagonal obsidian hatch across track (max 36 strokes)
-            let hatch_ink = ui.Color.with_alpha(col_bone(), 0.055f32)
-            let hatch_st = ui.canvas.StrokeStyle { width: 1.0f32, ink: hatch_ink, caps: 0u32 }
-            let n_hatch: u64 = 34u64
-            let step_x = (bw + bh) / n_hatch.to_f32()
-            for hi in 0..n_hatch {
-                let x0 = hi.to_f32() * step_x - bh
-                ctx.line(
-                    ui.canvas.Pt.new(x0, bh),
-                    ui.canvas.Pt.new(x0 + bh * 0.9f32, 0.0f32),
-                    hatch_st,
-                )
+    // Subtle background arterial bleed halo when progress is ahead of the bone pace marker
+    let bleed_wrap_h = if is_ahead { bh + 12.0f32 } else { bh }
+    let bleed_pad_y = if is_ahead { 6.0f32 } else { 0.0f32 }
+
+    v.stack(key, ui.Box { w: .Fixed(bw), h: .Fixed(bleed_wrap_h) }) { mut v =>
+        if is_ahead {
+            let marker_frac = if show_remaining {
+                ((100.0 - clamped_pace) / 100.0).to_f32()
+            } else {
+                (clamped_pace / 100.0).to_f32()
             }
-
-            // 2. Smooth 12-band arterial gradient fill (12 strokes)
-            let fill_w = bw * fill_frac
-            if fill_w > 1.5f32 {
-                let n_segs: u64 = 12u64
-                let seg_w = fill_w / n_segs.to_f32()
-                for si in 0..n_segs {
-                    let t = (si.to_f32() + 0.5f32) / n_segs.to_f32()
-                    let col = if show_remaining {
-                        // % left: deep venous base -> rich arterial mid -> warm bone-crimson edge
-                        if t < 0.55f32 {
-                            ui.Color.over_srgb(c_deep, c_mid, t / 0.55f32)
-                        } else {
-                            ui.Color.over_srgb(c_mid, c_hi, (t - 0.55f32) / 0.45f32)
-                        }
-                    } else {
-                        // % used: marrow ash -> venous wine -> hot arterial crimson burn
-                        let burn_start = ui.Color.from_rgb(0x311C21u32, 1.0)
-                        let burn_hi = col_crimson_bright()
-                        if t < 0.5f32 {
-                            ui.Color.over_srgb(burn_start, c_mid, t / 0.5f32)
-                        } else {
-                            ui.Color.over_srgb(c_mid, burn_hi, (t - 0.5f32) / 0.5f32)
-                        }
+            let mx = std.f32.clamp(marker_frac * bw, 8.0f32, bw - 8.0f32)
+            let fx = std.f32.clamp(fill_frac * bw, 4.0f32, bw - 4.0f32)
+            let b_lo = if mx < fx { mx } else { fx }
+            let b_hi = if mx > fx { mx } else { fx }
+            let bleed_span = if b_hi - b_lo < 26.0f32 { 26.0f32 } else { b_hi - b_lo }
+            let bleed_cx = (b_lo + b_hi) * 0.5f32
+            let over_mag = ((clamped_used - clamped_pace) / 40.0).to_f32()
+            let intensity = std.f32.clamp(0.45f32 + over_mag * 0.55f32, 0.45f32, 1.0f32)
+            v.canvas_static("ahead_bleed", ui.Size { w: bw, h: bleed_wrap_h }, { mut ctx =>
+                // Soft concentric arterial wash bleeding ever so slightly above & below the bar past the bone
+                let spread_w = bleed_span + 34.0f32
+                let bx0 = std.f32.clamp(bleed_cx - spread_w * 0.5f32, 2.0f32, bw - 2.0f32)
+                let bx1 = std.f32.clamp(bleed_cx + spread_w * 0.5f32, 2.0f32, bw - 2.0f32)
+                let outer_st = ui.canvas.StrokeStyle {
+                    width: bleed_wrap_h - 1.0f32
+                    ink: ui.Color.with_alpha(col_crimson_deep(), 0.14f32 * intensity)
+                    caps: 1u32
+                }
+                let mid_st = ui.canvas.StrokeStyle {
+                    width: bh + 6.0f32
+                    ink: ui.Color.with_alpha(col_crimson(), 0.13f32 * intensity)
+                    caps: 1u32
+                }
+                let cy = bleed_wrap_h * 0.5f32
+                ctx.line(ui.canvas.Pt.new(bx0, cy), ui.canvas.Pt.new(bx1, cy), outer_st)
+                ctx.line(ui.canvas.Pt.new(b_lo, cy), ui.canvas.Pt.new(b_hi, cy), mid_st)
+                // Whisper-subtle dithered bleed droplets along the top & bottom rims around the overshoot
+                let n_dots: u64 = 16u64
+                let step = (bx1 - bx0) / n_dots.to_f32()
+                for di in 0..n_dots {
+                    let dx = bx0 + (di.to_f32() + 0.5f32) * step
+                    let edge_d = if dx < bleed_cx { (bleed_cx - dx) / (spread_w * 0.5f32) } else { (dx - bleed_cx) / (spread_w * 0.5f32) }
+                    let falloff = std.f32.clamp(1.0f32 - edge_d, 0.0f32, 1.0f32)
+                    if usage_bayer4(di, 1u64) < falloff * 0.82f32 {
+                        let d_ink = ui.Color.with_alpha(col_crimson_bright(), 0.22f32 * falloff * intensity)
+                        let dst = ui.canvas.StrokeStyle { width: 2.0f32, ink: d_ink, caps: 1u32 }
+                        ctx.line(ui.canvas.Pt.new(dx, 2.5f32), ui.canvas.Pt.new(dx + 0.08f32, 2.5f32), dst)
+                        ctx.line(ui.canvas.Pt.new(dx, bleed_wrap_h - 2.5f32), ui.canvas.Pt.new(dx + 0.08f32, bleed_wrap_h - 2.5f32), dst)
                     }
-                    let sx0 = si.to_f32() * seg_w
-                    let sx1 = sx0 + seg_w + 0.8f32
-                    let bst = ui.canvas.StrokeStyle { width: bh, ink: col, caps: 0u32 }
-                    ctx.line(ui.canvas.Pt.new(sx0, bh * 0.5f32), ui.canvas.Pt.new(sx1, bh * 0.5f32), bst)
                 }
+            })
+        }
 
-                // Subtle top boney highlight vein across filled portion (1 stroke)
-                let vein_st = ui.canvas.StrokeStyle {
-                    width: 1.0f32
-                    ink: ui.Color.with_alpha(col_bone(), 0.14f32)
-                    caps: 0u32
-                }
-                ctx.line(ui.canvas.Pt.new(1.0f32, 1.5f32), ui.canvas.Pt.new(fill_w - 1.0f32, 1.5f32), vein_st)
+        v.col("bar_wrap", ui.Box { w: .Fixed(bw), h: .Fixed(bleed_wrap_h), justify: .Center, pad: ui.Insets.xy(0.0, bleed_pad_y) }) { mut v =>
+            v.stack("track", ui.Box { w: .Fixed(bw), h: .Fixed(bh), style: track_st }) { mut v =>
+                v.canvas_static("g", ui.Size { w: bw, h: bh }, { mut ctx =>
+                    // 1. Subtle fixed-pitch diagonal obsidian hatch across empty track (max 34 strokes)
+                    let hatch_ink = ui.Color.over_srgb(track_bg, col_bone(), 0.055f32)
+                    let hatch_st = ui.canvas.StrokeStyle { width: 1.0f32, ink: hatch_ink, caps: 0u32 }
+                    let hatch_pitch = 16.0f32
+                    let max_h = ((bw + bh) / hatch_pitch).to_u64()
+                    let n_hatch = if max_h > 34u64 { 34u64 } else { max_h }
+                    let h_step = if n_hatch > 0u64 { (bw + bh) / n_hatch.to_f32() } else { hatch_pitch }
+                    for hi in 0..n_hatch {
+                        let x0 = hi.to_f32() * h_step - bh
+                        ctx.line(
+                            ui.canvas.Pt.new(x0, bh),
+                            ui.canvas.Pt.new(x0 + bh * 0.85f32, 0.0f32),
+                            hatch_st,
+                        )
+                    }
 
-                // 3. Bayer 4x4 ordered dither texture & feathered edge dissolve (<= 88 dot strokes)
-                let d_cols: u64 = 18u64
-                let d_rows: u64 = 4u64
-                let dx_step = (if fill_w > 32.0f32 { fill_w } else { 32.0f32 }) / d_cols.to_f32()
-                let dy_step = (bh - 6.0f32) / 3.0f32
-                for ri in 0..d_rows {
-                    let py = 3.0f32 + ri.to_f32() * dy_step
-                    for ci in 0..d_cols {
-                        let px = ci.to_f32() * dx_step + 2.5f32
-                        if px >= fill_w - 1.0f32 {
-                            continue
+                    // 2. Fixed-pitch Bayer 4x4 ordered-dither progress fill (NEVER squished on small bars!)
+                    let fill_w = bw * fill_frac
+                    if fill_w > 1.5f32 {
+                        // Deep continuous venous undercoat so dither dots sit over rich dark marrow
+                        let under_col = ui.Color.over_srgb(track_bg, c_deep, 0.82f32)
+                        let under_st = ui.canvas.StrokeStyle { width: bh, ink: under_col, caps: 0u32 }
+                        ctx.line(ui.canvas.Pt.new(0.0f32, bh * 0.5f32), ui.canvas.Pt.new(fill_w, bh * 0.5f32), under_st)
+
+                        // Fixed world-space pixel pitch for Bayer columns (adapts cleanly to bar width while keeping uniform dot size)
+                        let target_pitch = 5.2f32
+                        let max_cols: u64 = 42u64
+                        let col_pitch = if fill_w / target_pitch > max_cols.to_f32() {
+                            fill_w / max_cols.to_f32()
+                        } else {
+                            target_pitch
                         }
-                        let norm_x = px / fill_w
-                        let th = usage_bayer4(ci, ri)
-                        // Concentrate crisp bone/rose dither droplets near the gradient crest & leading edge
-                        if norm_x > 0.35f32 && th < (norm_x - 0.18f32) {
-                            let dot_ink = if norm_x > 0.82f32 {
-                                ui.Color.with_alpha(col_bone(), 0.28f32)
+                        let n_cols_raw = (fill_w / col_pitch).to_u64() + 1u64
+                        let n_cols = if n_cols_raw > max_cols { max_cols } else { n_cols_raw }
+
+                        // 4 vertical rows at exact fixed spacing across the 28px bar height
+                        let row_y0 = 4.2f32
+                        let row_step = (bh - 8.4f32) / 3.0f32
+
+                        for ci in 0..n_cols {
+                            let px = ci.to_f32() * col_pitch + 2.6f32
+                            if px > fill_w - 0.5f32 { continue }
+                            // Spatial tone mapped to absolute bar position (0..bw), NOT squished to fill_w!
+                            let bar_t = std.f32.clamp(px / bw, 0.0f32, 1.0f32)
+                            // Leading-edge proximity in fixed pixels (last 28px glows hotter toward the crest)
+                            let dist_edge = fill_w - px
+                            let crest = std.f32.clamp(1.0f32 - dist_edge / 28.0f32, 0.0f32, 1.0f32)
+
+                            let col_base = if show_remaining {
+                                ui.Color.over_srgb(c_mid, c_hi, std.f32.clamp(bar_t * 0.55f32 + crest * 0.55f32, 0.0f32, 1.0f32))
                             } else {
-                                ui.Color.with_alpha(col_flesh_rose(), 0.22f32)
+                                ui.Color.over_srgb(c_mid, col_crimson_bright(), std.f32.clamp(bar_t * 0.50f32 + crest * 0.62f32, 0.0f32, 1.0f32))
                             }
-                            let dst = ui.canvas.StrokeStyle { width: 2.0f32, ink: dot_ink, caps: 1u32 }
-                            ctx.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(px + 0.08f32, py), dst)
+
+                            for ri in 0..4u64 {
+                                let py = row_y0 + ri.to_f32() * row_step
+                                let th = usage_bayer4(ci, ri)
+                                // Rich layered Bayer dithering: dense crimson core + crisp arterial/bone flecks near crest
+                                let density = 0.72f32 + crest * 0.26f32
+                                if th < density {
+                                    let is_bone_spark = crest > 0.58f32 && th < 0.22f32
+                                    let dot_col = if is_bone_spark {
+                                        ui.Color.over_srgb(col_base, col_bone(), 0.42f32)
+                                    } else if th < 0.35f32 {
+                                        col_base
+                                    } else {
+                                        ui.Color.over_srgb(under_col, col_base, 0.68f32)
+                                    }
+                                    let dot_w = if th < 0.45f32 { 3.4f32 } else { 2.5f32 }
+                                    let dst = ui.canvas.StrokeStyle { width: dot_w, ink: dot_col, caps: 1u32 }
+                                    ctx.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(px + 0.1f32, py), dst)
+                                }
+                            }
+                        }
+
+                        // Fixed-pitch feathered dither dissolve bleeding past fill_w into the empty track (max 16 strokes)
+                        if fill_w > 3.0f32 && fill_w < bw - 6.0f32 {
+                            for fi in 0..4u64 {
+                                let fx = fill_w + 3.0f32 + fi.to_f32() * 4.5f32
+                                if fx >= bw - 2.0f32 { break }
+                                let f_density = 0.74f32 - fi.to_f32() * 0.19f32
+                                for ri in 0..4u64 {
+                                    let th = usage_bayer4(fi + 2u64, ri)
+                                    if th < f_density {
+                                        let py = row_y0 + ri.to_f32() * row_step
+                                        let mix_a = std.f32.clamp(0.75f32 - fi.to_f32() * 0.18f32, 0.18f32, 0.75f32)
+                                        let ink = ui.Color.over_srgb(track_bg, c_hi, mix_a)
+                                        let fst = ui.canvas.StrokeStyle { width: 2.4f32, ink, caps: 1u32 }
+                                        ctx.line(ui.canvas.Pt.new(fx, py), ui.canvas.Pt.new(fx + 0.08f32, py), fst)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Crisp subtle top rim glint on filled segment (1 stroke)
+                        let vein_st = ui.canvas.StrokeStyle {
+                            width: 1.0f32
+                            ink: ui.Color.over_srgb(under_col, col_bone(), 0.16f32)
+                            caps: 0u32
+                        }
+                        ctx.line(ui.canvas.Pt.new(1.0f32, 1.5f32), ui.canvas.Pt.new(fill_w - 1.0f32, 1.5f32), vein_st)
+                    }
+
+                    // 3. Boney White Pace Marker (elapsed/remaining window time tick, 4 strokes)
+                    if clamped_pace > 0.5 && clamped_pace < 99.5 {
+                        let marker_frac = if show_remaining {
+                            ((100.0 - clamped_pace) / 100.0).to_f32()
+                        } else {
+                            (clamped_pace / 100.0).to_f32()
+                        }
+                        let raw_mx = marker_frac * bw
+                        let mx = if raw_mx < 4.0f32 { 4.0f32 } else if raw_mx > bw - 4.0f32 { bw - 4.0f32 } else { raw_mx }
+                        let halo_st = ui.canvas.StrokeStyle {
+                            width: 4.8f32
+                            ink: ui.Color.from_rgb(0x0B0A0Bu32, 0.94)
+                            caps: 1u32
+                        }
+                        let bone_tick = ui.canvas.StrokeStyle {
+                            width: 2.1f32
+                            ink: col_bone()
+                            caps: 1u32
+                        }
+                        let cap_tick = ui.canvas.StrokeStyle {
+                            width: 1.5f32
+                            ink: col_bone()
+                            caps: 1u32
+                        }
+                        ctx.line(ui.canvas.Pt.new(mx, 2.0f32), ui.canvas.Pt.new(mx, bh - 2.0f32), halo_st)
+                        ctx.line(ui.canvas.Pt.new(mx, 2.0f32), ui.canvas.Pt.new(mx, bh - 2.0f32), bone_tick)
+                        ctx.line(ui.canvas.Pt.new(mx - 2.2f32, 2.4f32), ui.canvas.Pt.new(mx + 2.2f32, 2.4f32), cap_tick)
+                        ctx.line(ui.canvas.Pt.new(mx - 2.2f32, bh - 2.4f32), ui.canvas.Pt.new(mx + 2.2f32, bh - 2.4f32), cap_tick)
+                    }
+                })
+
+                // Floating translucent reset countdown pill on right edge
+                if !reset_label.is_empty() {
+                    v.row("r_wrap", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        align: .Center
+                        justify: .End
+                        pad: ui.Insets { top: 0.0, bottom: 0.0, left: 0.0, right: 6.0 }
+                    }) { mut v =>
+                        v.row("r_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: reset_pill_st }) { mut v =>
+                            v.text("r_txt", "↻ $reset_label", reset_txt_st)
                         }
                     }
-                }
-
-                // Feathered dither dissolve bleeding past fill_w into track (12 strokes max)
-                if fill_w > 4.0f32 && fill_w < bw - 6.0f32 {
-                    for fi in 0..3u64 {
-                        let fx = fill_w + 3.0f32 + fi.to_f32() * 4.2f32
-                        if fx >= bw - 2.0f32 { break }
-                        for ri in 0..4u64 {
-                            let th = usage_bayer4(fi + 1u64, ri)
-                            let density = 0.72f32 - fi.to_f32() * 0.24f32
-                            if th < density {
-                                let py = 3.5f32 + ri.to_f32() * 7.0f32
-                                let ink = ui.Color.with_alpha(c_hi, 0.55f32 - fi.to_f32() * 0.16f32)
-                                let fst = ui.canvas.StrokeStyle { width: 2.3f32, ink, caps: 1u32 }
-                                ctx.line(ui.canvas.Pt.new(fx, py), ui.canvas.Pt.new(fx + 0.08f32, py), fst)
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 4. Boney White Pace Marker (elapsed/remaining window time tick, 4 strokes)
-            if clamped_pace > 0.5 && clamped_pace < 99.5 {
-                let marker_frac = if show_remaining {
-                    ((100.0 - clamped_pace) / 100.0).to_f32()
-                } else {
-                    (clamped_pace / 100.0).to_f32()
-                }
-                let raw_mx = marker_frac * bw
-                let mx = if raw_mx < 4.0f32 { 4.0f32 } else if raw_mx > bw - 4.0f32 { bw - 4.0f32 } else { raw_mx }
-                let halo_st = ui.canvas.StrokeStyle {
-                    width: 4.8f32
-                    ink: ui.Color.from_rgb(0x0B0A0Bu32, 0.92)
-                    caps: 1u32
-                }
-                let bone_tick = ui.canvas.StrokeStyle {
-                    width: 2.1f32
-                    ink: col_bone()
-                    caps: 1u32
-                }
-                let cap_tick = ui.canvas.StrokeStyle {
-                    width: 1.5f32
-                    ink: col_bone()
-                    caps: 1u32
-                }
-                ctx.line(ui.canvas.Pt.new(mx, 2.0f32), ui.canvas.Pt.new(mx, bh - 2.0f32), halo_st)
-                ctx.line(ui.canvas.Pt.new(mx, 2.0f32), ui.canvas.Pt.new(mx, bh - 2.0f32), bone_tick)
-                ctx.line(ui.canvas.Pt.new(mx - 2.2f32, 2.4f32), ui.canvas.Pt.new(mx + 2.2f32, 2.4f32), cap_tick)
-                ctx.line(ui.canvas.Pt.new(mx - 2.2f32, bh - 2.4f32), ui.canvas.Pt.new(mx + 2.2f32, bh - 2.4f32), cap_tick)
-            }
-        })
-
-        // Floating translucent reset countdown pill on right edge
-        if !reset_label.is_empty() {
-            v.row("r_wrap", ui.Box {
-                w: .Fill
-                h: .Fill
-                align: .Center
-                justify: .End
-                pad: ui.Insets { top: 0.0, bottom: 0.0, left: 0.0, right: 6.0 }
-            }) { mut v =>
-                v.row("r_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: reset_pill_st }) { mut v =>
-                    v.text("r_txt", "↻ $reset_label", reset_txt_st)
                 }
             }
         }

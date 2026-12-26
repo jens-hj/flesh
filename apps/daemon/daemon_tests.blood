@@ -211,3 +211,112 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
         }
     }
 }
+
+test "daemon persists dynamic A2UI workspaces across project switches and daemon restart" {
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub,
+        flesh.mesh.Crypto.Stub("daemonP", "j-nixos-p", 1700000000u64),
+    } {
+        let home = "/home/daemon-persist"
+        std.sys.Fs.make_dir_all("/proj-one")?
+        std.sys.Fs.make_dir_all("/proj-two")?
+        std.sys.write_text("/proj-one/workspace.blood", "Workspace { members: [] }")?
+        std.sys.write_text("/proj-two/Cargo.toml", "[package]\nname = \"proj-two\"\n")?
+
+        // --- Boot #1 ---
+        {
+            let orch = flesh.agents.orchestrator_new_with_home(["/proj-one"], home)
+            let shared = std.sync.Shared.new_mutex<flesh.agents.Orchestrator>(move orch)
+            defer std.sync.Shared.release_mutex(move shared)
+
+            let mesh_st = flesh.mesh.mesh_init("/mesh-p1", "http://127.0.0.1:8787", 8787u16)
+            let shared_mesh = std.sync.Shared.new_mutex<flesh.mesh.State>(move mesh_st)
+            defer std.sync.Shared.release_mutex(move shared_mesh)
+
+            let cancel_gen = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic(move cancel_gen)
+
+            let wakeup_ch = std.sync.Channel.new<u64>(64u64)
+            defer std.sync.Channel.release(move wakeup_ch)
+            let wakeup_sink = wakeup_ch.sink()
+            defer std.sync.Sink.release(move wakeup_sink)
+
+            provide { DaemonApp(shared, shared_mesh, cancel_gen, wakeup_sink, "/web"), http.Call.Loopback } {
+                // 1. Agent prompt + worker run adds `agent-proposal` surface
+                let p_resp = http.Call.execute(http.ClientRequest.post("http://local/api/agent/prompt").with_json(flesh.agents.PromptReq {
+                    prompt: "Adapt workspace for proj-one"
+                    agent: "claude"
+                    mode: "steer"
+                }))?
+                assert p_resp.status == 200u16
+                assert run_one_worker_job(shared, cancel_gen)
+
+                // 2. MCP flesh_ui_inject injects a custom card into `workspace`
+                let mcp_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"flesh_ui_inject","arguments":{"surface_id":"workspace","position":"below","components":[{"id":"mcp_custom_panel","component":"Card","label":{"literalString":"MCP Live Panel"}}]}}}"#
+                let mcp_resp = http.Call.execute(http.ClientRequest.post("http://local/mcp").with_text_body(mcp_body))?
+                assert mcp_resp.status == 200u16
+
+                // 3. Switch to proj-two, then switch back to proj-one -> dynamic workspace persists!
+                let sw_b = http.Call.execute(http.ClientRequest.post("http://local/api/projects/open").with_json(flesh.agents.OpenProjectReq {
+                    path: "/proj-two"
+                }))?
+                assert sw_b.status == 200u16
+                let snap_b = sw_b.json<flesh.agents.WorkspaceSnapshot>()?
+                assert snap_b.project_id == "proj-two"
+                assert !snap_b.a2ui_jsonl.contains("mcp_custom_panel")
+
+                let sw_a = http.Call.execute(http.ClientRequest.post("http://local/api/projects/open").with_json(flesh.agents.OpenProjectReq {
+                    path: "/proj-one"
+                }))?
+                assert sw_a.status == 200u16
+                let snap_a = sw_a.json<flesh.agents.WorkspaceSnapshot>()?
+                assert snap_a.project_id == "proj-one"
+                assert snap_a.a2ui_jsonl.contains("agent-proposal")
+                assert snap_a.a2ui_jsonl.contains("mcp_custom_panel")
+            }
+        }
+
+        // --- Boot #2 (simulated daemon restart from same home dir) ---
+        {
+            let orch2 = flesh.agents.orchestrator_new_with_home(["/proj-one"], home)
+            let shared2 = std.sync.Shared.new_mutex<flesh.agents.Orchestrator>(move orch2)
+            defer std.sync.Shared.release_mutex(move shared2)
+
+            let mesh_st2 = flesh.mesh.mesh_init("/mesh-p2", "http://127.0.0.1:8787", 8787u16)
+            let shared_mesh2 = std.sync.Shared.new_mutex<flesh.mesh.State>(move mesh_st2)
+            defer std.sync.Shared.release_mutex(move shared_mesh2)
+
+            let cancel_gen2 = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic(move cancel_gen2)
+
+            let wakeup_ch2 = std.sync.Channel.new<u64>(64u64)
+            defer std.sync.Channel.release(move wakeup_ch2)
+            let wakeup_sink2 = wakeup_ch2.sink()
+            defer std.sync.Sink.release(move wakeup_sink2)
+
+            provide { DaemonApp(shared2, shared_mesh2, cancel_gen2, wakeup_sink2, "/web"), http.Call.Loopback } {
+                let w = http.Call.execute(http.ClientRequest.get("http://local/api/workspace"))?
+                assert w.status == 200u16
+                let snap = w.json<flesh.agents.WorkspaceSnapshot>()?
+                assert snap.project_id == "proj-one"
+                assert snap.a2ui_jsonl.contains("agent-proposal")
+                assert snap.a2ui_jsonl.contains("mcp_custom_panel")
+
+                // Explicit reset replaces and persists on disk
+                let rst = http.Call.execute(http.ClientRequest.post("http://local/api/workspace/reset"))?
+                assert rst.status == 200u16
+                let snap_rst = rst.json<flesh.agents.WorkspaceSnapshot>()?
+                assert !snap_rst.a2ui_jsonl.contains("agent-proposal")
+                assert !snap_rst.a2ui_jsonl.contains("mcp_custom_panel")
+            }
+        }
+
+        // --- Boot #3 (verify reset persisted across restart) ---
+        let orch3 = flesh.agents.orchestrator_new_with_home(["/proj-one"], home)
+        let snap3 = flesh.agents.orchestrator_snapshot(orch3)
+        assert !snap3.a2ui_jsonl.contains("agent-proposal")
+        assert !snap3.a2ui_jsonl.contains("mcp_custom_panel")
+    }
+}

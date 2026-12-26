@@ -1272,6 +1272,8 @@ export async function start(opts = {}) {
       releaseRightDrag()
       if (radialOverlay?.isOpen()) {
         const act = radialOverlay.commit(e.clientX, e.clientY)
+        // If destructive action entered double-confirmation state, keep overlay open for explicit click
+        if (radialOverlay.isOpen()) return
         if (commitRadialToWasm(act)) return
       }
       const pt = readPoint(e)
@@ -1353,6 +1355,13 @@ export async function start(opts = {}) {
       lastInputWasPointer = true
       access.classList.add('pointer-focus')
       accessOverlay.classList.add('pointer-focus')
+      // Double-confirmation radial click handler (when waiting for explicit Confirm / Cancel click)
+      if (radialOverlay?.isOpen() && rightDragId === null) {
+        e.preventDefault()
+        const act = radialOverlay.commit(e.clientX, e.clientY)
+        commitRadialToWasm(act)
+        return
+      }
       // Right-click-hold-drag radial pie context menu!
       if (e.button === 2 && e.isPrimary && !isNativeEditable(e.target)) {
         e.preventDefault()
@@ -1432,11 +1441,11 @@ export async function start(opts = {}) {
       }
     })
     listen(surface, 'pointermove', e => {
+      if (radialOverlay?.isOpen()) {
+        radialOverlay.onMove(e.clientX, e.clientY)
+        return
+      }
       if (rightDragId !== null && e.pointerId === rightDragId) {
-        if (radialOverlay?.isOpen()) {
-          radialOverlay.onMove(e.clientX, e.clientY)
-          return
-        }
         const pt = readPoint(e)
         if (pt) send(ev.move, rightMod, pt[0], pt[1])
         return

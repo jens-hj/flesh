@@ -75,13 +75,21 @@ function drawRadialIcon(ctx, icon, cx, cy, size, color) {
       ctx.lineTo(r * 0.32, -r * 0.68); ctx.lineTo(-r * 0.58, r * 0.22); ctx.closePath()
       ctx.stroke()
       break
-    case 'reset':
-      ctx.arc(0, 0, r * 0.68, -Math.PI * 0.75, Math.PI * 0.68, false)
+    case 'reset': {
+      // Crisp 270deg open counter-clockwise reset arc with sharp chevron arrow right at the tip
+      const ar = r * 0.66
+      const endA = -Math.PI * 0.72
+      ctx.arc(0, 0, ar, Math.PI * 0.65, endA, true)
       ctx.stroke()
+      const tx = Math.cos(endA) * ar
+      const ty = Math.sin(endA) * ar
       ctx.beginPath()
-      ctx.moveTo(r * 0.18, -r * 0.78); ctx.lineTo(r * 0.68, -r * 0.55); ctx.lineTo(r * 0.48, -r * 0.08)
+      ctx.moveTo(tx - r * 0.04, ty - r * 0.42)
+      ctx.lineTo(tx, ty)
+      ctx.lineTo(tx + r * 0.42, ty + r * 0.04)
       ctx.stroke()
       break
+    }
     case 'settings':
       ctx.moveTo(-r * 0.75, -r * 0.42); ctx.lineTo(r * 0.75, -r * 0.42)
       ctx.moveTo(-r * 0.75, 0); ctx.lineTo(r * 0.75, 0)
@@ -539,26 +547,18 @@ export function createRadialOverlay(surface) {
         ctx.stroke()
       }
 
-      // Crisp outward directional chevron tucked right at outer rim for expandable submenus
-      // (replaces the old ambiguous dot that sat next to the label)
+      // Subtle outer-rim arc accent on expandable parent slices (never collides with labels!)
       const subs = Array.isArray(sl.subs) ? sl.subs : []
       if (subs.length > 0 && oe > 0.6 && !isHot) {
-        const chR = rMid - 6.5 * s
-        const chx = cx + chR * Math.cos(cAng)
-        const chy = cy + chR * Math.sin(cAng)
-        ctx.save()
-        ctx.translate(chx, chy)
-        ctx.rotate(cAng)
-        ctx.beginPath()
-        ctx.moveTo(-2.2 * s, -3.2 * s)
-        ctx.lineTo(1.6 * s, 0)
-        ctx.lineTo(-2.2 * s, 3.2 * s)
-        ctx.lineCap = 'round'
-        ctx.lineJoin = 'round'
-        ctx.lineWidth = 1.4 * s
-        ctx.strokeStyle = 'rgba(196, 118, 130, 0.78)'
-        ctx.stroke()
-        ctx.restore()
+        const dRim = Math.asin(Math.min(0.95, (gap * 0.5) / rMid)) + 0.14
+        if (a1 - dRim > a0 + dRim) {
+          ctx.beginPath()
+          ctx.arc(cx, cy, rMid + 0.5 * s, a0 + dRim, a1 - dRim, false)
+          ctx.lineCap = 'round'
+          ctx.lineWidth = 1.6 * s
+          ctx.strokeStyle = 'rgba(196, 118, 130, 0.55)'
+          ctx.stroke()
+        }
       }
 
       // Crisp icon + centered typography inside the primary slice
@@ -845,18 +845,23 @@ export function createRadialOverlay(surface) {
     return true
   }
 
-  function resolveAction() {
-    if (!open || !menuSpec) return ''
+  function resolveItem() {
+    if (!open || !menuSpec) return null
     const slices = menuSpec.slices || []
-    if (inCenter || outside || activeSlice < 0 || activeSlice >= slices.length) return ''
+    if (inCenter || outside || activeSlice < 0 || activeSlice >= slices.length) return null
     const sl = slices[activeSlice]
     if (Array.isArray(sl.subs) && sl.subs.length > 0) {
       if (activeSub >= 0 && activeSub < sl.subs.length) {
-        return sl.subs[activeSub].action || ''
+        return sl.subs[activeSub]
       }
-      return ''
+      return null
     }
-    return sl.action || ''
+    return sl
+  }
+
+  function resolveAction() {
+    const it = resolveItem()
+    return it ? (it.action || '') : ''
   }
 
   function commit(clientX, clientY) {
@@ -867,7 +872,47 @@ export function createRadialOverlay(surface) {
       py = clientY - rect.top
       updateHitState()
     }
-    const act = resolveAction()
+    const it = resolveItem()
+    if (!it || !it.action) {
+      hide()
+      return ''
+    }
+    // Double confirmation on destructive workspace changes (Reset UI, Template switch, Remove, Delete)
+    if (it.confirm) {
+      const act = it.action
+      const lbl = it.label || 'Confirm'
+      menuSpec = {
+        open: true,
+        title: `${lbl}?`,
+        cx: baseCx + curShiftX,
+        cy: baseCy + curShiftY,
+        px,
+        py,
+        slices: [
+          { label: `Confirm`, action: act, danger: true, icon: it.icon || 'reset', confirm: false, subs: [] },
+          { label: 'Cancel', action: '', danger: false, icon: 'cancel', confirm: false, subs: [] },
+          { label: 'Cancel', action: '', danger: false, icon: 'cancel', confirm: false, subs: [] },
+          { label: 'Cancel', action: '', danger: false, icon: 'cancel', confirm: false, subs: [] },
+        ],
+      }
+      baseCx = menuSpec.cx
+      baseCy = menuSpec.cy
+      curShiftX = 0
+      curShiftY = 0
+      targetShiftX = 0
+      targetShiftY = 0
+      openT = 0.25
+      subT = 0
+      activeSlice = -1
+      activeSub = -1
+      inCenter = true
+      outside = false
+      updateHitState()
+      paint()
+      schedule()
+      return ''
+    }
+    const act = it.action
     hide()
     return act
   }

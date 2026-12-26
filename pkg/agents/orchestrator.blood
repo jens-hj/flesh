@@ -184,6 +184,8 @@ pub struct Orchestrator {
     pub skills: Vec<SkillInfo> = []
     pub home_dir: str = ""
     pub store: flesh.a2ui.SurfaceStore = flesh.a2ui.store_new()
+    pub project_workspaces: Vec<ProjectWorkspaceState> = []
+    pub active_job_project_id: str = ""
     pub logs: Vec<str> = []
     pub available_agents: Vec<str> = []
     pub is_running: bool = false
@@ -246,6 +248,22 @@ fn sync_agent_badges(mut o: Orchestrator) {
     flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/badge", flesh.a2ui.json_str("$a ($m) · Ready"))
 }
 
+@derive(std.Json, Eq)
+pub struct SavedWorkspaceMeta {
+    pub active_template: str = "adaptive"
+    pub ui_prefs: Vec<flesh.a2ui.UiElementPref> = []
+    pub removed_ui_ids: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct ProjectWorkspaceState {
+    pub project_id: str
+    pub a2ui_jsonl: str = ""
+    pub active_template: str = "adaptive"
+    pub ui_prefs: Vec<flesh.a2ui.UiElementPref> = []
+    pub removed_ui_ids: Vec<str> = []
+}
+
 @derive(std.Json)
 struct SavedChatState {
     pub turns: Vec<ChatTurn> = []
@@ -294,6 +312,186 @@ priv fn try_remove_file(path: str) -> bool needs { std.sys.Fs } {
     } catch {
         std.sys.IoError { .. } => false
     }
+}
+
+fn workspaces_dir(home_dir: str) -> str {
+    if home_dir.is_empty() { "" } else { std.path.join(home_dir, ".config/flesh/workspaces") }
+}
+
+pub fn sanitize_workspace_id(project_id: str) -> str {
+    let trimmed = project_id.trim().lower()
+    let bs = std.bytes.of_str(trimmed)
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    let clean = out.to_str() ?? "workspace"
+    if clean.is_empty() || clean == "." || clean == ".." { "workspace" } else { clean }
+}
+
+fn workspace_jsonl_path(home_dir: str, project_id: str) -> str {
+    let dir = workspaces_dir(home_dir)
+    if dir.is_empty() { "" } else { std.path.join(dir, "${sanitize_workspace_id(project_id)}.jsonl") }
+}
+
+fn workspace_meta_path(home_dir: str, project_id: str) -> str {
+    let dir = workspaces_dir(home_dir)
+    if dir.is_empty() { "" } else { std.path.join(dir, "${sanitize_workspace_id(project_id)}.meta.json") }
+}
+
+fn find_project_workspace_idx(items: Vec<ProjectWorkspaceState>, project_id: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].project_id == project_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn lookup_project_workspace_mem(items: Vec<ProjectWorkspaceState>, project_id: str) -> Option<ProjectWorkspaceState> {
+    if find_project_workspace_idx(items, project_id) is .Some(idx) {
+        .Some(items[idx].clone())
+    } else {
+        .None
+    }
+}
+
+fn upsert_project_workspace_mem(mut items: Vec<ProjectWorkspaceState>, move ws: ProjectWorkspaceState) {
+    if ws.project_id.is_empty() { return }
+    if find_project_workspace_idx(items, ws.project_id) is .Some(idx) {
+        items[idx] = move ws
+    } else {
+        items.push(move ws)
+    }
+}
+
+fn load_project_workspace_disk(home_dir: str, project_id: str) -> Option<ProjectWorkspaceState> needs { std.sys.Fs } {
+    if home_dir.is_empty() || project_id.is_empty() { return .None }
+    let jp = workspace_jsonl_path(home_dir, project_id)
+    if jp.is_empty() { return .None }
+    let .Some(raw_jsonl) = try_read_text(jp) else { return .None }
+    if raw_jsonl.trim().is_empty() { return .None }
+    let meta = {
+        let mp = workspace_meta_path(home_dir, project_id)
+        if try_read_text(mp) is .Some(raw_m) {
+            try { std.json.decode<SavedWorkspaceMeta>(raw_m)? } catch { std.json.Bad { .. } => SavedWorkspaceMeta {} }
+        } else {
+            SavedWorkspaceMeta {}
+        }
+    }
+    .Some(ProjectWorkspaceState {
+        project_id: project_id.clone()
+        a2ui_jsonl: raw_jsonl
+        active_template: if meta.active_template.is_empty() { "adaptive" } else { meta.active_template }
+        ui_prefs: meta.ui_prefs
+        removed_ui_ids: meta.removed_ui_ids
+    })
+}
+
+fn save_project_workspace_disk(home_dir: str, ws: ProjectWorkspaceState) needs { std.sys.Fs } {
+    if home_dir.is_empty() || ws.project_id.is_empty() || ws.a2ui_jsonl.trim().is_empty() {
+        return
+    }
+    let dir = workspaces_dir(home_dir)
+    if dir.is_empty() || !try_make_dir_all(dir) { return }
+    let jp = workspace_jsonl_path(home_dir, ws.project_id)
+    let jbuf = std.bytes.Bytes.from_vec(std.bytes.of_str(ws.a2ui_jsonl))
+    let _ = try_write_atomic(jp, jbuf.view_of())
+    let mp = workspace_meta_path(home_dir, ws.project_id)
+    let meta_json = std.json.encode(SavedWorkspaceMeta {
+        active_template: if ws.active_template.is_empty() { "adaptive" } else { ws.active_template.clone() }
+        ui_prefs: ws.ui_prefs.clone()
+        removed_ui_ids: ws.removed_ui_ids.clone()
+    })
+    let mbuf = std.bytes.Bytes.from_vec(std.bytes.of_str(meta_json))
+    let _ = try_write_atomic(mp, mbuf.view_of())
+}
+
+fn capture_active_workspace_mem(mut o: Orchestrator) {
+    let pid = orchestrator_active_profile(o).id
+    if pid.is_empty() { return }
+    let jsonl = flesh.a2ui.store_export_jsonl(o.store)
+    if jsonl.trim().is_empty() { return }
+    upsert_project_workspace_mem(mut o.project_workspaces, ProjectWorkspaceState {
+        project_id: pid
+        a2ui_jsonl: jsonl
+        active_template: if o.active_template.is_empty() { "adaptive" } else { o.active_template.clone() }
+        ui_prefs: o.ui_prefs.clone()
+        removed_ui_ids: o.removed_ui_ids.clone()
+    })
+}
+
+pub fn orchestrator_persist_active_workspace(mut o: Orchestrator) needs { std.sys.Fs } {
+    capture_active_workspace_mem(mut o)
+    let pid = orchestrator_active_profile(o).id
+    if lookup_project_workspace_mem(o.project_workspaces, pid) is .Some(ws) {
+        save_project_workspace_disk(o.home_dir, ws)
+    }
+}
+
+fn restore_store_from_saved_ws(
+    saved: ProjectWorkspaceState,
+    prev_rev: u64,
+    status: str,
+) -> Option<flesh.a2ui.SurfaceStore> {
+    if saved.a2ui_jsonl.trim().is_empty() {
+        return .None
+    }
+    let st = flesh.a2ui.store_new()
+    let applied = flesh.a2ui.store_apply_jsonl(mut st, saved.a2ui_jsonl)
+    if applied == 0u64 || st.surfaces.is_empty() {
+        return .None
+    }
+    if flesh.a2ui.store_get_surface(st, "workspace") is .Some(ws_surf) {
+        if flesh.a2ui.json_get_path(ws_surf.data, "/agent/status") is .Some(v) {
+            let cur_st = flesh.a2ui.json_val_display(v)
+            if cur_st == "Running" || cur_st == "Steering..." || cur_st == "Stopping..." {
+                flesh.a2ui.store_set_data_path(mut st, "workspace", "/agent/status", flesh.a2ui.json_str(status))
+            }
+        }
+    }
+    if st.revision <= prev_rev {
+        st.revision = prev_rev + 1u64
+    }
+    .Some(move st)
+}
+
+fn restore_or_init_workspace_mem(mut o: Orchestrator, status: str) {
+    let prev_rev = o.store.revision
+    let prof = orchestrator_active_profile(o)
+    if lookup_project_workspace_mem(o.project_workspaces, prof.id) is .Some(saved) {
+        if restore_store_from_saved_ws(saved, prev_rev, status) is .Some(restored) {
+            o.store = move restored
+            o.active_template = if saved.active_template.is_empty() { "adaptive" } else { saved.active_template }
+            o.ui_prefs = saved.ui_prefs
+            o.removed_ui_ids = saved.removed_ui_ids
+            return
+        }
+    }
+    o.active_template = "adaptive"
+    o.ui_prefs = []
+    o.removed_ui_ids = []
+    orchestrator_rebuild_surfaces(mut o, status)
+    if o.store.revision <= prev_rev {
+        o.store.revision = prev_rev + 1u64
+    }
+    capture_active_workspace_mem(mut o)
+}
+
+fn restore_or_init_workspace_with_disk(mut o: Orchestrator, status: str) needs { std.sys.Fs } {
+    let prof = orchestrator_active_profile(o)
+    if find_project_workspace_idx(o.project_workspaces, prof.id).is_none() {
+        if load_project_workspace_disk(o.home_dir, prof.id) is .Some(disk_ws) {
+            upsert_project_workspace_mem(mut o.project_workspaces, move disk_ws)
+        }
+    }
+    restore_or_init_workspace_mem(mut o, status)
 }
 
 fn chat_state_file_path(home_dir: str) -> str {
@@ -1543,12 +1741,56 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orc
         "Available vessels: ${std.text.join(avail, ", ")} · default model: $model_lbl"
         "Discovered ${skills.len()} skills (invoke with $$skill or /skill:<name>)"
     ]
-    let store = flesh.project.synthesize_workspace_store(
-        projects[0].clone(),
-        "${agent_label(active_agent)} · $model_lbl",
-        "Ready",
-        logs,
-    )
+    let project_workspaces: Vec<ProjectWorkspaceState> = []
+    for pi in 0..projects.len() {
+        if load_project_workspace_disk(home_dir, projects[pi].id) is .Some(disk_ws) {
+            upsert_project_workspace_mem(mut project_workspaces, move disk_ws)
+        }
+    }
+    let init_template = "adaptive"
+    let init_ui_prefs: Vec<flesh.a2ui.UiElementPref> = []
+    let init_removed_ui_ids: Vec<str> = []
+    let store = match lookup_project_workspace_mem(project_workspaces, projects[0].id) {
+        .Some(saved0) => {
+            if restore_store_from_saved_ws(saved0, 0u64, "Ready") is .Some(restored) {
+                init_template = if saved0.active_template.is_empty() { "adaptive" } else { saved0.active_template }
+                init_ui_prefs = saved0.ui_prefs
+                init_removed_ui_ids = saved0.removed_ui_ids
+                move restored
+            } else {
+                let s0 = flesh.project.synthesize_workspace_store(
+                    projects[0].clone(),
+                    "${agent_label(active_agent)} · $model_lbl",
+                    "Ready",
+                    logs,
+                )
+                upsert_project_workspace_mem(mut project_workspaces, ProjectWorkspaceState {
+                    project_id: projects[0].id.clone()
+                    a2ui_jsonl: flesh.a2ui.store_export_jsonl(s0)
+                    active_template: "adaptive"
+                    ui_prefs: []
+                    removed_ui_ids: []
+                })
+                move s0
+            }
+        }
+        .None => {
+            let s0 = flesh.project.synthesize_workspace_store(
+                projects[0].clone(),
+                "${agent_label(active_agent)} · $model_lbl",
+                "Ready",
+                logs,
+            )
+            upsert_project_workspace_mem(mut project_workspaces, ProjectWorkspaceState {
+                project_id: projects[0].id.clone()
+                a2ui_jsonl: flesh.a2ui.store_export_jsonl(s0)
+                active_template: "adaptive"
+                ui_prefs: []
+                removed_ui_ids: []
+            })
+            move s0
+        }
+    }
     let att_dir = if !home_dir.is_empty() {
         std.path.join(home_dir, ".cache/flesh/attachments")
     } else {
@@ -1583,8 +1825,12 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orc
         skills: move skills
         home_dir: home_dir.clone()
         store: move store
+        project_workspaces: move project_workspaces
         logs: move logs
         available_agents: move avail
+        active_template: init_template
+        ui_prefs: move init_ui_prefs
+        removed_ui_ids: move init_removed_ui_ids
         archived_paths: move archived_paths
         project_configs: move project_configs
         next_link_seq
@@ -1655,7 +1901,7 @@ fn describe_component_for_pref(store: flesh.a2ui.SurfaceStore, surface_id: str, 
     (txt, flesh.a2ui.component_kind_name(comp.kind))
 }
 
-pub fn orchestrator_set_ui_pref(mut o: Orchestrator, surface_id: str, component_id: str, status: str) {
+pub fn orchestrator_set_ui_pref(mut o: Orchestrator, surface_id: str, component_id: str, status: str) needs { std.sys.Fs } {
     let (label, kind) = describe_component_for_pref(o.store, surface_id, component_id)
     let next: Vec<flesh.a2ui.UiElementPref> = []
     for i in 0..o.ui_prefs.len() {
@@ -1676,9 +1922,10 @@ pub fn orchestrator_set_ui_pref(mut o: Orchestrator, surface_id: str, component_
     o.ui_prefs = move next
     o.logs.push("UI element ${surface_id}:${component_id} -> $status")
     sync_console_logs(mut o, "UI preference updated (${surface_id}:${component_id} = $status)")
+    orchestrator_persist_active_workspace(mut o)
 }
 
-pub fn orchestrator_remove_ui_element(mut o: Orchestrator, surface_id: str, component_id: str) -> bool {
+pub fn orchestrator_remove_ui_element(mut o: Orchestrator, surface_id: str, component_id: str) -> bool needs { std.sys.Fs } {
     let removed = flesh.a2ui.store_remove_component(mut o.store, surface_id, component_id)
     if !removed {
         return false
@@ -1697,10 +1944,23 @@ pub fn orchestrator_remove_ui_element(mut o: Orchestrator, surface_id: str, comp
     }
     o.logs.push("Removed UI element ${surface_id}:${component_id}")
     sync_console_logs(mut o, "Discarded UI element ${surface_id}:${component_id}")
+    orchestrator_persist_active_workspace(mut o)
     true
 }
 
-pub fn orchestrator_apply_template(mut o: Orchestrator, template_id: str) {
+pub fn orchestrator_inject_ui(mut o: Orchestrator, spec: flesh.a2ui.UiInjectSpec) -> Result<u64, str> needs { std.sys.Fs } {
+    let locked = orchestrator_locked_keys(o)
+    let liked = orchestrator_liked_keys(o)
+    let r = flesh.a2ui.store_inject_components(mut o.store, spec, locked, liked)
+    if r is .Ok(n) {
+        o.logs.push("✦ Injected $n live A2UI component(s)")
+        orchestrator_persist_active_workspace(mut o)
+    }
+    r
+}
+
+pub fn orchestrator_apply_template(mut o: Orchestrator, template_id: str) needs { std.sys.Fs } {
+    let prev_rev = o.store.revision
     o.active_template = template_id.clone()
     o.ui_prefs = []
     o.removed_ui_ids = []
@@ -1714,6 +1974,10 @@ pub fn orchestrator_apply_template(mut o: Orchestrator, template_id: str) {
         "Ready",
         o.logs,
     )
+    if o.store.revision <= prev_rev {
+        o.store.revision = prev_rev + 1u64
+    }
+    orchestrator_persist_active_workspace(mut o)
 }
 
 fn expand_bare_ui_ref_prompt(raw: str) -> str {
@@ -1763,13 +2027,22 @@ pub fn orchestrator_open_project(mut o: Orchestrator, raw_input: str) needs { st
 
     for i in 0..o.projects.len() {
         if o.projects[i].path == resolved_path || (!is_path && !is_url && o.projects[i].name.lower() == project_name.lower()) {
+            if i == o.active_idx {
+                o.skills = discover_skills(o.projects[i].path.clone(), o.home_dir)
+                orchestrator_persist_active_workspace(mut o)
+                return
+            }
+            orchestrator_persist_active_workspace(mut o)
             o.active_idx = i
             o.skills = discover_skills(o.projects[i].path.clone(), o.home_dir)
             o.logs.push("Switched workspace -> ${o.projects[i].name}")
-            orchestrator_rebuild_surfaces(mut o, "Ready")
+            restore_or_init_workspace_with_disk(mut o, "Ready")
             return
         }
     }
+
+    // Persist outgoing project's workspace before switching to the new project
+    orchestrator_persist_active_workspace(mut o)
 
     // Materialize managed project root & worktrees dir cleanly in the background
     let _ = try_make_dir_all(wt_dir)
@@ -1820,7 +2093,7 @@ pub fn orchestrator_open_project(mut o: Orchestrator, raw_input: str) needs { st
     o.active_idx = o.projects.len() - 1
     save_projects_disk(o.home_dir, o.projects)
     save_project_configs_disk(o.home_dir, o.project_configs)
-    orchestrator_rebuild_surfaces(mut o, "Ready")
+    restore_or_init_workspace_with_disk(mut o, "Ready")
 }
 
 pub fn orchestrator_remove_project(mut o: Orchestrator, path: str) -> bool needs { std.sys.Fs } {
@@ -1829,6 +2102,8 @@ pub fn orchestrator_remove_project(mut o: Orchestrator, path: str) -> bool needs
     }
     let resolved = expand_user_path(path, o.home_dir)
     let active_path = orchestrator_active_profile(o).path
+    let was_active = active_path == resolved
+    orchestrator_persist_active_workspace(mut o)
     let next: Vec<flesh.project.Profile> = []
     let removed = false
     for i in 0..o.projects.len() {
@@ -1862,7 +2137,9 @@ pub fn orchestrator_remove_project(mut o: Orchestrator, path: str) -> bool needs
     let prof = orchestrator_active_profile(o)
     o.skills = discover_skills(prof.path, o.home_dir)
     o.logs.push("Removed project from sidebar: $resolved")
-    orchestrator_rebuild_surfaces(mut o, "Ready")
+    if was_active {
+        restore_or_init_workspace_with_disk(mut o, "Ready")
+    }
     true
 }
 
@@ -1882,8 +2159,9 @@ pub fn orchestrator_set_project_archived(mut o: Orchestrator, path: str, archive
     if archived && orchestrator_active_profile(o).path == resolved {
         for i in 0..o.projects.len() {
             if !o.archived_paths.contains(o.projects[i].path.clone()) {
+                orchestrator_persist_active_workspace(mut o)
                 o.active_idx = i
-                orchestrator_rebuild_surfaces(mut o, "Ready")
+                restore_or_init_workspace_with_disk(mut o, "Ready")
                 break
             }
         }
@@ -1891,20 +2169,29 @@ pub fn orchestrator_set_project_archived(mut o: Orchestrator, path: str, archive
     o.logs.push(if archived { "Archived project: $resolved" } else { "Restored project: $resolved" })
 }
 
-pub fn orchestrator_reset_workspace(mut o: Orchestrator) {
+pub fn orchestrator_reset_workspace(mut o: Orchestrator) needs { std.sys.Fs } {
+    let prev_rev = o.store.revision
     o.ui_prefs = []
     o.removed_ui_ids = []
     o.active_template = "adaptive"
     let prof = orchestrator_active_profile(o)
     o.logs.push("Reset workspace layout for ${prof.name}")
     orchestrator_rebuild_surfaces(mut o, "Ready")
+    if o.store.revision <= prev_rev {
+        o.store.revision = prev_rev + 1u64
+    }
+    orchestrator_persist_active_workspace(mut o)
 }
 
 pub fn orchestrator_select_project(mut o: Orchestrator, idx: u64) {
     if idx < o.projects.len() {
+        if idx == o.active_idx {
+            return
+        }
+        capture_active_workspace_mem(mut o)
         o.active_idx = idx
         o.logs.push("Switched workspace -> ${o.projects[idx].name} (${flesh.project.project_kind_label(o.projects[idx].kind)})")
-        orchestrator_rebuild_surfaces(mut o, "Ready")
+        restore_or_init_workspace_mem(mut o, "Ready")
     }
 }
 
@@ -2062,6 +2349,7 @@ pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override:
             let locked = orchestrator_locked_keys(o)
             let liked = orchestrator_liked_keys(o)
             let _ = apply_agent_result_with_curation(mut o.store, agent_label(kind), res, mut o.logs, locked, liked)
+            orchestrator_persist_active_workspace(mut o)
             return res
         }
         PromptDirective.HarnessSlash { raw } => {
@@ -2080,6 +2368,7 @@ pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override:
             let locked = orchestrator_locked_keys(o)
             let liked = orchestrator_liked_keys(o)
             let _ = apply_agent_result_with_curation(mut o.store, agent_label(kind), res, mut o.logs, locked, liked)
+            orchestrator_persist_active_workspace(mut o)
             return res
         }
         PromptDirective.Plain { text, referenced_skills } => {
@@ -2107,6 +2396,7 @@ pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override:
             let locked = orchestrator_locked_keys(o)
             let liked = orchestrator_liked_keys(o)
             let _ = apply_agent_result_with_curation(mut o.store, agent_label(kind), res, mut o.logs, locked, liked)
+            orchestrator_persist_active_workspace(mut o)
             return res
         }
     }
@@ -2132,9 +2422,10 @@ pub fn orchestrator_handle_action(mut o: Orchestrator, req: ActionReq) -> AgentR
     orchestrator_run_prompt(mut o, prompt, "")
 }
 
-pub fn orchestrator_mutate(mut o: Orchestrator, req: MutateReq) {
+pub fn orchestrator_mutate(mut o: Orchestrator, req: MutateReq) needs { std.sys.Fs } {
     let val = try { flesh.a2ui.parse_json_val(req.value_json)? } catch { flesh.a2ui.ParseError { .. } => flesh.a2ui.json_str(req.value_json) }
     flesh.a2ui.store_set_data_path(mut o.store, req.surface_id, req.path, move val)
+    orchestrator_persist_active_workspace(mut o)
 }
 
 fn sanitize_filename(raw: str) -> str {
@@ -2765,6 +3056,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     o.is_running = true
     o.active_run_id += 1u64
     let run_id = o.active_run_id
+    o.active_job_project_id = prof.id.clone()
     o.active_prompt = job.prompt.clone()
     o.live_activities = []
     o.live_stream_text = ""
@@ -2856,6 +3148,8 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
 pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResult) needs { std.sys.Fs } {
     let kind = if job.agent.is_empty() { o.active_agent } else { parse_agent_kind(job.agent) }
     let prof = orchestrator_active_profile(o)
+    let target_pid = if o.active_job_project_id.is_empty() { prof.id.clone() } else { o.active_job_project_id.clone() }
+    o.active_job_project_id = ""
     let hslug = agent_slug(kind)
     if res.interrupted {
         o.is_thinking = false
@@ -2890,7 +3184,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
     let user_txt = job.prompt.trim()
     if !user_txt.is_empty() {
         o.chat_history.push(ChatTurn {
-            project_id: prof.id.clone()
+            project_id: target_pid.clone()
             role: "user"
             agent: agent_label(kind)
             model: job.model.clone()
@@ -2906,7 +3200,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
     }
     if !reply_txt.is_empty() {
         o.chat_history.push(ChatTurn {
-            project_id: prof.id.clone()
+            project_id: target_pid.clone()
             role: if kind == AgentKind.Shell { "shell" } else { "assistant" }
             agent: agent_label(kind)
             model: job.model.clone()
@@ -2914,22 +3208,59 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
         })
     }
     if kind != AgentKind.Shell {
-        let p_turns = project_chat_turn_count(o.chat_history, prof.id)
+        let p_turns = project_chat_turn_count(o.chat_history, target_pid)
         if !res.session_id.is_empty() {
-            upsert_harness_session(mut o.harness_sessions, prof.id, hslug, res.session_id, p_turns)
+            upsert_harness_session(mut o.harness_sessions, target_pid, hslug, res.session_id, p_turns)
         } else if !res.ok && res.stdout.trim().is_empty() {
             // Stale/failed resume session -> drop so next turn starts fresh with full <conversation_history>
-            drop_harness_session(mut o.harness_sessions, prof.id, hslug)
+            drop_harness_session(mut o.harness_sessions, target_pid, hslug)
         }
     }
     save_chat_state_disk(o.home_dir, o.chat_history, o.harness_sessions)
 
-    let locked = orchestrator_locked_keys(o)
-    let liked = orchestrator_liked_keys(o)
     let finished_stdout = res.stdout.clone()
     let finished_exit = res.exit_code
     let detected_qs = res.detected_questions.clone()
-    let _ = apply_agent_result_with_curation(mut o.store, agent_label(kind), res, mut o.logs, locked, liked)
+    if target_pid == prof.id {
+        let locked = orchestrator_locked_keys(o)
+        let liked = orchestrator_liked_keys(o)
+        let _ = apply_agent_result_with_curation(mut o.store, agent_label(kind), res, mut o.logs, locked, liked)
+        orchestrator_persist_active_workspace(mut o)
+    } else {
+        // User switched projects while this job was running: apply A2UI updates directly
+        // to the originating project's persisted workspace without clobbering the current view.
+        let saved_ws = match lookup_project_workspace_mem(o.project_workspaces, target_pid) {
+            .Some(w) => move w
+            .None => match load_project_workspace_disk(o.home_dir, target_pid) {
+                .Some(w) => move w
+                .None => ProjectWorkspaceState { project_id: target_pid.clone() }
+            }
+        }
+        let target_store = match restore_store_from_saved_ws(saved_ws, 0u64, "Ready") {
+            .Some(st) => move st
+            .None => flesh.a2ui.store_new()
+        }
+        let target_locked: Vec<str> = []
+        let target_liked: Vec<str> = []
+        for pi in 0..saved_ws.ui_prefs.len() {
+            let p = saved_ws.ui_prefs[pi].clone()
+            if p.status == "locked" {
+                target_locked.push("${p.surface_id}:${p.component_id}")
+            } else if p.status == "liked" {
+                target_liked.push("${p.surface_id}:${p.component_id}")
+            }
+        }
+        let _ = apply_agent_result_with_curation(mut target_store, agent_label(kind), res, mut o.logs, target_locked, target_liked)
+        let updated_ws = ProjectWorkspaceState {
+            project_id: target_pid.clone()
+            a2ui_jsonl: flesh.a2ui.store_export_jsonl(target_store)
+            active_template: if saved_ws.active_template.is_empty() { "adaptive" } else { saved_ws.active_template }
+            ui_prefs: saved_ws.ui_prefs
+            removed_ui_ids: saved_ws.removed_ui_ids
+        }
+        upsert_project_workspace_mem(mut o.project_workspaces, updated_ws.clone())
+        save_project_workspace_disk(o.home_dir, updated_ws)
+    }
 
     // If a native harness (e.g. Claude Plan Mode / Codex request_user_input) emitted a questionnaire,
     // surface it automatically as an interactive FLESH questionnaire card!

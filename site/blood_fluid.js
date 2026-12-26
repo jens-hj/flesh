@@ -5,6 +5,8 @@
 // Public reusable API (mounted on `window.__fleshBlood` by host.js):
 //   blood.swell(clientX, clientY, { strength, radius, dirX, dirY })
 //   blood.swellNorm(nx, ny, opts)
+//   blood.setEmitter(nx, ny)  // WebGL UV coords: nx = x / innerWidth, ny = 1 - y / innerHeight
+//   blood.setConfig({ seepPct, spreadPct })
 //   blood.destroy()
 
 const BG_RGB = [11 / 255, 10 / 255, 11 / 255] // #0B0A0B
@@ -428,7 +430,7 @@ function createDoubleFbo(gl, w, h, internalFormat, format, type, filter) {
   }
 }
 
-function createCanvas2dFallback(canvas) {
+function createCanvas2dFallback(canvas, initialOpts = {}) {
   const ctx = canvas.getContext('2d')
   const plumes = []
   let raf = 0
@@ -436,8 +438,8 @@ function createCanvas2dFallback(canvas) {
   let destroyed = false
   let seepGrad = null
   let seepPct = 5
-  let seepX = 29
-  let seepY = 29
+  let emitterU = typeof initialOpts.emitterU === 'number' && Number.isFinite(initialOpts.emitterU) ? initialOpts.emitterU : 0.5
+  let emitterV = typeof initialOpts.emitterV === 'number' && Number.isFinite(initialOpts.emitterV) ? initialOpts.emitterV : 0.86
 
   function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
@@ -520,19 +522,21 @@ function createCanvas2dFallback(canvas) {
       ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2)
       ctx.fill()
     }
-    // Soft radial dark-red seep right under the top-left FLESH logo (cached gradient)
-    if (seepPct > 0) {
+    // Soft radial dark-red seep right behind the FLESH emblem (cached gradient)
+    if (seepPct > 0 && emitterU >= -0.2 && emitterU <= 1.2 && emitterV >= -0.2 && emitterV <= 1.2) {
+      const sx = emitterU * window.innerWidth
+      const sy = (1 - emitterV) * window.innerHeight
       const r = 180 + seepPct * 1.4
       if (!seepGrad) {
         const a0 = Math.min(0.48, 0.24 + (seepPct / 100) * 0.24)
-        seepGrad = ctx.createRadialGradient(seepX, seepY, 0, seepX, seepY, r)
+        seepGrad = ctx.createRadialGradient(sx, sy, 0, sx, sy, r)
         seepGrad.addColorStop(0, `rgba(98, 10, 22, ${a0.toFixed(3)})`)
         seepGrad.addColorStop(0.5, `rgba(56, 6, 13, ${(a0 * 0.48).toFixed(3)})`)
         seepGrad.addColorStop(1, 'rgba(11, 10, 11, 0)')
       }
       ctx.fillStyle = seepGrad
       ctx.beginPath()
-      ctx.arc(seepX, seepY, r, 0, Math.PI * 2)
+      ctx.arc(sx, sy, r, 0, Math.PI * 2)
       ctx.fill()
     }
     if (plumes.length > 0) raf = requestAnimationFrame(loop)
@@ -550,17 +554,32 @@ function createCanvas2dFallback(canvas) {
     }
   }
 
+  function setEmitter(nx, ny) {
+    if (typeof nx === 'number' && Number.isFinite(nx)) {
+      emitterU = Math.max(-0.25, Math.min(1.25, nx))
+      seepGrad = null
+    }
+    if (typeof ny === 'number' && Number.isFinite(ny)) {
+      emitterV = Math.max(-0.25, Math.min(1.25, ny))
+      seepGrad = null
+    }
+    if (!destroyed && ctx && !raf) {
+      lastNow = performance.now()
+      raf = requestAnimationFrame(loop)
+    }
+  }
+
   function setConfig(cfg = {}) {
     if (typeof cfg.seepPct === 'number' && Number.isFinite(cfg.seepPct)) {
       seepPct = Math.max(0, Math.min(100, cfg.seepPct))
       seepGrad = null
     }
     if (typeof cfg.seepX === 'number' && Number.isFinite(cfg.seepX)) {
-      seepX = cfg.seepX
+      emitterU = Math.max(-0.25, Math.min(1.25, cfg.seepX / Math.max(1, window.innerWidth)))
       seepGrad = null
     }
     if (typeof cfg.seepY === 'number' && Number.isFinite(cfg.seepY)) {
-      seepY = cfg.seepY
+      emitterV = Math.max(-0.25, Math.min(1.25, 1 - cfg.seepY / Math.max(1, window.innerHeight)))
       seepGrad = null
     }
     if (!destroyed && ctx && !raf) {
@@ -575,6 +594,7 @@ function createCanvas2dFallback(canvas) {
   return {
     swell,
     stir,
+    setEmitter,
     setConfig,
     swellNorm(nx, ny, opts) { swell(nx * window.innerWidth, ny * window.innerHeight, opts) },
     destroy() {
@@ -585,7 +605,7 @@ function createCanvas2dFallback(canvas) {
   }
 }
 
-export function createBloodFluid(canvas) {
+export function createBloodFluid(canvas, initialOpts = {}) {
   if (!canvas) return null
   const gl = canvas.getContext('webgl2', {
     alpha: false,
@@ -595,11 +615,11 @@ export function createBloodFluid(canvas) {
     preserveDrawingBuffer: false,
     powerPreference: 'default',
   })
-  if (!gl) return createCanvas2dFallback(canvas)
+  if (!gl) return createCanvas2dFallback(canvas, initialOpts)
 
   const extFloat = gl.getExtension('EXT_color_buffer_float')
   const extHalf = gl.getExtension('EXT_color_buffer_half_float')
-  if (!extFloat && !extHalf) return createCanvas2dFallback(canvas)
+  if (!extFloat && !extHalf) return createCanvas2dFallback(canvas, initialOpts)
 
   // RGBA16F is guaranteed texture-filterable in WebGL2 core.
   const texType = gl.HALF_FLOAT
@@ -654,7 +674,7 @@ export function createBloodFluid(canvas) {
   } catch (err) {
     disposeGlResources()
     console.warn('WebGL2 blood fluid unavailable, falling back to 2D:', err)
-    return createCanvas2dFallback(canvas)
+    return createCanvas2dFallback(canvas, initialOpts)
   }
 
   let destroyed = false
@@ -667,10 +687,23 @@ export function createBloodFluid(canvas) {
   let viewH = Math.max(1, window.innerHeight)
   let seepPct = 5
   let spreadPct = 65
-  let seepX = 29
-  let seepY = 29
+  let emitterU = typeof initialOpts.emitterU === 'number' && Number.isFinite(initialOpts.emitterU) ? initialOpts.emitterU : 0.5
+  let emitterV = typeof initialOpts.emitterV === 'number' && Number.isFinite(initialOpts.emitterV) ? initialOpts.emitterV : 0.86
   const MAX_EMITTERS = 16
   const emitters = []
+
+  function setEmitter(nx, ny) {
+    if (typeof nx === 'number' && Number.isFinite(nx)) {
+      emitterU = Math.max(-0.25, Math.min(1.25, nx))
+    }
+    if (typeof ny === 'number' && Number.isFinite(ny)) {
+      emitterV = Math.max(-0.25, Math.min(1.25, ny))
+    }
+    if (!destroyed && !contextLost && !raf) {
+      lastNow = performance.now()
+      raf = requestAnimationFrame(loop)
+    }
+  }
 
   function setConfig(cfg = {}) {
     if (typeof cfg.seepPct === 'number' && Number.isFinite(cfg.seepPct)) {
@@ -680,10 +713,10 @@ export function createBloodFluid(canvas) {
       spreadPct = Math.max(0, Math.min(100, cfg.spreadPct))
     }
     if (typeof cfg.seepX === 'number' && Number.isFinite(cfg.seepX)) {
-      seepX = Math.max(8, Math.min(viewW - 8, cfg.seepX))
+      emitterU = Math.max(-0.25, Math.min(1.25, cfg.seepX / Math.max(1, viewW)))
     }
     if (typeof cfg.seepY === 'number' && Number.isFinite(cfg.seepY)) {
-      seepY = Math.max(8, Math.min(viewH - 8, cfg.seepY))
+      emitterV = Math.max(-0.25, Math.min(1.25, 1 - cfg.seepY / Math.max(1, viewH)))
     }
     if (!destroyed && !contextLost && !raf) {
       lastNow = performance.now()
@@ -779,12 +812,12 @@ export function createBloodFluid(canvas) {
   function stepSim(dt) {
     simTime += dt
 
-    // 0. Constant slow, thick, isotropic radial blood seepage from beneath the top-left FLESH logo (29px, 29px)
-    //    Controlled live by Settings > Flesh sliders (`seepPct`: 0..100, default 5%; `spreadPct`: 0..100, default 65%).
+    // 0. Constant slow, thick, isotropic radial blood seepage from behind the hero FLESH emblem (emitterU, emitterV)
+    //    Controlled live by the Seep Speed slider (`seepPct`: 0..100, default 5%; `spreadPct`: 0..100, default 65%).
     const spNorm = spreadPct / 100
-    if (seepPct > 0) {
-      const lu = Math.max(0.008, Math.min(0.992, seepX / viewW))
-      const lv = Math.max(0.008, Math.min(0.992, 1 - seepY / viewH))
+    if (seepPct > 0 && emitterU >= -0.2 && emitterU <= 1.2 && emitterV >= -0.2 && emitterV <= 1.2) {
+      const lu = emitterU
+      const lv = emitterV
       // 5% default = ~1.08x slightly faster than previous base; scales smoothly up to vivid arterial surge at 100%
       const speedMult = 0.78 + (seepPct / 100) * 6.0
       const wobble = simTime * (0.18 * Math.min(2.2, 0.8 + speedMult * 0.22))
@@ -1038,6 +1071,7 @@ export function createBloodFluid(canvas) {
   return {
     swell,
     stir,
+    setEmitter,
     setConfig,
     swellNorm(nx, ny, opts) { swell(nx * viewW, ny * viewH, opts) },
     destroy() {
