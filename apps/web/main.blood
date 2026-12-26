@@ -1,0 +1,2036 @@
+namespace flesh.web
+
+@derive(std.Json)
+struct OutboundRpc {
+    endpoint: str
+    body_json: str
+}
+
+struct WebApp {
+    state: flesh.ui.FleshState
+    outbound: Vec<str>
+    dirty: bool = false
+}
+
+struct WebSession {
+    surface: ui.web.Surface<flesh.ui.Msg>
+    app: WebApp
+    last_w_16: i32 = 20480i32
+    last_h_16: i32 = 13120i32
+}
+
+fn push_outbound(mut app: WebApp, endpoint: str, body_json: str) {
+    let rpc = OutboundRpc { endpoint: endpoint.clone(), body_json: body_json.clone() }
+    app.outbound.push(std.json.encode(rpc))
+}
+
+fn push_active_settings_outbound(mut app: WebApp) {
+    let tgt = if app.state.settings_target_machine.trim().is_empty() {
+        "all"
+    } else {
+        app.state.settings_target_machine.trim()
+    }
+    if tgt == "all" {
+        push_outbound(mut app, "/api/settings", std.json.encode(app.state.orch.settings))
+    } else {
+        let active_s = flesh.ui.settings_read_active(app.state)
+        push_outbound(mut app, "/api/mesh/settings/push", std.json.encode(flesh.mesh.SettingsPushReq {
+            target_machine_id: tgt
+            settings_json: std.json.encode(active_s)
+            reset_to_cluster: false
+        }))
+    }
+}
+
+fn execute_radial_action(
+    mut app: WebApp,
+    act: str,
+    move cmds: ui.Cmds<flesh.ui.Msg>,
+) -> ui.Cmds<flesh.ui.Msg> {
+    let proj_idx = app.state.ctx_menu_idx
+    let active_idx = app.state.orch.active_idx
+    let sub_id = app.state.sub_ctx_id.clone()
+    let surf_id = app.state.rad_surf_id.clone()
+    let comp_id = app.state.rad_comp_id.clone()
+    let qid = app.state.rad_queue_id
+    app.state.ctx_menu_open = false
+    app.state.sub_ctx_open = false
+    app.state.rad_open = false
+    app.state.radial_slice = -1i64
+    app.state.radial_sub = -1i64
+    app.state.radial_open_t = 0.0f32
+    app.state.radial_sub_t = 0.0f32
+    match act {
+        "proj_raw" => handle_web_msg(mut app, flesh.ui.Msg.ProjectOpenRawChat(proj_idx), move cmds)
+        "proj_ws" => handle_web_msg(mut app, flesh.ui.Msg.ProjectOpenWorkspace(proj_idx), move cmds)
+        "proj_edit" => handle_web_msg(mut app, flesh.ui.Msg.ProjectEditWorkspace(proj_idx), move cmds)
+        "proj_reset" => handle_web_msg(mut app, flesh.ui.Msg.ProjectResetWorkspace(proj_idx), move cmds)
+        "proj_settings" => handle_web_msg(mut app, flesh.ui.Msg.OpenProjectSettings(proj_idx), move cmds)
+        "proj_goal" => {
+            if proj_idx != app.state.orch.active_idx && proj_idx < app.state.orch.projects.len() {
+                let c2 = handle_web_msg(mut app, flesh.ui.Msg.SelectProject(proj_idx), move cmds)
+                return handle_web_msg(mut app, flesh.ui.Msg.ToggleGoalEditor, move c2)
+            }
+            handle_web_msg(mut app, flesh.ui.Msg.ToggleGoalEditor, move cmds)
+        }
+        "proj_arch" => handle_web_msg(mut app, flesh.ui.Msg.ProjectToggleArchive(proj_idx), move cmds)
+        "proj_rm" => handle_web_msg(mut app, flesh.ui.Msg.ProjectRemove(proj_idx), move cmds)
+        "sb_toggle" => handle_web_msg(mut app, flesh.ui.Msg.ToggleSidebarCollapse, move cmds)
+        "sb_archived" => handle_web_msg(mut app, flesh.ui.Msg.ToggleShowArchivedProjects, move cmds)
+        "tpl_adaptive" => handle_web_msg(mut app, flesh.ui.Msg.ApplyStarterTemplate("adaptive"), move cmds)
+        "tpl_minimal" => handle_web_msg(mut app, flesh.ui.Msg.ApplyStarterTemplate("minimal"), move cmds)
+        "tpl_agent_first" => handle_web_msg(mut app, flesh.ui.Msg.ApplyStarterTemplate("agent-first"), move cmds)
+        "sub_open" => handle_web_msg(mut app, flesh.ui.Msg.SelectSubagent(sub_id), move cmds)
+        "sub_unarch" => handle_web_msg(mut app, flesh.ui.Msg.SubagentUnarchive(sub_id), move cmds)
+        "sub_arch" => handle_web_msg(mut app, flesh.ui.Msg.SubagentArchive(sub_id), move cmds)
+        "sub_stop" => handle_web_msg(mut app, flesh.ui.Msg.SubagentCancel(sub_id), move cmds)
+        "sub_exit" => handle_web_msg(mut app, flesh.ui.Msg.ExitSubagentView, move cmds)
+        // Workspace A2UI element curation (direct from radial menu, no Edit Mode required!)
+        "el_feedback" => handle_web_msg(mut app, flesh.ui.Msg.EditRequestChange { surface_id: surf_id, component_id: comp_id }, move cmds)
+        "el_lock" => handle_web_msg(mut app, flesh.ui.Msg.EditToggleLock { surface_id: surf_id, component_id: comp_id }, move cmds)
+        "el_like" => handle_web_msg(mut app, flesh.ui.Msg.EditToggleLike { surface_id: surf_id, component_id: comp_id }, move cmds)
+        "el_remove" => handle_web_msg(mut app, flesh.ui.Msg.EditRemoveElement { surface_id: surf_id, component_id: comp_id }, move cmds)
+        // Queued message actions
+        "q_force" => handle_web_msg(mut app, flesh.ui.Msg.QueuePromote(qid), move cmds)
+        "q_select" => handle_web_msg(mut app, flesh.ui.Msg.QueueToggleSelect(qid), move cmds)
+        "q_cancel" => handle_web_msg(mut app, flesh.ui.Msg.QueueRemove(qid), move cmds)
+        "q_resume" => handle_web_msg(mut app, flesh.ui.Msg.QueueResume, move cmds)
+        "q_clear_sel" => handle_web_msg(mut app, flesh.ui.Msg.QueueClearSelection, move cmds)
+        // Chat & global canvas actions
+        "chat_ws" => handle_web_msg(mut app, flesh.ui.Msg.ProjectOpenWorkspace(active_idx), move cmds)
+        "chat_scroll_bot" => handle_web_msg(mut app, flesh.ui.Msg.ChatScrollToBottom, move cmds)
+        "glob_raw" => handle_web_msg(mut app, flesh.ui.Msg.ProjectOpenRawChat(active_idx), move cmds)
+        "glob_edit" => handle_web_msg(mut app, flesh.ui.Msg.ToggleEditMode, move cmds)
+        "glob_reset" => handle_web_msg(mut app, flesh.ui.Msg.ProjectResetWorkspace(active_idx), move cmds)
+        "glob_usage" => handle_web_msg(mut app, flesh.ui.Msg.OpenUsage, move cmds)
+        "glob_envs" => handle_web_msg(mut app, flesh.ui.Msg.OpenSettings(0u64), move cmds)
+        "glob_settings" => handle_web_msg(mut app, flesh.ui.Msg.OpenSettings(1u64), move cmds)
+        "glob_proj_cfg" => handle_web_msg(mut app, flesh.ui.Msg.OpenProjectSettings(active_idx), move cmds)
+        "glob_goal" => handle_web_msg(mut app, flesh.ui.Msg.ToggleGoalEditor, move cmds)
+        "glob_clear_goal" => handle_web_msg(mut app, flesh.ui.Msg.ClearGoal, move cmds)
+        "glob_add_proj" => handle_web_msg(mut app, flesh.ui.Msg.ToggleAddProject, move cmds)
+        _ => move cmds
+    }
+}
+
+fn draw_web_app(app: WebApp, mut v: ui.View<flesh.ui.Msg>) {
+    flesh.ui.draw(app.state, mut v)
+}
+
+fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<flesh.ui.Msg>) -> ui.Cmds<flesh.ui.Msg> {
+    match move msg {
+        flesh.ui.Msg.NavBack => {
+            let prev_idx = app.state.orch.active_idx
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.NavBack, mut cmds)
+            }
+            if app.state.orch.active_idx != prev_idx && app.state.orch.active_idx < app.state.orch.projects.len() {
+                let path = app.state.orch.projects[app.state.orch.active_idx].path.clone()
+                push_outbound(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+            }
+        }
+        flesh.ui.Msg.NavForward => {
+            let prev_idx = app.state.orch.active_idx
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.NavForward, mut cmds)
+            }
+            if app.state.orch.active_idx != prev_idx && app.state.orch.active_idx < app.state.orch.projects.len() {
+                let path = app.state.orch.projects[app.state.orch.active_idx].path.clone()
+                push_outbound(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+            }
+        }
+        flesh.ui.Msg.SelectProject(idx) => {
+            if idx < app.state.orch.projects.len() {
+                let path = app.state.orch.projects[idx].path.clone()
+                push_outbound(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SelectProject(idx), mut cmds)
+            }
+        }
+        flesh.ui.Msg.SubmitAddProject => {
+            let path = app.state.add_project_field.value.trim()
+            if !path.is_empty() {
+                push_outbound(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path: path.clone() }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SubmitAddProject, mut cmds)
+            }
+        }
+        flesh.ui.Msg.RadialRelease { x, y } => {
+            let act = flesh.ui.resolve_radial_action(app.state, x, y)
+            return execute_radial_action(mut app, act, move cmds)
+        }
+        flesh.ui.Msg.RadialCommitAction(act) => {
+            return execute_radial_action(mut app, act, move cmds)
+        }
+        flesh.ui.Msg.ProjectOpenRawChat(idx) => {
+            if idx < app.state.orch.projects.len() && idx != app.state.orch.active_idx {
+                let path = app.state.orch.projects[idx].path.clone()
+                push_outbound(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ProjectOpenRawChat(idx), mut cmds)
+            }
+        }
+        flesh.ui.Msg.ProjectOpenWorkspace(idx) => {
+            if idx < app.state.orch.projects.len() && idx != app.state.orch.active_idx {
+                let path = app.state.orch.projects[idx].path.clone()
+                push_outbound(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ProjectOpenWorkspace(idx), mut cmds)
+            }
+        }
+        flesh.ui.Msg.ProjectEditWorkspace(idx) => {
+            if idx < app.state.orch.projects.len() && idx != app.state.orch.active_idx {
+                let path = app.state.orch.projects[idx].path.clone()
+                push_outbound(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ProjectEditWorkspace(idx), mut cmds)
+            }
+        }
+        flesh.ui.Msg.ProjectResetWorkspace(idx) => {
+            if idx < app.state.orch.projects.len() && idx != app.state.orch.active_idx {
+                let path = app.state.orch.projects[idx].path.clone()
+                push_outbound(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+            }
+            push_outbound(mut app, "/api/workspace/reset", "{}")
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ProjectResetWorkspace(idx), mut cmds)
+            }
+        }
+        flesh.ui.Msg.ProjectToggleArchive(idx) => {
+            if idx < app.state.orch.projects.len() {
+                let path = app.state.orch.projects[idx].path.clone()
+                let next_arch = !flesh.agents.orchestrator_is_project_archived(app.state.orch, path)
+                push_outbound(mut app, "/api/projects/archive", std.json.encode(flesh.agents.ArchiveProjectReq { path, archived: next_arch }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ProjectToggleArchive(idx), mut cmds)
+            }
+        }
+        flesh.ui.Msg.SaveProjectConfig => {
+            if app.state.proj_settings_idx < app.state.orch.projects.len() {
+                let pid = app.state.orch.projects[app.state.proj_settings_idx].id.clone()
+                push_outbound(mut app, "/api/projects/settings", std.json.encode(flesh.agents.UpdateProjectConfigReq {
+                    project_id: pid
+                    name: app.state.proj_name_field.value.trim()
+                    root_override: app.state.proj_root_override_field.value.trim()
+                }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SaveProjectConfig, mut cmds)
+            }
+        }
+        flesh.ui.Msg.ResetProjectRootOverride => {
+            if app.state.proj_settings_idx < app.state.orch.projects.len() {
+                let pid = app.state.orch.projects[app.state.proj_settings_idx].id.clone()
+                push_outbound(mut app, "/api/projects/settings", std.json.encode(flesh.agents.UpdateProjectConfigReq {
+                    project_id: pid
+                    name: app.state.proj_name_field.value.trim()
+                    root_override: ""
+                }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ResetProjectRootOverride, mut cmds)
+            }
+        }
+        flesh.ui.Msg.AddProjectLink => {
+            let tgt = app.state.proj_link_target_field.value.trim()
+            if !tgt.is_empty() && app.state.proj_settings_idx < app.state.orch.projects.len() {
+                let pid = app.state.orch.projects[app.state.proj_settings_idx].id.clone()
+                push_outbound(mut app, "/api/projects/links/add", std.json.encode(flesh.agents.AddProjectLinkReq {
+                    project_id: pid
+                    label: app.state.proj_link_label_field.value.trim()
+                    kind: app.state.proj_link_kind.clone()
+                    target: tgt
+                    notes: app.state.proj_link_notes_field.value.trim()
+                }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.AddProjectLink, mut cmds)
+            }
+        }
+        flesh.ui.Msg.RemoveProjectLink { project_id, link_id } => {
+            push_outbound(mut app, "/api/projects/links/remove", std.json.encode(flesh.agents.RemoveProjectLinkReq {
+                project_id: project_id.clone()
+                link_id: link_id.clone()
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.RemoveProjectLink { project_id, link_id }, mut cmds)
+            }
+        }
+        flesh.ui.Msg.SaveProjectsBaseDir => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SaveProjectsBaseDir, mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.ResetProjectsBaseDir => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ResetProjectsBaseDir, mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.ProjectRemove(idx) => {
+            if idx < app.state.orch.projects.len() {
+                let path = app.state.orch.projects[idx].path.clone()
+                push_outbound(mut app, "/api/projects/remove", std.json.encode(flesh.agents.RemoveProjectReq { path }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ProjectRemove(idx), mut cmds)
+            }
+        }
+        flesh.ui.Msg.SelectAgent(kind) => {
+            push_outbound(mut app, "/api/agent/select", std.json.encode(flesh.agents.SelectAgentReq {
+                agent: flesh.agents.agent_slug(kind)
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SelectAgent(kind), mut cmds)
+            }
+        }
+        flesh.ui.Msg.SelectModel { agent, model } => {
+            push_outbound(mut app, "/api/model/select", std.json.encode(flesh.agents.SelectModelReq {
+                agent: flesh.agents.agent_slug(agent)
+                model: model.clone()
+                effort: app.state.orch.settings.effort_level.clone()
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SelectModel { agent, model }, mut cmds)
+            }
+        }
+        flesh.ui.Msg.SetEffortLevel(level) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetEffortLevel(level), mut cmds)
+            }
+            push_outbound(mut app, "/api/settings", std.json.encode(app.state.orch.settings))
+        }
+        flesh.ui.Msg.CyclePermissionMode => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.CyclePermissionMode, mut cmds)
+            }
+            push_outbound(mut app, "/api/settings", std.json.encode(app.state.orch.settings))
+        }
+        flesh.ui.Msg.PickPermSliderMode(mode) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.PickPermSliderMode(mode), mut cmds)
+            }
+            push_outbound(mut app, "/api/settings", std.json.encode(app.state.orch.settings))
+        }
+        flesh.ui.Msg.SetPermissionMode(mode) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetPermissionMode(mode), mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.OpenUsage => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.OpenUsage, mut cmds)
+            }
+            push_outbound(mut app, "/api/usage/refresh", "{}")
+        }
+        flesh.ui.Msg.RefreshUsage => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.RefreshUsage, mut cmds)
+            }
+            push_outbound(mut app, "/api/usage/refresh", "{}")
+        }
+        flesh.ui.Msg.ToggleUsageDirection => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ToggleUsageDirection, mut cmds)
+            }
+            push_outbound(mut app, "/api/settings", std.json.encode(app.state.orch.settings))
+        }
+        flesh.ui.Msg.ToggleAgentUsageAccess => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ToggleAgentUsageAccess, mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.TogglePipeSlash => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.TogglePipeSlash, mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.ToggleInjectA2ui => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ToggleInjectA2ui, mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.ToggleModelEnabled { agent, model } => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ToggleModelEnabled { agent, model }, mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.MoveModelPriority { agent, model, move_up } => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.MoveModelPriority { agent, model, move_up }, mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.ModelDragEnd => {
+            let was_dragging = !app.state.drag_model_id.is_empty()
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ModelDragEnd, mut cmds)
+            }
+            if was_dragging {
+                push_active_settings_outbound(mut app)
+            }
+        }
+        flesh.ui.Msg.AddCustomModel => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.AddCustomModel, mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.RemoveCustomModel { agent, model } => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.RemoveCustomModel { agent, model }, mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.SetAllModelsEnabled { agent, enabled } => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetAllModelsEnabled { agent, enabled }, mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.SetBodyFont(font_key) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetBodyFont(font_key), mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.SetMonoFont(font_key) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetMonoFont(font_key), mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.SetBloodSeepSpeed { pct, dragging, commit } => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetBloodSeepSpeed { pct, dragging, commit }, mut cmds)
+            }
+            if commit {
+                push_active_settings_outbound(mut app)
+            }
+        }
+        flesh.ui.Msg.SetBloodFadeReach { pct, dragging, commit } => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetBloodFadeReach { pct, dragging, commit }, mut cmds)
+            }
+            if commit {
+                push_active_settings_outbound(mut app)
+            }
+        }
+        flesh.ui.Msg.SetAgentTimeout(secs) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetAgentTimeout(secs), mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.SelectSettingsMachine(mid) => {
+            let target_id = mid.clone()
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SelectSettingsMachine(mid), mut cmds)
+            }
+            if flesh.ui.settings_is_remote(app.state) {
+                push_outbound(mut app, "/api/mesh/settings/fetch", std.json.encode(flesh.mesh.SettingsFetchReq {
+                    machine_id: target_id
+                }))
+            }
+        }
+        flesh.ui.Msg.ConfigurePeerSettings(mid) => {
+            let target_id = mid.clone()
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ConfigurePeerSettings(mid), mut cmds)
+            }
+            if flesh.ui.settings_is_remote(app.state) {
+                push_outbound(mut app, "/api/mesh/settings/fetch", std.json.encode(flesh.mesh.SettingsFetchReq {
+                    machine_id: target_id
+                }))
+            }
+        }
+        flesh.ui.Msg.SyncClusterSettingsNow => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SyncClusterSettingsNow, mut cmds)
+            }
+            push_outbound(mut app, "/api/mesh/settings/push", std.json.encode(flesh.mesh.SettingsPushReq {
+                target_machine_id: "all"
+                settings_json: std.json.encode(app.state.orch.settings)
+                reset_to_cluster: false
+            }))
+        }
+        flesh.ui.Msg.ResetMachineToCluster(mid) => {
+            let target_id = mid.clone()
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ResetMachineToCluster(mid), mut cmds)
+            }
+            push_outbound(mut app, "/api/mesh/settings/push", std.json.encode(flesh.mesh.SettingsPushReq {
+                target_machine_id: target_id
+                settings_json: std.json.encode(app.state.orch.settings)
+                reset_to_cluster: true
+            }))
+        }
+        flesh.ui.Msg.CopyText { label, text } => {
+            push_outbound(mut app, "__local__:copy_text", text.clone())
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.CopyText { label, text }, mut cmds)
+            }
+        }
+        flesh.ui.Msg.RefreshProviderModels => {
+            app.state.status_banner = "Refreshing provider model lists from CLI harnesses..."
+            push_outbound(mut app, "/api/models/refresh", "{}")
+        }
+        flesh.ui.Msg.SubagentUnarchive(id) => {
+            push_outbound(mut app, "/api/agents/unarchive", std.json.encode(flesh.agents.UnarchiveAgentReq { target: id.clone(), message: "" }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SubagentUnarchive(id), mut cmds)
+            }
+        }
+        flesh.ui.Msg.SubagentArchive(id) => {
+            push_outbound(mut app, "/api/agents/archive", std.json.encode(flesh.agents.CancelAgentReq { target: id.clone() }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SubagentArchive(id), mut cmds)
+            }
+        }
+        flesh.ui.Msg.SubagentCancel(id) => {
+            push_outbound(mut app, "/api/agents/cancel", std.json.encode(flesh.agents.CancelAgentReq { target: id.clone() }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SubagentCancel(id), mut cmds)
+            }
+        }
+        flesh.ui.Msg.SubmitSteer => {
+            let prompt = flesh.ui.prompt_current_text(app.state).trim()
+            if !prompt.is_empty() || !app.state.pending_attachments.is_empty() || !app.state.pending_citations.is_empty() {
+                if !app.state.active_subagent_id.is_empty() && (!prompt.is_empty() || !app.state.pending_citations.is_empty()) {
+                    let tgt = app.state.active_subagent_id.clone()
+                    let cits = app.state.pending_citations.clone()
+                    flesh.ui.prompt_set_programmatic(mut app.state, "")
+                    app.state.pending_attachments = []
+                    app.state.pending_citations = []
+                    let msg_txt = if cits.is_empty() {
+                        prompt
+                    } else {
+                        let q_lines: Vec<str> = []
+                        for ci in 0..cits.len() {
+                            q_lines.push("> [${cits[ci].id}] ${cits[ci].text}")
+                        }
+                        "${std.text.join(q_lines, "\n")}\n\n$prompt"
+                    }
+                    push_outbound(mut app, "/api/agents/message", std.json.encode(flesh.agents.MessageAgentReq {
+                        target: tgt
+                        message: msg_txt
+                        from_id: ""
+                        from_handle: "user"
+                        mode: "steer"
+                    }))
+                    app.state.chat_pinned_bottom = true
+                    app.state.chat_has_unread = false
+                    app.state.chat_scroll_anim = false
+                    return move cmds
+                }
+                let atts = app.state.pending_attachments.clone()
+                let cits = app.state.pending_citations.clone()
+                flesh.ui.prompt_set_programmatic(mut app.state, "")
+                app.state.pending_attachments = []
+                app.state.pending_citations = []
+                app.state.show_agent_picker = false
+                app.state.show_model_picker = false
+                app.state.chat_pinned_bottom = true
+                app.state.chat_has_unread = false
+                app.state.chat_scroll_anim = false
+                if prompt == "/settings" && atts.is_empty() && cits.is_empty() {
+                    app.state.show_settings = true
+                    app.state.settings_tab = 0u64
+                    app.state.status_banner = "Opened Settings"
+                } else {
+                    let m = flesh.agents.orchestrator_active_model(app.state.orch)
+                    let m_lbl = flesh.agents.model_display_label(app.state.orch.active_agent, m)
+                    app.state.status_banner = if app.state.orch.is_running {
+                        "Steering ${flesh.agents.agent_label(app.state.orch.active_agent)} ($m_lbl)..."
+                    } else {
+                        "Running ${flesh.agents.agent_label(app.state.orch.active_agent)} ($m_lbl)..."
+                    }
+                    push_outbound(mut app, "/api/agent/prompt", std.json.encode(flesh.agents.PromptReq {
+                        prompt
+                        agent: flesh.agents.agent_slug(app.state.orch.active_agent)
+                        model: m
+                        mode: "steer"
+                        attachments: move atts
+                        citations: move cits
+                    }))
+                }
+            }
+        }
+        flesh.ui.Msg.SubmitQueue => {
+            let prompt = flesh.ui.prompt_current_text(app.state).trim()
+            if !prompt.is_empty() || !app.state.pending_attachments.is_empty() || !app.state.pending_citations.is_empty() {
+                if !app.state.active_subagent_id.is_empty() && (!prompt.is_empty() || !app.state.pending_citations.is_empty()) {
+                    let tgt = app.state.active_subagent_id.clone()
+                    let cits = app.state.pending_citations.clone()
+                    flesh.ui.prompt_set_programmatic(mut app.state, "")
+                    app.state.pending_attachments = []
+                    app.state.pending_citations = []
+                    let msg_txt = if cits.is_empty() {
+                        prompt
+                    } else {
+                        let q_lines: Vec<str> = []
+                        for ci in 0..cits.len() {
+                            q_lines.push("> [${cits[ci].id}] ${cits[ci].text}")
+                        }
+                        "${std.text.join(q_lines, "\n")}\n\n$prompt"
+                    }
+                    push_outbound(mut app, "/api/agents/message", std.json.encode(flesh.agents.MessageAgentReq {
+                        target: tgt
+                        message: msg_txt
+                        from_id: ""
+                        from_handle: "user"
+                        mode: "queue"
+                    }))
+                    return move cmds
+                }
+                let atts = app.state.pending_attachments.clone()
+                let cits = app.state.pending_citations.clone()
+                flesh.ui.prompt_set_programmatic(mut app.state, "")
+                app.state.pending_attachments = []
+                app.state.pending_citations = []
+                app.state.show_agent_picker = false
+                app.state.show_model_picker = false
+                if prompt == "/settings" && atts.is_empty() && cits.is_empty() {
+                    app.state.show_settings = true
+                    app.state.settings_tab = 0u64
+                    app.state.status_banner = "Opened Settings"
+                } else {
+                    let m = flesh.agents.orchestrator_active_model(app.state.orch)
+                    app.state.status_banner = "Queued follow-up for ${flesh.agents.agent_label(app.state.orch.active_agent)}..."
+                    push_outbound(mut app, "/api/agent/prompt", std.json.encode(flesh.agents.PromptReq {
+                        prompt
+                        agent: flesh.agents.agent_slug(app.state.orch.active_agent)
+                        model: m
+                        mode: "queue"
+                        attachments: move atts
+                        citations: move cits
+                    }))
+                }
+            }
+        }
+        flesh.ui.Msg.CancelActiveRun => {
+            app.state.dying_prompt = if app.state.orch.active_prompt.is_empty() {
+                "Active turn"
+            } else {
+                app.state.orch.active_prompt.clone()
+            }
+            app.state.active_die_t = 0.001f32
+            app.state.orch.is_running = false
+            app.state.orch.active_prompt = ""
+            flesh.ui.trigger_blood_swell(mut app.state, 1.45f32, -0.35f32)
+            app.state.status_banner = "Severed active run"
+            push_outbound(mut app, "/api/agent/cancel", "{}")
+        }
+        flesh.ui.Msg.QueuePromote(id) => {
+            app.state.status_banner = "Steering with queued message #$id..."
+            push_outbound(mut app, "/api/agent/queue/promote", std.json.encode(flesh.agents.QueueItemReq { id }))
+        }
+        flesh.ui.Msg.QueueRemove(id) => {
+            app.state.status_banner = "Removing queued message #$id..."
+            push_outbound(mut app, "/api/agent/queue/remove", std.json.encode(flesh.agents.QueueItemReq { id }))
+        }
+        flesh.ui.Msg.QueueResume => {
+            app.state.status_banner = "Resuming queued messages..."
+            push_outbound(mut app, "/api/agent/queue/resume", "{}")
+        }
+        flesh.ui.Msg.QueueMergeSelected => {
+            let ids = app.state.selected_queue_ids.clone()
+            if ids.len() >= 2u64 {
+                push_outbound(mut app, "/api/agent/queue/merge", std.json.encode(flesh.agents.QueueIdsReq { ids }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.QueueMergeSelected, mut cmds)
+            }
+        }
+        flesh.ui.Msg.QueueForceSendSelected => {
+            let ids = app.state.selected_queue_ids.clone()
+            if !ids.is_empty() {
+                push_outbound(mut app, "/api/agent/queue/force-send", std.json.encode(flesh.agents.QueueIdsReq { ids }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.QueueForceSendSelected, mut cmds)
+            }
+        }
+        flesh.ui.Msg.QueueCancelSelected => {
+            let ids = app.state.selected_queue_ids.clone()
+            if !ids.is_empty() {
+                push_outbound(mut app, "/api/agent/queue/cancel", std.json.encode(flesh.agents.QueueIdsReq { ids }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.QueueCancelSelected, mut cmds)
+            }
+        }
+        flesh.ui.Msg.SubQueueForceSend { target, ids } => {
+            if !ids.is_empty() {
+                push_outbound(mut app, "/api/agents/queue/force-send", std.json.encode(flesh.agents.SubagentQueueIdsReq { target: target.clone(), ids: ids.clone() }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SubQueueForceSend { target, ids }, mut cmds)
+            }
+        }
+        flesh.ui.Msg.SubQueueMerge { target, ids } => {
+            if ids.len() >= 2u64 {
+                push_outbound(mut app, "/api/agents/queue/merge", std.json.encode(flesh.agents.SubagentQueueIdsReq { target: target.clone(), ids: ids.clone() }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SubQueueMerge { target, ids }, mut cmds)
+            }
+        }
+        flesh.ui.Msg.SubQueueCancel { target, ids } => {
+            if !ids.is_empty() {
+                push_outbound(mut app, "/api/agents/queue/cancel", std.json.encode(flesh.agents.SubagentQueueIdsReq { target: target.clone(), ids: ids.clone() }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SubQueueCancel { target, ids }, mut cmds)
+            }
+        }
+        flesh.ui.Msg.SubQueueDragEnd => {
+            let was_dragging = app.state.drag_sub_queue_id != 0u64
+            let target = app.state.active_subagent_id.clone()
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SubQueueDragEnd, mut cmds)
+            }
+            if was_dragging && !target.is_empty() {
+                if flesh.agents.find_agent_idx(app.state.orch.subagents, target) is .Some(aidx) {
+                    let ids: Vec<u64> = []
+                    for i in 0..app.state.orch.subagents[aidx].message_queue.len() {
+                        ids.push(app.state.orch.subagents[aidx].message_queue[i].id)
+                    }
+                    if ids.len() >= 2u64 {
+                        push_outbound(mut app, "/api/agents/queue/reorder", std.json.encode(flesh.agents.SubagentQueueIdsReq { target, ids: move ids }))
+                    }
+                }
+            }
+        }
+        flesh.ui.Msg.SubmitGoal => {
+            let txt = app.state.goal_field.value.trim()
+            if !txt.is_empty() {
+                push_outbound(mut app, "/api/goal/set", std.json.encode(flesh.agents.SetGoalReq { text: txt }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SubmitGoal, mut cmds)
+            }
+        }
+        flesh.ui.Msg.ClearGoal => {
+            push_outbound(mut app, "/api/goal/clear", "{}")
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ClearGoal, mut cmds)
+            }
+        }
+        flesh.ui.Msg.QueueDragEnd => {
+            let was_dragging = app.state.drag_queue_id != 0u64
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.QueueDragEnd, mut cmds)
+            }
+            if was_dragging && app.state.orch.message_queue.len() >= 2u64 {
+                let ids: Vec<u64> = []
+                for i in 0..app.state.orch.message_queue.len() {
+                    ids.push(app.state.orch.message_queue[i].id)
+                }
+                push_outbound(mut app, "/api/agent/queue/reorder", std.json.encode(flesh.agents.QueueReorderReq { ids: move ids }))
+            }
+        }
+        flesh.ui.Msg.EditToggleLock { surface_id, component_id } => {
+            let cur = flesh.agents.orchestrator_ui_pref_status(app.state.orch, surface_id, component_id)
+            let next = if cur == "locked" { "indifferent" } else { "locked" }
+            push_outbound(mut app, "/api/ui/pref", std.json.encode(flesh.agents.UiPrefReq {
+                surface_id: surface_id.clone()
+                component_id: component_id.clone()
+                status: next
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.EditToggleLock { surface_id, component_id }, mut cmds)
+            }
+        }
+        flesh.ui.Msg.EditToggleLike { surface_id, component_id } => {
+            let cur = flesh.agents.orchestrator_ui_pref_status(app.state.orch, surface_id, component_id)
+            let next = if cur == "liked" { "indifferent" } else { "liked" }
+            push_outbound(mut app, "/api/ui/pref", std.json.encode(flesh.agents.UiPrefReq {
+                surface_id: surface_id.clone()
+                component_id: component_id.clone()
+                status: next
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.EditToggleLike { surface_id, component_id }, mut cmds)
+            }
+        }
+        flesh.ui.Msg.EditRemoveElement { surface_id, component_id } => {
+            push_outbound(mut app, "/api/ui/remove", std.json.encode(flesh.agents.UiRemoveReq {
+                surface_id: surface_id.clone()
+                component_id: component_id.clone()
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.EditRemoveElement { surface_id, component_id }, mut cmds)
+            }
+        }
+        flesh.ui.Msg.ApplyStarterTemplate(tpl) => {
+            push_outbound(mut app, "/api/ui/template", std.json.encode(flesh.agents.ApplyTemplateReq {
+                template: tpl.clone()
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ApplyStarterTemplate(tpl), mut cmds)
+            }
+        }
+        flesh.ui.Msg.RequestAttachFile => {
+            push_outbound(mut app, "__local__:open_file_picker", "{}")
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.RequestAttachFile, mut cmds)
+            }
+        }
+        flesh.ui.Msg.AdaptWorkspaceNow => {
+            app.state.status_banner = "Asking ${flesh.agents.agent_label(app.state.orch.active_agent)} to adapt workspace with A2UI..."
+            push_outbound(mut app, "/api/a2ui/action", std.json.encode(flesh.agents.ActionReq {
+                surface_id: "workspace"
+                component_id: "btn_adapt_ui"
+                action: "adapt_workspace"
+                payload_json: "{}"
+            }))
+        }
+        flesh.ui.Msg.A2uiAction { surface_id, component_id } => {
+            if flesh.a2ui.store_trigger_action(app.state.orch.store, surface_id, component_id) is .Some(act) {
+                app.state.status_banner = "Dispatching A2UI action '${act.name}' to daemon..."
+                push_outbound(mut app, "/api/a2ui/action", std.json.encode(flesh.agents.ActionReq {
+                    surface_id: act.surface_id
+                    component_id: act.component_id
+                    action: act.name
+                    payload_json: flesh.a2ui.json_encode_val(act.payload)
+                }))
+            }
+        }
+        flesh.ui.Msg.A2uiToggle { surface_id, path, next_val } => {
+            push_outbound(mut app, "/api/a2ui/mutate", std.json.encode(flesh.agents.MutateReq {
+                surface_id: surface_id.clone()
+                path: path.clone()
+                value_json: if next_val { "true" } else { "false" }
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.A2uiToggle { surface_id, path, next_val }, mut cmds)
+            }
+        }
+        flesh.ui.Msg.MeshGenerateInvite => {
+            app.state.show_pair_panel = true
+            push_outbound(mut app, "/api/mesh/invite", "{}")
+        }
+        flesh.ui.Msg.MeshSubmitJoin => {
+            let uri = app.state.mesh_pair_field.value.trim()
+            if !uri.is_empty() {
+                app.state.mesh_pair_field.set("")
+                app.state.status_banner = "Performing Ed25519 key-pinned handshake..."
+                push_outbound(mut app, "/api/mesh/join", std.json.encode(flesh.mesh.JoinByUriReq { uri }))
+            }
+        }
+        flesh.ui.Msg.MeshSelectPeer(mid) => {
+            push_outbound(mut app, "/api/mesh/select", std.json.encode(flesh.mesh.PeerIdReq { machine_id: mid.clone() }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.MeshSelectPeer(mid), mut cmds)
+            }
+        }
+        flesh.ui.Msg.MeshPingPeer(mid) => {
+            app.state.status_banner = "Pinging peer $mid with HMAC-SHA256..."
+            push_outbound(mut app, "/api/mesh/check", std.json.encode(flesh.mesh.PeerIdReq { machine_id: mid }))
+        }
+        flesh.ui.Msg.MeshRevokePeer(mid) => {
+            push_outbound(mut app, "/api/mesh/revoke", std.json.encode(flesh.mesh.PeerIdReq { machine_id: mid.clone() }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.MeshRevokePeer(mid), mut cmds)
+            }
+        }
+        flesh.ui.Msg.MeshToggleLocal => {
+            let next_en = !app.state.mesh.local_enabled
+            push_outbound(mut app, "/api/mesh/local", std.json.encode(flesh.mesh.LocalEnabledReq { enabled: next_en }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.MeshToggleLocal, mut cmds)
+            }
+        }
+        flesh.ui.Msg.MeshLinkAllPeers => {
+            if app.state.mesh.peers.len() >= 3u64 {
+                let a = app.state.mesh.peers[1].machine_id.clone()
+                let b = app.state.mesh.peers[2].machine_id.clone()
+                push_outbound(mut app, "/api/mesh/link", std.json.encode(flesh.mesh.PeerLinkReq { from_id: a, to_id: b }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.MeshLinkAllPeers, mut cmds)
+            }
+        }
+        flesh.ui.Msg.SecretPromptSubmit(pid) => {
+            let val = app.state.secret_input_field.value.clone()
+            push_outbound(
+                mut app,
+                "/api/prompts/secret",
+                std.json.encode(flesh.agents.RespondSecretReq {
+                    prompt_id: pid.clone()
+                    value: val
+                    decline: false
+                }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SecretPromptSubmit(pid), mut cmds)
+            }
+        }
+        flesh.ui.Msg.SecretPromptDecline(pid) => {
+            push_outbound(
+                mut app,
+                "/api/prompts/secret",
+                std.json.encode(flesh.agents.RespondSecretReq {
+                    prompt_id: pid.clone()
+                    value: ""
+                    decline: true
+                }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SecretPromptDecline(pid), mut cmds)
+            }
+        }
+        flesh.ui.Msg.QuestionSubmit(pid) => {
+            let ans = flesh.ui.build_prompt_answers(app.state, pid)
+            push_outbound(
+                mut app,
+                "/api/prompts/answer",
+                std.json.encode(flesh.agents.RespondQuestionReq {
+                    prompt_id: pid.clone()
+                    answers: move ans
+                    decline: false
+                }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.QuestionSubmit(pid), mut cmds)
+            }
+        }
+        flesh.ui.Msg.QuestionDecline(pid) => {
+            push_outbound(
+                mut app,
+                "/api/prompts/answer",
+                std.json.encode(flesh.agents.RespondQuestionReq {
+                    prompt_id: pid.clone()
+                    answers: []
+                    decline: true
+                }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.QuestionDecline(pid), mut cmds)
+            }
+        }
+        flesh.ui.Msg.ApprovalRespond { prompt_id, decision } => {
+            push_outbound(
+                mut app,
+                "/api/prompts/approve",
+                std.json.encode(flesh.agents.RespondApprovalReq {
+                    prompt_id: prompt_id.clone()
+                    decision: decision.clone()
+                    pattern: ""
+                }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ApprovalRespond { prompt_id, decision }, mut cmds)
+            }
+        }
+        flesh.ui.Msg.RevokeApprovalRule(rule_id) => {
+            push_outbound(
+                mut app,
+                "/api/approvals/revoke",
+                std.json.encode(flesh.agents.RevokeApprovalRuleReq { rule_id: rule_id.clone() }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.RevokeApprovalRule(rule_id), mut cmds)
+            }
+        }
+        flesh.ui.Msg.CancelSchedule(sid) => {
+            push_outbound(
+                mut app,
+                "/api/schedules/cancel",
+                std.json.encode(flesh.agents.ScheduleIdReq { id: sid.clone() }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.CancelSchedule(sid), mut cmds)
+            }
+        }
+        flesh.ui.Msg.DismissNotification(nid) => {
+            push_outbound(
+                mut app,
+                "/api/notifications/dismiss",
+                std.json.encode(flesh.agents.DismissNotifyReq { id: nid.clone() }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.DismissNotification(nid), mut cmds)
+            }
+        }
+        other => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, move other, mut cmds)
+            }
+        }
+    }
+    move cmds
+}
+
+@export("open_surface")
+pub fn open_surface(width: f32, height: f32, reduced: u32) -> u64 {
+    let st = flesh.ui.state_demo()
+    st.transport_label = "WebGPU / WASM · Live Daemon Sync"
+    let sess = WebSession {
+        surface: ui.web.Surface.open<flesh.ui.Msg>(width, height, reduced != 0u32)
+        app: WebApp {
+            state: move st
+            outbound: []
+            dirty: true
+        }
+        last_w_16: (width * 16.0f32).to_i32()
+        last_h_16: (height * 16.0f32).to_i32()
+    }
+    std.hot.box_new<WebSession>(move sess)
+}
+
+@export("close_surface")
+pub fn close_surface(handle: u64) {
+    let _ = std.hot.try_box_drop<WebSession>(handle)
+}
+
+fn sync_chat_scroll_after_step(mut sess: WebSession, now_ns: u64) -> Option<ui.web.FrameHeader> {
+    let is_chat = !sess.app.state.active_subagent_id.is_empty() || sess.app.state.raw_chat_mode
+    if !is_chat {
+        return .None
+    }
+    let zero_sw = ui.web.SurfaceWire {
+        slot_id: 0u32
+        flags: 0u32
+        x: 0.0f32
+        y: 0.0f32
+        w: 0.0f32
+        h: 0.0f32
+        tl: 0.0f32
+        tr: 0.0f32
+        br: 0.0f32
+        bl: 0.0f32
+        clip_x: 0.0f32
+        clip_y: 0.0f32
+        clip_w: 0.0f32
+        clip_h: 0.0f32
+        pad0: 0u32
+        pad1: 0u32
+    }
+    let buf: Vec<ui.web.SurfaceWire> = Vec.filled(16u64, zero_sw)
+    let n = sess.surface.copy_surfaces(mut buf.items.slice_mut(0u64, 16u64)).to_u64()
+    let got_vp = false
+    let got_top = false
+    let got_bot = false
+    let vp_h = 0.0f32
+    let top_y = 0.0f32
+    let bot_y = 0.0f32
+    let lim = if n < 16u64 { n } else { 16u64 }
+    for i in 0..lim {
+        let sw = buf[i]
+        if sw.slot_id == 9001u32 {
+            got_vp = true
+            vp_h = sw.h
+        } else if sw.slot_id == 9002u32 {
+            got_top = true
+            top_y = sw.y
+        } else if sw.slot_id == 9003u32 {
+            got_bot = true
+            bot_y = sw.y + sw.h
+        }
+    }
+    if !(got_vp && got_top && got_bot && vp_h > 1.0f32) {
+        return .None
+    }
+    let content_h = if bot_y > top_y { bot_y - top_y } else { 0.0f32 }
+    let prev_content_h = sess.app.state.chat_content_h
+    let max_s = if content_h > vp_h { content_h - vp_h } else { 0.0f32 }
+    sess.app.state.chat_viewport_h = vp_h
+    sess.app.state.chat_content_h = content_h
+    let need_restep = false
+    if sess.app.state.chat_pinned_bottom {
+        if sess.app.state.chat_scroll_anim {
+            sess.app.state.chat_target_scroll_y = max_s
+        } else {
+            let diff = max_s - sess.app.state.chat_scroll_y
+            let abs_d = if diff < 0.0f32 { -diff } else { diff }
+            if abs_d > 0.5f32 {
+                sess.app.state.chat_scroll_y = max_s
+                sess.app.state.chat_target_scroll_y = max_s
+                need_restep = true
+            }
+        }
+    } else {
+        if prev_content_h > 1.0f32 && content_h > prev_content_h + 4.0f32 {
+            if !sess.app.state.chat_has_unread {
+                sess.app.state.chat_has_unread = true
+                need_restep = true
+            }
+        }
+        if sess.app.state.chat_scroll_y > max_s {
+            sess.app.state.chat_scroll_y = max_s
+            sess.app.state.chat_target_scroll_y = max_s
+            if max_s <= 0.5f32 {
+                sess.app.state.chat_pinned_bottom = true
+                sess.app.state.chat_has_unread = false
+            }
+            need_restep = true
+        }
+    }
+    if need_restep {
+        let h2 = sess.surface.step_with(
+            mut sess.app,
+            now_ns,
+            7u32,
+            13u32,
+            30i32,
+            0i32,
+            draw_web_app,
+            handle_web_msg,
+        )
+        return .Some(h2)
+    }
+    .None
+}
+
+@export("step_surface")
+pub fn step_surface(
+    handle: u64,
+    now_ns: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    mut header: [u32],
+) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    if sess.app.dirty {
+        sess.app.dirty = false
+        let _ = sess.surface.step_with(
+            mut sess.app,
+            now_ns,
+            7u32,
+            13u32,
+            30i32,
+            0i32,
+            draw_web_app,
+            handle_web_msg,
+        )
+    }
+    let h = sess.surface.step_with(
+        mut sess.app,
+        now_ns,
+        kind,
+        mods,
+        a,
+        b,
+        draw_web_app,
+        handle_web_msg,
+    )
+    let final_h = match sync_chat_scroll_after_step(mut sess, now_ns) {
+        .Some(h2) => h2
+        .None => h
+    }
+    let out = ui.web.write_header(final_h, mut header)
+    std.hot.box_put(handle, move sess)
+    out
+}
+
+@export("edit_surface")
+pub fn edit_surface(
+    handle: u64,
+    id: u64,
+    now_ns: u64,
+    basis: u64,
+    command: u32,
+    anchor: u32,
+    caret: u32,
+    data: [u8],
+) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let ok = sess.surface.edit_with(
+        mut sess.app,
+        id,
+        now_ns,
+        basis,
+        command,
+        anchor,
+        caret,
+        data,
+        draw_web_app,
+        handle_web_msg,
+    )
+    std.hot.box_put(handle, move sess)
+    if ok { 1u32 } else { 0u32 }
+}
+
+@export("read_surface_quads")
+pub fn read_surface_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let n = sess.surface.copy_quads(mut out)
+    std.hot.box_put(handle, move sess)
+    n
+}
+
+@export("read_surface_tris")
+pub fn read_surface_tris(handle: u64, mut out: [ui.engine.TriInst]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let n = sess.surface.copy_tris(mut out)
+    std.hot.box_put(handle, move sess)
+    n
+}
+
+@export("read_surface_icons")
+pub fn read_surface_icons(handle: u64, mut out: [ui.engine.IconRun]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let n = sess.surface.copy_icons(mut out)
+    std.hot.box_put(handle, move sess)
+    n
+}
+
+@export("read_surface_runs")
+pub fn read_surface_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let n = sess.surface.copy_runs(mut out)
+    std.hot.box_put(handle, move sess)
+    n
+}
+
+@export("read_surface_glyphs")
+pub fn read_surface_glyphs(handle: u64, mut out: [ui.engine.GlyphInst]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let n = sess.surface.copy_glyphs(mut out)
+    std.hot.box_put(handle, move sess)
+    n
+}
+
+@export("read_surface_strokes")
+pub fn read_surface_strokes(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let n = sess.surface.copy_strokes(mut out)
+    std.hot.box_put(handle, move sess)
+    n
+}
+
+@export("read_surface_images")
+pub fn read_surface_images(handle: u64, mut out: [ui.engine.ImageInst]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let n = sess.surface.copy_images(mut out)
+    std.hot.box_put(handle, move sess)
+    n
+}
+
+@export("read_surface_clips")
+pub fn read_surface_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let n = sess.surface.copy_clips(mut out)
+    std.hot.box_put(handle, move sess)
+    n
+}
+
+@export("read_surface_text")
+pub fn read_surface_text(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let n = sess.surface.copy_text(mut out)
+    std.hot.box_put(handle, move sess)
+    n
+}
+
+@export("read_surface_controls")
+pub fn read_surface_controls(handle: u64, mut out: [ui.engine.A11yNode]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let n = sess.surface.copy_controls(mut out)
+    std.hot.box_put(handle, move sess)
+    n
+}
+
+@export("read_surface_names")
+pub fn read_surface_names(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let n = sess.surface.copy_names(mut out)
+    std.hot.box_put(handle, move sess)
+    n
+}
+
+@export("read_surface_surfaces")
+pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let n = sess.surface.copy_surfaces(mut out)
+    std.hot.box_put(handle, move sess)
+    n
+}
+
+@export("flesh_apply_snapshot")
+pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let ok = try {
+        let snap = std.json.decode_bytes<flesh.agents.WorkspaceSnapshot>(data)?
+        let st = flesh.a2ui.store_new()
+        let _ = flesh.a2ui.store_apply_jsonl(mut st, snap.a2ui_jsonl)
+        sess.app.state.orch.store = move st
+        sess.app.state.orch.active_agent = flesh.agents.parse_agent_kind(snap.active_agent)
+        sess.app.state.orch.settings = snap.settings.clone()
+        sess.app.state.orch.skills = snap.skills.clone()
+        sess.app.state.orch.available_agents = snap.available_agents.clone()
+        sess.app.state.orch.is_running = snap.is_running
+        sess.app.state.orch.active_run_id = snap.active_run_id
+        sess.app.state.orch.active_prompt = snap.active_prompt.clone()
+        sess.app.state.orch.is_thinking = snap.is_thinking
+        sess.app.state.orch.active_phase = snap.active_phase.clone()
+        sess.app.state.orch.live_stream_text = snap.live_stream_text.clone()
+        sess.app.state.orch.live_activities = snap.live_activities.clone()
+        sess.app.state.orch.queue_paused = snap.queue_paused
+        if sess.app.state.drag_queue_id == 0u64 {
+            sess.app.state.orch.message_queue = snap.queue.clone()
+        }
+        sess.app.state.orch.active_template = snap.active_template.clone()
+        sess.app.state.orch.ui_prefs = snap.ui_prefs.clone()
+        sess.app.state.orch.removed_ui_ids = snap.removed_ui_ids.clone()
+        sess.app.state.orch.archived_paths = snap.archived_paths.clone()
+        sess.app.state.orch.project_configs = snap.project_configs.clone()
+        sess.app.state.orch.subagents = snap.subagents.clone()
+        sess.app.state.orch.project_goals = snap.goals.clone()
+        sess.app.state.orch.user_prompts = snap.user_prompts.clone()
+        sess.app.state.orch.approval_rules = snap.approval_rules.clone()
+        sess.app.state.orch.schedules = snap.schedules.clone()
+        sess.app.state.orch.notifications = snap.notifications.clone()
+        sess.app.state.orch.usage = snap.usage.clone()
+
+        let projs: Vec<flesh.project.Profile> = []
+        let active_idx: u64 = 0
+        for i in 0..snap.projects.len() {
+            let dto = snap.projects[i].clone()
+            let kind = match dto.stack {
+                "Blood" => flesh.project.Kind.Blood
+                "Rust" => flesh.project.Kind.Rust
+                "TypeScript / Node" => flesh.project.Kind.TypeScript
+                "Python" => flesh.project.Kind.Python
+                "Nix" => flesh.project.Kind.Nix
+                _ => flesh.project.Kind.Generic
+            }
+            if dto.id == snap.project_id {
+                active_idx = i
+            }
+            projs.push(flesh.project.sample_profile(dto.name, dto.path, kind))
+        }
+        if !projs.is_empty() {
+            sess.app.state.orch.projects = move projs
+            sess.app.state.orch.active_idx = active_idx
+        }
+        let m_lbl = flesh.agents.model_display_label(sess.app.state.orch.active_agent, snap.active_model)
+        let run_note = if snap.is_running {
+            " · RUNNING (${snap.queue.len()} queued)"
+        } else if !snap.queue.is_empty() {
+            " · ${snap.queue.len()} queued"
+        } else {
+            ""
+        }
+        sess.app.state.status_banner = "${snap.project_name} · ${snap.active_agent} ($m_lbl)$run_note"
+        sess.app.dirty = true
+        1u32
+    } catch { std.json.Bad { .. } => 0u32 }
+    std.hot.box_put(handle, move sess)
+    ok
+}
+
+@export("flesh_apply_mesh_snapshot")
+pub fn flesh_apply_mesh_snapshot(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let ok = try {
+        let msnap = std.json.decode_bytes<flesh.mesh.Snapshot>(data)?
+        sess.app.state.mesh = move msnap
+        if !sess.app.state.mesh.active_invite_uri.is_empty() {
+            sess.app.state.show_pair_panel = true
+        }
+        sess.app.state.status_banner = "Mesh synced · ${sess.app.state.mesh.peers.len()} machines, ${sess.app.state.mesh.links.len()} links"
+        sess.app.dirty = true
+        1u32
+    } catch { std.json.Bad { .. } => 0u32 }
+    std.hot.box_put(handle, move sess)
+    ok
+}
+
+@export("flesh_apply_peer_settings")
+pub fn flesh_apply_peer_settings(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let ok = try {
+        let pv = std.json.decode_bytes<flesh.mesh.PeerSettingsView>(data)?
+        sess.app.state.remote_settings_loading = false
+        if pv.ok {
+            sess.app.state.remote_settings_error = ""
+            sess.app.state.remote_settings_hostname = pv.hostname.clone()
+            sess.app.state.remote_settings_os_arch = pv.os_arch.clone()
+            sess.app.state.remote_settings_agents = pv.available_agents.clone()
+            sess.app.state.remote_settings_override = pv.settings_override
+            let parsed_ok = try {
+                let hs = std.json.decode<flesh.agents.HarnessSettings>(pv.settings_json)?
+                sess.app.state.projects_base_field.set(hs.projects_base_dir.clone())
+                sess.app.state.remote_settings = move hs
+                sess.app.state.remote_settings_loaded = true
+                true
+            } catch { std.json.Bad { .. } => false }
+            let _ = parsed_ok
+            sess.app.state.status_banner = "Loaded live settings from ${pv.hostname}"
+        } else {
+            sess.app.state.remote_settings_error = if pv.error.is_empty() { "Peer unreachable" } else { pv.error.clone() }
+            sess.app.state.status_banner = sess.app.state.remote_settings_error.clone()
+        }
+        sess.app.dirty = true
+        1u32
+    } catch { std.json.Bad { .. } => 0u32 }
+    std.hot.box_put(handle, move sess)
+    ok
+}
+
+@export("flesh_apply_settings_push")
+pub fn flesh_apply_settings_push(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let ok = try {
+        let resp = std.json.decode_bytes<flesh.mesh.SettingsPushResp>(data)?
+        if resp.ok {
+            if resp.peer_view is .Some(pv) && pv.ok {
+                sess.app.state.remote_settings_override = pv.settings_override
+                sess.app.state.remote_settings_agents = pv.available_agents.clone()
+                let _ = try {
+                    let hs = std.json.decode<flesh.agents.HarnessSettings>(pv.settings_json)?
+                    sess.app.state.remote_settings = move hs
+                    sess.app.state.remote_settings_loaded = true
+                    true
+                } catch { std.json.Bad { .. } => false }
+            }
+            if resp.target_machine_id == "all" {
+                if resp.failed_peers.is_empty() {
+                    sess.app.state.status_banner = "Synced cluster settings to ${resp.synced_peers} peer(s)"
+                } else {
+                    sess.app.state.status_banner = "Synced ${resp.synced_peers} peer(s) (offline: ${std.text.join(resp.failed_peers, ", ")})"
+                }
+            } else {
+                sess.app.state.status_banner = "Saved settings directly on remote machine"
+            }
+        } else {
+            sess.app.state.status_banner = if resp.error.is_empty() { "Settings push failed" } else { resp.error }
+        }
+        sess.app.dirty = true
+        1u32
+    } catch { std.json.Bad { .. } => 0u32 }
+    std.hot.box_put(handle, move sess)
+    ok
+}
+
+@export("flesh_add_attachment")
+pub fn flesh_add_attachment(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let ok = try {
+        let att = std.json.decode_bytes<flesh.agents.AttachmentRef>(data)?
+        let name = att.name.clone()
+        sess.app.state.pending_attachments.push(move att)
+        sess.app.state.status_banner = "Attached $name inline (${sess.app.state.pending_attachments.len()} ready)"
+        sess.app.dirty = true
+        1u32
+    } catch { std.json.Bad { .. } => 0u32 }
+    std.hot.box_put(handle, move sess)
+    ok
+}
+
+@export("flesh_add_citation")
+pub fn flesh_add_citation(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let ok = try {
+        let cit = std.json.decode_bytes<flesh.agents.CitationRef>(data)?
+        let idx = sess.app.state.pending_citations.len() + 1u64
+        let id = if cit.id.is_empty() { "quote-$idx" } else { cit.id.clone() }
+        let final_cit = flesh.agents.CitationRef {
+            id: id.clone()
+            source: cit.source
+            text: cit.text
+            context: cit.context
+        }
+        sess.app.state.pending_citations.push(move final_cit)
+        sess.app.state.status_banner = "Cited [$id] — type your reply or click the chip to reference inline"
+        sess.app.dirty = true
+        1u32
+    } catch { std.json.Bad { .. } => 0u32 }
+    std.hot.box_put(handle, move sess)
+    ok
+}
+
+@export("flesh_has_autocomplete")
+pub fn flesh_has_autocomplete(handle: u64) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let has = if sess.app.state.show_settings || sess.app.state.ac_dismissed {
+        0u32
+    } else {
+        let ap = flesh.agents.orchestrator_active_profile(sess.app.state.orch).path
+        let items = flesh.agents.compute_autocomplete_full(
+            flesh.ui.prompt_current_text(sess.app.state),
+            sess.app.state.orch.active_agent,
+            sess.app.state.orch.settings,
+            sess.app.state.orch.skills,
+            sess.app.state.orch.store,
+            sess.app.state.orch.subagents,
+            ap,
+        )
+        if items.is_empty() { 0u32 } else { 1u32 }
+    }
+    std.hot.box_put(handle, move sess)
+    has
+}
+
+@export("flesh_set_submit_morph")
+pub fn flesh_set_submit_morph(handle: u64, t_milli: u32) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let clamped = if t_milli > 1000u32 { 1000u32 } else { t_milli }
+    sess.app.state.submit_morph_t = clamped.to_f32() / 1000.0f32
+    sess.app.dirty = true
+    std.hot.box_put(handle, move sess)
+    1u32
+}
+
+/// Syncs multiline Markdown prompt text and auto-measured textarea height from the web editor.
+@export("flesh_set_prompt")
+pub fn flesh_set_prompt(handle: u64, data: [u8], height_px: u32) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let txt = std.text.from_utf8_lossy(data)
+    let h = if height_px < 38u32 { 38.0f32 } else if height_px > 220u32 { 220.0f32 } else { height_px.to_f32() }
+    sess.app.state.prompt_text = move txt
+    sess.app.state.prompt_height = h
+    sess.app.state.ac_dismissed = false
+    sess.app.state.ac_selected = 0u64
+    sess.app.dirty = true
+    std.hot.box_put(handle, move sess)
+    1u32
+}
+
+/// Returns the monotonic revision incremented whenever Blood programmatically changes prompt_text
+/// (e.g. clearing on submit, accepting autocomplete, or inserting @ui / $skill tokens).
+@export("flesh_get_prompt_rev")
+pub fn flesh_get_prompt_rev(handle: u64) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let rev = sess.app.state.prompt_rev.to_u32()
+    std.hot.box_put(handle, move sess)
+    rev
+}
+
+/// Copies the current prompt_text UTF-8 bytes into `out` and returns the byte count.
+@export("flesh_get_prompt")
+pub fn flesh_get_prompt(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let bs = std.bytes.of_str(sess.app.state.prompt_text)
+    let n = if bs.len() < out.len() { bs.len() } else { out.len() }
+    for i in 0..n {
+        out[i] = bs[i]
+    }
+    std.hot.box_put(handle, move sess)
+    n.to_u32()
+}
+
+fn step_panel_t(cur: f32, target_on: bool, dt: f32, open_ms: f32, close_ms: f32) -> (f32, bool) {
+    let goal = if target_on { 1.0f32 } else { 0.0f32 }
+    let diff = goal - cur
+    if diff > 0.004f32 || diff < -0.004f32 {
+        if dt <= 0.0f32 {
+            return (cur, true)
+        }
+        let next = if diff > 0.0f32 {
+            let v = cur + dt / open_ms
+            if v > 1.0f32 { 1.0f32 } else { v }
+        } else {
+            let v = cur - dt / close_ms
+            if v < 0.0f32 { 0.0f32 } else { v }
+        }
+        (next, true)
+    } else {
+        (goal, false)
+    }
+}
+
+/// Advances smooth GPU animations (permission sideways pill slide, fractured bone yank,
+/// popovers/drawers open & close, radial pie bloom, sidebar collapse, thinking shimmer).
+/// Returns 1 while animating, 0 when idle.
+@export("flesh_tick_fx")
+pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let dt = if dt_ms > 50u32 { 50.0f32 } else { dt_ms.to_f32() }
+    let active = false
+
+    // 0. Smooth open/close animations for Model Picker, Autocomplete, Goal Editor/Strip, Add Project & Edit Banner
+    let (mp_next, mp_act) = step_panel_t(sess.app.state.model_picker_t, sess.app.state.show_model_picker, dt, 185.0f32, 135.0f32)
+    sess.app.state.model_picker_t = mp_next
+    if mp_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+
+    let ap_path = flesh.agents.orchestrator_active_profile(sess.app.state.orch).path
+    let ac_now = if sess.app.state.ac_dismissed {
+        let e: Vec<flesh.agents.AutocompleteItem> = []
+        e
+    } else {
+        flesh.agents.compute_autocomplete_full(
+            flesh.ui.prompt_current_text(sess.app.state),
+            sess.app.state.orch.active_agent,
+            sess.app.state.orch.settings,
+            sess.app.state.orch.skills,
+            sess.app.state.orch.store,
+            sess.app.state.orch.subagents,
+            ap_path,
+        )
+    }
+    let ac_open = !ac_now.is_empty()
+    if ac_open {
+        sess.app.state.ac_last_items = ac_now
+    }
+    let (ac_next, ac_act) = step_panel_t(sess.app.state.ac_anim_t, ac_open, dt, 145.0f32, 115.0f32)
+    sess.app.state.ac_anim_t = ac_next
+    if !ac_open && ac_next <= 0.004f32 && !sess.app.state.ac_last_items.is_empty() {
+        sess.app.state.ac_last_items = []
+    }
+    if ac_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+
+    let (ge_next, ge_act) = step_panel_t(sess.app.state.goal_editor_t, sess.app.state.show_goal_editor, dt, 165.0f32, 125.0f32)
+    sess.app.state.goal_editor_t = ge_next
+    if ge_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+
+    let g_opt = flesh.agents.orchestrator_active_goal(sess.app.state.orch)
+    let g_open = g_opt.is_some()
+    if g_opt is .Some(g) {
+        let p = g.active && g.status == "pursuing"
+        sess.app.state.last_goal_pursuing = p
+        sess.app.state.last_goal_head = if p {
+            if g.iteration > 1u64 { "Pursuing goal · #${g.iteration}" } else { "Pursuing goal" }
+        } else if g.status == "achieved" {
+            "Goal achieved"
+        } else {
+            "Goal paused"
+        }
+        sess.app.state.last_goal_text = g.text.replace("\r\n", " ").replace("\n", " ").trim()
+    }
+    let (gs_next, gs_act) = step_panel_t(sess.app.state.goal_strip_t, g_open, dt, 165.0f32, 125.0f32)
+    sess.app.state.goal_strip_t = gs_next
+    if !g_open && gs_next <= 0.004f32 {
+        sess.app.state.last_goal_text = ""
+    }
+    if gs_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+
+    let (ap_next, ap_act) = step_panel_t(sess.app.state.add_proj_t, sess.app.state.show_add_project, dt, 165.0f32, 125.0f32)
+    sess.app.state.add_proj_t = ap_next
+    if ap_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+
+    let (eb_next, eb_act) = step_panel_t(sess.app.state.edit_banner_t, sess.app.state.edit_mode, dt, 160.0f32, 125.0f32)
+    sess.app.state.edit_banner_t = eb_next
+    if eb_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+
+    let want_pair = sess.app.state.show_pair_panel || !sess.app.state.mesh.active_invite_uri.is_empty()
+    let (pp_next, pp_act) = step_panel_t(sess.app.state.pair_panel_t, want_pair, dt, 170.0f32, 125.0f32)
+    sess.app.state.pair_panel_t = pp_next
+    if pp_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+
+    let (ea_next, ea_act) = step_panel_t(sess.app.state.env_adv_t, sess.app.state.show_local_env_adv, dt, 165.0f32, 120.0f32)
+    sess.app.state.env_adv_t = ea_next
+    if ea_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+
+    let (pa_next, pa_act) = step_panel_t(sess.app.state.proj_adv_t, sess.app.state.proj_settings_show_adv, dt, 165.0f32, 120.0f32)
+    sess.app.state.proj_adv_t = pa_next
+    if pa_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+
+    let (la_next, la_act) = step_panel_t(sess.app.state.layout_adv_t, sess.app.state.show_layout_adv, dt, 165.0f32, 120.0f32)
+    sess.app.state.layout_adv_t = la_next
+    if la_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+
+    let (md_next, md_act) = step_panel_t(sess.app.state.mobile_drawer_t, sess.app.state.show_mobile_drawer, dt, 175.0f32, 130.0f32)
+    sess.app.state.mobile_drawer_t = md_next
+    if md_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+
+    let (apill_next, apill_act) = step_panel_t(sess.app.state.activity_pill_t, sess.app.state.activity_pill_hover, dt, 170.0f32, 135.0f32)
+    sess.app.state.activity_pill_t = apill_next
+    if apill_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+
+    // 1. Sideways permission pill open/close (~220ms)
+    let open_goal = if sess.app.state.perm_slider_open { 1.0f32 } else { 0.0f32 }
+    let open_diff = open_goal - sess.app.state.perm_open_t
+    if open_diff > 0.004f32 || open_diff < -0.004f32 {
+        active = true
+        if dt > 0.0f32 {
+            let step = dt / 220.0f32
+            if open_diff > 0.0f32 {
+                let next = sess.app.state.perm_open_t + step
+                sess.app.state.perm_open_t = if next > 1.0f32 { 1.0f32 } else { next }
+            } else {
+                let next = sess.app.state.perm_open_t - step
+                sess.app.state.perm_open_t = if next < 0.0f32 { 0.0f32 } else { next }
+            }
+            sess.app.dirty = true
+        }
+    } else {
+        sess.app.state.perm_open_t = open_goal
+    }
+
+    // 2. Snappy Boney White pill slide across permission & segmented selectors (~160ms glide)
+    let b_diff = sess.app.state.perm_bone_target - sess.app.state.perm_bone_pos
+    let b_abs = if b_diff < 0.0f32 { -b_diff } else { b_diff }
+    if b_abs > 0.006f32 {
+        active = true
+        if dt > 0.0f32 {
+            let alpha = dt / 68.0f32
+            let k = if alpha > 0.45f32 { 0.45f32 } else { alpha }
+            let delta = b_diff * k
+            sess.app.state.perm_bone_pos = sess.app.state.perm_bone_pos + delta
+            let v_mag = if b_abs > 1.0f32 { 1.0f32 } else { b_abs }
+            sess.app.state.perm_bone_vel = if b_diff >= 0.0f32 { v_mag } else { -v_mag }
+            sess.app.dirty = true
+        }
+    } else {
+        sess.app.state.perm_bone_pos = sess.app.state.perm_bone_target
+        if sess.app.state.perm_bone_vel != 0.0f32 {
+            sess.app.state.perm_bone_vel = 0.0f32
+            sess.app.dirty = true
+        }
+    }
+
+    // 2b. Unified 60fps Boney White pill glide for Usage Tabs, Direction, Provider Filter, Environments Map/List & Effort
+    let ut_t = sess.app.state.usage_tab.to_f32()
+    let ud_t = if sess.app.state.orch.settings.usage_show_remaining { 0.0f32 } else { 1.0f32 }
+    let up_s = sess.app.state.usage_provider_filter.clone()
+    let up_t = if up_s == "claude" { 1.0f32 } else if up_s == "antigravity" { 2.0f32 } else if up_s == "codex" { 3.0f32 } else if up_s == "opencode" { 4.0f32 } else { 0.0f32 }
+    let ev_t = if sess.app.state.mesh_list_view { 1.0f32 } else { 0.0f32 }
+    let ef_s = sess.app.state.orch.settings.effort_level.clone()
+    let ef_t = if ef_s == "low" { 0.0f32 } else if ef_s == "medium" { 1.0f32 } else if ef_s == "xhigh" { 3.0f32 } else { 2.0f32 }
+
+    let seg_k = if dt > 0.0f32 {
+        let a = dt / 62.0f32
+        if a > 0.48f32 { 0.48f32 } else { a }
+    } else {
+        0.0f32
+    }
+    let d_ut = ut_t - sess.app.state.seg_usage_tab_pos
+    if d_ut > 0.005f32 || d_ut < -0.005f32 {
+        active = true
+        if dt > 0.0f32 { sess.app.state.seg_usage_tab_pos = sess.app.state.seg_usage_tab_pos + d_ut * seg_k; sess.app.dirty = true }
+    } else if sess.app.state.seg_usage_tab_pos != ut_t {
+        sess.app.state.seg_usage_tab_pos = ut_t; sess.app.dirty = true
+    }
+    let d_ud = ud_t - sess.app.state.seg_usage_dir_pos
+    if d_ud > 0.005f32 || d_ud < -0.005f32 {
+        active = true
+        if dt > 0.0f32 { sess.app.state.seg_usage_dir_pos = sess.app.state.seg_usage_dir_pos + d_ud * seg_k; sess.app.dirty = true }
+    } else if sess.app.state.seg_usage_dir_pos != ud_t {
+        sess.app.state.seg_usage_dir_pos = ud_t; sess.app.dirty = true
+    }
+    let d_up = up_t - sess.app.state.seg_usage_prov_pos
+    if d_up > 0.005f32 || d_up < -0.005f32 {
+        active = true
+        if dt > 0.0f32 { sess.app.state.seg_usage_prov_pos = sess.app.state.seg_usage_prov_pos + d_up * seg_k; sess.app.dirty = true }
+    } else if sess.app.state.seg_usage_prov_pos != up_t {
+        sess.app.state.seg_usage_prov_pos = up_t; sess.app.dirty = true
+    }
+    let d_ev = ev_t - sess.app.state.seg_env_view_pos
+    if d_ev > 0.005f32 || d_ev < -0.005f32 {
+        active = true
+        if dt > 0.0f32 { sess.app.state.seg_env_view_pos = sess.app.state.seg_env_view_pos + d_ev * seg_k; sess.app.dirty = true }
+    } else if sess.app.state.seg_env_view_pos != ev_t {
+        sess.app.state.seg_env_view_pos = ev_t; sess.app.dirty = true
+    }
+    let d_ef = ef_t - sess.app.state.seg_effort_pos
+    if d_ef > 0.005f32 || d_ef < -0.005f32 {
+        active = true
+        if dt > 0.0f32 { sess.app.state.seg_effort_pos = sess.app.state.seg_effort_pos + d_ef * seg_k; sess.app.dirty = true }
+    } else if sess.app.state.seg_effort_pos != ef_t {
+        sess.app.state.seg_effort_pos = ef_t; sess.app.dirty = true
+    }
+
+    // Settings Scope & Project Link Kind sliding Boney White pills
+    let sc_target_id = sess.app.state.settings_target_machine.clone()
+    let sc_t: f32 = 0.0f32
+    if sc_target_id != "all" {
+        for pi in 0..sess.app.state.mesh.peers.len() {
+            if sess.app.state.mesh.peers[pi].machine_id == sc_target_id {
+                sc_t = (pi + 1u64).to_f32()
+                break
+            }
+        }
+    }
+    let d_sc = sc_t - sess.app.state.seg_scope_pos
+    if d_sc > 0.005f32 || d_sc < -0.005f32 {
+        active = true
+        if dt > 0.0f32 { sess.app.state.seg_scope_pos = sess.app.state.seg_scope_pos + d_sc * seg_k; sess.app.dirty = true }
+    } else if sess.app.state.seg_scope_pos != sc_t {
+        sess.app.state.seg_scope_pos = sc_t; sess.app.dirty = true
+    }
+
+    let lk_s = sess.app.state.proj_link_kind.clone()
+    let lk_t = if lk_s == "repo" { 1.0f32 } else if lk_s == "url" { 2.0f32 } else if lk_s == "ref" { 3.0f32 } else { 0.0f32 }
+    let d_lk = lk_t - sess.app.state.seg_link_kind_pos
+    if d_lk > 0.005f32 || d_lk < -0.005f32 {
+        active = true
+        if dt > 0.0f32 { sess.app.state.seg_link_kind_pos = sess.app.state.seg_link_kind_pos + d_lk * seg_k; sess.app.dirty = true }
+    } else if sess.app.state.seg_link_kind_pos != lk_t {
+        sess.app.state.seg_link_kind_pos = lk_t; sess.app.dirty = true
+    }
+
+    let to_sec = sess.app.state.orch.settings.agent_timeout_sec
+    let to_t = if to_sec == 600u64 { 1.0f32 } else if to_sec == 1800u64 { 2.0f32 } else if to_sec == 3600u64 { 3.0f32 } else { 0.0f32 }
+    let d_to = to_t - sess.app.state.seg_timeout_pos
+    if d_to > 0.005f32 || d_to < -0.005f32 {
+        active = true
+        if dt > 0.0f32 { sess.app.state.seg_timeout_pos = sess.app.state.seg_timeout_pos + d_to * seg_k; sess.app.dirty = true }
+    } else if sess.app.state.seg_timeout_pos != to_t {
+        sess.app.state.seg_timeout_pos = to_t; sess.app.dirty = true
+    }
+
+    // 3. Active run visceral flesh & blood death sequence (~720ms)
+    if sess.app.state.active_die_t > 0.0f32 {
+        active = true
+        if dt > 0.0f32 {
+            let next_d = sess.app.state.active_die_t + dt / 720.0f32
+            if next_d >= 1.0f32 {
+                sess.app.state.active_die_t = 0.0f32
+                sess.app.state.dying_prompt = ""
+            } else {
+                sess.app.state.active_die_t = next_d
+            }
+            sess.app.dirty = true
+        }
+    }
+
+    // 4. WebGL2 viscous blood fluid runs natively on #blood-fluid canvas (drained via flesh_pop_blood_swell)
+
+    // 5. Radial pie menu bloom & sub-ring expansion run natively at 120fps in radial_overlay.js (<canvas>),
+    //    requiring zero WASM workspace redraws during pointer drag.
+
+    // 6. Smooth sidebar collapse / expand & drag-snap spring animation (~190ms ease-out)
+    let sb_expanded_w = if sess.app.state.sidebar_width < 200.0f32 {
+        200.0f32
+    } else if sess.app.state.sidebar_width > 520.0f32 {
+        520.0f32
+    } else {
+        sess.app.state.sidebar_width
+    }
+    let sb_target_w = if sess.app.state.sidebar_collapsed {
+        if sess.app.state.sidebar_resizing && sess.app.state.sidebar_drag_from_collapsed && sess.app.state.sidebar_drag_x > 56.0f32 {
+            let pull = sess.app.state.sidebar_drag_x - 56.0f32
+            let clamped_pull = if pull > 56.0f32 { 56.0f32 } else { pull }
+            56.0f32 + clamped_pull * 0.35f32
+        } else {
+            56.0f32
+        }
+    } else if sess.app.state.sidebar_resizing && sess.app.state.sidebar_drag_x < 200.0f32 && sess.app.state.sidebar_drag_x >= 132.0f32 {
+        200.0f32 - (200.0f32 - sess.app.state.sidebar_drag_x) * 0.25f32
+    } else {
+        sb_expanded_w
+    }
+    let sb_diff = sb_target_w - sess.app.state.sidebar_anim_w
+    let sb_abs = if sb_diff < 0.0f32 { -sb_diff } else { sb_diff }
+    if sb_abs > 0.35f32 {
+        active = true
+        if dt > 0.0f32 {
+            let alpha = dt / 54.0f32
+            let k = if alpha < 0.12f32 { 0.12f32 } else if alpha > 0.44f32 { 0.44f32 } else { alpha }
+            sess.app.state.sidebar_anim_w = sess.app.state.sidebar_anim_w + sb_diff * k
+            sess.app.dirty = true
+        }
+    } else if sb_abs > 0.001f32 {
+        sess.app.state.sidebar_anim_w = sb_target_w
+        sess.app.dirty = true
+    }
+
+    // 7. Live Thinking / active phase shimmer sweep (~1.4s loop while an agent turn is running)
+    if sess.app.state.orch.is_running {
+        active = true
+        if dt > 0.0f32 {
+            let next_p = sess.app.state.thinking_phase + dt / 1450.0f32
+            sess.app.state.thinking_phase = if next_p >= 1.0f32 { next_p - 1.0f32 } else { next_p }
+            sess.app.dirty = true
+        }
+    }
+
+    // 8. Smooth scroll-to-bottom glide & floating Scroll-to-Bottom button fade-in/out
+    let is_chat_vp = !sess.app.state.active_subagent_id.is_empty() || sess.app.state.raw_chat_mode
+    let chat_max_s = if sess.app.state.chat_content_h > sess.app.state.chat_viewport_h {
+        sess.app.state.chat_content_h - sess.app.state.chat_viewport_h
+    } else {
+        0.0f32
+    }
+    if sess.app.state.chat_scroll_anim && is_chat_vp {
+        let s_diff = sess.app.state.chat_target_scroll_y - sess.app.state.chat_scroll_y
+        let s_abs = if s_diff < 0.0f32 { -s_diff } else { s_diff }
+        if s_abs > 0.8f32 {
+            active = true
+            if dt > 0.0f32 {
+                let alpha = dt / 46.0f32
+                let k = if alpha < 0.14f32 { 0.14f32 } else if alpha > 0.48f32 { 0.48f32 } else { alpha }
+                sess.app.state.chat_scroll_y = sess.app.state.chat_scroll_y + s_diff * k
+                sess.app.dirty = true
+            }
+        } else {
+            sess.app.state.chat_scroll_y = sess.app.state.chat_target_scroll_y
+            sess.app.state.chat_scroll_anim = false
+            sess.app.dirty = true
+        }
+    }
+    let chat_dist = if chat_max_s > sess.app.state.chat_scroll_y {
+        chat_max_s - sess.app.state.chat_scroll_y
+    } else {
+        0.0f32
+    }
+    let want_scroll_btn = is_chat_vp && !sess.app.state.chat_pinned_bottom && chat_dist > 120.0f32
+    let (sb_next, sb_act) = step_panel_t(sess.app.state.chat_scroll_btn_t, want_scroll_btn, dt, 150.0f32, 110.0f32)
+    sess.app.state.chat_scroll_btn_t = sb_next
+    if sb_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+
+    std.hot.box_put(handle, move sess)
+    if active { 1u32 } else { 0u32 }
+}
+
+/// Active CSS cursor code for the host browser:
+///   0 = default
+///   1 = col-resize (sidebar splitter hover or active drag)
+///   2 = grab
+///   3 = grabbing (active drag-to-reorder on models or queued messages)
+@export("flesh_get_cursor")
+pub fn flesh_get_cursor(handle: u64) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let modal_open = sess.app.state.ctx_menu_open
+        || sess.app.state.sub_ctx_open
+        || sess.app.state.show_model_picker
+        || sess.app.state.show_add_project
+    let code = if !modal_open && (sess.app.state.sidebar_resizing || sess.app.state.sidebar_resize_hover) {
+        1u32
+    } else if !sess.app.state.drag_model_id.is_empty() || sess.app.state.drag_queue_id != 0u64 || sess.app.state.drag_sub_queue_id != 0u64 {
+        3u32
+    } else {
+        0u32
+    }
+    std.hot.box_put(handle, move sess)
+    code
+}
+
+/// Reusable trigger bridge for the WebGL2 viscous blood fluid background:
+/// pops any pending blood swell event queued by Blood UI actions and returns
+/// packed `(1 << 32) | ((dir_i16 & 0xffff) << 16) | strength_u16` (0 when idle).
+/// Packs ambient blood fluid settings into a u32 for instant live sync into WebGL2:
+///   bits 0..15  = blood_seep_speed_pct (0..100, default 5)
+///   bits 16..31 = blood_fade_reach_pct (0..100, default 65)
+@export("flesh_get_blood_config")
+pub fn flesh_get_blood_config(handle: u64) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return (65u32 << 16u32) | 5u32 }
+    let s = sess.app.state.orch.settings.blood_seep_speed_pct
+    let f = sess.app.state.orch.settings.blood_fade_reach_pct
+    let sc = if s > 100u64 { 100u32 } else { s.to_u32() }
+    let fc = if f > 100u64 { 100u32 } else { f.to_u32() }
+    std.hot.box_put(handle, move sess)
+    (fc << 16u32) | sc
+}
+
+@export("flesh_pop_blood_swell")
+pub fn flesh_pop_blood_swell(handle: u64) -> u64 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u64 }
+    let out = if sess.app.state.blood_swell_pending {
+        sess.app.state.blood_swell_pending = false
+        let str_clamped = if sess.app.state.blood_swell_strength < 0.35f32 {
+            0.35f32
+        } else if sess.app.state.blood_swell_strength > 2.2f32 {
+            2.2f32
+        } else {
+            sess.app.state.blood_swell_strength
+        }
+        let dir_clamped = if sess.app.state.blood_swell_dir_x < -2.0f32 {
+            -2.0f32
+        } else if sess.app.state.blood_swell_dir_x > 2.0f32 {
+            2.0f32
+        } else {
+            sess.app.state.blood_swell_dir_x
+        }
+        let str_u = (str_clamped * 100.0f32).to_u64() & 0xffffu64
+        let dir_i = (dir_clamped * 100.0f32).to_i64()
+        let dir_u = (if dir_i < 0i64 { 65536i64 + dir_i } else { dir_i }).to_u64() & 0xffffu64
+        (1u64 << 32u64) | (dir_u << 16u64) | str_u
+    } else {
+        0u64
+    }
+    std.hot.box_put(handle, move sess)
+    out
+}
+
+@export("flesh_is_radial_open")
+pub fn flesh_is_radial_open(handle: u64) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let open = flesh.ui.is_any_radial_open(sess.app.state)
+    std.hot.box_put(handle, move sess)
+    if open { 1u32 } else { 0u32 }
+}
+
+/// Fast-path commit/cancel called directly by `radial_overlay.js` on pointer-up or Escape,
+/// decoupling 120fps drag rendering from Blood WASM full-UI redraws.
+@export("flesh_radial_commit")
+pub fn flesh_radial_commit(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let act = std.text.from_utf8_slice(data) ?? ""
+    let cmds = ui.Cmds.new<flesh.ui.Msg>()
+    let _ = execute_radial_action(mut sess.app, act, move cmds)
+    sess.app.dirty = true
+    std.hot.box_put(handle, move sess)
+    1u32
+}
+
+/// Returns live JSON state for the frosted-glass true-circle radial pie menu overlay.
+/// Fast path returns 0 with zero allocations when no radial menu is open.
+@export("flesh_get_radial_state")
+pub fn flesh_get_radial_state(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    if !flesh.ui.is_any_radial_open(sess.app.state) {
+        std.hot.box_put(handle, move sess)
+        return 0u32
+    }
+    let dto = flesh.ui.active_radial_render_dto(sess.app.state)
+    let json = std.json.encode(dto)
+    let bs = std.bytes.of_str(json)
+    let n = if bs.len() <= out.len() { bs.len() } else { 0u64 }
+    if n > 0u64 {
+        let _ = std.slice.copy_from<u8>(mut out, bs.view_of())
+    }
+    std.hot.box_put(handle, move sess)
+    n.to_u32()
+}
+
+/// Steps the global browser-like back/forward navigation stack (dir < 0 = Back, dir > 0 = Forward).
+/// Returns 1 if navigation changed route, 0 if already at boundary.
+@export("flesh_nav_step")
+pub fn flesh_nav_step(handle: u64, dir: i32) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let prev_idx = sess.app.state.orch.active_idx
+    let moved = if flesh.ui.nav_step(mut sess.app.state, dir) {
+        if sess.app.state.orch.active_idx != prev_idx && sess.app.state.orch.active_idx < sess.app.state.orch.projects.len() {
+            let path = sess.app.state.orch.projects[sess.app.state.orch.active_idx].path.clone()
+            push_outbound(mut sess.app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+        }
+        sess.app.dirty = true
+        1u32
+    } else {
+        0u32
+    }
+    std.hot.box_put(handle, move sess)
+    moved
+}
+
+@export("flesh_pop_outbound")
+pub fn flesh_pop_outbound(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    if sess.app.outbound.is_empty() {
+        std.hot.box_put(handle, move sess)
+        return 0u32
+    }
+    let first = sess.app.outbound[0].clone()
+    let next: Vec<str> = []
+    for i in 1..sess.app.outbound.len() {
+        next.push(sess.app.outbound[i].clone())
+    }
+    sess.app.outbound = move next
+    let bs = std.bytes.of_str(first)
+    if out.len() >= bs.len() && bs.len() > 0 {
+        let _ = std.slice.copy_from<u8>(mut out, bs.view_of())
+    }
+    std.hot.box_put(handle, move sess)
+    bs.len().to_u32()
+}
+
+pub fn main() -> u8 { 0 }

@@ -1,0 +1,1189 @@
+namespace flesh.agents
+
+test "stub agent emits dynamic A2UI surface into workspace store" {
+    provide { AgentRunner.Stub } {
+        let profile = flesh.project.sample_profile("flesh", "/work/flesh", flesh.project.Kind.Blood)
+        let store = flesh.project.synthesize_workspace_store(profile, "Claude Code", "Ready", [])
+        let logs: Vec<str> = []
+
+        let req = AgentRequest {
+            kind: AgentKind.Claude
+            cwd: profile.path.clone()
+            prompt: "Add a verification panel"
+            system_prompt: flesh.project.a2ui_system_prompt(profile)
+            model: "claude-opus-5-6"
+        }
+        let res = AgentRunner.run(req)
+        assert res.ok
+        assert res.extracted_a2ui.len() == 3
+
+        let applied = apply_agent_result(mut store, "Claude Code", res, mut logs)
+        assert applied == 3
+        assert store.surfaces.len() == 3
+        assert flesh.a2ui.store_get_surface(store, "agent-proposal").is_some()
+    }
+}
+
+test "build_command passes model flags, closed stdin, and slash passthrough" {
+    let c1 = build_command(AgentRequest {
+        kind: AgentKind.Claude
+        cwd: "/tmp"
+        prompt: "hi"
+        model: "claude-opus-5-6"
+        permission_mode: "plan"
+    })
+    assert c1.program == "sh"
+    assert c1.args[1].contains("exec claude -p")
+    assert c1.args[1].contains("--output-format stream-json")
+    assert c1.args[1].contains("--model")
+    assert c1.args[4] == "claude-opus-5-6"
+
+    let c_agy = build_command(AgentRequest {
+        kind: AgentKind.Antigravity
+        cwd: "/tmp"
+        prompt: "/compact"
+        model: "gemini-4-neon"
+        pipe_slash_commands: true
+    })
+    assert c_agy.args[1].contains("exec agy -p")
+    assert c_agy.args[1].contains("--output-format stream-json")
+    assert !c_agy.args[1].contains("--disable-slash-commands")
+    assert c_agy.args[3] == "/compact"
+    assert c_agy.args[4] == "gemini-4-neon"
+
+    let c_codex = build_command(AgentRequest {
+        kind: AgentKind.Codex
+        cwd: "/tmp"
+        prompt: "hi"
+        model: "gpt-6.3-astra"
+    })
+    assert c_codex.args[1].contains("exec codex exec --json --model")
+    assert c_codex.args[4] == "gpt-6.3-astra"
+
+    let c_oc = build_command(AgentRequest {
+        kind: AgentKind.OpenCode
+        cwd: "/tmp"
+        prompt: "hi"
+        model: "anthropic/claude-opus-5-6"
+    })
+    assert c_oc.args[1].contains("exec opencode run --format json -m")
+
+    // Full Access permission mode passes unrestricted bypass flags to Claude, Antigravity, and Codex
+    let c_full_claude = build_command(AgentRequest {
+        kind: AgentKind.Claude
+        cwd: "/tmp"
+        prompt: "hi"
+        model: "claude-opus-5-6"
+        permission_mode: "full-access"
+    })
+    assert c_full_claude.args[1].contains("--dangerously-skip-permissions")
+    assert c_full_claude.args[5] == "bypassPermissions"
+
+    let c_full_agy = build_command(AgentRequest {
+        kind: AgentKind.Antigravity
+        cwd: "/tmp"
+        prompt: "hi"
+        model: "gemini-4-neon"
+        permission_mode: "full-access"
+    })
+    assert c_full_agy.args[1].contains("--dangerously-skip-permissions")
+    assert c_full_agy.args[5] == "auto"
+
+    let c_full_codex = build_command(AgentRequest {
+        kind: AgentKind.Codex
+        cwd: "/tmp"
+        prompt: "hi"
+        model: "gpt-6.3-astra"
+        permission_mode: "full-access"
+    })
+    assert c_full_codex.args[1].contains("--dangerously-bypass-approvals-and-sandbox")
+}
+
+test "parse_prompt_directive handles slash commands, $skill, and /skill:<name>" {
+    assert parse_prompt_directive("/model claude-fable-5-2") == PromptDirective.Model { arg: "claude-fable-5-2" }
+    assert parse_prompt_directive("/agent antigravity") == PromptDirective.Agent { arg: "antigravity" }
+    assert parse_prompt_directive("/skills") == PromptDirective.ListSkills
+    assert parse_prompt_directive("/settings") == PromptDirective.OpenSettings
+    assert parse_prompt_directive("/skill:blood check types") == PromptDirective.InvokeSkill { name: "blood", rest: "check types" }
+    assert parse_prompt_directive("$$blood write a parser") == PromptDirective.InvokeSkill { name: "blood", rest: "write a parser" }
+    assert parse_prompt_directive("/compact now") == PromptDirective.HarnessSlash { raw: "/compact now" }
+    let plain = parse_prompt_directive("please use $$blood and $$caveman here")
+    match plain {
+        PromptDirective.Plain { referenced_skills, .. } => {
+            assert referenced_skills.len() == 2
+            assert referenced_skills[0] == "blood"
+            assert referenced_skills[1] == "caveman"
+        }
+        _ => assert false
+    }
+}
+
+test "discover_skills loads project and user skills in MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/.agents/skills/blood")?
+        std.sys.write_text("/proj/.agents/skills/blood/SKILL.md", "# Blood Skill")?
+        std.sys.Fs.make_dir_all("/home/u/.claude/skills/caveman")?
+        std.sys.write_text("/home/u/.claude/skills/caveman/SKILL.md", "# Caveman")?
+
+        let skills = discover_skills("/proj", "/home/u")
+        assert skills.len() == 2
+        assert find_skill(skills, "blood").is_some()
+        assert find_skill(skills, "caveman").is_some()
+    }
+}
+
+test "orchestrator supports steer (default) vs queue (ctrl+enter), promote, remove, and cancel" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/proj"], "")
+
+        // 1. Submit initial message while idle -> queues to front & wakes worker
+        let out1 = orchestrator_submit_message(mut o, PromptReq {
+            prompt: "first task"
+            agent: "claude"
+            mode: "steer"
+        })
+        assert !out1.handled_sync
+        assert !out1.interrupt_active
+        assert out1.wake_worker
+        assert o.message_queue.len() == 1
+
+        // Worker picks up first task -> now running
+        let .Some(job1) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert o.is_running
+        assert o.active_prompt == "first task"
+        assert o.message_queue.is_empty()
+
+        // 2. While running, queue two follow-up messages (Ctrl+Enter) -> does NOT interrupt
+        let out_q1 = orchestrator_submit_message(mut o, PromptReq {
+            prompt: "queued follow-up A"
+            agent: "claude"
+            mode: "queue"
+        })
+        assert !out_q1.interrupt_active
+        let out_q2 = orchestrator_submit_message(mut o, PromptReq {
+            prompt: "queued follow-up B"
+            agent: "claude"
+            mode: "queue"
+        })
+        assert !out_q2.interrupt_active
+        assert o.message_queue.len() == 2
+        assert o.message_queue[0].prompt == "queued follow-up A"
+        assert o.message_queue[1].prompt == "queued follow-up B"
+
+        // 3. While running, steer with a new message (default Enter) -> interrupts & jumps to front
+        let out_s = orchestrator_submit_message(mut o, PromptReq {
+            prompt: "change direction now"
+            agent: "claude"
+            mode: "steer"
+        })
+        assert out_s.interrupt_active
+        assert o.message_queue.len() == 3
+        assert o.message_queue[0].prompt == "change direction now"
+        assert o.message_queue[0].mode == "steer"
+        assert o.message_queue[0].prev_prompt == "first task"
+        // Previously queued messages stay preserved in FIFO order behind the steered turn
+        assert o.message_queue[1].prompt == "queued follow-up A"
+        assert o.message_queue[2].prompt == "queued follow-up B"
+
+        // Finish interrupted job1 -> worker immediately begins steered job with steering context
+        orchestrator_finish_job(mut o, job1.job, AgentRunResult {
+            ok: false
+            exit_code: -2i32
+            stdout: ""
+            stderr: ""
+            extracted_a2ui: []
+            summary: "interrupted"
+            interrupted: true
+        })
+        let .Some(job_steer) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert job_steer.job.prompt == "change direction now"
+        assert job_steer.req.prompt.contains("Steering note")
+        assert job_steer.req.prompt.contains("first task")
+
+        // 4. Promote queued follow-up B to steer now, and remove follow-up A
+        let id_a = o.message_queue[0].id
+        let id_b = o.message_queue[1].id
+        assert orchestrator_remove_queued(mut o, id_a)
+        assert o.message_queue.len() == 1
+        let prom = orchestrator_promote_queued(mut o, id_b)
+        assert prom.interrupt_active
+        assert o.message_queue[0].mode == "steer"
+
+        // 5. Cancel active run while queue non-empty pauses draining cleanly
+        assert orchestrator_cancel_active(mut o)
+        assert o.queue_paused
+        orchestrator_finish_job(mut o, job_steer.job, AgentRunResult {
+            ok: false
+            exit_code: -2i32
+            stdout: ""
+            stderr: ""
+            extracted_a2ui: []
+            summary: "stopped"
+            interrupted: true
+        })
+        assert !o.is_running
+        assert orchestrator_begin_next_job(mut o).is_none()
+        assert orchestrator_resume_queue(mut o)
+        let .Some(job_b) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert job_b.job.prompt == "queued follow-up B"
+        assert job_b.req.system_prompt.contains("Current Workspace UI")
+        assert job_b.req.system_prompt.contains("DO NOT haphazardly replace")
+        assert job_b.req.system_prompt.contains("hero_card [Card]")
+    }
+}
+
+test "compute_autocomplete suggests skills, slash commands, models, agents, and @ui refs" {
+    let prof = flesh.project.sample_profile("flesh", ".", flesh.project.Kind.Blood)
+    let store = flesh.project.synthesize_workspace_store(prof, "Claude Code", "Ready", [])
+    let skills: Vec<SkillInfo> = [
+        SkillInfo { name: "blood", source: "project", path: ".agents/skills/blood/SKILL.md" }
+        SkillInfo { name: "caveman", source: "claude", path: "~/.claude/skills/caveman/SKILL.md" }
+    ]
+
+    // `/` shows built-in commands
+    let r_slash = compute_autocomplete("/", AgentKind.Claude, skills, store, true)
+    assert !r_slash.is_empty()
+    assert r_slash[0].display == "/model"
+
+    // `/model ` shows active agent's models
+    let r_mod = compute_autocomplete("/model fab", AgentKind.Claude, skills, store, true)
+    assert r_mod.len() == 1
+    assert r_mod[0].insert_text == "/model claude-fable-5-2"
+
+    // `/agent ` shows vessels
+    let r_ag = compute_autocomplete("/agent anti", AgentKind.Claude, skills, store, true)
+    assert r_ag.len() == 1
+    assert r_ag[0].insert_text == "/agent antigravity"
+
+    // `$` mid-sentence preserves prefix
+    let r_sk = compute_autocomplete("use $$bl", AgentKind.Claude, skills, store, true)
+    assert r_sk.len() == 1
+    assert r_sk[0].insert_text == "use $$blood "
+
+    // `/skill:` filters skills
+    let r_sk2 = compute_autocomplete("/skill:cav", AgentKind.Claude, skills, store, true)
+    assert r_sk2.len() == 1
+    assert r_sk2[0].insert_text == "/skill:caveman "
+
+    // `@` suggests live A2UI elements
+    let r_ui = compute_autocomplete("update @hero", AgentKind.Claude, skills, store, true)
+    assert r_ui.len() == 1
+    assert r_ui[0].insert_text == "update @ui[workspace:hero_card] "
+}
+
+test "model priority ordering sets #1 enabled as default and toggles hide disabled models" {
+    let s = settings_default()
+    // Initially claude-opus-5-6 is #1 default
+    assert settings_priority_default_for(s, AgentKind.Claude) == "claude-opus-5-6"
+
+    // Move Fable 5.2 up to #1 -> becomes new default!
+    settings_move_model(mut s, AgentKind.Claude, "claude-fable-5-2", true)
+    assert settings_priority_default_for(s, AgentKind.Claude) == "claude-fable-5-2"
+    assert settings_model_for(s, AgentKind.Claude) == "claude-fable-5-2"
+
+    // Disable Fable 5.2 -> hides from enabled list and falls through to #1 remaining (Opus 5.6)
+    settings_toggle_model(mut s, AgentKind.Claude, "claude-fable-5-2")
+    assert settings_priority_default_for(s, AgentKind.Claude) == "claude-opus-5-6"
+    assert settings_model_for(s, AgentKind.Claude) == "claude-opus-5-6"
+    let en = settings_enabled_models_for(s, AgentKind.Claude)
+    for i in 0..en.len() {
+        assert en[i].id != "claude-fable-5-2"
+    }
+
+    // Add custom model & promote it to top
+    assert settings_add_custom_model(mut s, AgentKind.Claude, "my-custom-claude")
+    let en2 = settings_enabled_models_for(s, AgentKind.Claude)
+    let found = false
+    for i in 0..en2.len() {
+        if en2[i].id == "my-custom-claude" && en2[i].custom { found = true }
+    }
+    assert found
+    settings_remove_custom_model(mut s, AgentKind.Claude, "my-custom-claude")
+    let all_after = settings_all_models_for(s, AgentKind.Claude)
+    for i in 0..all_after.len() {
+        assert all_after[i].id != "my-custom-claude"
+    }
+}
+
+test "subagent tree spawn, permission clamp, auto-archive return, auto-unarchive message, and project-first @ autocomplete" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/proj-a")?
+        std.sys.Fs.make_dir_all("/proj-b")?
+        let o = orchestrator_new(["/proj-a", "/proj-b"])
+        o.settings.permission_mode = "plan"
+
+        // 1. Spawn subagent in /proj-a requesting full-access -> clamped to parent ceiling "plan"
+        let .Ok(a1) = orchestrator_spawn_agent(mut o, SpawnAgentReq {
+            task: "Audit authentication flow"
+            name: "auth-audit"
+            permission_mode: "full-access"
+        }) else { assert false }
+        assert a1.handle == "auth-audit"
+        assert a1.depth == 1u64
+        assert a1.permission_mode == "plan"
+        assert project_has_subagents(o.subagents, "/proj-a")
+
+        // 2. Spawn nested child under a1 (depth = 2)
+        let .Ok(a2) = orchestrator_spawn_agent(mut o, SpawnAgentReq {
+            task: "Check JWT expiry"
+            name: "jwt-check"
+            parent_id: a1.id.clone()
+        }) else { assert false }
+        assert a2.depth == 2u64
+        assert agent_has_children(o.subagents, a1.id)
+
+        // 3. Spawn agent in OTHER project /proj-b
+        let .Ok(b1) = orchestrator_spawn_agent(mut o, SpawnAgentReq {
+            task: "Migrate SQL schema"
+            name: "db-migrator"
+            project: "/proj-b"
+        }) else { assert false }
+        assert b1.project_path == "/proj-b"
+
+        // 4. Child returns result -> auto-archives itself and wakes parent a1
+        let .Ok(done_a2) = orchestrator_return_result(mut o, ReturnResultReq {
+            agent_id: a2.id.clone()
+            summary: "JWT expiry verified"
+            details: "Tokens expire after 15m"
+        }) else { assert false }
+        assert done_a2.status == "archived"
+        assert done_a2.result_summary == "JWT expiry verified"
+        let .Some(p_idx) = find_agent_idx(o.subagents, a1.id) else { assert false }
+        assert o.subagents[p_idx].message_queue.len() == 2u64
+        assert o.subagents[p_idx].message_queue[1].body.contains("JWT expiry verified")
+
+        // 5. Messaging archived agent auto-unarchives it cleanly
+        let .Ok((woke_a2, _)) = orchestrator_message_agent(mut o, MessageAgentReq {
+            target: "@jwt-check"
+            message: "Also verify refresh rotation"
+            from_id: b1.id.clone()
+        }) else { assert false }
+        assert woke_a2.status == "idle"
+        assert woke_a2.pending_prompt.contains("refresh rotation")
+
+        // 6. `@` autocomplete ranks same-project agents first when matching,
+        //    and immediately promotes other-project agents when none in same project match!
+        let ac_all = compute_autocomplete_full("@", AgentKind.Claude, o.settings, o.skills, o.store, o.subagents, "/proj-a")
+        assert ac_all.len() >= 3
+        assert ac_all[0].display == "@auth-audit"
+        assert ac_all[1].display == "@jwt-check"
+        assert ac_all[2].display == "@db-migrator"
+
+        let ac_other = compute_autocomplete_full("ask @db", AgentKind.Claude, o.settings, o.skills, o.store, o.subagents, "/proj-a")
+        assert ac_other.len() >= 1
+        assert ac_other[0].display == "@db-migrator"
+        assert ac_other[0].insert_text == "ask @db-migrator "
+    }
+}
+
+test "stream parser handles claude, agy, codex, and opencode ndjson live" {
+    // 1. Claude stream-json with thinking, tool_use + input_json_delta, tool_result, and text_delta
+    let cp = stream_parser_new(AgentKind.Claude)
+    stream_parser_feed_line(mut cp, r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}"#)
+    stream_parser_feed_line(mut cp, r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Inspecting layout."}}}"#)
+    assert cp.is_thinking
+    assert cp.activities.len() == 1
+    assert cp.activities[0].kind == "thinking"
+
+    stream_parser_feed_line(mut cp, r#"{"type":"stream_event","event":{"type":"content_block_stop"}}"#)
+    stream_parser_feed_line(mut cp, r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"Bash"}}}"#)
+    stream_parser_feed_line(mut cp, r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"command\":\"blood check\"}"}}}"#)
+    stream_parser_feed_line(mut cp, r#"{"type":"stream_event","event":{"type":"content_block_stop"}}"#)
+    assert cp.activities.len() == 2
+    assert cp.activities[1].kind == "command"
+    assert cp.activities[1].title.contains("blood check")
+    assert cp.activities[1].status == "running"
+
+    stream_parser_feed_line(mut cp, r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok: check","is_error":false}]}}"#)
+    assert cp.activities[1].status == "done"
+    assert cp.activities[1].detail.contains("ok: check")
+
+    stream_parser_feed_line(mut cp, r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"All checks "}}}"#)
+    stream_parser_feed_line(mut cp, r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"passed."}}}"#)
+    assert !cp.is_thinking
+    assert cp.stream_text == "All checks passed."
+
+    // 2. Antigravity agy stream-json ("event" discriminator)
+    let ap = stream_parser_new(AgentKind.Antigravity)
+    stream_parser_feed_line(mut ap, r#"{"event":"thinking","delta":"Checking theme.blood"}"#)
+    assert ap.is_thinking
+    stream_parser_feed_line(mut ap, r#"{"event":"tool_call","id":"c1","name":"read_file","input":{"Path":"/repo/pkg/ui/theme.blood"}}"#)
+    assert ap.activities.len() == 2
+    assert ap.activities[1].kind == "read"
+    assert ap.activities[1].title == "Read ui/theme.blood"
+    stream_parser_feed_line(mut ap, r#"{"event":"tool_result","id":"c1","output":"ok"}"#)
+    assert ap.activities[1].status == "done"
+    stream_parser_feed_line(mut ap, r#"{"event":"delta","delta":"Fixed "}"#)
+    stream_parser_feed_line(mut ap, r#"{"event":"delta","delta":"live."}"#)
+    assert stream_parser_final_text(ap) == "Fixed live."
+
+    // 3. Codex exec --json
+    let xp = stream_parser_new(AgentKind.Codex)
+    stream_parser_feed_line(mut xp, r#"{"type":"turn.started"}"#)
+    stream_parser_feed_line(mut xp, r#"{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"git status"}}"#)
+    assert xp.activities.len() == 1
+    assert xp.activities[0].status == "running"
+    stream_parser_feed_line(mut xp, r#"{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"git status","aggregated_output":"clean","status":"completed"}}"#)
+    assert xp.activities[0].status == "done"
+    stream_parser_feed_line(mut xp, r#"{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"Repo is clean."}}"#)
+    assert stream_parser_final_text(xp) == "Repo is clean."
+}
+
+test "project links and abstracted managed roots with worktrees" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home([], "/home/tester")
+        // Create link-based project by bare name (abstracted root under ~/.flesh/projects/<slug>)
+        orchestrator_open_project(mut o, "Acme Platform")
+        let prof = orchestrator_active_profile(o)
+        assert prof.name == "Acme Platform"
+        let mroot = orchestrator_managed_root_for(o, prof)
+        assert mroot == "/home/tester/.flesh/projects/acme-platform"
+        // Managed root must NOT appear as a removable Project Link
+        let init_cfg = orchestrator_project_config_for(o, prof)
+        assert init_cfg.links.is_empty()
+
+        // Legacy bare project name in projects.json migrates cleanly to managed root without a bogus DIR link
+        std.sys.Fs.make_dir_all("/home/tester/.config/flesh")?
+        std.sys.write_text("/home/tester/.config/flesh/projects.json", "[\"test\"]")?
+        let o2 = orchestrator_new_with_home([], "/home/tester")
+        let test_prof = o2.projects[0].clone()
+        assert test_prof.name == "test"
+        assert test_prof.path == "/home/tester/.flesh/projects/test"
+        assert orchestrator_project_config_for(o2, test_prof).links.is_empty()
+
+        // Attach multiple external links (local dir + remote repo + docs URL)
+        assert orchestrator_add_project_link(mut o, AddProjectLinkReq {
+            project_id: prof.id.clone()
+            label: "Backend API"
+            kind: "dir"
+            target: "~/repos/acme-api"
+            notes: "Rust REST service"
+        })
+        assert orchestrator_add_project_link(mut o, AddProjectLinkReq {
+            project_id: prof.id.clone()
+            label: "Web App"
+            kind: "repo"
+            target: "https://github.com/acme/web.git"
+            notes: "Svelte frontend"
+        })
+        let cfg = orchestrator_project_config_for(o, prof)
+        assert cfg.links.len() == 2
+        assert cfg.links[0].target == "/home/tester/repos/acme-api"
+        assert cfg.links[1].kind == "repo"
+
+        // Agent job receives all links + managed root worktrees path in system prompt
+        let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "Inspect API routes" })
+        let .Some(prep) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert prep.req.system_prompt.contains("Backend API")
+        assert prep.req.system_prompt.contains("https://github.com/acme/web.git")
+        assert prep.req.system_prompt.contains("/home/tester/.flesh/projects/acme-platform/worktrees")
+
+        // Custom default projects_base_dir & per-project root_override both work cleanly
+        let next_s = o.settings.clone()
+        next_s.projects_base_dir = "/data/flesh-roots"
+        orchestrator_update_settings(mut o, move next_s)
+        assert orchestrator_managed_root_for(o, prof) == "/data/flesh-roots/acme-platform"
+
+        assert orchestrator_update_project_config(mut o, UpdateProjectConfigReq {
+            project_id: prof.id.clone()
+            name: "Acme Core"
+            root_override: "/custom/acme"
+        })
+        assert orchestrator_managed_root_for(o, orchestrator_active_profile(o)) == "/custom/acme"
+    }
+}
+
+test "usage telemetry parses claude limits, codex sessions, filtering, and agent access gate" {
+    // 1. Claude stream-json rate_limit_event + result cost/usage
+    let cp = stream_parser_new(AgentKind.Claude)
+    stream_parser_feed_line(mut cp, r#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.20,"resetsAt":1800003600},"seven_day":{"utilization":0.04,"resetsAt":1800500000}}}}"#)
+    stream_parser_feed_line(mut cp, r#"{"type":"result","total_cost_usd":0.14,"usage":{"input_tokens":1200,"output_tokens":340,"cache_read_input_tokens":5000}}"#)
+    assert cp.has_usage_delta
+    assert cp.usage_delta.has_5h_limit
+    assert cp.usage_delta.util_5h_pct >= 19.9 && cp.usage_delta.util_5h_pct <= 20.1
+    assert cp.usage_delta.has_7d_limit
+    assert cp.usage_delta.input_tokens == 1200u64
+    assert cp.usage_delta.output_tokens == 340u64
+    assert cp.usage_delta.cache_read_tokens == 5000u64
+
+    let snap = usage_default_snapshot()
+    usage_record_delta(mut snap, cp.usage_delta, 1800000000u64)
+    assert snap.total_tokens == 6540u64
+    assert snap.total_cost_usd >= 0.13 && snap.total_cost_usd <= 0.15
+
+    // Verify 5h window pace & countdown computed accurately (3600s left out of 5h = 80% elapsed)
+    let found_5h = false
+    for i in 0..snap.windows.len() {
+        if snap.windows[i].id == "claude-5h" {
+            found_5h = true
+            assert snap.windows[i].used_pct >= 19.9 && snap.windows[i].used_pct <= 20.1
+            assert snap.windows[i].pace_pct >= 79.0 && snap.windows[i].pace_pct <= 81.0
+            assert snap.windows[i].reset_label == "1h 0m"
+        }
+    }
+    assert found_5h
+
+    // 2. Codex session JSONL rate_limits line
+    let codex_line = r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":35.0,"window_minutes":10080,"resets_at":1800302400}}}}"#
+    assert parse_codex_session_rate_line(mut snap, codex_line, 1800000000u64)
+    let codex_only = filter_usage_snapshot(snap, "codex")
+    assert codex_only.providers.len() == 1
+    assert codex_only.providers[0].provider == "codex"
+    assert codex_only.windows[0].used_pct >= 34.9 && codex_only.windows[0].used_pct <= 35.1
+
+    // 3. Agent usage access setting gates prompt advertisement & snapshot flag
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/repo"], "/home/tester")
+        assert o.settings.allow_agent_usage_access
+        assert o.settings.usage_show_remaining
+        let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "Check limits" })
+        let .Some(prep1) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert prep1.req.system_prompt.contains("flesh_get_usage")
+
+        let next_s = o.settings.clone()
+        next_s.allow_agent_usage_access = false
+        next_s.usage_show_remaining = false
+        orchestrator_update_settings(mut o, move next_s)
+        let ws = orchestrator_snapshot(o)
+        assert !ws.usage.allow_agent_access
+        assert !ws.settings.usage_show_remaining
+    }
+}
+
+test "chat history and native session continuity carry full context across turns and harnesses" {
+    // 1. Stream parser captures session IDs from Claude, Antigravity, Codex, and OpenCode
+    let p_cl = stream_parser_new(AgentKind.Claude)
+    stream_parser_feed_line(mut p_cl, r#"{"type":"system","subtype":"init","session_id":"cl-sess-1"}"#)
+    assert p_cl.session_id == "cl-sess-1"
+
+    let p_ag = stream_parser_new(AgentKind.Antigravity)
+    stream_parser_feed_line(mut p_ag, r#"{"event":"result","result":{"conversation_id":"agy-conv-7","text":"hi"}}"#)
+    assert p_ag.session_id == "agy-conv-7"
+
+    let p_cx = stream_parser_new(AgentKind.Codex)
+    stream_parser_feed_line(mut p_cx, r#"{"type":"thread.started","thread_id":"cx-thr-9"}"#)
+    assert p_cx.session_id == "cx-thr-9"
+
+    let p_oc = stream_parser_new(AgentKind.OpenCode)
+    stream_parser_feed_line(mut p_oc, r#"{"type":"text","sessionID":"oc-s-4","text":"ok"}"#)
+    assert p_oc.session_id == "oc-s-4"
+
+    // 2. build_command passes native resume flags when session_id is present
+    let cmd_cl = build_command(AgentRequest { kind: AgentKind.Claude, cwd: "/tmp", prompt: "next", model: "claude-opus-5-6", session_id: "cl-sess-1" })
+    assert cmd_cl.args[1].contains("--resume")
+    assert cmd_cl.args[6] == "cl-sess-1"
+
+    let cmd_ag = build_command(AgentRequest { kind: AgentKind.Antigravity, cwd: "/tmp", prompt: "next", model: "gemini-4-neon", session_id: "agy-conv-7" })
+    assert cmd_ag.args[1].contains("--conversation")
+    assert cmd_ag.args[6] == "agy-conv-7"
+
+    let cmd_cx = build_command(AgentRequest { kind: AgentKind.Codex, cwd: "/tmp", prompt: "next", model: "gpt-6.3-astra", session_id: "cx-thr-9" })
+    assert cmd_cx.args[1].contains("codex exec resume")
+    assert cmd_cx.args[5] == "cx-thr-9"
+
+    let cmd_oc = build_command(AgentRequest { kind: AgentKind.OpenCode, cwd: "/tmp", prompt: "next", model: "anthropic/claude-opus-5-6", session_id: "oc-s-4" })
+    assert cmd_oc.args[1].contains("--session")
+    assert cmd_oc.args[5] == "oc-s-4"
+
+    // 3. Multi-turn Orchestrator continuity: fresh history -> native resume -> intervening shell -> harness switch -> /clear
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/repo"], "/home/tester")
+
+        // Turn 1 on Antigravity (returns a conversation_id)
+        let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "hello", agent: "antigravity" })
+        let .Some(prep1) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert prep1.req.session_id.is_empty()
+        orchestrator_finish_job(mut o, prep1.job, AgentRunResult {
+            ok: true, exit_code: 0i32, stdout: "Hello! Ready to help.", stderr: "", extracted_a2ui: [], summary: "ok", session_id: "agy-conv-42"
+        })
+
+        // Turn 2: Shell command runs in between
+        let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "blood test", agent: "shell" })
+        let .Some(prep_sh) = orchestrator_begin_next_job(mut o) else { assert false }
+        orchestrator_finish_job(mut o, prep_sh.job, AgentRunResult {
+            ok: false, exit_code: 127i32, stdout: "", stderr: "sh: blood: command not found", extracted_a2ui: [], summary: "exited 127"
+        })
+
+        // Turn 3 on Antigravity: resumes agy-conv-42 AND injects intervening shell command!
+        let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "what just happened?", agent: "antigravity" })
+        let .Some(prep3) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert prep3.req.session_id == "agy-conv-42"
+        assert prep3.req.prompt.contains("<intervening_chat_context>")
+        assert prep3.req.prompt.contains("blood test")
+        orchestrator_finish_job(mut o, prep3.job, AgentRunResult {
+            ok: true, exit_code: 0i32, stdout: "blood test exited 127.", stderr: "", extracted_a2ui: [], summary: "ok", session_id: "agy-conv-42"
+        })
+
+        // Turn 4 switches to Claude (fresh harness session): receives full <conversation_history> including "hello"!
+        let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "what was my first message?", agent: "claude" })
+        let .Some(prep4) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert prep4.req.session_id.is_empty()
+        assert prep4.req.prompt.contains("<conversation_history>")
+        assert prep4.req.prompt.contains("User: hello")
+        assert prep4.req.prompt.contains("blood test")
+        orchestrator_finish_job(mut o, prep4.job, AgentRunResult {
+            ok: true, exit_code: 0i32, stdout: "Your first message was hello.", stderr: "", extracted_a2ui: [], summary: "ok"
+        })
+
+        // /clear wipes conversation history and native session IDs for a clean fresh thread
+        let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "/clear" })
+        assert o.chat_history.is_empty()
+        assert o.harness_sessions.is_empty()
+    }
+}
+
+test "persistent goal mode auto-continues until achieved or cleared" {
+    assert parse_prompt_directive("/goal ship matter sim") == PromptDirective.Goal { arg: "ship matter sim" }
+    assert parse_prompt_directive("/goal clear") == PromptDirective.Goal { arg: "clear" }
+
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/repo"], "/home/tester")
+
+        // 1. Setting a goal via /goal dispatches Round 1 and injects <persistent_goal>
+        let out = orchestrator_submit_message(mut o, PromptReq { prompt: "/goal finish matter simulation with tests" })
+        assert out.wake_worker
+        let .Some(g1) = orchestrator_active_goal(o) else { assert false }
+        assert g1.active && g1.status == "pursuing" && g1.iteration == 1u64
+
+        let .Some(prep1) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert prep1.req.system_prompt.contains("<persistent_goal")
+        assert prep1.req.system_prompt.contains("finish matter simulation with tests")
+
+        // 2. Partial finish without <goal_achieved> automatically queues Round 2!
+        orchestrator_finish_job(mut o, prep1.job, AgentRunResult {
+            ok: true, exit_code: 0i32, stdout: "Implemented step 1, still need tests.", stderr: "", extracted_a2ui: [], summary: "ok"
+        })
+        assert o.message_queue.len() == 1u64
+        let .Some(g2) = orchestrator_active_goal(o) else { assert false }
+        assert g2.iteration == 2u64 && g2.active
+
+        // 3. Round 2 emits <goal_achieved> -> marks achieved and stops auto-continuing!
+        let .Some(prep2) = orchestrator_begin_next_job(mut o) else { assert false }
+        orchestrator_finish_job(mut o, prep2.job, AgentRunResult {
+            ok: true, exit_code: 0i32, stdout: "All tests pass! <goal_achieved>Simulation and tests verified</goal_achieved>", stderr: "", extracted_a2ui: [], summary: "ok"
+        })
+        assert o.message_queue.is_empty()
+        let .Some(g3) = orchestrator_active_goal(o) else { assert false }
+        assert !g3.active && g3.status == "achieved"
+        assert g3.achieved_note == "Simulation and tests verified"
+
+        // 4. Clearing goal removes it cleanly
+        let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "/goal clear" })
+        assert orchestrator_active_goal(o).is_none()
+    }
+}
+
+test "agent-to-agent messaging supports steer (default, interrupts & jumps front) and queue (FIFO, no interrupt)" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/repo"], "/home/tester")
+
+        // Spawn two peer subagents: @worker and @coordinator
+        let .Ok(worker) = orchestrator_spawn_agent(mut o, SpawnAgentReq {
+            task: "Initial long audit"
+            name: "worker"
+        }) else { assert false }
+        let .Ok(coord) = orchestrator_spawn_agent(mut o, SpawnAgentReq {
+            task: "Coordinate work"
+            name: "coordinator"
+        }) else { assert false }
+
+        // Start @worker running its initial task
+        let .Some((wid1, req1, _)) = orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787") else { assert false }
+        assert wid1 == worker.id
+        assert req1.prompt.contains("Initial long audit")
+
+        // 1. @coordinator sends a QUEUED follow-up -> does NOT interrupt running @worker, appends FIFO
+        let .Ok((w_q1, intr_q1)) = orchestrator_message_agent(mut o, MessageAgentReq {
+            target: "@worker"
+            message: "Queued task A"
+            from_id: coord.id.clone()
+            mode: "queue"
+        }) else { assert false }
+        assert !intr_q1
+        assert w_q1.message_queue.len() == 1u64
+        assert w_q1.message_queue[0].body.contains("Queued task A")
+
+        // 2. @coordinator sends a second QUEUED follow-up -> stays strictly FIFO behind task A
+        let .Ok((w_q2, intr_q2)) = orchestrator_message_agent(mut o, MessageAgentReq {
+            target: "@worker"
+            message: "Queued task B"
+            from_id: coord.id.clone()
+            mode: "queue"
+        }) else { assert false }
+        assert !intr_q2
+        assert w_q2.message_queue.len() == 2u64
+        assert w_q2.message_queue[1].body.contains("Queued task B")
+
+        // 3. @coordinator sends a STEER message (default mode) -> interrupts running @worker AND jumps to index 0 WITHOUT dropping A/B!
+        let .Ok((w_st, intr_st)) = orchestrator_message_agent(mut o, MessageAgentReq {
+            target: "@worker"
+            message: "Urgent steer right now"
+            from_id: coord.id.clone()
+        }) else { assert false }
+        assert intr_st
+        assert w_st.message_queue.len() == 3u64
+        assert w_st.message_queue[0].body.contains("Urgent steer right now")
+        assert w_st.message_queue[1].body.contains("Queued task A")
+        assert w_st.message_queue[2].body.contains("Queued task B")
+
+        // 4. Finish interrupted turn -> @worker pops STEER first (with steering context!), then A, then B in order
+        orchestrator_finish_subagent_job(mut o, worker.id, AgentRunResult {
+            ok: false, exit_code: -2i32, stdout: "", stderr: "", extracted_a2ui: [], summary: "interrupted", interrupted: true
+        })
+        let .Some((wid2, req2, _)) = orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787") else { assert false }
+        assert wid2 == worker.id
+        assert req2.prompt.contains("Steering note")
+        assert req2.prompt.contains("Urgent steer right now")
+
+        orchestrator_finish_subagent_job(mut o, worker.id, AgentRunResult {
+            ok: true, exit_code: 0i32, stdout: "Steer done", stderr: "", extracted_a2ui: [], summary: "ok", session_id: "sub-s1"
+        })
+        let .Some((wid3, req3, _)) = orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787") else { assert false }
+        assert wid3 == worker.id
+        assert req3.session_id == "sub-s1"
+        assert req3.prompt.contains("Queued task A")
+
+        orchestrator_finish_subagent_job(mut o, worker.id, AgentRunResult {
+            ok: true, exit_code: 0i32, stdout: "A done", stderr: "", extracted_a2ui: [], summary: "ok", session_id: "sub-s1"
+        })
+        let .Some((wid4, req4, _)) = orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787") else { assert false }
+        assert wid4 == worker.id
+        assert req4.prompt.contains("Queued task B")
+
+        // 5. Subagent messaging `@workspace` also supports steer (default) vs queue!
+        let .Ok((_, _)) = orchestrator_message_agent(mut o, MessageAgentReq {
+            target: "@workspace"
+            message: "Queued workspace update"
+            from_id: coord.id.clone()
+            mode: "queue"
+        }) else { assert false }
+        assert o.message_queue.len() == 1u64
+        let .Ok((_, _)) = orchestrator_message_agent(mut o, MessageAgentReq {
+            target: "@workspace"
+            message: "Urgent workspace steer"
+            from_id: coord.id.clone()
+        }) else { assert false }
+        assert o.message_queue.len() == 2u64
+        assert o.message_queue[0].prompt.contains("Urgent workspace steer")
+        assert o.message_queue[1].prompt.contains("Queued workspace update")
+    }
+}
+
+test "parent and user queue management: inspect, reorder, merge, cancel, and atomic multi force-send" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/repo"], "/home/tester")
+
+        // 1. Subagent queue operations
+        let .Ok(worker) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "Start", name: "worker" }) else { assert false }
+        let .Ok(coord) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "Lead", name: "orchestrator" }) else { assert false }
+        // Start @worker running so subsequent queued messages sit in message_queue
+        let .Some(_) = orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787") else { assert false }
+
+        let .Ok(_) = orchestrator_message_agent(mut o, MessageAgentReq { target: "@worker", message: "Msg One", from_id: coord.id.clone(), mode: "queue" }) else { assert false }
+        let .Ok(_) = orchestrator_message_agent(mut o, MessageAgentReq { target: "@worker", message: "Msg Two", from_id: coord.id.clone(), mode: "queue" }) else { assert false }
+        let .Ok(_) = orchestrator_message_agent(mut o, MessageAgentReq { target: "@worker", message: "Msg Three", from_id: coord.id.clone(), mode: "queue" }) else { assert false }
+        let .Ok(_) = orchestrator_message_agent(mut o, MessageAgentReq { target: "@worker", message: "Msg Four", from_id: coord.id.clone(), mode: "queue" }) else { assert false }
+
+        // Inspect queue
+        let .Ok(q0) = orchestrator_get_agent_queue(o, "@worker") else { assert false }
+        assert q0.len() == 4u64
+        let id1 = q0[0].id
+        let id2 = q0[1].id
+        let id3 = q0[2].id
+        let id4 = q0[3].id
+
+        // Reorder queue: put [id4, id1, id2, id3]
+        let .Ok(q_re) = orchestrator_reorder_agent_queue(mut o, "@worker", [id4, id1, id2, id3]) else { assert false }
+        assert q_re[0].id == id4 && q_re[1].id == id1
+
+        // Cancel id4
+        let .Ok(cn) = orchestrator_cancel_agent_queue(mut o, "@worker", [id4]) else { assert false }
+        assert cn == 1u64
+
+        // Merge [id2, id1] (in chosen reverse order!) -> ONE single message with single author prefix
+        let .Ok(mg) = orchestrator_merge_agent_queue(mut o, "@worker", [id2, id1], "\n\n") else { assert false }
+        assert mg.body == "[Message from @orchestrator]: Msg Two\n\nMsg One"
+        let .Ok(q_after_mg) = orchestrator_get_agent_queue(o, "@worker") else { assert false }
+        assert q_after_mg.len() == 2u64
+        assert q_after_mg[0].id == mg.id && q_after_mg[1].id == id3
+
+        // Atomic force-send of TWO messages [id3, mg.id] -> merges into ONE steered message & interrupts running @worker!
+        let .Ok((fs_msg, intr)) = orchestrator_force_send_agent_queue(mut o, "@worker", [id3, mg.id]) else { assert false }
+        assert intr
+        assert fs_msg.mode == "steer"
+        assert fs_msg.body.contains("Msg Three\n\nMsg Two\n\nMsg One")
+        let .Ok(q_after_fs) = orchestrator_get_agent_queue(o, "@worker") else { assert false }
+        assert q_after_fs.len() == 1u64
+
+        // 2. Main user workspace queue: merge + atomic multi force-send + cancel
+        o.is_running = true
+        o.active_prompt = "Active turn"
+        let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "Step A", mode: "queue" })
+        let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "Step B", mode: "queue" })
+        let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "Step C", mode: "queue" })
+        assert o.message_queue.len() == 3u64
+        let ua = o.message_queue[0].id
+        let ub = o.message_queue[1].id
+        let uc = o.message_queue[2].id
+
+        // Atomic force-send [uc, ua] -> merges into ONE single steered message at front while keeping ub queued!
+        let fs_out = orchestrator_force_send_queued(mut o, [uc, ua])
+        assert fs_out.interrupt_active
+        assert o.message_queue.len() == 2u64
+        assert o.message_queue[0].prompt == "Step C\n\nStep A"
+        assert o.message_queue[0].mode == "steer"
+        assert o.message_queue[1].id == ub
+
+        // Cancel remaining
+        assert orchestrator_cancel_queued_many(mut o, [ub]) == 1u64
+        assert o.message_queue.len() == 1u64
+    }
+}
+
+test "secret vault, blocking & async user questions, and native plan mode interception" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home([], "/home/tester")
+
+        // 1. Secret request: saves to private file, auto-resumes waiting agent with file path only,
+        //    enforces TTL expiry cleanup, and NEVER leaks plaintext into snapshot, queue, or logs.
+        let sec = orchestrator_create_secret_prompt(mut o, SecretPromptSpec {
+            title: "sudo password"
+            reason: "Run nixos-rebuild switch"
+            agent_id: "workspace"
+            agent_handle: "workspace"
+            delivery: "file"
+            ttl_hours: 24u64
+        })
+        assert sec.kind == "secret"
+        assert sec.status == "pending"
+        let now_u: u64 = 1_700_000_000u64
+        let (sec_res, sec_wake) = orchestrator_resolve_secret_with_time(mut o, RespondSecretReq {
+            prompt_id: sec.id.clone()
+            value: "hunter2-super-secret"
+            decline: false
+        }, now_u)
+        assert sec_wake
+        let .Ok(saved) = move sec_res else { assert false }
+        assert saved.status == "answered"
+        assert saved.secret_path.contains("/.cache/flesh/secrets/")
+        assert saved.expires_at_unix == now_u + 24u64 * 3600u64
+        let file_body = std.sys.Fs.read_text(saved.secret_path)?
+        assert file_body.trim() == "hunter2-super-secret"
+        assert o.message_queue.len() == 1u64
+        assert o.message_queue[0].prompt.contains(saved.secret_path)
+        assert !o.message_queue[0].prompt.contains("hunter2-super-secret")
+        let snap_json = std.json.encode(orchestrator_snapshot(o))
+        assert !snap_json.contains("hunter2-super-secret")
+        for i in 0..o.logs.len() {
+            assert !o.logs[i].contains("hunter2-super-secret")
+        }
+        // TTL expiry purges the private file and marks prompt expired
+        assert orchestrator_cleanup_expired_secrets(mut o, now_u + 100u64) == 0u64
+        assert orchestrator_cleanup_expired_secrets(mut o, now_u + 25u64 * 3600u64) == 1u64
+        let .Some(exp_item) = orchestrator_get_prompt(o, sec.id) else { assert false }
+        assert exp_item.status == "expired"
+        assert exp_item.secret_path.is_empty()
+        let exists_after = try { std.sys.Fs.exists(saved.secret_path)? } catch { std.sys.IoError { .. } => false }
+        assert !exists_after
+        // Clear auto-resume message before questionnaire assertions below
+        o.message_queue = []
+
+        // 2. Blocking Plan Mode questionnaire stores answers and resumes agent automatically
+        let q1 = QuestionItem {
+            id: "q1"
+            header: "Database"
+            question: "Which storage backend?"
+            options: [
+                QuestionOption { label: "SQLite", description: "Embedded local DB" }
+                QuestionOption { label: "Postgres", description: "Remote server" }
+            ]
+            multi_select: false
+            allow_other: true
+        }
+        let blk = orchestrator_create_question_prompt(mut o, QuestionPromptSpec {
+            title: "Architecture"
+            reason: "Pick DB"
+            agent_id: "workspace"
+            agent_handle: "workspace"
+            blocking: true
+            source: "mcp"
+            questions: [q1.clone()]
+        })
+        let (blk_opt, blk_wake) = orchestrator_resolve_question(mut o, RespondQuestionReq {
+            prompt_id: blk.id.clone()
+            answers: [QuestionAnswer { question_id: "q1", selected: ["SQLite"], other_text: "" }]
+            decline: false
+        })
+        assert blk_opt.is_some()
+        assert blk_wake
+        assert o.message_queue.len() == 1u64
+        assert o.message_queue[0].prompt.contains("SQLite")
+
+        // 3. Codex-style non-blocking async question automatically delivers answer to agent queue!
+        let asq = orchestrator_create_question_prompt(mut o, QuestionPromptSpec {
+            title: "Quick check"
+            reason: "Non-blocking question"
+            agent_id: "workspace"
+            agent_handle: "workspace"
+            blocking: false
+            source: "mcp"
+            questions: [q1]
+        })
+        assert !asq.blocking
+        assert asq.kind == "async_question"
+        let (asq_opt, asq_wake) = orchestrator_resolve_question(mut o, RespondQuestionReq {
+            prompt_id: asq.id.clone()
+            answers: [QuestionAnswer { question_id: "q1", selected: ["Postgres"], other_text: "use pool" }]
+            decline: false
+        })
+        assert asq_opt.is_some()
+        assert asq_wake
+        assert o.message_queue.len() == 2u64
+        assert o.message_queue[1].prompt.contains("Postgres")
+        assert o.message_queue[1].prompt.contains("use pool")
+
+        // 4. Native harness Plan Mode AskUserQuestion stream interception
+        let sp = stream_parser_new(AgentKind.Claude)
+        stream_parser_feed_line(mut sp, r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu1","name":"AskUserQuestion","input":{"questions":[{"header":"Auth","question":"Use OAuth or API keys?","multiSelect":false,"options":[{"label":"OAuth","description":"Browser flow"},{"label":"API Key","description":"Static token"}]}]}}]}}"#)
+        assert sp.detected_questions.len() == 1u64
+        assert sp.detected_questions[0].question == "Use OAuth or API keys?"
+        assert sp.detected_questions[0].options.len() == 2u64
+    }
+}
+
+test "usage probe reads live ai-usagebar provider quotas" {
+    provide { std.sys.MemFs } {
+        let home = "/home/u"
+        std.sys.Fs.make_dir_all("$home/.cache/ai-usagebar/anthropic")?
+        std.sys.Fs.make_dir_all("$home/.cache/ai-usagebar/antigravity")?
+        std.sys.Fs.make_dir_all("$home/.cache/ai-usagebar/openai")?
+        std.sys.write_text(
+            "$home/.cache/ai-usagebar/anthropic/usage.json",
+            r#"{"five_hour":{"utilization":11.0,"resets_at":"2026-12-26T20:00:00Z"},"seven_day":{"utilization":3.0,"resets_at":"2027-01-01T12:00:00Z"}}"#,
+        )?
+        std.sys.write_text(
+            "$home/.cache/ai-usagebar/antigravity/usage.json",
+            r#"{"session_pct":4.0,"weekly_pct":51.0,"session_reset":"2026-12-26T18:30:00Z","weekly_reset":"2026-12-30T00:00:00Z"}"#,
+        )?
+        std.sys.write_text(
+            "$home/.cache/ai-usagebar/openai/usage.json",
+            r#"{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_at":1798310000},"secondary_window":{"used_percent":22,"limit_window_seconds":604800,"reset_at":1798600000}}}"#,
+        )?
+
+        let now_u: u64 = 1798299000u64
+        let snap = usage_default_snapshot()
+        probe_local_provider_usage(mut snap, home, now_u)
+
+        let found_claude = false
+        let found_ag = false
+        let found_codex = false
+        for i in 0..snap.windows.len() {
+            let w = snap.windows[i].clone()
+            if w.id == "claude-5h" {
+                found_claude = true
+                assert w.source == "live"
+                assert w.used_pct >= 10.9f64 && w.used_pct <= 11.1f64
+            }
+            if w.id == "agy-7d" {
+                found_ag = true
+                assert w.source == "live"
+                assert w.used_pct >= 50.9f64 && w.used_pct <= 51.1f64
+            }
+            if w.id == "codex-7d" {
+                found_codex = true
+                assert w.source == "live"
+                assert w.used_pct >= 21.9f64 && w.used_pct <= 22.1f64
+            }
+        }
+        assert found_claude
+        assert found_ag
+        assert found_codex
+    }
+}
+
+test "approval gates with project allowlist, daemon schedules with cron, and user notifications" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home([], "/home/tester")
+        let now_u: u64 = 1_798_299_000u64
+
+        // 1. Approval gate: pending -> approve_once (does not add rule) -> approve_always (adds rule) -> auto-approve
+        let (a1, auto1) = orchestrator_create_approval_prompt(mut o, ApprovalPromptSpec {
+            title: "Force push branch"
+            command: "git push --force origin feat"
+            reason: "Rewrote commit history after rebase"
+            risk: "high"
+            agent_id: "workspace"
+            agent_handle: "workspace"
+        })
+        assert !auto1
+        assert a1.kind == "approval"
+        assert a1.status == "pending"
+        let (r1, w1) = orchestrator_resolve_approval(mut o, RespondApprovalReq {
+            prompt_id: a1.id.clone()
+            decision: "approve_once"
+        }, now_u)
+        assert r1.is_some()
+        assert w1
+        assert o.approval_rules.is_empty()
+        assert o.message_queue.len() == 1u64
+        assert o.message_queue[0].prompt.contains("GRANTED (once)")
+
+        let (a2, auto2) = orchestrator_create_approval_prompt(mut o, ApprovalPromptSpec {
+            title: "Rebuild NixOS"
+            command: "nixos-rebuild switch"
+            reason: "Apply updated system config"
+            risk: "critical"
+            agent_id: "workspace"
+            agent_handle: "workspace"
+        })
+        assert !auto2
+        let (r2, w2) = orchestrator_resolve_approval(mut o, RespondApprovalReq {
+            prompt_id: a2.id.clone()
+            decision: "approve_always"
+        }, now_u)
+        assert r2.is_some()
+        assert w2
+        assert o.approval_rules.len() == 1u64
+
+        // Prefix match auto-approves immediately without pending prompt!
+        let (a3, auto3) = orchestrator_create_approval_prompt(mut o, ApprovalPromptSpec {
+            title: "Rebuild NixOS flake"
+            command: "nixos-rebuild switch --flake ."
+            reason: "Second rebuild"
+            risk: "high"
+            agent_id: "workspace"
+            agent_handle: "workspace"
+        })
+        assert auto3
+        assert a3.decision == "approved_always"
+        assert a3.status == "answered"
+
+        // Revoking the rule restores gating
+        let rid = o.approval_rules[0].id.clone()
+        assert orchestrator_revoke_approval_rule(mut o, rid)
+        assert o.approval_rules.is_empty()
+        let (a4, auto4) = orchestrator_create_approval_prompt(mut o, ApprovalPromptSpec {
+            title: "Delete build"
+            command: "rm -rf /tmp/old"
+            reason: "Cleanup"
+            risk: "medium"
+            agent_id: "workspace"
+            agent_handle: "workspace"
+        })
+        assert !auto4
+        let (r4, w4) = orchestrator_resolve_approval(mut o, RespondApprovalReq {
+            prompt_id: a4.id.clone()
+            decision: "deny"
+        }, now_u)
+        assert r4.is_some()
+        assert w4
+        assert o.message_queue[o.message_queue.len() - 1u64].prompt.contains("DENIED")
+
+        // 2. Schedules: 5-field UTC cron validation + next-run + one-shot & interval firing + cancel
+        assert cron_validate("*/15 * * * *")
+        assert cron_validate("0 5 * * 1-5")
+        assert !cron_validate("bad cron")
+        assert !cron_validate("60 * * * *")
+        let next_cron = cron_next_unix("*/15 * * * *", 1_798_299_000u64)
+        assert next_cron > 1_798_299_000u64
+        assert (next_cron % 900u64) == 0u64
+
+        o.message_queue = []
+        let .Ok(sc1) = orchestrator_create_schedule(mut o, CreateScheduleReq {
+            title: "Check CI"
+            prompt: "Verify build status"
+            delay_seconds: 60u64
+        }, now_u) else { assert false }
+        assert sc1.kind == "once"
+        assert sc1.next_run_unix == now_u + 60u64
+
+        let .Ok(sc2) = orchestrator_create_schedule(mut o, CreateScheduleReq {
+            title: "Health ping"
+            prompt: "Run health check"
+            interval_seconds: 300u64
+        }, now_u) else { assert false }
+        assert sc2.kind == "interval"
+
+        // Not due yet
+        assert orchestrator_tick_schedules(mut o, now_u + 30u64) == 0u64
+        // One-shot due at +60s
+        assert orchestrator_tick_schedules(mut o, now_u + 60u64) == 1u64
+        assert o.message_queue.len() == 1u64
+        assert o.message_queue[0].prompt.contains("Verify build status")
+        // Interval due at +300s and reschedules to +600s
+        assert orchestrator_tick_schedules(mut o, now_u + 300u64) == 1u64
+        let active_after = orchestrator_list_schedules(o, false)
+        assert active_after.len() == 1u64
+        assert active_after[0].id == sc2.id
+        assert active_after[0].next_run_unix == now_u + 600u64
+        let .Ok(cancelled) = orchestrator_cancel_schedule(mut o, sc2.id) else { assert false }
+        assert cancelled.status == "cancelled"
+        assert orchestrator_list_schedules(o, false).is_empty()
+
+        // 3. Notifications: create + dismiss
+        let n1 = orchestrator_notify_user(mut o, NotifyUserReq {
+            title: "Goal milestone"
+            body: "All 28 tests green"
+            level: "success"
+        }, now_u)
+        assert n1.level == "success"
+        assert !n1.dismissed
+        assert orchestrator_dismiss_notification(mut o, n1.id)
+        assert !orchestrator_dismiss_notification(mut o, n1.id)
+
+        // 4. Unlimited timeout by default, configurable, and ignored when persistent goal is active
+        assert orchestrator_effective_timeout_ms(o) == 0u64
+        o.settings.agent_timeout_sec = 600u64
+        assert orchestrator_effective_timeout_ms(o) == 600_000u64
+        let _ = orchestrator_set_goal(mut o, "Finish all work persistently")
+        assert orchestrator_effective_timeout_ms(o) == 0u64
+        orchestrator_clear_goal(mut o)
+        assert orchestrator_effective_timeout_ms(o) == 600_000u64
+
+        // 5. flesh_ui_inject: above / below / replace / new_tab without rewriting full tree
+        let .Ok(n_below) = flesh.a2ui.store_inject_components(
+            mut o.store,
+            flesh.a2ui.UiInjectSpec {
+                surface_id: "workspace"
+                position: "below"
+                components_json: r#"[{"id":"tree_card","component":"Card","label":{"literalString":"File Tree"}}]"#
+            },
+            [],
+            [],
+        ) else { assert false }
+        assert n_below == 1u64
+        let .Some(ws_s) = flesh.a2ui.store_get_surface(o.store, "workspace") else { assert false }
+        let .Some(rt) = flesh.a2ui.surface_find_component(ws_s, ws_s.root_id) else { assert false }
+        assert rt.children[rt.children.len() - 1u64] == "tree_card"
+
+        let .Ok(n_above) = flesh.a2ui.store_inject_components(
+            mut o.store,
+            flesh.a2ui.UiInjectSpec {
+                surface_id: "workspace"
+                position: "above"
+                components_json: r#"[{"id":"top_banner","component":"Card","label":{"literalString":"Top Notice"}}]"#
+            },
+            [],
+            [],
+        ) else { assert false }
+        assert n_above == 1u64
+        let .Some(ws_s2) = flesh.a2ui.store_get_surface(o.store, "workspace") else { assert false }
+        let .Some(rt2) = flesh.a2ui.surface_find_component(ws_s2, ws_s2.root_id) else { assert false }
+        assert rt2.children[0] == "top_banner"
+
+        let .Ok(n_tab) = flesh.a2ui.store_inject_components(
+            mut o.store,
+            flesh.a2ui.UiInjectSpec {
+                surface_id: "diff-review"
+                title: "Diff Review"
+                position: "new_tab"
+                components_json: r#"[{"id":"diff_box","component":"CodeBlock","label":{"literalString":"Patch"},"text":{"literalString":"+hello"}}]"#
+            },
+            [],
+            [],
+        ) else { assert false }
+        assert n_tab == 1u64
+        let .Some(tab_s) = flesh.a2ui.store_get_surface(o.store, "diff-review") else { assert false }
+        assert tab_s.title == "Diff Review"
+    }
+}

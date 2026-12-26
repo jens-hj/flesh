@@ -1,0 +1,116 @@
+namespace flesh.mesh
+
+/// Pluggable cryptographic service for Flesh's zero-account peer mesh.
+/// `Crypto.Live` delegates CSPRNG, Ed25519 keygen, SHA-256 fingerprinting,
+/// and HMAC-SHA256 signing to audited system OpenSSL rather than unaudited
+/// pre-alpha std.crypto primitives.
+pub service Crypto {
+    fn random_hex(num_bytes: u64) -> str
+    fn sha256_hex(data: str) -> str
+    fn hmac_sha256_hex(secret_hex: str, message: str) -> str
+    fn ensure_ed25519_pubkey(key_dir: str) -> str
+    fn hostname() -> str
+    fn now_unix_sec() -> u64
+}
+
+fn run_sh_stdout(script: str, arg1: str, arg2: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", script.clone(), "flesh-crypto", arg1.clone(), arg2.clone()]
+    cmd.timeout_ns = 5_000_000_000u64
+    let out: Option<std.sys.BytesOutput> = try { .Some(std.sys.run_bytes(cmd, 65536u64)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(res) = move out else { return "" }
+    let s = std.text.from_utf8(res.stdout) ?? ""
+    s.trim()
+}
+
+pub layer Crypto.Live: Crypto needs { std.sys.Process } {
+    fn random_hex(num_bytes: u64) -> str {
+        let n = if num_bytes == 0u64 { 32u64 } else { num_bytes }
+        run_sh_stdout(r#"openssl rand -hex "$1" </dev/null"#, "$n", "")
+    }
+
+    fn sha256_hex(data: str) -> str {
+        run_sh_stdout(r#"printf '%s' "$1" | openssl dgst -sha256 -r | awk '{print $1}'"#, data, "")
+    }
+
+    fn hmac_sha256_hex(secret_hex: str, message: str) -> str {
+        run_sh_stdout(
+            r#"printf '%s' "$2" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$1" -r | awk '{print $1}'"#,
+            secret_hex,
+            message,
+        )
+    }
+
+    fn ensure_ed25519_pubkey(key_dir: str) -> str {
+        // Generates a persistent 0600 Ed25519 private key via OpenSSL if missing,
+        // and prints the base64 public key DER body.
+        run_sh_stdout(
+            r#"mkdir -p "$1" && chmod 700 "$1" && if [ ! -f "$1/ed25519.pem" ]; then umask 077 && openssl genpkey -algorithm ED25519 -out "$1/ed25519.pem" 2>/dev/null; fi && openssl pkey -in "$1/ed25519.pem" -pubout 2>/dev/null | grep -v '^-----' | tr -d '\n'"#,
+            key_dir,
+            "",
+        )
+    }
+
+    fn hostname() -> str {
+        let h = run_sh_stdout("hostname 2>/dev/null || uname -n", "", "")
+        if h.is_empty() { "flesh-host" } else { h }
+    }
+
+    fn now_unix_sec() -> u64 {
+        let s = run_sh_stdout("date +%s", "", "")
+        std.num.parse_u64(s) ?? 0u64
+    }
+}
+
+@overflow(wrap)
+fn stub_hash_hex(input: str) -> str {
+    let h: u64 = 1469598103934665603u64
+    let bs = std.bytes.of_str(input)
+    for i in 0..bs.len() {
+        h = (h ^ bs[i].to_u64()) * 1099511628211u64
+    }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    let v = h
+    for _ in 0..16u64 {
+        let nib = v & 15u64
+        out.push_byte(hex.byte(nib))
+        v = v >> 4u64
+    }
+    let p = out.to_str() ?? "0000000000000000"
+    "$p$p$p$p"
+}
+
+/// Deterministic zero-FFI crypto layer for unit & loopback tests.
+pub layer Crypto.Stub(seed: str, host: str, now_sec: u64): Crypto {
+    fn random_hex(num_bytes: u64) -> str {
+        let out = std.bytes.Bytes.new()
+        let base = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        let want = num_bytes * 2u64
+        while out.len() < want {
+            out.push_str(base)
+        }
+        let s = out.to_str() ?? base
+        if s.len() > want { s[0..want].clone() } else { s }
+    }
+
+    fn sha256_hex(data: str) -> str {
+        stub_hash_hex("$seed:$data")
+    }
+
+    fn hmac_sha256_hex(secret_hex: str, message: str) -> str {
+        stub_hash_hex("$secret_hex|$message")
+    }
+
+    fn ensure_ed25519_pubkey(_key_dir: str) -> str {
+        "MCowBQYDK2VwAyEA${seed}_stub_pubkey_ed25519"
+    }
+
+    fn hostname() -> str {
+        host.clone()
+    }
+
+    fn now_unix_sec() -> u64 {
+        now_sec
+    }
+}

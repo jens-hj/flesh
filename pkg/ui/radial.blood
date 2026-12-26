@@ -1,0 +1,456 @@
+namespace flesh.ui
+
+// ============================================================================
+// FLESH CLICK-HOLD-DRAG RADIAL PIE CONTEXT MENU
+// - Warm obsidian + Boney White + arterial crimson GPU annular wedges
+// - Dragging onto a parent slice expands its sub-options outward along the
+//   parent's radial direction
+// - Releasing in the center hub or outside the active outer boundary cancels
+// ============================================================================
+
+const RADIAL_R_INNER: f32 = 34.0f32
+const RADIAL_R_MID: f32 = 104.0f32
+const RADIAL_R_SUB_IN: f32 = 110.0f32
+const RADIAL_R_SUB_OUT: f32 = 180.0f32
+const RADIAL_CANCEL_PAD: f32 = 14.0f32
+
+const PI_F: f32 = 3.14159265f32
+const TWO_PI_F: f32 = 6.28318530f32
+
+// Pure Blood trig approximations (no libm dependency; accurate to <0.001 rad)
+fn rad_wrap_pi(raw: f32) -> f32 {
+    let a = raw
+    while a > PI_F {
+        a -= TWO_PI_F
+    }
+    while a < -PI_F {
+        a += TWO_PI_F
+    }
+    a
+}
+
+fn rad_sin(x: f32) -> f32 {
+    let a = rad_wrap_pi(x)
+    // Bhaskara / parabolic-refined sine approximation (error < 0.0011)
+    let b = 4.0f32 / PI_F
+    let c = -4.0f32 / (PI_F * PI_F)
+    let abs_a = if a < 0.0f32 { -a } else { a }
+    let y = b * a + c * a * abs_a
+    let abs_y = if y < 0.0f32 { -y } else { y }
+    0.225f32 * (y * abs_y - y) + y
+}
+
+fn rad_cos(x: f32) -> f32 {
+    rad_sin(x + PI_F * 0.5f32)
+}
+
+fn rad_sqrt(v: f32) -> f32 {
+    if v <= 0.0f32 {
+        return 0.0f32
+    }
+    let g = if v > 1.0f32 { v * 0.5f32 } else { 0.5f32 }
+    for _ in 0..8u64 {
+        g = 0.5f32 * (g + v / g)
+    }
+    g
+}
+
+fn rad_atan_unit(z: f32) -> f32 {
+    // Minimax atan on [-1, 1], max error < 0.002 rad
+    let az = if z < 0.0f32 { -z } else { z }
+    z * (0.78539816f32 + 0.273f32 * (1.0f32 - az))
+}
+
+fn rad_atan2(y: f32, x: f32) -> f32 {
+    let ax = if x < 0.0f32 { -x } else { x }
+    let ay = if y < 0.0f32 { -y } else { y }
+    if ax < 0.0001f32 && ay < 0.0001f32 {
+        return 0.0f32
+    }
+    if ax >= ay {
+        let base = rad_atan_unit(y / x)
+        if x < 0.0f32 {
+            if y >= 0.0f32 { base + PI_F } else { base - PI_F }
+        } else {
+            base
+        }
+    } else {
+        let base = rad_atan_unit(x / y)
+        if y >= 0.0f32 {
+            PI_F * 0.5f32 - base
+        } else {
+            -PI_F * 0.5f32 - base
+        }
+    }
+}
+
+@derive(std.Json)
+pub struct RadialSubItem {
+    pub label: str
+    pub action: str
+    pub danger: bool
+    pub icon: str = ""
+}
+
+@derive(std.Json)
+pub struct RadialSlice {
+    pub label: str
+    pub action: str
+    pub danger: bool
+    pub icon: str = ""
+    pub subs: Vec<RadialSubItem>
+}
+
+@derive(Copy)
+pub struct RadialHit {
+    pub slice: i64
+    pub sub: i64
+    pub in_center: bool
+    pub outside: bool
+}
+
+priv fn radial_project_slices(is_active_raw: bool, is_arch: bool, can_remove: bool, has_goal: bool) -> Vec<RadialSlice> {
+    let view_lbl = if is_active_raw { "Workspace" } else { "Raw Chat" }
+    let view_act = if is_active_raw { "proj_ws" } else { "proj_raw" }
+    let view_ico = if is_active_raw { "workspace" } else { "chat" }
+
+    let ws_subs: Vec<RadialSubItem> = [
+        RadialSubItem { label: "Edit UI", action: "proj_edit", danger: false, icon: "edit" }
+        RadialSubItem { label: "Reset UI", action: "proj_reset", danger: false, icon: "reset" }
+    ]
+
+    let manage_subs: Vec<RadialSubItem> = [
+        RadialSubItem { label: "Settings", action: "proj_settings", danger: false, icon: "settings" }
+        RadialSubItem { label: if has_goal { "Edit Goal" } else { "Set Goal" }, action: "proj_goal", danger: false, icon: "goal" }
+        RadialSubItem {
+            label: if is_arch { "Unarchive" } else { "Archive" }
+            action: "proj_arch"
+            danger: false
+            icon: "archive"
+        }
+    ]
+    if can_remove {
+        manage_subs.push(RadialSubItem { label: "Remove", action: "proj_rm", danger: true, icon: "delete" })
+    }
+
+    let tpl_subs: Vec<RadialSubItem> = [
+        RadialSubItem { label: "Adaptive", action: "tpl_adaptive", danger: false, icon: "adaptive" }
+        RadialSubItem { label: "Minimal", action: "tpl_minimal", danger: false, icon: "minimal" }
+        RadialSubItem { label: "Agent-First", action: "tpl_agent_first", danger: false, icon: "agent_first" }
+    ]
+
+    // 4 directional primary slices: North (0), East (1), South (2), West (3)
+    [
+        RadialSlice { label: view_lbl, action: view_act, danger: false, icon: view_ico, subs: [] }
+        RadialSlice { label: "Workspace", action: "", danger: false, icon: "workspace", subs: move ws_subs }
+        RadialSlice { label: "Manage", action: "", danger: false, icon: "settings", subs: move manage_subs }
+        RadialSlice { label: "Template", action: "", danger: false, icon: "adaptive", subs: move tpl_subs }
+    ]
+}
+
+priv fn radial_sidebar_slices(collapsed: bool, show_archived: bool) -> Vec<RadialSlice> {
+    let nav_subs: Vec<RadialSubItem> = [
+        RadialSubItem { label: "Usage", action: "glob_usage", danger: false, icon: "usage" }
+        RadialSubItem { label: "Machines", action: "glob_envs", danger: false, icon: "machines" }
+        RadialSubItem { label: "Settings", action: "glob_settings", danger: false, icon: "settings" }
+    ]
+    [
+        RadialSlice {
+            label: if collapsed { "Expand" } else { "Collapse" }
+            action: "sb_toggle"
+            danger: false
+            icon: if collapsed { "expand_sidebar" } else { "collapse_sidebar" }
+            subs: []
+        }
+        RadialSlice { label: "New", action: "glob_add_proj", danger: false, icon: "plus", subs: [] }
+        RadialSlice {
+            label: if show_archived { "Hide Arch" } else { "Archived" }
+            action: "sb_archived"
+            danger: false
+            icon: "archive"
+            subs: []
+        }
+        RadialSlice { label: "Go To", action: "", danger: false, icon: "go_to", subs: move nav_subs }
+    ]
+}
+
+priv fn radial_element_slices(is_locked: bool, is_liked: bool) -> Vec<RadialSlice> {
+    [
+        RadialSlice { label: "Feedback", action: "el_feedback", danger: false, icon: "feedback", subs: [] }
+        RadialSlice { label: if is_locked { "Unlock" } else { "Lock" }, action: "el_lock", danger: false, icon: if is_locked { "unlock" } else { "lock" }, subs: [] }
+        RadialSlice { label: "Delete", action: "el_remove", danger: true, icon: "delete", subs: [] }
+        RadialSlice { label: if is_liked { "Unlike" } else { "Like" }, action: "el_like", danger: false, icon: "like", subs: [] }
+    ]
+}
+
+priv fn radial_queue_slices(is_selected: bool, is_paused: bool) -> Vec<RadialSlice> {
+    let q_subs: Vec<RadialSubItem> = []
+    if is_paused {
+        q_subs.push(RadialSubItem { label: "Resume", action: "q_resume", danger: false, icon: "send" })
+    }
+    q_subs.push(RadialSubItem { label: "Clear Sel", action: "q_clear_sel", danger: false, icon: "cancel" })
+    q_subs.push(RadialSubItem { label: "Edit UI", action: "glob_edit", danger: false, icon: "edit" })
+
+    [
+        RadialSlice { label: "Force Send", action: "q_force", danger: false, icon: "send", subs: [] }
+        RadialSlice { label: if is_selected { "Deselect" } else { "Select" }, action: "q_select", danger: false, icon: "select", subs: [] }
+        RadialSlice { label: "Cancel", action: "q_cancel", danger: true, icon: "cancel", subs: [] }
+        RadialSlice { label: "More", action: "", danger: false, icon: "more", subs: move q_subs }
+    ]
+}
+
+pub fn radial_chat_slices(has_goal: bool) -> Vec<RadialSlice> {
+    let goal_subs: Vec<RadialSubItem> = [
+        RadialSubItem { label: "Set Goal", action: "glob_goal", danger: false, icon: "goal" }
+    ]
+    if has_goal {
+        goal_subs.push(RadialSubItem { label: "Clear Goal", action: "glob_clear_goal", danger: true, icon: "cancel" })
+    }
+    let nav_subs: Vec<RadialSubItem> = [
+        RadialSubItem { label: "Usage", action: "glob_usage", danger: false, icon: "usage" }
+        RadialSubItem { label: "Machines", action: "glob_envs", danger: false, icon: "machines" }
+        RadialSubItem { label: "Settings", action: "glob_settings", danger: false, icon: "settings" }
+    ]
+
+    [
+        RadialSlice { label: "Workspace", action: "chat_ws", danger: false, icon: "workspace", subs: [] }
+        RadialSlice { label: "Goal", action: if has_goal { "" } else { "glob_goal" }, danger: false, icon: "goal", subs: if has_goal { move goal_subs } else { [] } }
+        RadialSlice { label: "Scroll End", action: "chat_scroll_bot", danger: false, icon: "scroll_end", subs: [] }
+        RadialSlice { label: "Go To", action: "", danger: false, icon: "go_to", subs: move nav_subs }
+    ]
+}
+
+priv fn radial_global_slices(is_edit_mode: bool, sidebar_collapsed: bool) -> Vec<RadialSlice> {
+    let ws_subs: Vec<RadialSubItem> = [
+        RadialSubItem { label: if is_edit_mode { "Done Edit" } else { "Edit UI" }, action: "glob_edit", danger: false, icon: "edit" }
+        RadialSubItem { label: "Reset UI", action: "glob_reset", danger: false, icon: "reset" }
+        RadialSubItem { label: "Adaptive", action: "tpl_adaptive", danger: false, icon: "adaptive" }
+        RadialSubItem { label: "Minimal", action: "tpl_minimal", danger: false, icon: "minimal" }
+    ]
+    let nav_subs: Vec<RadialSubItem> = [
+        RadialSubItem { label: "Usage", action: "glob_usage", danger: false, icon: "usage" }
+        RadialSubItem { label: "Machines", action: "glob_envs", danger: false, icon: "machines" }
+        RadialSubItem { label: "Settings", action: "glob_settings", danger: false, icon: "settings" }
+    ]
+    let sb_subs: Vec<RadialSubItem> = [
+        RadialSubItem {
+            label: if sidebar_collapsed { "Expand" } else { "Collapse" }
+            action: "sb_toggle"
+            danger: false
+            icon: if sidebar_collapsed { "expand_sidebar" } else { "collapse_sidebar" }
+        }
+        RadialSubItem { label: "New", action: "glob_add_proj", danger: false, icon: "plus" }
+    ]
+
+    [
+        RadialSlice { label: "Raw Chat", action: "glob_raw", danger: false, icon: "chat", subs: [] }
+        RadialSlice { label: "Workspace", action: "", danger: false, icon: "workspace", subs: move ws_subs }
+        RadialSlice { label: "Go To", action: "", danger: false, icon: "go_to", subs: move nav_subs }
+        RadialSlice { label: "Sidebar", action: "", danger: false, icon: if sidebar_collapsed { "expand_sidebar" } else { "collapse_sidebar" }, subs: move sb_subs }
+    ]
+}
+
+priv fn radial_subagent_slices(is_arch: bool, is_run: bool) -> Vec<RadialSlice> {
+    let state_subs: Vec<RadialSubItem> = []
+    if is_run {
+        state_subs.push(RadialSubItem { label: "Stop", action: "sub_stop", danger: true, icon: "stop" })
+    }
+    state_subs.push(RadialSubItem {
+        label: if is_arch { "Unarchive" } else { "Archive" }
+        action: if is_arch { "sub_unarch" } else { "sub_arch" }
+        danger: false
+        icon: "archive"
+    })
+
+    [
+        RadialSlice { label: "Inspect", action: "sub_open", danger: false, icon: "inspect", subs: [] }
+        RadialSlice { label: "Vessel", action: "", danger: false, icon: "settings", subs: move state_subs }
+        RadialSlice { label: if is_run { "Stop" } else if is_arch { "Restore" } else { "Archive" }, action: if is_run { "sub_stop" } else if is_arch { "sub_unarch" } else { "sub_arch" }, danger: is_run, icon: if is_run { "stop" } else { "archive" }, subs: [] }
+        RadialSlice { label: "Workspace", action: "sub_exit", danger: false, icon: "workspace", subs: [] }
+    ]
+}
+
+fn radial_slice_center_angle(idx: u64) -> f32 {
+    // 0 = North (-pi/2), 1 = East (0), 2 = South (+pi/2), 3 = West (pi)
+    match idx {
+        0u64 => -PI_F * 0.5f32
+        1u64 => 0.0f32
+        2u64 => PI_F * 0.5f32
+        _ => PI_F
+    }
+}
+
+fn radial_sub_arc_span(sub_count: u64) -> f32 {
+    if sub_count <= 2u64 { 1.48f32 } else { 1.92f32 }
+}
+
+/// Computes which primary slice and/or outward sub-slice the cursor hits relative to (cx, cy).
+pub fn radial_hit_test(
+    slices: Vec<RadialSlice>,
+    cx: f32,
+    cy: f32,
+    px: f32,
+    py: f32,
+    open_parent: i64,
+) -> RadialHit {
+    let dx = px - cx
+    let dy = py - cy
+    let dist = rad_sqrt(dx * dx + dy * dy)
+    if dist < RADIAL_R_INNER {
+        return RadialHit { slice: -1i64, sub: -1i64, in_center: true, outside: false }
+    }
+    let ang = rad_atan2(dy, dx)
+
+    // Determine primary quadrant slice (0=N, 1=E, 2=S, 3=W)
+    let primary: i64 = if ang >= -PI_F * 0.75f32 && ang < -PI_F * 0.25f32 {
+        0i64
+    } else if ang >= -PI_F * 0.25f32 && ang < PI_F * 0.25f32 {
+        1i64
+    } else if ang >= PI_F * 0.25f32 && ang < PI_F * 0.75f32 {
+        2i64
+    } else {
+        3i64
+    }
+
+    // If pointer is inside the primary ring
+    if dist <= RADIAL_R_MID {
+        return RadialHit { slice: primary, sub: -1i64, in_center: false, outside: false }
+    }
+
+    // Check if an expanded parent sub-ring is active along this direction
+    let parent_idx = if open_parent >= 0i64 && open_parent.to_u64() < slices.len() && !slices[open_parent.to_u64()].subs.is_empty() {
+        open_parent
+    } else if primary >= 0i64 && primary.to_u64() < slices.len() && !slices[primary.to_u64()].subs.is_empty() {
+        primary
+    } else {
+        -1i64
+    }
+
+    if parent_idx >= 0i64 {
+        let p_u = parent_idx.to_u64()
+        let subs = slices[p_u].subs.clone()
+        let sub_n = subs.len()
+        if sub_n > 0u64 && dist <= RADIAL_R_SUB_OUT + RADIAL_CANCEL_PAD {
+            let c_ang = radial_slice_center_angle(p_u)
+            let span = radial_sub_arc_span(sub_n)
+            let rel = rad_wrap_pi(ang - c_ang)
+            let half = span * 0.5f32
+            if rel >= -half && rel <= half {
+                let norm = (rel + half) / span
+                let raw_si = (norm * sub_n.to_f32()).to_u64()
+                let si = if raw_si >= sub_n { sub_n - 1u64 } else { raw_si }
+                return RadialHit { slice: parent_idx, sub: si.to_i64(), in_center: false, outside: false }
+            }
+        }
+    }
+
+    // Allow a small outer rim forgiveness on leaf slices, beyond which releasing cancels
+    if dist <= RADIAL_R_MID + RADIAL_CANCEL_PAD && primary >= 0i64 && primary.to_u64() < slices.len() && slices[primary.to_u64()].subs.is_empty() {
+        return RadialHit { slice: primary, sub: -1i64, in_center: false, outside: false }
+    }
+
+    RadialHit { slice: -1i64, sub: -1i64, in_center: false, outside: true }
+}
+
+pub fn radial_clamp_center(raw_x: f32, raw_y: f32, vw: f32, vh: f32) -> (f32, f32) {
+    let pad = 192.0f32
+    let cx = if vw <= pad * 2.0f32 {
+        vw * 0.5f32
+    } else if raw_x < pad {
+        pad
+    } else if raw_x > vw - pad {
+        vw - pad
+    } else {
+        raw_x
+    }
+    let cy = if vh <= pad * 2.0f32 {
+        vh * 0.5f32
+    } else if raw_y < pad {
+        pad
+    } else if raw_y > vh - pad {
+        vh - pad
+    } else {
+        raw_y
+    }
+    (cx, cy)
+}
+
+
+@derive(std.Json)
+pub struct RadialRenderDto {
+    pub open: bool = false
+    pub title: str = ""
+    pub cx: f32 = 0.0
+    pub cy: f32 = 0.0
+    pub px: f32 = 0.0
+    pub py: f32 = 0.0
+    pub active_slice: i64 = -1
+    pub active_sub: i64 = -1
+    pub in_center: bool = false
+    pub outside: bool = false
+    pub open_t: f32 = 0.0
+    pub sub_t: f32 = 0.0
+    pub slices: Vec<RadialSlice> = []
+}
+
+/// Modal input-capture layer for the radial pie menu.
+/// All pointer capture, drag tracking, hit-testing, and 60fps bloom state stay in Blood,
+/// while the web host renders true mathematical circular arcs + frosted `backdrop-filter: blur()`
+/// via `radial_overlay.js` (`flesh_get_radial_state`).
+pub fn draw_radial_menu(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    slices: Vec<RadialSlice>,
+    cx: f32,
+    cy: f32,
+    px: f32,
+    py: f32,
+    active_slice: i64,
+    active_sub: i64,
+    open_t: f32,
+    sub_t: f32,
+) {
+    let _ = title
+    let _ = slices
+    let _ = cx
+    let _ = cy
+    let _ = px
+    let _ = py
+    let _ = active_slice
+    let _ = active_sub
+    let _ = open_t
+    let _ = sub_t
+
+    v.stack(key, ui.Box {
+        w: .Fill
+        h: .Fill
+        style: v.style(ui.Style {
+            bg: .None
+            overlay: true
+            blocks_input: true
+        })
+    }) { mut v =>
+        // Allow external 60fps animation/state redraw ticks & Escape dismissal while modal overlay is active
+        v.key(ui.KeyIn.Char { ch: 30u32 }, ui.Mods { cmd: true, opt: true, ctrl: true }, Msg.EditNoop)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.GlobalEscape)
+    }
+    // Capture pointer drag & release anywhere on screen for smooth click-hold-drag-release!
+    v.on_input({ move ev =>
+        match ev.kind {
+            ui.InputKind.Move => ui.Reply.Send(Msg.RadialDrag {
+                x: (ev.rect.x + ev.x).to_i64()
+                y: (ev.rect.y + ev.y).to_i64()
+            })
+            ui.InputKind.Up { .. } => ui.Reply.Send(Msg.RadialRelease {
+                x: (ev.rect.x + ev.x).to_i64()
+                y: (ev.rect.y + ev.y).to_i64()
+            })
+            ui.InputKind.Down { .. } => ui.Reply.Send(Msg.RadialDrag {
+                x: (ev.rect.x + ev.x).to_i64()
+                y: (ev.rect.y + ev.y).to_i64()
+            })
+            _ => ui.Reply.Pass
+        }
+    })
+}

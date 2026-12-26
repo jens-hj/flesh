@@ -1,0 +1,98 @@
+# AGENTS.md — flesh
+
+**Flesh** is a dynamic multi-device **A2UI (v0.9)** agent orchestrator written in **Blood `v0.0.23`**, serving a compiled WebGPU/Canvas2D WASM UI (`apps/web/surface.wasm`) from a native daemon (`./flesh-daemon`) over local HTTP and Tailscale HTTPS.
+
+---
+
+## 1. Blood language skill & offline docs (read before writing `.blood`)
+
+Before editing any `.blood`, `package.blood`, or `workspace.blood` file, read the Blood skill:
+- Local copy: [`.agents/skills/blood/SKILL.md`](.agents/skills/blood/SKILL.md)
+- Upstream (`dev` branch): https://github.com/anomalyco/blood/blob/dev/skills/blood/SKILL.md
+
+Always inspect Blood stdlib/UI signatures instead of guessing:
+- `blood guide` / `blood guide ui` / `blood guide effects` / `blood guide concurrency` / `blood guide packages` / `blood guide ffi`
+- `blood map --sig '<glob>'` and `blood show --docs <symbol>`
+
+---
+
+## 2. Dev environment (NixOS / Linux)
+
+Run all Blood commands inside the flake FHS shell (provides Clang 21, `lld`/`wasm-ld`, `openssl`, `wgpu-native` v29, and dereferenced FHS headers):
+
+```sh
+# Interactive shell
+nix develop
+
+# Non-interactive command
+nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
+```
+
+---
+
+## 3. Workspace architecture (8 packages)
+
+| Package | Role |
+|---|---|
+| `pkg/a2ui` | A2UI v0.9 JSONL parser/encoder, RFC 6901 JSON Pointer data model, `SurfaceStore`, runtime lock/like curation (`store_apply_with_curation`, `store_remove_component`, `store_summarize_for_prompt`). |
+| `pkg/project` | Project stack detector (`Blood`, `Rust`, `TypeScript`, `Python`, `Nix`, `Generic`), mutable starter templates (`adaptive`, `minimal`, `agent-first`), and curation-aware incremental A2UI system prompt (`a2ui_system_prompt_with_state`). |
+| `pkg/agents` | Multi-harness CLI runner (`claude`, `antigravity`/`agy`, `opencode`, `codex`, `shell`), interruptible process-group runner (`AgentRunner.run_cancelable` via `spawn_stdout_raw`), steer/queue `Orchestrator`, inline attachment storage, skill discovery, slash/skill/`@ui` autocomplete (`compute_autocomplete`). |
+| `pkg/mesh` | Zero-account peer mesh (`flesh-pair://v1/...` single-use 256-bit key-pinned invites, audited OpenSSL Ed25519 + constant-time HMAC-SHA256 auth, unlimited nodes). |
+| `pkg/ui` | Shared responsive `pkg/ui` app (`app.blood`), A2UI renderer + Edit Workspace Mode (`renderer.blood`), Environments vector map/list (`environments.blood`), obsidian/bone/crimson theme + Bayer dithering + GPU vector icons (`theme.blood`). |
+| `apps/daemon` | Native HTTP + static file server (`./flesh-daemon`), background async worker (`PoolTasks` + `Channel` wakeup + `Atomic<u64>` cancel generation), `/api/*`, `/api/ui/*`, `/api/attachments/upload`, `/api/mesh/*`. |
+| `apps/web` | Zero-import WASM cdylib (`apps/web/surface.wasm`) bridging `pkg/ui` to `apps/web/index.html` + `apps/web/ui-web/{host,render,window,abi}.js`. |
+| `apps/desktop` | Native `ui.app.run` shell. Passes `blood check`, but native Linux linking is currently blocked upstream by Blood `v0.0.23` (`-fno-gnu-inline-asm` vs `ui_linux.h` `__asm__`). Do not bypass compiler flags; target `apps/daemon` + `apps/web`. |
+
+---
+
+## 4. Inner loop, verification & live deployment
+
+- **Unit tests (all packages):**
+  `nix run --override-input nixpkgs nixpkgs .#fhs -- -c 'blood test pkg/a2ui pkg/project pkg/agents pkg/mesh apps/daemon'`
+- **Typecheck (all 8 packages):**
+  `nix run --override-input nixpkgs nixpkgs .#fhs -- -c 'blood check'`
+- **UI-only live update (zero downtime — hot swaps `surface.wasm`):**
+  `./scripts/flesh-ctl.sh ui`
+- **Full live deploy (atomic rebuild of daemon + WASM + systemd restart):**
+  `./scripts/flesh-ctl.sh deploy`
+- **Service inspection:**
+  `./scripts/flesh-ctl.sh status` | `./scripts/flesh-ctl.sh logs` | `./scripts/flesh-ctl.sh restart`
+
+### Daemon & Tailscale rules
+- **Always use `./scripts/flesh-ctl.sh` (`systemd --user` unit `flesh-daemon.service`)** to start/restart the daemon. Never launch with `nohup ./flesh-daemon &` from an agent shell (it gets terminated when the command's process group exits).
+- `flesh-daemon` binds `127.0.0.1:8787` and is exposed tailnet-only with trusted TLS via `tailscale serve --bg --https=8787 http://127.0.0.1:8787` (`https://<host>.ts.net:8787`).
+- Static files are served with `Cache-Control: no-store`, so browser/phone refreshes pick up updated `surface.wasm`, `index.html`, and `ui-web/*.js` immediately.
+
+---
+
+## 5. Product & UX invariants (preserve when modifying UI or agents)
+
+- **Visual theme:** Subtle warm obsidian (`#0B0A0B`) + **Boney White** (`#EFE8DF`) primary accents + surgical arterial crimson + Bayer 4×4 dithering. Never use `ui.kit.field` (use `flesh_field` / `flesh_plain_field`). Use single 1px `style_hairline` separators to avoid double borders.
+- **Sidebar & Composer:**
+  - Left rail shows **Projects** + an icon-only bottom dock (**Environments** + **Settings**, no text labels). Do **not** add an agent list back to the sidebar.
+  - Agent & Model selectors live in the composer toolbar beneath the input.
+  - Keep a **single** primary submit button (`Send` / `Steer`, no separate `Adapt UI` button; agents adapt UI proactively or when asked).
+  - Left of input: **Paperclip** (`Attach files`); right of input: **Pen** (`Edit Workspace`).
+- **Steer vs. Queue:**
+  - `Enter` steers by default (interrupts active child process group via `cancel_gen` and jumps to front with steering context). `Ctrl+Enter` / `Cmd+Enter` queues FIFO without interrupting.
+  - Never run CLI agents synchronously while holding the `Orchestrator` mutex in HTTP handlers — route through the background worker (`orchestrator_submit_message` + `wakeup` sink).
+- **Inline Attachments:** Paperclip picker, window drag-and-drop, and clipboard `paste` upload to `POST /api/attachments/upload` (base64 decoded natively, sanitized filename, 8 MB limit, saved to `~/.cache/flesh/attachments/`). Allow attachment-only sends.
+- **Workspace Edit Mode & Incremental A2UI:**
+  - Starter templates are mutable unless curated. In Edit Mode, hover (desktop) or tap (mobile) reveals 4 edge-snapped vector icon buttons: **Lock** (hard-protected in prompt + runtime), **Like** (keep & polish only), **Change** (inserts `@ui[surface:comp] ` into composer; bare ref lets agent decide), **Remove** (instant discard via `POST /api/ui/remove`).
+  - Always inject `store_summarize_for_prompt` via `a2ui_system_prompt_with_state` and apply agent updates through `store_apply_with_curation` so agents make targeted edits and cannot drop locked/liked subtrees.
+- **Autocomplete:** Typing `/`, `/model `, `/agent `, `/skill:`, `$`, or `@` opens inline suggestions (`compute_autocomplete`) with `ArrowUp`/`ArrowDown`/`Tab`/`Escape` wired via `v.on_key` + `flesh_has_autocomplete`.
+- **Phone / Mobile (`v.width() < 780.0f32`):**
+  - Collapses sidebar into hamburger drawer, collapses multi-column A2UI `Grid`s to 1 column, wraps 3+ button `Row`s into 2-column grids, switches Settings to top tabs and Environments to List view, shows `+Queue` next to `Steer` when running, supports 1-finger touch-drag scrolling (`host.js`), `visualViewport` keyboard resize, and tap-to-inspect Edit Mode (no `Leave` clear on mobile).
+
+---
+
+## 6. Blood `pkg/ui` & `ui.web` gotchas
+
+- **Text clipping:** `v.text(...)` hugs `OutlineText` width. Inside cards, columns, metrics, and rails, prefer `v.text_box(key, text, .Fill, .Hug, style)`. `apps/web/ui-web/render.js` also fits browser font metrics to `r.w`.
+- **Icon-only buttons:** Never call `v.label(...)` inside `flesh_icon_button` — `v.label` paints visible body text! Use `v.describe(0u8, a11y_label)` for accessibility metadata instead.
+- **`on_input` vs. `on_click`:** `v.on_click` goes *inside* the container block; `v.on_input` attaches to the **just-closed** node and must be called *immediately after* the container's closing `}`.
+- **`on_key` vs. `key`:** Attach `v.on_key` immediately after `flesh_field(...)` to intercept `Tab` / `Up` / `Down` / `Escape` before toolkit focus traversal. Window-level `v.key` runs after field defaults.
+- **External WASM redraws:** Mutating `WebSession.app.state` from JS exports (`flesh_apply_snapshot`, `flesh_apply_mesh_snapshot`, `flesh_add_attachment`) requires setting `sess.app.dirty = true` and calling `window.__fleshRedraw()` — `step_surface` dispatches the internal `Char(30)` key binding to trigger `FrameKind.Full` (a same-size `EV.resize` does not re-run `draw`).
+- **Canvas stroke cap:** `v.canvas_static` caps at 256 strokes and 128 triangles per canvas.
+- **HTTP routing & security:** `http.RouterBuilder` only supports single-segment params (not `/{*file}`), and every `POST` route needs a matching `OPTIONS` CORS route. Keep `http.ClientFetchConfig { allow_http: true, allow_private_ips: true }` for LAN/Tailscale mesh peers, and use `MeshCrypto.Live` (OpenSSL), never unaudited `std.crypto`.
+- **Headless WASM testing in Node:** `EV.resize` and pointer events use **1/16 px** coordinates (`px * 16`). Import wire constants (`EV`, `A11Y`, `RUN`, `STRIDE`, `ROLE`, `EDIT_OP`, `HEADER`, `HEADER_WORDS`) from `apps/web/ui-web/abi.js`.

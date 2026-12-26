@@ -1,0 +1,638 @@
+namespace flesh.ui
+
+// ============================================================================
+// FLESH BUILT-IN USAGE TRACKER UI
+// Limits · Tokens · Cost views styled in Obsidian, Boney White & Arterial
+// Crimson with Bayer 4x4 dithered gradient bars, reversible % left <-> % used
+// direction switch, Boney White elapsed-pace marker, and agent tool access toggle.
+// ============================================================================
+
+fn usage_bayer4(x: u64, y: u64) -> f32 {
+    let idx = (y % 4u64) * 4u64 + (x % 4u64)
+    let v: u64 = match idx {
+        0u64 => 0u64
+        1u64 => 8u64
+        2u64 => 2u64
+        3u64 => 10u64
+        4u64 => 12u64
+        5u64 => 4u64
+        6u64 => 14u64
+        7u64 => 6u64
+        8u64 => 3u64
+        9u64 => 11u64
+        10u64 => 1u64
+        11u64 => 9u64
+        12u64 => 15u64
+        13u64 => 7u64
+        14u64 => 13u64
+        _ => 5u64
+    }
+    (v.to_f32() + 0.5f32) / 16.0f32
+}
+
+fn usage_provider_colors(provider: str) -> (ui.Color, ui.Color, ui.Color) {
+    // Returns (deep_start, mid_crimson, bright_edge) — all anchored in FLESH blood/bone palette
+    match provider {
+        "claude" => (
+            ui.Color.from_rgb(0x47171Eu32, 1.0),
+            ui.Color.from_rgb(0x882432u32, 1.0),
+            ui.Color.from_rgb(0xC24455u32, 1.0),
+        )
+        "antigravity" => (
+            ui.Color.from_rgb(0x361B2Eu32, 1.0),
+            ui.Color.from_rgb(0x6D2646u32, 1.0),
+            ui.Color.from_rgb(0xA64B6Cu32, 1.0),
+        )
+        "codex" => (
+            ui.Color.from_rgb(0x332729u32, 1.0),
+            ui.Color.from_rgb(0x684A4Eu32, 1.0),
+            ui.Color.from_rgb(0xB9A79Eu32, 1.0),
+        )
+        _ => (
+            ui.Color.from_rgb(0x3D1820u32, 1.0),
+            ui.Color.from_rgb(0x7A2030u32, 1.0),
+            ui.Color.from_rgb(0xB43D4Fu32, 1.0),
+        )
+    }
+}
+
+fn usage_provider_glyph(mut v: ui.View<Msg>, key: str, provider: str) {
+    // Renders official bundled SVG logos via external image slots (mapped in apps/web/ui-web/render.js
+    // to /logos/{claude,antigravity,codex,opencode}.svg).
+    let slot: u32 = match provider {
+        "claude" => 1u32
+        "antigravity" => 2u32
+        "codex" => 3u32
+        _ => 4u32
+    }
+    v.image(key, ui.Size { w: 20.0f32, h: 20.0f32 }, ui.ImageId.external(ui.ExternalSlot { raw: slot }))
+}
+
+/// GPU-drawn FLESH dithered gradient usage bar (stays well below 256-stroke budget):
+///   - Subtle diagonal obsidian hatch on the empty portion
+///   - Smooth 12-band arterial gradient fill + Bayer 4x4 ordered dither stipple & feathered dissolve edge
+///   - Reversible direction: `% left` shows remaining quota + remaining-time pace tick;
+///     `% used` shows consumed quota + elapsed-time pace tick
+///   - Floating translucent reset countdown pill on the right
+pub fn flesh_usage_bar(
+    mut v: ui.View<Msg>,
+    key: str,
+    provider: str,
+    used_pct: f64,
+    pace_pct: f64,
+    show_remaining: bool,
+    reset_label: str,
+    bar_w: f32,
+) {
+    let clamped_used = if used_pct < 0.0 { 0.0 } else if used_pct > 100.0 { 100.0 } else { used_pct }
+    let clamped_pace = if pace_pct < 0.0 { 0.0 } else if pace_pct > 100.0 { 100.0 } else { pace_pct }
+    let fill_pct = if show_remaining { 100.0 - clamped_used } else { clamped_used }
+    let fill_frac = (fill_pct / 100.0).to_f32()
+    let bw = if bar_w < 140.0f32 { 140.0f32 } else { bar_w }
+    let bh = 28.0f32
+
+    let (c_deep, c_mid, c_hi) = usage_provider_colors(provider)
+    let track_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x110E10u32, 1.0))
+        border: .Some(col_border_soft())
+        border_w: 1.0
+        radius: 8.0
+        clip_children: true
+    })
+
+    let reset_pill_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x0B0A0Bu32, 0.84))
+        border: .Some(col_border())
+        border_w: 1.0
+        radius: 5.0
+        pad: ui.Insets.xy(7.0, 2.0)
+    })
+    let reset_txt_st = v.style(ui.Style {
+        color: .Some(ui.Color.with_alpha(col_bone(), 0.86f32))
+        font: ui.Font.sized(11.0, 1u8)
+        text_trim: .Cap
+    })
+
+    v.stack(key, ui.Box { w: .Fixed(bw), h: .Fixed(bh), style: track_st }) { mut v =>
+        v.canvas_static("g", ui.Size { w: bw, h: bh }, { mut ctx =>
+            // 1. Subtle diagonal obsidian hatch across track (max 36 strokes)
+            let hatch_ink = ui.Color.with_alpha(col_bone(), 0.055f32)
+            let hatch_st = ui.canvas.StrokeStyle { width: 1.0f32, ink: hatch_ink, caps: 0u32 }
+            let n_hatch: u64 = 34u64
+            let step_x = (bw + bh) / n_hatch.to_f32()
+            for hi in 0..n_hatch {
+                let x0 = hi.to_f32() * step_x - bh
+                ctx.line(
+                    ui.canvas.Pt.new(x0, bh),
+                    ui.canvas.Pt.new(x0 + bh * 0.9f32, 0.0f32),
+                    hatch_st,
+                )
+            }
+
+            // 2. Smooth 12-band arterial gradient fill (12 strokes)
+            let fill_w = bw * fill_frac
+            if fill_w > 1.5f32 {
+                let n_segs: u64 = 12u64
+                let seg_w = fill_w / n_segs.to_f32()
+                for si in 0..n_segs {
+                    let t = (si.to_f32() + 0.5f32) / n_segs.to_f32()
+                    let col = if show_remaining {
+                        // % left: deep venous base -> rich arterial mid -> warm bone-crimson edge
+                        if t < 0.55f32 {
+                            ui.Color.over_srgb(c_deep, c_mid, t / 0.55f32)
+                        } else {
+                            ui.Color.over_srgb(c_mid, c_hi, (t - 0.55f32) / 0.45f32)
+                        }
+                    } else {
+                        // % used: marrow ash -> venous wine -> hot arterial crimson burn
+                        let burn_start = ui.Color.from_rgb(0x311C21u32, 1.0)
+                        let burn_hi = col_crimson_bright()
+                        if t < 0.5f32 {
+                            ui.Color.over_srgb(burn_start, c_mid, t / 0.5f32)
+                        } else {
+                            ui.Color.over_srgb(c_mid, burn_hi, (t - 0.5f32) / 0.5f32)
+                        }
+                    }
+                    let sx0 = si.to_f32() * seg_w
+                    let sx1 = sx0 + seg_w + 0.8f32
+                    let bst = ui.canvas.StrokeStyle { width: bh, ink: col, caps: 0u32 }
+                    ctx.line(ui.canvas.Pt.new(sx0, bh * 0.5f32), ui.canvas.Pt.new(sx1, bh * 0.5f32), bst)
+                }
+
+                // Subtle top boney highlight vein across filled portion (1 stroke)
+                let vein_st = ui.canvas.StrokeStyle {
+                    width: 1.0f32
+                    ink: ui.Color.with_alpha(col_bone(), 0.14f32)
+                    caps: 0u32
+                }
+                ctx.line(ui.canvas.Pt.new(1.0f32, 1.5f32), ui.canvas.Pt.new(fill_w - 1.0f32, 1.5f32), vein_st)
+
+                // 3. Bayer 4x4 ordered dither texture & feathered edge dissolve (<= 88 dot strokes)
+                let d_cols: u64 = 18u64
+                let d_rows: u64 = 4u64
+                let dx_step = (if fill_w > 32.0f32 { fill_w } else { 32.0f32 }) / d_cols.to_f32()
+                let dy_step = (bh - 6.0f32) / 3.0f32
+                for ri in 0..d_rows {
+                    let py = 3.0f32 + ri.to_f32() * dy_step
+                    for ci in 0..d_cols {
+                        let px = ci.to_f32() * dx_step + 2.5f32
+                        if px >= fill_w - 1.0f32 {
+                            continue
+                        }
+                        let norm_x = px / fill_w
+                        let th = usage_bayer4(ci, ri)
+                        // Concentrate crisp bone/rose dither droplets near the gradient crest & leading edge
+                        if norm_x > 0.35f32 && th < (norm_x - 0.18f32) {
+                            let dot_ink = if norm_x > 0.82f32 {
+                                ui.Color.with_alpha(col_bone(), 0.28f32)
+                            } else {
+                                ui.Color.with_alpha(col_flesh_rose(), 0.22f32)
+                            }
+                            let dst = ui.canvas.StrokeStyle { width: 2.0f32, ink: dot_ink, caps: 1u32 }
+                            ctx.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(px + 0.08f32, py), dst)
+                        }
+                    }
+                }
+
+                // Feathered dither dissolve bleeding past fill_w into track (12 strokes max)
+                if fill_w > 4.0f32 && fill_w < bw - 6.0f32 {
+                    for fi in 0..3u64 {
+                        let fx = fill_w + 3.0f32 + fi.to_f32() * 4.2f32
+                        if fx >= bw - 2.0f32 { break }
+                        for ri in 0..4u64 {
+                            let th = usage_bayer4(fi + 1u64, ri)
+                            let density = 0.72f32 - fi.to_f32() * 0.24f32
+                            if th < density {
+                                let py = 3.5f32 + ri.to_f32() * 7.0f32
+                                let ink = ui.Color.with_alpha(c_hi, 0.55f32 - fi.to_f32() * 0.16f32)
+                                let fst = ui.canvas.StrokeStyle { width: 2.3f32, ink, caps: 1u32 }
+                                ctx.line(ui.canvas.Pt.new(fx, py), ui.canvas.Pt.new(fx + 0.08f32, py), fst)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Boney White Pace Marker (elapsed/remaining window time tick, 4 strokes)
+            if clamped_pace > 0.5 && clamped_pace < 99.5 {
+                let marker_frac = if show_remaining {
+                    ((100.0 - clamped_pace) / 100.0).to_f32()
+                } else {
+                    (clamped_pace / 100.0).to_f32()
+                }
+                let raw_mx = marker_frac * bw
+                let mx = if raw_mx < 4.0f32 { 4.0f32 } else if raw_mx > bw - 4.0f32 { bw - 4.0f32 } else { raw_mx }
+                let halo_st = ui.canvas.StrokeStyle {
+                    width: 4.8f32
+                    ink: ui.Color.from_rgb(0x0B0A0Bu32, 0.92)
+                    caps: 1u32
+                }
+                let bone_tick = ui.canvas.StrokeStyle {
+                    width: 2.1f32
+                    ink: col_bone()
+                    caps: 1u32
+                }
+                let cap_tick = ui.canvas.StrokeStyle {
+                    width: 1.5f32
+                    ink: col_bone()
+                    caps: 1u32
+                }
+                ctx.line(ui.canvas.Pt.new(mx, 2.0f32), ui.canvas.Pt.new(mx, bh - 2.0f32), halo_st)
+                ctx.line(ui.canvas.Pt.new(mx, 2.0f32), ui.canvas.Pt.new(mx, bh - 2.0f32), bone_tick)
+                ctx.line(ui.canvas.Pt.new(mx - 2.2f32, 2.4f32), ui.canvas.Pt.new(mx + 2.2f32, 2.4f32), cap_tick)
+                ctx.line(ui.canvas.Pt.new(mx - 2.2f32, bh - 2.4f32), ui.canvas.Pt.new(mx + 2.2f32, bh - 2.4f32), cap_tick)
+            }
+        })
+
+        // Floating translucent reset countdown pill on right edge
+        if !reset_label.is_empty() {
+            v.row("r_wrap", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .End
+                pad: ui.Insets { top: 0.0, bottom: 0.0, left: 0.0, right: 6.0 }
+            }) { mut v =>
+                v.row("r_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: reset_pill_st }) { mut v =>
+                    v.text("r_txt", "↻ $reset_label", reset_txt_st)
+                }
+            }
+        }
+    }
+}
+
+fn usage_direction_switch(mut v: ui.View<Msg>, show_remaining: bool, slide_pos: f32) {
+    let active: u64 = if show_remaining { 0u64 } else { 1u64 }
+    flesh_sliding_pill(
+        mut v,
+        "dir_sw",
+        ["% left", "% used"],
+        active,
+        slide_pos,
+        66.0f32,
+        24.0f32,
+        false,
+        { idx =>
+            if idx == active { Msg.EditNoop } else { Msg.ToggleUsageDirection }
+        },
+    )
+}
+
+priv fn draw_usage_window_card(
+    mut v: ui.View<Msg>,
+    key: str,
+    win: flesh.agents.UsageWindow,
+    show_remaining: bool,
+    bar_w: f32,
+    is_mobile: bool,
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_bg_panel())
+        border: .Some(col_border())
+        border_w: 1.0
+        radius: 20.0
+        pad: ui.Insets.all(12.0)
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(col_sinew())
+        font: ui.Font.sized(12.5, 1u8)
+    })
+    let pct_st = v.style(ui.Style {
+        color: .Some(col_bone())
+        font: ui.Font.sized(24.0, 2u8)
+    })
+    let suffix_st = v.style(ui.Style {
+        color: .Some(col_sinew())
+        font: ui.Font.sized(12.0, 0u8)
+    })
+    let pace_ok_st = v.style(ui.Style {
+        color: .Some(ui.Color.with_alpha(col_bone(), 0.74f32))
+        font: ui.Font.sized(11.0, 0u8)
+    })
+    let pace_hot_st = v.style(ui.Style {
+        color: .Some(col_flesh_rose())
+        font: ui.Font.sized(11.0, 1u8)
+    })
+
+    let used_i = (win.used_pct + 0.5).to_u64()
+    let clamped_i = if used_i > 100u64 { 100u64 } else { used_i }
+    let shown_i = if show_remaining { 100u64 - clamped_i } else { clamped_i }
+    let unit_lbl = if show_remaining { "left" } else { "used" }
+    let over_pace = win.pace_pct > 2.0 && win.used_pct > win.pace_pct + 8.0
+    let pace_note = if win.source == "estimated" && clamped_i == 0u64 {
+        "idle"
+    } else if over_pace {
+        "above pace"
+    } else if win.pace_pct > 2.0 {
+        "on pace"
+    } else {
+        win.source.clone()
+    }
+
+    if is_mobile {
+        v.col(key, ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+            v.row("mh", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("wl", win.label.clone(), lbl_st)
+                v.row("mv", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("wp", "${shown_i}%", pct_st)
+                    v.text("wu", "$unit_lbl · $pace_note", if over_pace { pace_hot_st } else { pace_ok_st })
+                }
+            }
+            flesh_usage_bar(mut v, "bar", win.provider, win.used_pct, win.pace_pct, show_remaining, win.reset_label, bar_w)
+        }
+    } else {
+        v.row(key, ui.Box { w: .Fill, align: .Center, gap: 18.0, style: card_st }) { mut v =>
+            v.col("left", ui.Box { w: .Fixed(164.0), gap: 3.0 }) { mut v =>
+                v.text("wl", win.label.clone(), lbl_st)
+                v.row("val", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+                    v.text("wp", "${shown_i}%", pct_st)
+                    v.text("wu", unit_lbl, suffix_st)
+                }
+                v.text("wpace", pace_note, if over_pace { pace_hot_st } else { pace_ok_st })
+            }
+            v.row("right", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                flesh_usage_bar(mut v, "bar", win.provider, win.used_pct, win.pace_pct, show_remaining, win.reset_label, bar_w)
+            }
+        }
+    }
+}
+
+priv struct UsageMetric {
+    key: str
+    label: str
+    value: str
+    sub: str
+    accent: bool
+}
+
+priv fn usage_metric_card(mut v: ui.View<Msg>, m: UsageMetric) {
+    let st = v.style(ui.Style {
+        bg: .Some(col_bg_panel())
+        border: .Some(if m.accent { col_border_bone() } else { col_border() })
+        border_w: 1.0
+        radius: 20.0
+        pad: ui.Insets.all(12.0)
+    })
+    let l_st = style_section_label(mut v)
+    let v_st = v.style(ui.Style {
+        color: .Some(if m.accent { col_bone() } else { col_flesh_rose() })
+        font: ui.Font.sized(22.0, 2u8)
+    })
+    let s_st = style_muted(mut v)
+    v.col(m.key, ui.Box { gap: 4.0, style: st }) { mut v =>
+        v.text_box("l", m.label, .Fill, .Hug, l_st)
+        v.text_box("v", m.value, .Fill, .Hug, v_st)
+        v.text_box("s", m.sub, .Fill, .Hug, s_st)
+    }
+}
+
+pub fn draw_usage_view(s: FleshState, mut v: ui.View<Msg>) {
+    let sec_st = style_section_label(mut v)
+    let title_st = style_title(mut v)
+    let body_st = style_body(mut v)
+    let muted_st = style_muted(mut v)
+    let sep_st = style_hairline(mut v)
+    let is_mobile = v.width() > 1.0f32 && v.width() < 780.0f32
+    let show_rem = s.orch.settings.usage_show_remaining
+    let allow_ag = s.orch.settings.allow_agent_usage_access
+    let usage = s.orch.usage.clone()
+    let pf = s.usage_provider_filter.clone()
+
+    let vp_w = if v.width() > 1.0f32 { v.width() } else { 1280.0f32 }
+    let content_w = if is_mobile {
+        vp_w - 24.0f32
+    } else {
+        let avail = vp_w - s.sidebar_anim_w - 48.0f32
+        if avail > 960.0f32 { 960.0f32 } else if avail < 420.0f32 { 420.0f32 } else { avail }
+    }
+    let bar_w = if is_mobile {
+        content_w - 28.0f32
+    } else {
+        content_w - 210.0f32
+    }
+
+    v.col("usage_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // Top header bar (T3-inspired Usage / Provider filters | Cost / Tokens / Limits | Refresh / Close)
+        let hdr_st = style_header_bar(mut v)
+        if is_mobile {
+            v.col("u_mhdr", ui.Box { w: .Fill, gap: 8.0, style: hdr_st }) { mut v =>
+                v.row("u_mt", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.row("u_mtl", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        flesh_icon_button(mut v, "u_mm", "menu", "Open menu", false, "ghost", 30.0, Msg.ToggleMobileDrawer)
+                        v.text("u_title", "Usage", title_st)
+                    }
+                    v.row("u_mtr", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                        flesh_icon_button(mut v, "u_mref", "refresh", "Refresh usage", false, "ghost", 30.0, Msg.RefreshUsage)
+                        flesh_icon_button(mut v, "u_mcls", "close", "Close usage", false, "ghost", 30.0, Msg.CloseUsage)
+                    }
+                }
+                v.row("u_mb", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                    flesh_sliding_pill(mut v, "u_mtabs", ["Limits", "Tokens", "Cost"], s.usage_tab, s.seg_usage_tab_pos, 64.0f32, 24.0f32, false, { idx => Msg.SelectUsageTab(idx) })
+                    usage_direction_switch(mut v, show_rem, s.seg_usage_dir_pos)
+                }
+            }
+        } else {
+            v.row("u_topbar", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0, style: hdr_st }) { mut v =>
+                v.row("u_tl", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("u_title", "Usage", title_st)
+                    let prov_idx: u64 = if pf == "claude" {
+                        1u64
+                    } else if pf == "antigravity" {
+                        2u64
+                    } else if pf == "codex" {
+                        3u64
+                    } else if pf == "opencode" {
+                        4u64
+                    } else {
+                        0u64
+                    }
+                    flesh_sliding_pill(
+                        mut v,
+                        "u_prov_pill",
+                        ["All", "Claude", "Antigravity", "Codex", "OpenCode"],
+                        prov_idx,
+                        s.seg_usage_prov_pos,
+                        84.0f32,
+                        25.0f32,
+                        false,
+                        { idx =>
+                            let pk = if idx == 1u64 { "claude" } else if idx == 2u64 { "antigravity" } else if idx == 3u64 { "codex" } else if idx == 4u64 { "opencode" } else { "all" }
+                            Msg.SetUsageProviderFilter(pk)
+                        },
+                    )
+                }
+                v.row("u_tr", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    flesh_sliding_pill(mut v, "u_tabs", ["Limits", "Tokens", "Cost"], s.usage_tab, s.seg_usage_tab_pos, 72.0f32, 25.0f32, false, { idx => Msg.SelectUsageTab(idx) })
+                    flesh_icon_button(mut v, "u_ref", "refresh", "Refresh usage telemetry", false, "ghost", 30.0, Msg.RefreshUsage)
+                    flesh_icon_button(mut v, "u_cls", "close", "Close usage", false, "ghost", 30.0, Msg.CloseUsage)
+                }
+            }
+        }
+        v.rect("u_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+
+        // Control ribbon directly above the bars:
+        //   Left:  Reversible Direction Switch (% left <-> % used)
+        //   Right: Agent Tool Access Toggle
+        let ctrl_st = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(0x100E10u32, 0.28))
+            pad: if is_mobile { ui.Insets.xy(12.0, 9.0) } else { ui.Insets.xy(22.0, 10.0) }
+        })
+        if is_mobile {
+            v.col("u_ctrl_m", ui.Box { w: .Fill, gap: 8.0, style: ctrl_st }) { mut v =>
+                v.row("u_cm1", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.text("u_ag_lbl", "Allow agents to read usage", muted_st)
+                    flesh_mini_toggle(mut v, "u_ag_tog", "Allow agents to read usage", allow_ag, Msg.ToggleAgentUsageAccess)
+                }
+            }
+        } else {
+            v.row("u_ctrl", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 14.0, style: ctrl_st }) { mut v =>
+                v.row("u_ctrl_l", ui.Box { w: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                    v.text("u_dir_lbl", "BAR DIRECTION", sec_st)
+                    usage_direction_switch(mut v, show_rem, s.seg_usage_dir_pos)
+                }
+                v.row("u_ctrl_r", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("u_ag_lbl", "Allow agents to read usage", body_st)
+                    flesh_mini_toggle(mut v, "u_ag_tog", "Allow agents to read usage", allow_ag, Msg.ToggleAgentUsageAccess)
+                }
+            }
+        }
+        v.rect("u_sep2", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+
+        // Main scrollable content body
+        let body_pad = if is_mobile { ui.Insets.all(12.0) } else { ui.Insets.xy(22.0, 18.0) }
+        v.scroll("u_scroll", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: body_pad }) { mut v =>
+            if s.usage_tab == 0u64 {
+                // TAB 0: RATE LIMITS — show real live quota windows only (omit unconfigured idle placeholders)
+                let any_live = for wi in 0..usage.windows.len() {
+                    if usage.windows[wi].source == "live" {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                let ordered_provs: Vec<(str, str)> = [
+                    ("claude", "Claude"),
+                    ("antigravity", "Antigravity"),
+                    ("codex", "Codex"),
+                    ("opencode", "OpenCode"),
+                ]
+                for pi in 0..ordered_provs.len() {
+                    let (pkey, plbl) = ordered_provs[pi].clone()
+                    if pf != "all" && pf != pkey {
+                        continue
+                    }
+                    let p_wins: Vec<flesh.agents.UsageWindow> = []
+                    for wi in 0..usage.windows.len() {
+                        if usage.windows[wi].provider == pkey {
+                            if !any_live || usage.windows[wi].source == "live" || usage.windows[wi].used_pct > 0.0 {
+                                p_wins.push(usage.windows[wi].clone())
+                            }
+                        }
+                    }
+                    if p_wins.is_empty() {
+                        continue
+                    }
+                    v.col("u_grp_${pkey}", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        v.row("u_gh_${pkey}", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.row("u_ghl", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                usage_provider_glyph(mut v, "gl_${pkey}", pkey.clone())
+                                v.text("gn", plbl, body_st)
+                            }
+                            // Subtle provider turn/token count on the right
+                            for si in 0..usage.providers.len() {
+                                if usage.providers[si].provider == pkey {
+                                    let ps = usage.providers[si].clone()
+                                    let ptot = ps.input_tokens + ps.output_tokens + ps.cache_read_tokens + ps.thinking_tokens
+                                    let note = if ps.turns > 0u64 {
+                                        "${ps.turns} runs · ${flesh.agents.format_tokens_short(ptot)} tok · ${flesh.agents.format_usd_short(ps.cost_usd)}"
+                                    } else {
+                                        "Synced"
+                                    }
+                                    v.text("gstat", note, muted_st)
+                                }
+                            }
+                        }
+                        for wi in 0..p_wins.len() {
+                            draw_usage_window_card(mut v, "wc_${pkey}_${wi}", p_wins[wi].clone(), show_rem, bar_w, is_mobile)
+                        }
+                    }
+                }
+            } else {
+                // TAB 1 (Tokens) & TAB 2 (Cost)
+                let is_cost = s.usage_tab == 2u64
+                let filtered = flesh.agents.filter_usage_snapshot(usage.clone(), pf.clone())
+                let total_turns: u64 = 0u64
+                let total_in: u64 = 0u64
+                let total_out: u64 = 0u64
+                let total_cache: u64 = 0u64
+                for i in 0..filtered.providers.len() {
+                    total_turns += filtered.providers[i].turns
+                    total_in += filtered.providers[i].input_tokens
+                    total_out += filtered.providers[i].output_tokens
+                    total_cache += filtered.providers[i].cache_read_tokens
+                }
+
+                // Top summary metric strip
+                let mcols: Vec<ui.GridTrack> = if is_mobile {
+                    [ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0)]
+                } else if is_cost {
+                    [ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0)]
+                } else {
+                    [ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0)]
+                }
+                v.grid("u_sum_grid", ui.Box { gap: 10.0 }, mcols) { mut v =>
+                    if is_cost {
+                        usage_metric_card(mut v, UsageMetric { key: "um_1", label: "TOTAL SPEND", value: flesh.agents.format_usd_short(filtered.total_cost_usd), sub: "Tracked live spend", accent: true })
+                        usage_metric_card(mut v, UsageMetric { key: "um_2", label: "AGENT RUNS", value: "$total_turns", sub: "Completed turns", accent: false })
+                        usage_metric_card(mut v, UsageMetric { key: "um_3", label: "TOTAL TOKENS", value: flesh.agents.format_tokens_short(filtered.total_tokens), sub: "Across providers", accent: false })
+                    } else {
+                        usage_metric_card(mut v, UsageMetric { key: "um_1", label: "TOTAL TOKENS", value: flesh.agents.format_tokens_short(filtered.total_tokens), sub: "$total_turns runs recorded", accent: true })
+                        usage_metric_card(mut v, UsageMetric { key: "um_2", label: "INPUT TOKENS", value: flesh.agents.format_tokens_short(total_in), sub: "Prompt + context", accent: false })
+                        usage_metric_card(mut v, UsageMetric { key: "um_3", label: "OUTPUT TOKENS", value: flesh.agents.format_tokens_short(total_out), sub: "Generated response", accent: false })
+                        usage_metric_card(mut v, UsageMetric { key: "um_4", label: "CACHE READ", value: flesh.agents.format_tokens_short(total_cache), sub: "Cached prefix hits", accent: false })
+                    }
+                }
+
+                // Per-provider share cards with dithered gradient bars
+                flesh_card(
+                    mut v,
+                    "u_prov_card",
+                    if is_cost { "Spend by Provider" } else { "Token Volume by Provider" },
+                    if is_cost { "Accumulated USD cost captured from live streaming agent runs" } else { "Input, output, cache-read, and thinking tokens across installed harnesses" },
+                ) { mut v =>
+                    let denom = if is_cost {
+                        if filtered.total_cost_usd > 0.0001 { filtered.total_cost_usd } else { 1.0 }
+                    } else {
+                        if filtered.total_tokens > 0u64 { filtered.total_tokens.to_f64() } else { 1.0 }
+                    }
+                    let share_w = if is_mobile { content_w - 48.0f32 } else { content_w - 230.0f32 }
+                    for pi in 0..filtered.providers.len() {
+                        let ps = filtered.providers[pi].clone()
+                        let p_tok = ps.input_tokens + ps.output_tokens + ps.cache_read_tokens + ps.thinking_tokens
+                        let share_pct = if is_cost {
+                            (ps.cost_usd / denom) * 100.0
+                        } else {
+                            (p_tok.to_f64() / denom) * 100.0
+                        }
+                        let right_lbl = if is_cost {
+                            flesh.agents.format_usd_short(ps.cost_usd)
+                        } else {
+                            "${flesh.agents.format_tokens_short(p_tok)} tok"
+                        }
+                        v.col("up_row_${pi}", ui.Box { gap: 6.0 }) { mut v =>
+                            v.row("up_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.row("up_hl", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                    usage_provider_glyph(mut v, "pgl_${pi}", ps.provider.clone())
+                                    v.text("pnm", ps.label.clone(), body_st)
+                                    flesh_badge(mut v, "pt", "${ps.turns} runs", "muted")
+                                }
+                                v.text("pdet", "in ${flesh.agents.format_tokens_short(ps.input_tokens)} · out ${flesh.agents.format_tokens_short(ps.output_tokens)} · cache ${flesh.agents.format_tokens_short(ps.cache_read_tokens)} · $right_lbl", muted_st)
+                            }
+                            flesh_usage_bar(mut v, "pbar_${pi}", ps.provider, share_pct, 0.0, false, right_lbl, share_w)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

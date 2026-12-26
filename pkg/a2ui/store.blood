@@ -1,0 +1,457 @@
+namespace flesh.a2ui
+
+@derive(Eq)
+pub struct SurfaceStore {
+    pub surfaces: Vec<Surface> = []
+    pub revision: u64 = 0
+}
+
+pub fn store_new() -> SurfaceStore {
+    SurfaceStore { surfaces: [], revision: 0 }
+}
+
+fn find_surface_index(st: SurfaceStore, surface_id: str) -> Option<u64> {
+    for i in 0..st.surfaces.len() {
+        if st.surfaces[i].id == surface_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn ensure_surface_index(mut st: SurfaceStore, surface_id: str) -> u64 {
+    if find_surface_index(st, surface_id) is .Some(idx) {
+        return idx
+    }
+    let idx = st.surfaces.len()
+    st.surfaces.push(surface_new(surface_id, surface_id, "root"))
+    idx
+}
+
+pub fn store_apply(mut st: SurfaceStore, move msg: Message) {
+    match move msg {
+        Message.CreateSurface { surface_id, title, root_id } => {
+            let idx = ensure_surface_index(mut st, surface_id)
+            st.surfaces[idx].title = title
+            st.surfaces[idx].root_id = root_id
+            st.surfaces[idx].revision += 1
+            st.revision += 1
+        }
+        Message.SurfaceUpdate { surface_id, components } => {
+            let idx = ensure_surface_index(mut st, surface_id)
+            for i in 0..components.len() {
+                let s = st.surfaces[idx].clone()
+                surface_upsert_component(mut s, components[i].clone())
+                st.surfaces[idx] = move s
+            }
+            st.revision += 1
+        }
+        Message.DataModelUpdate { surface_id, path, value } => {
+            let idx = ensure_surface_index(mut st, surface_id)
+            let cur_data = st.surfaces[idx].data.clone()
+            st.surfaces[idx].data = json_set_path(move cur_data, path, move value)
+            st.surfaces[idx].revision += 1
+            st.revision += 1
+        }
+        Message.BeginRendering { surface_id, root_id } => {
+            let idx = ensure_surface_index(mut st, surface_id)
+            if !root_id.is_empty() {
+                st.surfaces[idx].root_id = root_id
+            }
+            st.surfaces[idx].ready = true
+            st.surfaces[idx].revision += 1
+            st.revision += 1
+        }
+        Message.DeleteSurface { surface_id } => {
+            let next: Vec<Surface> = []
+            for i in 0..st.surfaces.len() {
+                if st.surfaces[i].id != surface_id {
+                    next.push(st.surfaces[i].clone())
+                }
+            }
+            st.surfaces = move next
+            st.revision += 1
+        }
+    }
+}
+
+fn subtree_contains_any(s: Surface, node_id: str, protected_ids: Vec<str>, depth: u64) -> bool {
+    if depth > 16u64 {
+        return false
+    }
+    if protected_ids.contains(node_id) {
+        return true
+    }
+    let .Some(comp) = surface_find_component(s, node_id) else { return false }
+    for i in 0..comp.children.len() {
+        if subtree_contains_any(s, comp.children[i], protected_ids, depth + 1u64) {
+            return true
+        }
+    }
+    false
+}
+
+/// Applies an A2UI message while enforcing:
+/// 1. Locked components cannot be overwritten or deleted.
+/// 2. Container updates (e.g. `root.children`) cannot drop existing locked or liked children/subtrees.
+pub fn store_apply_with_curation(
+    mut st: SurfaceStore,
+    move msg: Message,
+    locked_keys: Vec<str>,
+    liked_keys: Vec<str>,
+) {
+    match move msg {
+        Message.SurfaceUpdate { surface_id, components } => {
+            let idx = ensure_surface_index(mut st, surface_id)
+            let prefix = "${surface_id}:"
+            let protected_cids: Vec<str> = []
+            for i in 0..locked_keys.len() {
+                if locked_keys[i].starts_with(prefix) {
+                    protected_cids.push(locked_keys[i][prefix.len()..locked_keys[i].len()].clone())
+                }
+            }
+            for i in 0..liked_keys.len() {
+                if liked_keys[i].starts_with(prefix) {
+                    let cid = liked_keys[i][prefix.len()..liked_keys[i].len()].clone()
+                    if !protected_cids.contains(cid) {
+                        protected_cids.push(move cid)
+                    }
+                }
+            }
+
+            for i in 0..components.len() {
+                let comp = components[i].clone()
+                let key = "${surface_id}:${comp.id}"
+                let existing_opt = surface_find_component(st.surfaces[idx], comp.id)
+                if locked_keys.contains(key) && existing_opt.is_some() {
+                    // Protected locked element: preserve existing component untouched.
+                    continue
+                }
+                // If updating an existing container, ensure no locked or liked child subtrees are accidentally dropped.
+                if existing_opt is .Some(existing) && !existing.children.is_empty() && !protected_cids.is_empty() {
+                    let kept_missing: Vec<str> = []
+                    for ci in 0..existing.children.len() {
+                        let old_child = existing.children[ci].clone()
+                        if !comp.children.contains(old_child)
+                            && subtree_contains_any(st.surfaces[idx], old_child, protected_cids, 0u64)
+                        {
+                            kept_missing.push(move old_child)
+                        }
+                    }
+                    if !kept_missing.is_empty() {
+                        let merged: Vec<str> = []
+                        for k in 0..kept_missing.len() {
+                            merged.push(kept_missing[k].clone())
+                        }
+                        for c in 0..comp.children.len() {
+                            merged.push(comp.children[c].clone())
+                        }
+                        comp.children = move merged
+                    }
+                }
+                let s = st.surfaces[idx].clone()
+                surface_upsert_component(mut s, move comp)
+                st.surfaces[idx] = move s
+            }
+            st.revision += 1
+        }
+        Message.DeleteSurface { surface_id } => {
+            let prefix = "${surface_id}:"
+            for i in 0..locked_keys.len() {
+                if locked_keys[i].starts_with(prefix) {
+                    return
+                }
+            }
+            for i in 0..liked_keys.len() {
+                if liked_keys[i].starts_with(prefix) {
+                    return
+                }
+            }
+            store_apply(mut st, Message.DeleteSurface { surface_id })
+        }
+        other => store_apply(mut st, move other)
+    }
+}
+
+pub fn store_apply_respecting_locks(mut st: SurfaceStore, move msg: Message, locked_keys: Vec<str>) {
+    store_apply_with_curation(mut st, move msg, locked_keys, [])
+}
+
+pub fn store_apply_jsonl_with_curation(
+    mut st: SurfaceStore,
+    text: str,
+    locked_keys: Vec<str>,
+    liked_keys: Vec<str>,
+) -> u64 {
+    let applied: u64 = 0
+    let lines = extract_a2ui_lines(text)
+    for i in 0..lines.len() {
+        let parsed = try { parse_jsonl_line(lines[i])? } catch { ParseError { .. } => .None }
+        if parsed is .Some(msg) {
+            store_apply_with_curation(mut st, move msg, locked_keys, liked_keys)
+            applied += 1
+        }
+    }
+    applied
+}
+
+pub fn store_apply_jsonl_respecting_locks(mut st: SurfaceStore, text: str, locked_keys: Vec<str>) -> u64 {
+    store_apply_jsonl_with_curation(mut st, text, locked_keys, [])
+}
+
+fn pref_tag_for(prefs: Vec<UiElementPref>, sid: str, cid: str) -> str {
+    for i in 0..prefs.len() {
+        if prefs[i].surface_id == sid && prefs[i].component_id == cid {
+            if prefs[i].status == "locked" {
+                return " [LOCKED]"
+            }
+            if prefs[i].status == "liked" {
+                return " [LIKED]"
+            }
+        }
+    }
+    ""
+}
+
+/// Produces a compact, deterministic inventory of all currently rendered A2UI surfaces
+/// and components so agents can make targeted, incremental edits instead of replacing everything.
+pub fn store_summarize_for_prompt(st: SurfaceStore, prefs: Vec<UiElementPref>) -> str {
+    if st.surfaces.is_empty() {
+        return "(no active surfaces)"
+    }
+    let out: Vec<str> = []
+    for si in 0..st.surfaces.len() {
+        let surf = st.surfaces[si].clone()
+        out.push("- Surface \"${surf.id}\" (title: \"${surf.title}\", root: \"${surf.root_id}\"):")
+        for ci in 0..surf.components.len() {
+            let c = surf.components[ci].clone()
+            let kname = component_kind_name(c.kind)
+            let lbl = surface_resolve_str(surf, c.label)
+            let txt = if lbl.is_empty() { surface_resolve_str(surf, c.text) } else { lbl }
+            let preview = if txt.is_empty() {
+                ""
+            } else if txt.len() > 60 {
+                let cut = txt.floor_char_boundary(57u64)
+                " \"${txt[0..cut]}...\""
+            } else {
+                " \"$txt\""
+            }
+            let children_note = if c.children.is_empty() {
+                ""
+            } else {
+                " children=[${std.text.join(c.children, ", ")}]"
+            }
+            let tag = pref_tag_for(prefs, surf.id, c.id)
+            out.push("  * ${c.id} [$kname]$preview$tag$children_note")
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn store_remove_component(mut st: SurfaceStore, surface_id: str, component_id: str) -> bool {
+    let .Some(idx) = find_surface_index(st, surface_id) else { return false }
+    let s = st.surfaces[idx].clone()
+    let ok = surface_remove_component(mut s, component_id)
+    if ok {
+        st.surfaces[idx] = move s
+        st.revision += 1
+    }
+    ok
+}
+
+pub fn store_apply_jsonl(mut st: SurfaceStore, text: str) -> u64 {
+    let applied: u64 = 0
+    let lines = extract_a2ui_lines(text)
+    for i in 0..lines.len() {
+        let parsed = try { parse_jsonl_line(lines[i])? } catch { ParseError { .. } => .None }
+        if parsed is .Some(msg) {
+            store_apply(mut st, move msg)
+            applied += 1
+        }
+    }
+    applied
+}
+
+pub fn store_get_surface(st: SurfaceStore, surface_id: str) -> Option<Surface> {
+    if find_surface_index(st, surface_id) is .Some(idx) {
+        .Some(st.surfaces[idx].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn store_set_data_path(mut st: SurfaceStore, surface_id: str, path: str, move val: JsonVal) {
+    store_apply(mut st, Message.DataModelUpdate { surface_id: surface_id.clone(), path: path.clone(), value: move val })
+}
+
+pub fn store_trigger_action(st: SurfaceStore, surface_id: str, component_id: str) -> Option<UserAction> {
+    let .Some(surface) = store_get_surface(st, surface_id) else { return .None }
+    let .Some(comp) = surface_find_component(surface, component_id) else { return .None }
+    let .Some(act) = comp.action else { return .None }
+
+    let payload = json_empty_obj()
+    for i in 0..act.context.len() {
+        let entry = act.context[i].clone()
+        let resolved = surface_resolve_str(surface, entry.value)
+        payload = json_obj_set(move payload, entry.key, json_str(resolved))
+    }
+    .Some(UserAction {
+        surface_id: surface_id.clone()
+        component_id: component_id.clone()
+        name: act.name
+        payload: move payload
+    })
+}
+
+pub fn store_export_jsonl(st: SurfaceStore) -> str {
+    let parts: Vec<str> = []
+    for i in 0..st.surfaces.len() {
+        parts.push(encode_surface_jsonl(st.surfaces[i]))
+    }
+    std.text.join(parts, "\n")
+}
+
+pub struct UiInjectSpec {
+    pub surface_id: str = "workspace"
+    pub title: str = ""
+    /// "below" (default) | "above" | "replace" | "new_tab"
+    pub position: str = "below"
+    pub anchor_id: str = ""
+    pub components_json: str
+}
+
+/// Surgically injects A2UI components into an existing surface (`above`, `below`, `replace`)
+/// or opens a fresh surface tab (`new_tab`) without requiring agents to rewrite the full UI tree.
+/// Honors all Locked and Liked curation rules.
+pub fn store_inject_components(
+    mut st: SurfaceStore,
+    spec: UiInjectSpec,
+    locked_keys: Vec<str>,
+    liked_keys: Vec<str>,
+) -> Result<u64, str> {
+    let pos = spec.position.trim().lower()
+    let eff_pos = if pos == "above" || pos == "below" || pos == "replace" || pos == "new_tab" { pos } else { "below" }
+    let sid = if !spec.surface_id.trim().is_empty() {
+        spec.surface_id.trim()
+    } else if eff_pos == "new_tab" {
+        "tab-${st.surfaces.len() + 1u64}"
+    } else {
+        "workspace"
+    }
+    let raw_comps = spec.components_json.trim()
+    if raw_comps.is_empty() {
+        return Result.Err("components JSON array is required")
+    }
+    let env_line = "{\"updateComponents\":{\"surfaceId\":${std.json.encode(sid)},\"components\":$raw_comps}}"
+    let parsed_opt = try { parse_jsonl_line(env_line)? } catch {
+        ParseError { message, .. } => return Result.Err("invalid A2UI components JSON: $message")
+    }
+    let .Some(Message.SurfaceUpdate { surface_id: _, components }) = move parsed_opt else {
+        return Result.Err("expected JSON array of A2UI components")
+    }
+    if components.is_empty() {
+        return Result.Err("components array is empty")
+    }
+
+    // Collect top-level component IDs (those not referenced as children of another injected component)
+    let child_refs: Vec<str> = []
+    let has_root_comp = false
+    for i in 0..components.len() {
+        if components[i].id == "root" {
+            has_root_comp = true
+        }
+        for ci in 0..components[i].children.len() {
+            child_refs.push(components[i].children[ci].clone())
+        }
+    }
+    let top_ids: Vec<str> = []
+    for i in 0..components.len() {
+        let cid = components[i].id
+        if cid != "root" && !child_refs.contains(cid) && !top_ids.contains(cid) {
+            top_ids.push(cid.clone())
+        }
+    }
+
+    let count = components.len()
+    if eff_pos == "new_tab" {
+        let ttl = if spec.title.trim().is_empty() { sid.clone() } else { spec.title.trim() }
+        store_apply(mut st, Message.CreateSurface { surface_id: sid.clone(), title: ttl, root_id: "root" })
+        if !has_root_comp && !top_ids.is_empty() {
+            let root_comp = Component {
+                id: "root"
+                kind: ComponentKind.Column
+                children: top_ids.clone()
+            }
+            let with_root: Vec<Component> = [move root_comp]
+            for i in 0..components.len() {
+                with_root.push(components[i].clone())
+            }
+            store_apply_with_curation(mut st, Message.SurfaceUpdate { surface_id: sid.clone(), components: move with_root }, locked_keys, liked_keys)
+        } else {
+            store_apply_with_curation(mut st, Message.SurfaceUpdate { surface_id: sid.clone(), components: move components }, locked_keys, liked_keys)
+        }
+        store_apply(mut st, Message.BeginRendering { surface_id: sid, root_id: "root" })
+        return Result.Ok(count)
+    }
+
+    // Upsert injected components into target surface (honoring locks/likes)
+    store_apply_with_curation(mut st, Message.SurfaceUpdate { surface_id: sid.clone(), components: move components }, locked_keys, liked_keys)
+
+    if eff_pos == "replace" || has_root_comp || top_ids.is_empty() {
+        return Result.Ok(count)
+    }
+
+    // Splice top-level injected IDs into the surface's root container children (`above` / `below` / `anchor_id`)
+    let .Some(sidx) = find_surface_index(st, sid) else { return Result.Ok(count) }
+    let root_id = st.surfaces[sidx].root_id.clone()
+    let r_opt: Option<u64> = .None
+    for ci in 0..st.surfaces[sidx].components.len() {
+        if st.surfaces[sidx].components[ci].id == root_id {
+            r_opt = .Some(ci)
+            break
+        }
+    }
+    let .Some(ridx) = r_opt else { return Result.Ok(count) }
+
+    let existing = st.surfaces[sidx].components[ridx].children.clone()
+    let to_insert: Vec<str> = []
+    for i in 0..top_ids.len() {
+        if !existing.contains(top_ids[i]) {
+            to_insert.push(top_ids[i].clone())
+        }
+    }
+    if to_insert.is_empty() {
+        return Result.Ok(count)
+    }
+
+    let next_children: Vec<str> = []
+    let anchor = spec.anchor_id.trim()
+    let inserted = false
+    if !anchor.is_empty() {
+        for i in 0..existing.len() {
+            let cur = existing[i].clone()
+            if cur == anchor && eff_pos == "above" {
+                for j in 0..to_insert.len() { next_children.push(to_insert[j].clone()) }
+                inserted = true
+            }
+            next_children.push(cur.clone())
+            if cur == anchor && eff_pos == "below" {
+                for j in 0..to_insert.len() { next_children.push(to_insert[j].clone()) }
+                inserted = true
+            }
+        }
+    }
+    if !inserted {
+        if eff_pos == "above" {
+            for j in 0..to_insert.len() { next_children.push(to_insert[j].clone()) }
+            for i in 0..existing.len() { next_children.push(existing[i].clone()) }
+        } else {
+            for i in 0..existing.len() { next_children.push(existing[i].clone()) }
+            for j in 0..to_insert.len() { next_children.push(to_insert[j].clone()) }
+        }
+    }
+    st.surfaces[sidx].components[ridx].children = move next_children
+    st.surfaces[sidx].revision += 1u64
+    st.revision += 1u64
+    Result.Ok(count)
+}

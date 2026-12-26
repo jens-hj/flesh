@@ -1,0 +1,93 @@
+namespace flesh.ui
+
+test "headless pkg/ui renders A2UI workspace, model switcher, and settings view" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let s = state_demo()
+        let w = ui.Scene.open<Msg>(256, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert s.orch.projects[0].kind == flesh.project.Kind.Blood
+        assert s.orch.store.surfaces.len() == 2
+
+        // Switch model via UI message
+        let cmds = ui.Cmds.new<Msg>()
+        handle_msg(mut s, Msg.SelectModel { agent: flesh.agents.AgentKind.Claude, model: "claude-fable-5-2" }, mut cmds)
+        assert flesh.agents.orchestrator_active_model(s.orch) == "claude-fable-5-2"
+
+        // Open settings and step frame
+        handle_msg(mut s, Msg.OpenSettings(1u64), mut cmds)
+        assert s.show_settings
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        // Switch project closes settings & adapts workspace
+        handle_msg(mut s, Msg.SelectProject(1), mut cmds)
+        assert !s.show_settings
+        assert s.orch.active_idx == 1
+        assert s.status_banner.contains("Rust")
+
+        // Trigger agent adaptation via A2UI action -> new dynamic surface appears
+        handle_msg(mut s, Msg.AdaptWorkspaceNow, mut cmds)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert s.orch.store.surfaces.len() == 3
+
+        // Toggle composer agent picker and switch agent
+        handle_msg(mut s, Msg.ToggleAgentPicker, mut cmds)
+        assert s.show_agent_picker
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        handle_msg(mut s, Msg.SelectAgent(flesh.agents.AgentKind.Antigravity), mut cmds)
+        assert !s.show_agent_picker
+        assert s.orch.active_agent == flesh.agents.AgentKind.Antigravity
+
+        // Simulate active run, queue with Ctrl+Enter (SubmitQueue), then steer with Enter (SubmitSteer)
+        s.orch.is_running = true
+        s.orch.active_prompt = "initial run"
+        s.prompt_field.set("follow-up queued")
+        handle_msg(mut s, Msg.SubmitQueue, mut cmds)
+        assert s.orch.message_queue.len() == 1
+        assert s.orch.message_queue[0].mode == "queue"
+
+        s.prompt_field.set("redirect now")
+        handle_msg(mut s, Msg.SubmitSteer, mut cmds)
+        assert s.orch.message_queue.len() == 2
+        assert s.orch.message_queue[0].mode == "steer"
+        assert s.orch.message_queue[0].prompt == "redirect now"
+
+        // Enter Edit Workspace mode, hover an element near bottom-right, lock/like/change/remove
+        handle_msg(mut s, Msg.ToggleEditMode, mut cmds)
+        assert s.edit_mode
+        handle_msg(mut s, Msg.EditHover { surface_id: "workspace", component_id: "hero_card", rx: 85i64, ry: 85i64 }, mut cmds)
+        assert s.edit_hover_edge == 3u64
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        handle_msg(mut s, Msg.EditToggleLock { surface_id: "workspace", component_id: "hero_card" }, mut cmds)
+        assert flesh.agents.orchestrator_ui_pref_status(s.orch, "workspace", "hero_card") == "locked"
+
+        handle_msg(mut s, Msg.EditToggleLike { surface_id: "workspace", component_id: "metrics_grid" }, mut cmds)
+        assert flesh.agents.orchestrator_ui_pref_status(s.orch, "workspace", "metrics_grid") == "liked"
+
+        handle_msg(mut s, Msg.EditRequestChange { surface_id: "workspace", component_id: "actions_card" }, mut cmds)
+        assert !s.edit_mode
+        assert s.prompt_field.value.contains("@ui[workspace:actions_card]")
+
+        handle_msg(mut s, Msg.EditRemoveElement { surface_id: "workspace", component_id: "files_card" }, mut cmds)
+        let .Some(ws) = flesh.a2ui.store_get_surface(s.orch.store, "workspace") else { assert false }
+        assert flesh.a2ui.surface_find_component(ws, "files_card").is_none()
+
+        // Inline attachments: add, render chip, remove, and submit with attachment
+        handle_msg(mut s, Msg.AddAttachment(flesh.agents.AttachmentRef {
+            id: "att-1"
+            name: "screen.png"
+            mime: "image/png"
+            size: 4096u64
+            path: "/tmp/att-1-screen.png"
+            is_image: true
+        }), mut cmds)
+        assert s.pending_attachments.len() == 1
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        handle_msg(mut s, Msg.RemoveAttachment("att-1"), mut cmds)
+        assert s.pending_attachments.is_empty()
+
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+}

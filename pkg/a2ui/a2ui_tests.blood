@@ -1,0 +1,110 @@
+namespace flesh.a2ui
+
+test "a2ui jsonl streaming and pointer binding" {
+    let st = store_new()
+    let stream = """
+{"createSurface":{"surfaceId":"workspace","title":"Workspace","root":"root"}}
+{"surfaceUpdate":{"surfaceId":"workspace","components":[{"id":"root","component":"Column","children":["hdr","btn"]},{"id":"hdr","component":"Heading","text":{"path":"/project/name"}},{"id":"btn","component":"Button","label":"Run Tests","action":{"name":"run_tests","context":[{"key":"cwd","value":{"path":"/project/path"}}]}}]}}
+{"dataModelUpdate":{"surfaceId":"workspace","path":"/","value":{"project":{"name":"flesh","path":"/tmp/flesh"}}}}
+{"beginRendering":{"surfaceId":"workspace","root":"root"}}
+"""
+    let count = store_apply_jsonl(mut st, stream)
+    assert count == 4
+
+    let .Some(surf) = store_get_surface(st, "workspace") else { assert false }
+    assert surf.ready
+    let .Some(hdr) = surface_find_component(surf, "hdr") else { assert false }
+    assert surface_resolve_str(surf, hdr.text) == "flesh"
+
+    let .Some(act) = store_trigger_action(st, "workspace", "btn") else { assert false }
+    assert act.name == "run_tests"
+    let encoded = encode_user_action(act)
+    assert encoded.contains("\"run_tests\"")
+    assert encoded.contains("/tmp/flesh")
+}
+
+test "a2ui extracts fenced blocks from agent text" {
+    let output = """
+Here is an updated UI panel for your project:
+```a2ui
+{"createSurface":{"surfaceId":"agent-panel","title":"Agent Panel","root":"r"}}
+{"updateComponents":{"surfaceId":"agent-panel","components":[{"id":"r","component":"Text","text":"Live from Claude"}]}}
+{"beginRendering":{"surfaceId":"agent-panel","root":"r"}}
+```
+Done!
+"""
+    let st = store_new()
+    let count = store_apply_jsonl(mut st, output)
+    assert count == 3
+    let .Some(surf) = store_get_surface(st, "agent-panel") else { assert false }
+    assert surf.ready
+    let .Some(r) = surface_find_component(surf, "r") else { assert false }
+    assert surface_resolve_str(surf, r.text) == "Live from Claude"
+}
+
+test "a2ui roundtrip export and delete surface" {
+    let st = store_new()
+    let s = surface_new("demo", "Demo", "root")
+    surface_upsert_component(mut s, Component {
+        id: "root"
+        kind: ComponentKind.Heading
+        text: bound_literal("Hello Blood")
+    })
+    s.ready = true
+    let jsonl = encode_surface_jsonl(s)
+    assert store_apply_jsonl(mut st, jsonl) == 4
+    assert st.surfaces.len() == 1
+
+    store_apply(mut st, Message.DeleteSurface { surface_id: "demo" })
+    assert st.surfaces.len() == 0
+}
+
+test "a2ui enforces locked components and supports immediate removal" {
+    let st = store_new()
+    let init = """
+{"createSurface":{"surfaceId":"workspace","title":"Workspace","root":"root"}}
+{"updateComponents":{"surfaceId":"workspace","components":[{"id":"root","component":"Column","children":["kept","discarded"]},{"id":"kept","component":"Heading","text":"Original Locked Title"},{"id":"discarded","component":"Text","text":"Unwanted template widget"}]}}
+{"beginRendering":{"surfaceId":"workspace","root":"root"}}
+"""
+    let _ = store_apply_jsonl(mut st, init)
+
+    // Attempt to overwrite locked component and delete its surface -> must be blocked
+    let locked: Vec<str> = ["workspace:kept"]
+    let hostile = """
+{"updateComponents":{"surfaceId":"workspace","components":[{"id":"kept","component":"Heading","text":"Overwritten!"}]}}
+{"deleteSurface":{"surfaceId":"workspace"}}
+"""
+    let _ = store_apply_jsonl_respecting_locks(mut st, hostile, locked)
+    let .Some(surf) = store_get_surface(st, "workspace") else { assert false }
+    let .Some(kept) = surface_find_component(surf, "kept") else { assert false }
+    assert surface_resolve_str(surf, kept.text) == "Original Locked Title"
+
+    // Immediately remove 'discarded' element -> stripped from components and root children
+    assert store_remove_component(mut st, "workspace", "discarded")
+    let .Some(surf2) = store_get_surface(st, "workspace") else { assert false }
+    assert surface_find_component(surf2, "discarded").is_none()
+    let .Some(root) = surface_find_component(surf2, "root") else { assert false }
+    assert root.children.len() == 1
+    assert root.children[0] == "kept"
+
+    // Container update that omits a locked/liked child must preserve it instead of wiping it out
+    let replacement = """
+{"updateComponents":{"surfaceId":"workspace","components":[{"id":"root","component":"Column","children":["added_widget"]},{"id":"added_widget","component":"Text","text":"New relevant panel"}]}}
+"""
+    let _ = store_apply_jsonl_with_curation(mut st, replacement, ["workspace:kept"], [])
+    let .Some(surf3) = store_get_surface(st, "workspace") else { assert false }
+    let .Some(root3) = surface_find_component(surf3, "root") else { assert false }
+    assert root3.children.contains("kept")
+    assert root3.children.contains("added_widget")
+
+    // Summary exposes existing surface IDs, component IDs, and curation tags for incremental editing
+    let summary = store_summarize_for_prompt(st, [UiElementPref {
+        surface_id: "workspace"
+        component_id: "kept"
+        status: "locked"
+    }])
+    assert summary.contains("Surface \"workspace\"")
+    assert summary.contains("kept [Heading]")
+    assert summary.contains("[LOCKED]")
+    assert summary.contains("added_widget [Text]")
+}

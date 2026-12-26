@@ -1,0 +1,544 @@
+namespace flesh.ui
+
+pub fn render_a2ui_surface(mut v: ui.View<Msg>, s: FleshState, surf: flesh.a2ui.Surface) {
+    if !surf.ready {
+        let muted = style_muted(mut v)
+        v.text_box("waiting", "Surface '${surf.title}' streaming...", .Fill, .Hug, muted)
+        return
+    }
+    render_node(mut v, s, surf, surf.root_id, 0u64)
+}
+
+fn render_children(mut v: ui.View<Msg>, s: FleshState, surf: flesh.a2ui.Surface, children: Vec<str>, depth: u64) {
+    for i in 0..children.len() {
+        render_node(mut v, s, surf, children[i].clone(), depth + 1u64)
+    }
+}
+
+fn is_inline_kind(k: flesh.a2ui.ComponentKind) -> bool {
+    match k {
+        flesh.a2ui.ComponentKind.Badge | flesh.a2ui.ComponentKind.Button => true
+        _ => false
+    }
+}
+
+const EDIT_WRAP_PAD: f32 = 3.0f32
+const CURATION_RIM_PAD: f32 = 2.0f32
+
+fn concentric_add(inner_r: f32, pad: f32) -> f32 {
+    if inner_r >= 90.0f32 {
+        99.0f32
+    } else {
+        inner_r + pad
+    }
+}
+
+/// Computes the exact outer corner radius of a component's own visual surface (before its edit wrapper).
+/// For transparent structural containers (Grid/Column/Row), recursively derives the corner radius from
+/// the rendered outer radius of its children so multi-layer Edit Mode outlines stay strictly concentric.
+fn component_content_radius(surf: flesh.a2ui.Surface, comp: flesh.a2ui.Component, edit_mode: bool, depth: u64) -> f32 {
+    if depth > 12u64 {
+        return 8.0f32
+    }
+    match comp.kind {
+        flesh.a2ui.ComponentKind.Card | flesh.a2ui.ComponentKind.Metric => 20.0f32
+        flesh.a2ui.ComponentKind.Tabs => 10.0f32
+        flesh.a2ui.ComponentKind.CodeBlock
+        | flesh.a2ui.ComponentKind.LogView
+        | flesh.a2ui.ComponentKind.Button
+        | flesh.a2ui.ComponentKind.Switch
+        | flesh.a2ui.ComponentKind.TextField => 8.0f32
+        flesh.a2ui.ComponentKind.Badge => 99.0f32
+        flesh.a2ui.ComponentKind.Grid | flesh.a2ui.ComponentKind.Column | flesh.a2ui.ComponentKind.Row => {
+            // Corner children determine the container's effective corner radius; check first & last child.
+            let best = 8.0f32
+            let found = false
+            for i in 0..comp.children.len() {
+                if i == 0u64 || i + 1u64 == comp.children.len() {
+                    if flesh.a2ui.surface_find_component(surf, comp.children[i].clone()) is .Some(ch) {
+                        let cr = component_rendered_outer_radius(surf, ch, edit_mode, depth + 1u64)
+                        if cr < 90.0f32 {
+                            if !found || cr > best {
+                                best = cr
+                                found = true
+                            }
+                        } else if !found {
+                            best = 11.0f32
+                            found = true
+                        }
+                    }
+                }
+            }
+            best
+        }
+        _ => 6.0f32
+    }
+}
+
+/// Computes the total rendered outer corner radius of a component, including its edit wrapper when active.
+fn component_rendered_outer_radius(surf: flesh.a2ui.Surface, comp: flesh.a2ui.Component, edit_mode: bool, depth: u64) -> f32 {
+    let base_r = component_content_radius(surf, comp, edit_mode, depth)
+    if !edit_mode {
+        return base_r
+    }
+    let is_root = comp.id == surf.root_id
+    match comp.kind {
+        flesh.a2ui.ComponentKind.Column | flesh.a2ui.ComponentKind.Row => base_r
+        flesh.a2ui.ComponentKind.Grid => {
+            if is_root {
+                base_r
+            } else {
+                concentric_add(base_r, EDIT_WRAP_PAD)
+            }
+        }
+        _ => concentric_add(base_r, EDIT_WRAP_PAD)
+    }
+}
+
+fn render_editable_wrap(
+    mut v: ui.View<Msg>,
+    s: FleshState,
+    sid: str,
+    cid: str,
+    key: str,
+    inline_w: bool,
+    inner_r: f32,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let pref = flesh.agents.orchestrator_ui_pref_status(s.orch, sid, cid)
+    let is_locked = pref == "locked"
+    let is_liked = pref == "liked"
+    let is_hovered = s.edit_mode && s.edit_hover_surface == sid && s.edit_hover_comp == cid
+    let w_sizing = if inline_w { ui.Sizing.Hug } else { ui.Sizing.Fill }
+
+    // Outside edit mode: show subtle concentric curation rim for locked/liked elements,
+    // and attach a zero-overhead right-click hook so ANY workspace element can be curated
+    // directly via the generalized radial context menu without entering Edit Mode!
+    if !s.edit_mode {
+        let s_rc = sid.clone()
+        let c_rc = cid.clone()
+        let act_idx_rc = s.orch.active_idx
+        if !is_locked && !is_liked {
+            v.col("rc_${key}", ui.Box { w: w_sizing, h: .Hug }) { mut v =>
+                body(mut v)
+            }
+            v.on_input({ move ev =>
+                match ev.kind {
+                    ui.InputKind.Down { button: ui.Button.Right, .. } => {
+                        ui.Reply.Send(Msg.OpenRadialMenu {
+                            kind: "element"
+                            title: c_rc.clone()
+                            x: (ev.rect.x + ev.x).to_i64()
+                            y: (ev.rect.y + ev.y).to_i64()
+                            proj_idx: act_idx_rc
+                            sub_id: ""
+                            surf_id: s_rc.clone()
+                            comp_id: c_rc.clone()
+                            queue_id: 0u64
+                        })
+                    }
+                    _ => ui.Reply.Pass
+                }
+            })
+            return
+        }
+        let cur_r = concentric_add(inner_r, CURATION_RIM_PAD)
+        let rim_st = v.style(ui.Style {
+            border: .Some(if is_locked { ui.Color.with_alpha(col_bone(), 0.45f32) } else { ui.Color.with_alpha(col_flesh_rose(), 0.55f32) })
+            border_w: 1.0
+            radius: cur_r
+            pad: ui.Insets.all(CURATION_RIM_PAD)
+        })
+        v.col("cur_${key}", ui.Box { w: w_sizing, h: .Hug, style: rim_st }) { mut v =>
+            body(mut v)
+        }
+        v.on_input({ move ev =>
+            match ev.kind {
+                ui.InputKind.Down { button: ui.Button.Right, .. } => {
+                    ui.Reply.Send(Msg.OpenRadialMenu {
+                        kind: "element"
+                        title: c_rc.clone()
+                        x: (ev.rect.x + ev.x).to_i64()
+                        y: (ev.rect.y + ev.y).to_i64()
+                        proj_idx: act_idx_rc
+                        sub_id: ""
+                        surf_id: s_rc.clone()
+                        comp_id: c_rc.clone()
+                        queue_id: 0u64
+                    })
+                }
+                _ => ui.Reply.Pass
+            }
+        })
+        return
+    }
+
+    // In Edit Workspace Mode: every element is hover-inspectable with strictly concentric
+    // outline corners (outer_r = inner_r + EDIT_WRAP_PAD across every nested layer)
+    // and a 4-icon toolbar anchored to the edge closest to the cursor.
+    let wrap_r = concentric_add(inner_r, EDIT_WRAP_PAD)
+    let frame_st = if is_hovered {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.with_alpha(col_crimson_bright(), 0.11f32))
+            border: .Some(col_bone())
+            border_w: 1.6
+            radius: wrap_r
+            pad: ui.Insets.all(EDIT_WRAP_PAD)
+        })
+    } else if is_locked {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.with_alpha(col_bone(), 0.04f32))
+            border: .Some(col_border_bone())
+            border_w: 1.2
+            radius: wrap_r
+            pad: ui.Insets.all(EDIT_WRAP_PAD)
+        })
+    } else if is_liked {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.with_alpha(col_flesh_rose(), 0.06f32))
+            border: .Some(col_flesh_rose())
+            border_w: 1.2
+            radius: wrap_r
+            pad: ui.Insets.all(EDIT_WRAP_PAD)
+        })
+    } else {
+        v.style(ui.Style {
+            border: .Some(ui.Color.with_alpha(col_border_strong(), 0.55f32))
+            border_w: 1.0
+            radius: wrap_r
+            pad: ui.Insets.all(EDIT_WRAP_PAD)
+        })
+    }
+
+    let s_ev = sid.clone()
+    let c_ev = cid.clone()
+    v.stack("ed_${key}", ui.Box { w: w_sizing, h: .Hug, style: frame_st }) { mut v =>
+        body(mut v)
+
+        if is_hovered {
+            // Position the 4-icon toolbar at the edge/corner closest to the cursor:
+            // 0 = Top-Left, 1 = Top-Right, 2 = Bottom-Left, 3 = Bottom-Right
+            let v_just = if s.edit_hover_edge >= 2u64 { ui.Justify.End } else { ui.Justify.Start }
+            let h_align = if (s.edit_hover_edge & 1u64) == 1u64 { ui.Align.End } else { ui.Align.Start }
+            v.col("ed_ov", ui.Box {
+                w: .Fill
+                h: .Fill
+                justify: v_just
+                align: h_align
+                pad: ui.Insets.all(4.0)
+            }) { mut v =>
+                let pill_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.from_rgb(0x131012u32, 0.96))
+                    border: .Some(col_border_bone())
+                    border_w: 1.0
+                    radius: 11.0
+                    pad: ui.Insets.all(4.0)
+                })
+                v.row("ed_bar", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: pill_st }) { mut v =>
+                    flesh_icon_button(
+                        mut v,
+                        "ed_lock",
+                        "lock",
+                        "Lock ${cid}",
+                        is_locked,
+                        "bone",
+                        24.0,
+                        Msg.EditToggleLock { surface_id: sid.clone(), component_id: cid.clone() },
+                    )
+                    flesh_icon_button(
+                        mut v,
+                        "ed_like",
+                        "like",
+                        "Like ${cid}",
+                        is_liked,
+                        "crimson",
+                        24.0,
+                        Msg.EditToggleLike { surface_id: sid.clone(), component_id: cid.clone() },
+                    )
+                    flesh_icon_button(
+                        mut v,
+                        "ed_chg",
+                        "change",
+                        "Change ${cid}",
+                        false,
+                        "neutral",
+                        24.0,
+                        Msg.EditRequestChange { surface_id: sid.clone(), component_id: cid.clone() },
+                    )
+                    flesh_icon_button(
+                        mut v,
+                        "ed_rm",
+                        "remove",
+                        "Remove ${cid}",
+                        false,
+                        "danger",
+                        24.0,
+                        Msg.EditRemoveElement { surface_id: sid.clone(), component_id: cid.clone() },
+                    )
+                }
+            }
+        } else if is_locked || is_liked {
+            // Subtle curation state corner tag in edit mode
+            v.col("ed_tag_ov", ui.Box {
+                w: .Fill
+                h: .Fill
+                justify: .Start
+                align: .End
+                pad: ui.Insets.all(5.0)
+            }) { mut v =>
+                flesh_badge(
+                    mut v,
+                    "ed_tag",
+                    if is_locked { "LOCKED" } else { "LIKED" },
+                    if is_locked { "bone" } else { "accent" },
+                )
+            }
+        }
+    }
+    // Attach on_input to the just-closed `ed_${key}` stack container (innermost-first delivery!).
+    // Supports both desktop mouse hover (`Move`) and phone tap-to-inspect (`Down`) in Edit Mode!
+    let already_hov = is_hovered
+    let is_mobile_ed = v.width() > 1.0f32 && v.width() < 780.0f32
+    v.on_input({ move ev =>
+        match ev.kind {
+            ui.InputKind.Move => {
+                if is_mobile_ed {
+                    ui.Reply.Pass
+                } else {
+                    let rx = if ev.rect.w > 1.0f32 { (ev.x * 100.0f32 / ev.rect.w).to_i64() } else { 50i64 }
+                    let ry = if ev.rect.h > 1.0f32 { (ev.y * 100.0f32 / ev.rect.h).to_i64() } else { 50i64 }
+                    ui.Reply.Send(Msg.EditHover {
+                        surface_id: s_ev.clone()
+                        component_id: c_ev.clone()
+                        rx
+                        ry
+                    })
+                }
+            }
+            ui.InputKind.Down { .. } => {
+                if !already_hov {
+                    let rx = if ev.rect.w > 1.0f32 { (ev.x * 100.0f32 / ev.rect.w).to_i64() } else { 85i64 }
+                    let ry = if ev.rect.h > 1.0f32 { (ev.y * 100.0f32 / ev.rect.h).to_i64() } else { 15i64 }
+                    ui.Reply.Send(Msg.EditHover {
+                        surface_id: s_ev.clone()
+                        component_id: c_ev.clone()
+                        rx
+                        ry
+                    })
+                } else {
+                    ui.Reply.Pass
+                }
+            }
+            ui.InputKind.Leave => {
+                if is_mobile_ed {
+                    ui.Reply.Pass
+                } else {
+                    ui.Reply.Send(Msg.EditHoverLeave {
+                        surface_id: s_ev.clone()
+                        component_id: c_ev.clone()
+                    })
+                }
+            }
+            _ => ui.Reply.Pass
+        }
+    })
+}
+
+fn render_node(mut v: ui.View<Msg>, s: FleshState, surf: flesh.a2ui.Surface, node_id: str, depth: u64) {
+    if depth > 16u64 {
+        return
+    }
+    let .Some(comp) = flesh.a2ui.surface_find_component(surf, node_id) else {
+        return
+    }
+    let key = "${surf.id}:${comp.id}"
+    let sid = surf.id.clone()
+    let cid = comp.id.clone()
+    let is_root = comp.id == surf.root_id
+
+    // Structural root/row/col layout wrappers stay transparent unless non-root Grid.
+    match comp.kind {
+        flesh.a2ui.ComponentKind.Column => {
+            v.col(key, ui.Box { gap: 12.0 }) { mut v =>
+                render_children(mut v, s, surf, comp.children.clone(), depth)
+            }
+            return
+        }
+        flesh.a2ui.ComponentKind.Row => {
+            let is_mobile = v.width() > 1.0f32 && v.width() < 780.0f32
+            if is_mobile && comp.children.len() >= 3u64 {
+                let cols: Vec<ui.GridTrack> = [ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0)]
+                v.grid(key, ui.Box { gap: 8.0 }, cols) { mut v =>
+                    render_children(mut v, s, surf, comp.children.clone(), depth)
+                }
+            } else {
+                v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    render_children(mut v, s, surf, comp.children.clone(), depth)
+                }
+            }
+            return
+        }
+        flesh.a2ui.ComponentKind.Grid => {
+            let is_mobile = v.width() > 1.0f32 && v.width() < 780.0f32
+            let cols: Vec<ui.GridTrack> = if is_mobile || comp.columns == 1 {
+                [ui.GridTrack.Fr(1.0)]
+            } else if comp.columns >= 3 {
+                [ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0)]
+            } else {
+                [ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0)]
+            }
+            if is_root {
+                v.grid(key, ui.Box { gap: 12.0 }, cols) { mut v =>
+                    render_children(mut v, s, surf, comp.children.clone(), depth)
+                }
+            } else {
+                let grid_inner_r = component_content_radius(surf, comp, s.edit_mode, depth)
+                render_editable_wrap(mut v, s, sid, cid, key.clone(), false, grid_inner_r) { mut v =>
+                    v.grid(key.clone(), ui.Box { gap: 12.0 }, cols) { mut v =>
+                        render_children(mut v, s, surf, comp.children.clone(), depth)
+                    }
+                }
+            }
+            return
+        }
+        _ => {}
+    }
+
+    let inline_w = is_inline_kind(comp.kind)
+    let inner_r = component_content_radius(surf, comp, s.edit_mode, depth)
+    render_editable_wrap(mut v, s, sid.clone(), cid.clone(), key.clone(), inline_w, inner_r) { mut v =>
+        match comp.kind {
+            flesh.a2ui.ComponentKind.Card => {
+                let title = flesh.a2ui.surface_resolve_str(surf, comp.label)
+                let sub = flesh.a2ui.surface_resolve_str(surf, comp.subtext)
+                flesh_card(mut v, key.clone(), title, sub) { mut v =>
+                    render_children(mut v, s, surf, comp.children.clone(), depth)
+                }
+            }
+            flesh.a2ui.ComponentKind.Divider => {
+                flesh_divider(mut v, key.clone())
+            }
+            flesh.a2ui.ComponentKind.Heading => {
+                let txt = flesh.a2ui.surface_resolve_str(surf, comp.text)
+                let st = style_title(mut v)
+                v.text_box(key.clone(), txt, .Fill, .Hug, st)
+            }
+            flesh.a2ui.ComponentKind.Text => {
+                let txt = flesh.a2ui.surface_resolve_str(surf, comp.text)
+                let vp_w = if v.width() > 1.0f32 { v.width() } else { 1280.0f32 }
+                let max_w = if vp_w < 780.0f32 { vp_w - 56.0f32 } else { vp_w - s.sidebar_width - 96.0f32 }
+                if md_has_markup(txt) {
+                    flesh_render_markdown(mut v, key.clone(), txt, max_w)
+                } else {
+                    let st = if comp.variant == "muted" { style_muted(mut v) } else { style_body(mut v) }
+                    v.text_box(key.clone(), txt, .Fill, .Hug, st)
+                }
+            }
+            flesh.a2ui.ComponentKind.Badge => {
+                let txt = flesh.a2ui.surface_resolve_str(surf, comp.text)
+                flesh_badge(mut v, key.clone(), txt, comp.variant)
+            }
+            flesh.a2ui.ComponentKind.Metric => {
+                let lbl = flesh.a2ui.surface_resolve_str(surf, comp.label)
+                let val = flesh.a2ui.surface_resolve_str(surf, comp.text)
+                let sub = flesh.a2ui.surface_resolve_str(surf, comp.subtext)
+                let card_st = style_metric_card(mut v)
+                let lbl_st = style_section_label(mut v)
+                let val_st = style_metric_val(mut v)
+                let sub_st = style_muted(mut v)
+                v.col(key.clone(), ui.Box { gap: 4.0, style: card_st }) { mut v =>
+                    v.text_box("lbl", lbl, .Fill, .Hug, lbl_st)
+                    v.text_box("val", val, .Fill, .Hug, val_st)
+                    if !sub.is_empty() {
+                        v.text_box("sub", sub, .Fill, .Hug, sub_st)
+                    }
+                }
+            }
+            flesh.a2ui.ComponentKind.CodeBlock => {
+                let lbl = flesh.a2ui.surface_resolve_str(surf, comp.label)
+                let code = flesh.a2ui.surface_resolve_str(surf, comp.text)
+                let box_st = style_code_box(mut v)
+                let lbl_st = style_section_label(mut v)
+                let code_st = style_code(mut v)
+                v.col(key.clone(), ui.Box { gap: 6.0, style: box_st }) { mut v =>
+                    if !lbl.is_empty() {
+                        v.text_box("lbl", lbl, .Fill, .Hug, lbl_st)
+                    }
+                    v.text_box("code", code, .Fill, .Hug, code_st)
+                }
+            }
+            flesh.a2ui.ComponentKind.LogView => {
+                let lbl = flesh.a2ui.surface_resolve_str(surf, comp.label)
+                let lines = flesh.a2ui.surface_resolve_str_list(surf, comp.bind_path, [])
+                let lbl_st = style_section_label(mut v)
+                let vp_w = if v.width() > 1.0f32 { v.width() } else { 1280.0f32 }
+                let max_w = if vp_w < 780.0f32 { vp_w - 36.0f32 } else { vp_w - s.sidebar_anim_w - 64.0f32 }
+                if surf.id == "agent-console" {
+                    // Raw Chat stream sits directly on the canvas with no outer box border
+                    v.col(key.clone(), ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        flesh_render_chat_stream_ex(mut v, "md_stream", lines, max_w, s.expanded_agent_msgs)
+                    }
+                } else {
+                    let box_st = style_code_box(mut v)
+                    v.col(key.clone(), ui.Box { gap: 8.0, style: box_st }) { mut v =>
+                        if !lbl.is_empty() {
+                            v.text_box("lbl", lbl, .Fill, .Hug, lbl_st)
+                        }
+                        flesh_render_chat_stream_ex(mut v, "md_stream", lines, max_w, s.expanded_agent_msgs)
+                    }
+                }
+            }
+            flesh.a2ui.ComponentKind.Progress => {
+                let lbl = flesh.a2ui.surface_resolve_str(surf, comp.label)
+                let val = flesh.a2ui.surface_resolve_f64(surf, comp.bind_path, comp.value_f64)
+                let muted_st = style_muted(mut v)
+                v.col(key.clone(), ui.Box { gap: 6.0 }) { mut v =>
+                    if !lbl.is_empty() {
+                        v.text_box("lbl", lbl, .Fill, .Hug, muted_st)
+                    }
+                    flesh_progress(mut v, "bar", val.to_f32())
+                }
+            }
+            flesh.a2ui.ComponentKind.Button => {
+                let lbl = flesh.a2ui.surface_resolve_str(surf, comp.label)
+                let click_msg = if s.edit_mode {
+                    Msg.EditNoop
+                } else {
+                    Msg.A2uiAction { surface_id: sid.clone(), component_id: cid.clone() }
+                }
+                flesh_button(mut v, key.clone(), lbl, comp.variant, move click_msg)
+            }
+            flesh.a2ui.ComponentKind.Switch => {
+                let lbl = flesh.a2ui.surface_resolve_str(surf, comp.label)
+                let checked = flesh.a2ui.surface_resolve_bool(surf, comp.bind_path, comp.checked)
+                let bpath = if comp.bind_path.is_empty() { "/switches/${comp.id}" } else { comp.bind_path.clone() }
+                let click_msg = if s.edit_mode {
+                    Msg.EditNoop
+                } else {
+                    Msg.A2uiToggle { surface_id: sid.clone(), path: bpath, next_val: !checked }
+                }
+                flesh_switch(mut v, key.clone(), lbl, checked, move click_msg)
+            }
+            flesh.a2ui.ComponentKind.TextField => {
+                let lbl = flesh.a2ui.surface_resolve_str(surf, comp.label)
+                let cur_val = flesh.a2ui.surface_resolve_str(surf, flesh.a2ui.bound_path(comp.bind_path, ""))
+                let bpath = if comp.bind_path.is_empty() { "/inputs/${comp.id}" } else { comp.bind_path.clone() }
+                flesh_plain_field(mut v, key.clone(), lbl, cur_val, { move txt => Msg.A2uiFieldInput {
+                    surface_id: sid.clone()
+                    path: bpath.clone()
+                    value: move txt
+                } })
+            }
+            flesh.a2ui.ComponentKind.Tabs => {
+                let cur_tab = flesh.a2ui.surface_resolve_f64(surf, comp.bind_path, 0.0).to_u64()
+                let bpath = if comp.bind_path.is_empty() { "/tabs/${comp.id}" } else { comp.bind_path.clone() }
+                flesh_tabs(mut v, key.clone(), comp.items.clone(), cur_tab, { idx => Msg.A2uiTabSelect {
+                    surface_id: sid.clone()
+                    path: bpath.clone()
+                    index: idx
+                } })
+            }
+            _ => {}
+        }
+    }
+}

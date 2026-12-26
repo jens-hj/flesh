@@ -1,0 +1,345 @@
+namespace flesh.project
+
+/// Generates a compact A2UI system prompt so live CLI agents (Claude / Antigravity / OpenCode / Codex)
+/// see what is already on screen and make targeted, incremental edits rather than replacing everything.
+pub fn a2ui_system_prompt_with_state(
+    profile: Profile,
+    store: flesh.a2ui.SurfaceStore,
+    prefs: Vec<flesh.a2ui.UiElementPref>,
+    removed_ids: Vec<str>,
+) -> str {
+    let tags = std.text.join(profile.stack_tags, ", ")
+    let locked_lines: Vec<str> = []
+    let liked_lines: Vec<str> = []
+    for i in 0..prefs.len() {
+        let p = prefs[i].clone()
+        let desc = if p.label.is_empty() {
+            "${p.surface_id}:${p.component_id}"
+        } else {
+            "${p.surface_id}:${p.component_id} (${p.kind}: \"${p.label}\")"
+        }
+        if p.status == "locked" {
+            locked_lines.push(desc)
+        } else if p.status == "liked" {
+            liked_lines.push(desc)
+        }
+    }
+    let lock_block = if locked_lines.is_empty() {
+        "None yet — starter template elements are currently mutable."
+    } else {
+        std.text.join(locked_lines, "; ")
+    }
+    let like_block = if liked_lines.is_empty() {
+        "None marked yet."
+    } else {
+        std.text.join(liked_lines, "; ")
+    }
+    let rem_block = if removed_ids.is_empty() {
+        "None."
+    } else {
+        std.text.join(removed_ids, ", ")
+    }
+    let current_ui = flesh.a2ui.store_summarize_for_prompt(store, prefs)
+    """
+You are orchestrating the project "${profile.name}" (${profile.path}, stack: $tags).
+You dynamically shape and adapt the user's live GPU / Web workspace by calling the MCP tool `flesh_ui_inject(components, position?, surface_id?, title?, anchor_id?)` OR emitting an ```a2ui fenced block containing A2UI JSONL lines whenever the user asks for UI changes OR whenever a tailored panel, widget, or layout helps the current task.
+CRITICAL: When the user asks to change, add, restyle, or customize panels in their workspace UI (for example turning Project Topology into a vertical file tree, adding a chart/card, or opening a tab), ALWAYS mutate the live A2UI workspace directly using `flesh_ui_inject` (`position: "replace" | "above" | "below" | "new_tab"`) or an ```a2ui block — NEVER edit FLESH's own compiler/renderer source code unless the user explicitly asks to modify FLESH's codebase itself!
+Supported A2UI message envelopes (one JSON object per line):
+- {"createSurface":{"surfaceId":"<id>","title":"<Title>","root":"root"}}
+- {"updateComponents":{"surfaceId":"<id>","components":[{"id":"<existing_or_new_id>","component":"..."}]}}
+- {"updateDataModel":{"surfaceId":"<id>","path":"/","value":{...}}}
+- {"beginRendering":{"surfaceId":"<id>","root":"root"}}
+Approved components: Column, Row, Grid (columns: 2|3), Card (label, subtext, children), Heading (text), Text (text), Badge (text, variant: accent|ok|warn|muted), Metric (label, text, subtext), Progress (label, value: 0..1, bindPath), CodeBlock (label, text), LogView (label, bindPath), Divider, Button (label, variant: primary|secondary|ghost, action: {"name":"...","context":[{"key":"...","value":"..."}]}), Switch (label, bindPath), TextField (label, bindPath).
+
+Current Workspace UI (inspect before adapting):
+$current_ui
+
+Incremental Adaptation & Curation Rules (STRICT):
+- DO NOT haphazardly replace or wipe the entire workspace. Take what is already on screen into consideration and ONLY update, add, or replace the specific components relevant to the current task.
+- A2UI `updateComponents` upserts by component `id` — emit ONLY the components you are changing or adding! Leave unrelated existing components untouched.
+- If you add a new child to an existing container (such as `root`), preserve all relevant existing IDs in its `children` array alongside your addition. Use `updateDataModel` when only values/status text need updating.
+- Starter template elements not marked LOCKED or LIKED are indifferent and may be refined or replaced when directly relevant.
+- LOCKED (NEVER modify, replace, move, or drop — enforced at runtime): $lock_block
+- LIKED (User likes these — keep in place and only polish if relevant, NEVER replace or drop): $like_block
+- REMOVED BY USER (Discarded — do NOT re-add): $rem_block
+- When the user references `@ui[surfaceId:componentId]`, target ONLY that element (and its immediate children if needed). If they give no specific change instructions after `@ui[...]`, inspect its role and autonomously improve it via ```a2ui without disturbing the rest of the workspace.
+Keep responses concise and emit valid single-line JSONL inside ```a2ui fences when updating the workspace.
+"""
+}
+
+pub fn a2ui_system_prompt_with_prefs(
+    profile: Profile,
+    prefs: Vec<flesh.a2ui.UiElementPref>,
+    removed_ids: Vec<str>,
+) -> str {
+    a2ui_system_prompt_with_state(profile, flesh.a2ui.store_new(), prefs, removed_ids)
+}
+
+pub fn a2ui_system_prompt(profile: Profile) -> str {
+    a2ui_system_prompt_with_state(profile, flesh.a2ui.store_new(), [], [])
+}
+
+/// Synthesizes a starter template workspace store:
+/// - "adaptive" (default): full stack-aware starter template
+/// - "minimal": compact command deck (hero + actions only)
+/// - "agent-first": clean prompt-driven canvas ready for agent synthesis
+/// All template elements start indifferent and mutable unless locked by the user.
+pub fn synthesize_workspace_template(
+    profile: Profile,
+    template_id: str,
+    active_agent: str,
+    agent_status: str,
+    log_lines: Vec<str>,
+) -> flesh.a2ui.SurfaceStore {
+    let store = synthesize_workspace_store(profile, active_agent, agent_status, log_lines)
+    if template_id == "minimal" {
+        let _ = flesh.a2ui.store_remove_component(mut store, "workspace", "metrics_grid")
+        let _ = flesh.a2ui.store_remove_component(mut store, "workspace", "stack_card")
+        let _ = flesh.a2ui.store_remove_component(mut store, "workspace", "files_card")
+        return store
+    }
+    if template_id == "agent-first" {
+        let _ = flesh.a2ui.store_remove_component(mut store, "workspace", "metrics_grid")
+        let _ = flesh.a2ui.store_remove_component(mut store, "workspace", "actions_card")
+        let _ = flesh.a2ui.store_remove_component(mut store, "workspace", "stack_card")
+        let _ = flesh.a2ui.store_remove_component(mut store, "workspace", "files_card")
+        return store
+    }
+    store
+}
+
+/// Synthesizes project-adaptive A2UI surfaces for the given project profile.
+pub fn synthesize_workspace_store(
+    profile: Profile,
+    active_agent: str,
+    agent_status: str,
+    log_lines: Vec<str>,
+) -> flesh.a2ui.SurfaceStore {
+    let store = flesh.a2ui.store_new()
+
+    // 1. Primary project-adaptive overview surface
+    let surf = flesh.a2ui.surface_new("workspace", "${profile.name} Workspace", "root")
+
+    let root_children: Vec<str> = ["hero_card", "metrics_grid", "actions_card", "stack_card", "files_card"]
+    flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+        id: "root"
+        kind: flesh.a2ui.ComponentKind.Column
+        children: move root_children
+    })
+
+    // Hero card
+    flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+        id: "hero_card"
+        kind: flesh.a2ui.ComponentKind.Card
+        label: flesh.a2ui.bound_path("/project/name", profile.name)
+        subtext: flesh.a2ui.bound_path("/project/summary", profile.summary)
+        children: ["hero_badges"]
+    })
+
+    let badge_ids: Vec<str> = []
+    for i in 0..profile.stack_tags.len() {
+        let bid = "tag_${i}"
+        badge_ids.push(bid.clone())
+        let variant = if i == 0 { "accent" } else { "muted" }
+        flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+            id: bid
+            kind: flesh.a2ui.ComponentKind.Badge
+            text: flesh.a2ui.bound_literal(profile.stack_tags[i].clone())
+            variant
+        })
+    }
+    badge_ids.push("agent_badge")
+    flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+        id: "agent_badge"
+        kind: flesh.a2ui.ComponentKind.Badge
+        text: flesh.a2ui.bound_path("/agent/badge", "${active_agent} · ${agent_status}")
+        variant: "ok"
+    })
+    flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+        id: "hero_badges"
+        kind: flesh.a2ui.ComponentKind.Row
+        children: move badge_ids
+    })
+
+    // Adaptive metrics grid
+    flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+        id: "metrics_grid"
+        kind: flesh.a2ui.ComponentKind.Grid
+        columns: 3
+        children: ["m_stack", "m_files", "m_agent"]
+    })
+    flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+        id: "m_stack"
+        kind: flesh.a2ui.ComponentKind.Metric
+        label: flesh.a2ui.bound_literal("DETECTED STACK")
+        text: flesh.a2ui.bound_literal(project_kind_label(profile.kind))
+        subtext: flesh.a2ui.bound_literal(if profile.has_nix { "Nix flake ready" } else { "Native host env" })
+    })
+    flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+        id: "m_files"
+        kind: flesh.a2ui.ComponentKind.Metric
+        label: flesh.a2ui.bound_literal("WORKSPACE ITEMS")
+        text: flesh.a2ui.bound_literal("${profile.file_count}")
+        subtext: flesh.a2ui.bound_literal(if profile.has_git { "Git tracked" } else { "Local folder" })
+    })
+    flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+        id: "m_agent"
+        kind: flesh.a2ui.ComponentKind.Metric
+        label: flesh.a2ui.bound_literal("ACTIVE ORCHESTRATOR")
+        text: flesh.a2ui.bound_path("/agent/name", active_agent)
+        subtext: flesh.a2ui.bound_path("/agent/status", agent_status)
+    })
+
+    // Adaptive command bar card
+    let btn_ids: Vec<str> = []
+    for i in 0..profile.commands.len() {
+        let cmd = profile.commands[i].clone()
+        btn_ids.push(cmd.id.clone())
+        let ctx: Vec<flesh.a2ui.ActionContextEntry> = [
+            flesh.a2ui.ActionContextEntry { key: "command", value: flesh.a2ui.bound_literal(cmd.command) }
+            flesh.a2ui.ActionContextEntry { key: "cwd", value: flesh.a2ui.bound_path("/project/path", profile.path) }
+        ]
+        flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+            id: cmd.id
+            kind: flesh.a2ui.ComponentKind.Button
+            label: flesh.a2ui.bound_literal(cmd.label)
+            variant: cmd.variant
+            action: .Some(flesh.a2ui.ActionSpec { name: "run_command", context: move ctx })
+        })
+    }
+    flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+        id: "actions_row"
+        kind: flesh.a2ui.ComponentKind.Row
+        children: move btn_ids
+    })
+    flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+        id: "actions_card"
+        kind: flesh.a2ui.ComponentKind.Card
+        label: flesh.a2ui.bound_literal("Adaptive Actions (${project_kind_label(profile.kind)})")
+        subtext: flesh.a2ui.bound_literal("Synthesized from detected project structure — triggers live daemon tasks")
+        children: ["actions_row"]
+    })
+
+    // Stack-specific workspace controls
+    let stack_title = match profile.kind {
+        Kind.Blood => "Blood Multi-Device Targets"
+        Kind.Rust => "Cargo & Target Matrix"
+        Kind.TypeScript => "Frontend Dev & Preview Controls"
+        Kind.Python => "Python Environment & Quality Gates"
+        Kind.Nix => "Nix Flake & System Outputs"
+        Kind.Generic => "Workspace Automation Controls"
+    }
+    let stack_sw1 = match profile.kind {
+        Kind.Blood => "Enable Native GPU (wgpu / Metal / D3D12)"
+        Kind.Rust => "Release optimizations (--release)"
+        Kind.TypeScript => "Hot Module Reloading"
+        Kind.Python => "Auto-run pytest on agent edits"
+        Kind.Nix => "Pure flake evaluation"
+        Kind.Generic => "Auto-refresh workspace files"
+    }
+    let stack_sw2 = match profile.kind {
+        Kind.Blood => "Mirror to WebAssembly (ui.web) clients"
+        Kind.Rust => "Run clippy after agent patch"
+        Kind.TypeScript => "Strict TypeScript check gate"
+        Kind.Python => "Strict ruff lint gate"
+        Kind.Nix => "Update flake inputs check"
+        Kind.Generic => "Allow agents to emit A2UI surfaces"
+    }
+    flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+        id: "sw_target_a"
+        kind: flesh.a2ui.ComponentKind.Switch
+        label: flesh.a2ui.bound_literal(stack_sw1)
+        bind_path: "/prefs/primary_target"
+        checked: true
+    })
+    flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+        id: "sw_target_b"
+        kind: flesh.a2ui.ComponentKind.Switch
+        label: flesh.a2ui.bound_literal(stack_sw2)
+        bind_path: "/prefs/secondary_target"
+        checked: true
+    })
+    flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+        id: "stack_card"
+        kind: flesh.a2ui.ComponentKind.Card
+        label: flesh.a2ui.bound_literal(stack_title)
+        subtext: flesh.a2ui.bound_literal("Live reactive A2UI bindings stored in /prefs/*")
+        children: ["sw_target_a", "sw_target_b"]
+    })
+
+    // Key files card
+    let files_text = if profile.key_files.is_empty() {
+        "(empty workspace)"
+    } else {
+        std.text.join(profile.key_files, "  ·  ")
+    }
+    flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+        id: "files_code"
+        kind: flesh.a2ui.ComponentKind.CodeBlock
+        label: flesh.a2ui.bound_literal("Detected Entrypoints & Files")
+        text: flesh.a2ui.bound_literal(files_text)
+    })
+    flesh.a2ui.surface_upsert_component(mut surf, flesh.a2ui.Component {
+        id: "files_card"
+        kind: flesh.a2ui.ComponentKind.Card
+        label: flesh.a2ui.bound_literal("Project Topology")
+        subtext: flesh.a2ui.bound_path("/project/path", profile.path)
+        children: ["files_code"]
+    })
+
+    // Populate initial data model
+    let proj_obj = flesh.a2ui.json_empty_obj()
+    let proj_obj = flesh.a2ui.json_obj_set(move proj_obj, "name", flesh.a2ui.json_str(profile.name))
+    let proj_obj = flesh.a2ui.json_obj_set(move proj_obj, "path", flesh.a2ui.json_str(profile.path))
+    let proj_obj = flesh.a2ui.json_obj_set(move proj_obj, "summary", flesh.a2ui.json_str(profile.summary))
+
+    let agent_obj = flesh.a2ui.json_empty_obj()
+    let agent_obj = flesh.a2ui.json_obj_set(move agent_obj, "name", flesh.a2ui.json_str(active_agent))
+    let agent_obj = flesh.a2ui.json_obj_set(move agent_obj, "status", flesh.a2ui.json_str(agent_status))
+    let agent_obj = flesh.a2ui.json_obj_set(move agent_obj, "badge", flesh.a2ui.json_str("${active_agent} · ${agent_status}"))
+
+    let prefs_obj = flesh.a2ui.json_empty_obj()
+    let prefs_obj = flesh.a2ui.json_obj_set(move prefs_obj, "primary_target", flesh.a2ui.json_bool(true))
+    let prefs_obj = flesh.a2ui.json_obj_set(move prefs_obj, "secondary_target", flesh.a2ui.json_bool(true))
+
+    let root_data = flesh.a2ui.json_empty_obj()
+    let root_data = flesh.a2ui.json_obj_set(move root_data, "project", move proj_obj)
+    let root_data = flesh.a2ui.json_obj_set(move root_data, "agent", move agent_obj)
+    let root_data = flesh.a2ui.json_obj_set(move root_data, "prefs", move prefs_obj)
+    surf.data = move root_data
+    surf.ready = true
+
+    // Apply via real A2UI JSONL roundtrip so daemon/client share identical wire format
+    let jsonl = flesh.a2ui.encode_surface_jsonl(surf)
+    let _ = flesh.a2ui.store_apply_jsonl(mut store, jsonl)
+
+    // 2. Live Agent Console surface (status info lives in the Raw Chat header, no fake progress bar)
+    let console = flesh.a2ui.surface_new("agent-console", "Agent Stream", "console_root")
+    flesh.a2ui.surface_upsert_component(mut console, flesh.a2ui.Component {
+        id: "console_root"
+        kind: flesh.a2ui.ComponentKind.Column
+        children: ["console_logs"]
+    })
+    flesh.a2ui.surface_upsert_component(mut console, flesh.a2ui.Component {
+        id: "console_logs"
+        kind: flesh.a2ui.ComponentKind.LogView
+        label: flesh.a2ui.bound_literal("Live Agent & A2UI Event Stream")
+        bind_path: "/agent/logs"
+    })
+
+    let log_arr: Vec<flesh.a2ui.JsonVal> = []
+    for i in 0..log_lines.len() {
+        log_arr.push(flesh.a2ui.json_str(log_lines[i].clone()))
+    }
+    let c_agent = flesh.a2ui.json_empty_obj()
+    let c_agent = flesh.a2ui.json_obj_set(move c_agent, "progress", flesh.a2ui.json_float(0.0))
+    let c_agent = flesh.a2ui.json_obj_set(move c_agent, "progress_label", flesh.a2ui.json_str("${active_agent} · ${agent_status}"))
+    let c_agent = flesh.a2ui.json_obj_set(move c_agent, "logs", flesh.a2ui.JsonVal.Arr(move log_arr))
+    console.data = flesh.a2ui.json_obj_set(flesh.a2ui.json_empty_obj(), "agent", move c_agent)
+    console.ready = true
+
+    let c_jsonl = flesh.a2ui.encode_surface_jsonl(console)
+    let _ = flesh.a2ui.store_apply_jsonl(mut store, c_jsonl)
+
+    store
+}

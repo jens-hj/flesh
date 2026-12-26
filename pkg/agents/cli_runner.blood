@@ -1,0 +1,917 @@
+namespace flesh.agents
+
+fn compose_prompt(req: AgentRequest) -> str {
+    let trimmed = req.prompt.trim()
+    // When piping a raw harness slash command (e.g. `/compact`, `/review`, `/plan`),
+    // keep the leading `/` intact at byte 0 so the target CLI recognizes it directly.
+    if req.pipe_slash_commands && trimmed.starts_with("/") {
+        return trimmed
+    }
+    if req.system_prompt.is_empty() {
+        req.prompt.clone()
+    } else {
+        "${req.system_prompt}\n\nUser request:\n${req.prompt}"
+    }
+}
+
+fn claude_perm_flag(mode: str) -> str {
+    match mode {
+        "accept-edits" => "acceptEdits"
+        "auto" => "auto"
+        "full-access" => "bypassPermissions"
+        _ => "plan"
+    }
+}
+
+fn agy_mode_flag(mode: str) -> str {
+    match mode {
+        "accept-edits" => "accept-edits"
+        "auto" => "auto"
+        "full-access" => "auto"
+        _ => "plan"
+    }
+}
+
+fn codex_sandbox_flag(mode: str) -> str {
+    match mode {
+        "accept-edits" => "workspace-write"
+        "auto" => "workspace-write"
+        "full-access" => "danger-full-access"
+        _ => "read-only"
+    }
+}
+
+fn claude_effort_flag(level: str) -> str {
+    match level {
+        "low" => " --effort low"
+        "medium" => " --effort medium"
+        "high" => " --effort high"
+        "xhigh" => " --effort max"
+        _ => ""
+    }
+}
+
+fn cli_effort_flag(level: str) -> str {
+    match level {
+        "low" => " --effort low"
+        "medium" => " --effort medium"
+        "high" => " --effort high"
+        "xhigh" => " --effort xhigh"
+        _ => ""
+    }
+}
+
+pub fn build_command(req: AgentRequest) -> std.sys.Command {
+    let full = compose_prompt(req)
+    let timeout_ns = req.timeout_ms * 1_000_000u64
+    let is_slash = req.pipe_slash_commands && full.starts_with("/")
+    let is_full = req.permission_mode == "full-access"
+
+    let has_sess = !req.session_id.trim().is_empty()
+    let sess_id = req.session_id.trim()
+
+    // Wrap via `sh -c 'exec ... "$1" ... </dev/null'` so child CLIs never inherit
+    // an open stdin pipe (which makes `claude -p` block waiting for EOF) and
+    // never suffer shell-interpolation injection.
+    let cmd = match req.kind {
+        AgentKind.Claude => {
+            let c = std.sys.command("sh")
+            let perm = claude_perm_flag(req.permission_mode)
+            let danger_flag = if is_full { " --dangerously-skip-permissions" } else { "" }
+            let eff_flag = claude_effort_flag(req.effort_level)
+            if !req.model.is_empty() && has_sess {
+                c.args = [
+                    "-c",
+                    "exec claude -p \"$1\" --model \"$2\" --output-format stream-json --verbose --include-partial-messages --permission-mode \"$3\" --resume \"$4\"$danger_flag$eff_flag </dev/null",
+                    "flesh-claude",
+                    full,
+                    req.model.clone(),
+                    perm,
+                    sess_id,
+                ]
+            } else if !req.model.is_empty() {
+                c.args = [
+                    "-c",
+                    "exec claude -p \"$1\" --model \"$2\" --output-format stream-json --verbose --include-partial-messages --permission-mode \"$3\"$danger_flag$eff_flag </dev/null",
+                    "flesh-claude",
+                    full,
+                    req.model.clone(),
+                    perm,
+                ]
+            } else if has_sess {
+                c.args = [
+                    "-c",
+                    "exec claude -p \"$1\" --output-format stream-json --verbose --include-partial-messages --permission-mode \"$2\" --resume \"$3\"$danger_flag$eff_flag </dev/null",
+                    "flesh-claude",
+                    full,
+                    perm,
+                    sess_id,
+                ]
+            } else {
+                c.args = [
+                    "-c",
+                    "exec claude -p \"$1\" --output-format stream-json --verbose --include-partial-messages --permission-mode \"$2\"$danger_flag$eff_flag </dev/null",
+                    "flesh-claude",
+                    full,
+                    perm,
+                ]
+            }
+            c
+        }
+        AgentKind.Antigravity => {
+            let c = std.sys.command("sh")
+            let mode = agy_mode_flag(req.permission_mode)
+            let slash_flag = if is_slash || req.pipe_slash_commands { "" } else { " --disable-slash-commands" }
+            let danger_flag = if is_full { " --dangerously-skip-permissions" } else { "" }
+            let eff_flag = cli_effort_flag(req.effort_level)
+            if !req.model.is_empty() && has_sess {
+                c.args = [
+                    "-c",
+                    "exec agy -p \"$1\" --model \"$2\" --output-format stream-json --mode \"$3\" --conversation \"$4\"$danger_flag$eff_flag$slash_flag </dev/null",
+                    "flesh-agy",
+                    full,
+                    req.model.clone(),
+                    mode,
+                    sess_id,
+                ]
+            } else if !req.model.is_empty() {
+                c.args = [
+                    "-c",
+                    "exec agy -p \"$1\" --model \"$2\" --output-format stream-json --mode \"$3\"$danger_flag$eff_flag$slash_flag </dev/null",
+                    "flesh-agy",
+                    full,
+                    req.model.clone(),
+                    mode,
+                ]
+            } else if has_sess {
+                c.args = [
+                    "-c",
+                    "exec agy -p \"$1\" --output-format stream-json --mode \"$2\" --conversation \"$3\"$danger_flag$eff_flag$slash_flag </dev/null",
+                    "flesh-agy",
+                    full,
+                    mode,
+                    sess_id,
+                ]
+            } else {
+                c.args = [
+                    "-c",
+                    "exec agy -p \"$1\" --output-format stream-json --mode \"$2\"$danger_flag$eff_flag$slash_flag </dev/null",
+                    "flesh-agy",
+                    full,
+                    mode,
+                ]
+            }
+            c
+        }
+        AgentKind.OpenCode => {
+            let c = std.sys.command("sh")
+            if !req.model.is_empty() && has_sess {
+                c.args = [
+                    "-c",
+                    "exec opencode run --format json -m \"$2\" --session \"$3\" \"$1\" </dev/null",
+                    "flesh-opencode",
+                    full,
+                    req.model.clone(),
+                    sess_id,
+                ]
+            } else if !req.model.is_empty() {
+                c.args = [
+                    "-c",
+                    "exec opencode run --format json -m \"$2\" \"$1\" </dev/null",
+                    "flesh-opencode",
+                    full,
+                    req.model.clone(),
+                ]
+            } else if has_sess {
+                c.args = [
+                    "-c",
+                    "exec opencode run --format json --session \"$2\" \"$1\" </dev/null",
+                    "flesh-opencode",
+                    full,
+                    sess_id,
+                ]
+            } else {
+                c.args = [
+                    "-c",
+                    "exec opencode run --format json \"$1\" </dev/null",
+                    "flesh-opencode",
+                    full,
+                ]
+            }
+            c
+        }
+        AgentKind.Codex => {
+            let c = std.sys.command("sh")
+            let sandbox = codex_sandbox_flag(req.permission_mode)
+            let eff_flag = cli_effort_flag(req.effort_level)
+            let bypass_flag = if is_full { " --dangerously-bypass-approvals-and-sandbox" } else { "" }
+            if has_sess {
+                if !req.model.is_empty() {
+                    c.args = [
+                        "-c",
+                        "exec codex exec resume --json --model \"$2\"$eff_flag$bypass_flag --skip-git-repo-check \"$3\" \"$1\" </dev/null",
+                        "flesh-codex",
+                        full,
+                        req.model.clone(),
+                        sess_id,
+                    ]
+                } else {
+                    c.args = [
+                        "-c",
+                        "exec codex exec resume --json$eff_flag$bypass_flag --skip-git-repo-check \"$2\" \"$1\" </dev/null",
+                        "flesh-codex",
+                        full,
+                        sess_id,
+                    ]
+                }
+            } else if is_full {
+                if !req.model.is_empty() {
+                    c.args = [
+                        "-c",
+                        "exec codex exec --json --model \"$2\"$eff_flag --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check \"$1\" </dev/null",
+                        "flesh-codex",
+                        full,
+                        req.model.clone(),
+                    ]
+                } else {
+                    c.args = [
+                        "-c",
+                        "exec codex exec --json$eff_flag --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check \"$1\" </dev/null",
+                        "flesh-codex",
+                        full,
+                    ]
+                }
+            } else if !req.model.is_empty() {
+                c.args = [
+                    "-c",
+                    "exec codex exec --json --model \"$2\"$eff_flag --sandbox \"$3\" --skip-git-repo-check \"$1\" </dev/null",
+                    "flesh-codex",
+                    full,
+                    req.model.clone(),
+                    sandbox,
+                ]
+            } else {
+                c.args = [
+                    "-c",
+                    "exec codex exec --json$eff_flag --sandbox \"$2\" --skip-git-repo-check \"$1\" </dev/null",
+                    "flesh-codex",
+                    full,
+                    sandbox,
+                ]
+            }
+            c
+        }
+        AgentKind.Shell => {
+            let c = std.sys.command("sh")
+            c.args = ["-c", "${req.prompt} </dev/null"]
+            c
+        }
+    }
+    cmd.cwd = req.cwd.clone()
+    cmd.timeout_ns = timeout_ns
+    cmd
+}
+
+pub fn exit_code_of(e: std.sys.Exit) -> i32 {
+    match e {
+        std.sys.Exit.Code(n) => n.to_i32()
+        std.sys.Exit.Signal(sig) => 128i32 + sig.to_i32()
+        std.sys.Exit.Unknown => -1i32
+    }
+}
+
+pub fn build_raw_command(req: AgentRequest) -> std.sys.RawCommand {
+    let cmd = build_command(req)
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(cmd.program))]
+    for i in 0..cmd.args.len() {
+        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(cmd.args[i].clone())))
+    }
+    let raw = std.sys.RawCommand.new(move argv)
+    if !cmd.cwd.is_empty() {
+        raw.in_dir(cmd.cwd)
+    }
+    raw
+}
+
+fn is_effort_variant_id(id: str) -> bool {
+    let low = id.lower()
+    low.ends_with("-low")
+        || low.ends_with("-medium")
+        || low.ends_with("-high")
+        || low.ends_with("-xhigh")
+        || low.ends_with("-max")
+        || low.ends_with("-none")
+}
+
+fn strip_effort_id(id: str) -> str {
+    let low = id.lower()
+    let base = if low.ends_with("-xhigh") {
+        id[0..id.len() - 6u64].clone()
+    } else if low.ends_with("-medium") {
+        id[0..id.len() - 7u64].clone()
+    } else if low.ends_with("-high") {
+        id[0..id.len() - 5u64].clone()
+    } else if low.ends_with("-none") {
+        id[0..id.len() - 5u64].clone()
+    } else if low.ends_with("-low") {
+        id[0..id.len() - 4u64].clone()
+    } else if low.ends_with("-max") {
+        id[0..id.len() - 4u64].clone()
+    } else {
+        id.clone()
+    }
+    if base == "gemini-helium" { "gemini-4-helium" } else { base }
+}
+
+fn strip_effort_label(label: str) -> str {
+    let t = label.trim()
+    let suffixes: Vec<str> = ["(XHigh)", "(High)", "(Medium)", "(Low)", "(Max)", "(None)"]
+    for i in 0..suffixes.len() {
+        let suf = suffixes[i]
+        if t.ends_with(suf) {
+            return t[0..t.len() - suf.len()].trim()
+        }
+    }
+    t
+}
+
+pub fn sanitize_effort_variants(list: Vec<ModelOption>) -> Vec<ModelOption> {
+    let out: Vec<ModelOption> = []
+    for i in 0..list.len() {
+        let m = list[i].clone()
+        if !m.custom && is_effort_variant_id(m.id) {
+            continue
+        }
+        out.push(move m)
+    }
+    out
+}
+
+pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
+    fn run(req: AgentRequest) -> AgentRunResult {
+        let cmd = build_command(req)
+        let out = try {
+            std.sys.run_bytes(cmd, 4u64 * 1024u64 * 1024u64)?
+        } catch {
+            e => {
+                return AgentRunResult {
+                    ok: false
+                    exit_code: -1i32
+                    stdout: ""
+                    stderr: "spawn failed: $e"
+                    extracted_a2ui: []
+                    summary: "${agent_label(req.kind)} failed to launch"
+                    interrupted: false
+                }
+            }
+        }
+        let raw_stdout = std.text.from_utf8(out.stdout) ?? ""
+        let parser = stream_parser_new(req.kind)
+        let raw_lines = raw_stdout.lines()
+        for i in 0..raw_lines.len() {
+            stream_parser_feed_line(mut parser, raw_lines[i])
+        }
+        let parsed_txt = stream_parser_final_text(parser)
+        let stdout_s = if parsed_txt.is_empty() { raw_stdout } else { parsed_txt }
+        let stderr_s = std.text.from_utf8(out.stderr) ?? ""
+        let code = exit_code_of(out.status)
+        let ok = code == 0i32 && !out.timed_out
+        let a2ui_lines = flesh.a2ui.extract_a2ui_lines(stdout_s)
+        let model_tag = model_display_label(req.kind, req.model)
+        let summary = if out.timed_out {
+            "${agent_label(req.kind)} ($model_tag) timed out after ${out.elapsed_ms} ms"
+        } else if ok {
+            "${agent_label(req.kind)} ($model_tag) finished in ${out.elapsed_ms} ms (${a2ui_lines.len()} A2UI updates)"
+        } else {
+            "${agent_label(req.kind)} ($model_tag) exited with code $code"
+        }
+        AgentRunResult {
+            ok
+            exit_code: code
+            stdout: move stdout_s
+            stderr: move stderr_s
+            extracted_a2ui: move a2ui_lines
+            summary
+            interrupted: false
+            session_id: parser.session_id.clone()
+            detected_questions: parser.detected_questions.clone()
+        }
+    }
+
+    fn run_cancelable(
+        req: AgentRequest,
+        cancel_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+        my_gen: u64,
+    ) -> AgentRunResult {
+        let pre_gen = std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) })
+        if pre_gen != my_gen {
+            return AgentRunResult {
+                ok: false
+                exit_code: -2i32
+                stdout: ""
+                stderr: ""
+                extracted_a2ui: []
+                summary: "${agent_label(req.kind)} superseded before launch"
+                interrupted: true
+            }
+        }
+
+        let raw = build_raw_command(req)
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null
+            stdout: std.sys.Stream.Inherit
+            stderr: std.sys.Stream.MergeStdout
+            own_group: true
+            reset_sigpipe: true
+            detached: false
+        }
+        let child = try {
+            std.sys.spawn_stdout_raw(raw, opts)?
+        } catch {
+            e => {
+                return AgentRunResult {
+                    ok: false
+                    exit_code: -1i32
+                    stdout: ""
+                    stderr: "spawn failed: $e"
+                    extracted_a2ui: []
+                    summary: "${agent_label(req.kind)} failed to launch"
+                    interrupted: false
+                }
+            }
+        }
+
+        let acc = std.bytes.Bytes.with_capacity(8192u64)
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let max_bytes: u64 = 4u64 * 1024u64 * 1024u64
+        let poll_ms: u64 = 80u64
+        let poll_ns: u64 = poll_ms * 1_000_000u64
+        let waited_ms: u64 = 0u64
+        let interrupted = false
+        let timed_out = false
+        let eof = false
+
+        while !eof && !interrupted && !timed_out {
+            let cur_gen = std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) })
+            if cur_gen != my_gen {
+                interrupted = true
+                break
+            }
+            if req.timeout_ms > 0u64 && waited_ms >= req.timeout_ms {
+                timed_out = true
+                break
+            }
+            chunk.clear()
+            let read_res: Result<u64, bool> = try {
+                let n = child.read_within(mut chunk, poll_ns)?
+                Result.Ok(n)
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => Result.Err(true)
+                std.sys.IoError { .. } => Result.Err(false)
+            }
+            match read_res {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        eof = true
+                    } else if acc.len() < max_bytes {
+                        acc.push_bytes(chunk.view_of())
+                    }
+                }
+                .Err(is_timeout) => {
+                    if is_timeout {
+                        waited_ms += poll_ms
+                    } else {
+                        eof = true
+                    }
+                }
+            }
+        }
+
+        let model_tag = model_display_label(req.kind, req.model)
+        if interrupted {
+            std.sys.ReadPipeChild.abort(move child)
+            let partial = acc.into_str_lossy()
+            return AgentRunResult {
+                ok: false
+                exit_code: -2i32
+                stdout: move partial
+                stderr: ""
+                extracted_a2ui: []
+                summary: "${agent_label(req.kind)} ($model_tag) interrupted for steering"
+                interrupted: true
+            }
+        }
+        if timed_out {
+            std.sys.ReadPipeChild.abort(move child)
+            let partial = acc.into_str_lossy()
+            return AgentRunResult {
+                ok: false
+                exit_code: -1i32
+                stdout: move partial
+                stderr: "timed out after ${req.timeout_ms} ms"
+                extracted_a2ui: []
+                summary: "${agent_label(req.kind)} ($model_tag) timed out"
+                interrupted: false
+            }
+        }
+
+        let exit_st = try {
+            std.sys.ReadPipeChild.close(move child)?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Exit.Unknown
+        }
+        let code = exit_code_of(exit_st)
+        let raw_stdout = acc.into_str_lossy()
+        let parser = stream_parser_new(req.kind)
+        let raw_lines = raw_stdout.lines()
+        for i in 0..raw_lines.len() {
+            stream_parser_feed_line(mut parser, raw_lines[i])
+        }
+        let parsed_txt = stream_parser_final_text(parser)
+        let stdout_s = if parsed_txt.is_empty() { raw_stdout } else { parsed_txt }
+        let ok = code == 0i32
+        let a2ui_lines = flesh.a2ui.extract_a2ui_lines(stdout_s)
+        let summary = if ok {
+            "${agent_label(req.kind)} ($model_tag) finished (${a2ui_lines.len()} A2UI updates)"
+        } else {
+            "${agent_label(req.kind)} ($model_tag) exited with code $code"
+        }
+        AgentRunResult {
+            ok
+            exit_code: code
+            stdout: move stdout_s
+            stderr: ""
+            extracted_a2ui: move a2ui_lines
+            summary
+            interrupted: false
+            session_id: parser.session_id.clone()
+            detected_questions: parser.detected_questions.clone()
+        }
+    }
+
+    fn run_streaming(
+        req: AgentRequest,
+        cancel_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+        my_gen: u64,
+        orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>,
+    ) -> AgentRunResult {
+        let pre_gen = std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) })
+        if pre_gen != my_gen {
+            return AgentRunResult {
+                ok: false
+                exit_code: -2i32
+                stdout: ""
+                stderr: ""
+                extracted_a2ui: []
+                summary: "${agent_label(req.kind)} superseded before launch"
+                interrupted: true
+            }
+        }
+
+        let raw = build_raw_command(req)
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null
+            stdout: std.sys.Stream.Inherit
+            stderr: std.sys.Stream.MergeStdout
+            own_group: true
+            reset_sigpipe: true
+            detached: false
+        }
+        let child = try {
+            std.sys.spawn_stdout_raw(raw, opts)?
+        } catch {
+            e => {
+                return AgentRunResult {
+                    ok: false
+                    exit_code: -1i32
+                    stdout: ""
+                    stderr: "spawn failed: $e"
+                    extracted_a2ui: []
+                    summary: "${agent_label(req.kind)} failed to launch"
+                    interrupted: false
+                }
+            }
+        }
+
+        let parser = stream_parser_new(req.kind)
+        let line_buf = std.bytes.Bytes.with_capacity(4096u64)
+        let raw_acc = std.bytes.Bytes.with_capacity(8192u64)
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let max_bytes: u64 = 4u64 * 1024u64 * 1024u64
+        let poll_ms: u64 = 50u64
+        let poll_ns: u64 = poll_ms * 1_000_000u64
+        let waited_ms: u64 = 0u64
+        let interrupted = false
+        let timed_out = false
+        let eof = false
+
+        while !eof && !interrupted && !timed_out {
+            let cur_gen = std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) })
+            if cur_gen != my_gen {
+                interrupted = true
+                break
+            }
+            if req.timeout_ms > 0u64 && waited_ms >= req.timeout_ms {
+                timed_out = true
+                break
+            }
+            chunk.clear()
+            let read_res: Result<u64, bool> = try {
+                let n = child.read_within(mut chunk, poll_ns)?
+                Result.Ok(n)
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => Result.Err(true)
+                std.sys.IoError { .. } => Result.Err(false)
+            }
+            match read_res {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        eof = true
+                    } else {
+                        let cv = chunk.view_of()
+                        if raw_acc.len() < max_bytes {
+                            raw_acc.push_bytes(cv)
+                        }
+                        // Split incoming bytes into complete newline-delimited frames
+                        for bi in 0..cv.len() {
+                            let b = cv[bi]
+                            if b == 10u8 {
+                                let line_s = std.text.from_utf8_lossy(line_buf.view_of())
+                                line_buf.clear()
+                                stream_parser_feed_line(mut parser, line_s)
+                            } else if b != 13u8 && line_buf.len() < 512u64 * 1024u64 {
+                                line_buf.push_byte(b)
+                            }
+                        }
+                        if parser.dirty {
+                            parser.dirty = false
+                            std.sync.Shared.with_mutex(orch, { mut o =>
+                                o.live_activities = parser.activities.clone()
+                                o.live_stream_text = parser.stream_text.clone()
+                                o.is_thinking = parser.is_thinking
+                                o.active_phase = parser.active_phase.clone()
+                                o.store.revision += 1u64
+                            })
+                        }
+                    }
+                }
+                .Err(is_timeout) => {
+                    if is_timeout {
+                        waited_ms += poll_ms
+                    } else {
+                        eof = true
+                    }
+                }
+            }
+        }
+
+        if !line_buf.is_empty() {
+            let tail = std.text.from_utf8_lossy(line_buf.view_of())
+            stream_parser_feed_line(mut parser, tail)
+        }
+        // Push final parsed activities & live usage telemetry snapshot before closing
+        let final_txt_live = stream_parser_final_text(parser)
+        std.sync.Shared.with_mutex(orch, { mut o =>
+            o.live_activities = parser.activities.clone()
+            if !final_txt_live.is_empty() {
+                o.live_stream_text = final_txt_live.clone()
+            }
+            if parser.has_usage_delta {
+                usage_record_delta(mut o.usage, parser.usage_delta, 0u64)
+            }
+            o.is_thinking = false
+            o.store.revision += 1u64
+        })
+
+        let model_tag = model_display_label(req.kind, req.model)
+        if interrupted {
+            std.sys.ReadPipeChild.abort(move child)
+            let partial = if !final_txt_live.is_empty() { final_txt_live } else { raw_acc.into_str_lossy() }
+            return AgentRunResult {
+                ok: false
+                exit_code: -2i32
+                stdout: move partial
+                stderr: ""
+                extracted_a2ui: []
+                summary: "${agent_label(req.kind)} ($model_tag) interrupted for steering"
+                interrupted: true
+            }
+        }
+        if timed_out {
+            std.sys.ReadPipeChild.abort(move child)
+            let partial = if !final_txt_live.is_empty() { final_txt_live } else { raw_acc.into_str_lossy() }
+            return AgentRunResult {
+                ok: false
+                exit_code: -1i32
+                stdout: move partial
+                stderr: "timed out after ${req.timeout_ms} ms"
+                extracted_a2ui: []
+                summary: "${agent_label(req.kind)} ($model_tag) timed out"
+                interrupted: false
+            }
+        }
+
+        let exit_st = try {
+            std.sys.ReadPipeChild.close(move child)?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Exit.Unknown
+        }
+        let code = exit_code_of(exit_st)
+        let stdout_s = if !final_txt_live.is_empty() { final_txt_live } else { raw_acc.into_str_lossy() }
+        let ok = code == 0i32
+        let a2ui_lines = flesh.a2ui.extract_a2ui_lines(stdout_s)
+        let summary = if ok {
+            "${agent_label(req.kind)} ($model_tag) finished (${a2ui_lines.len()} A2UI updates)"
+        } else {
+            "${agent_label(req.kind)} ($model_tag) exited with code $code"
+        }
+        AgentRunResult {
+            ok
+            exit_code: code
+            stdout: move stdout_s
+            stderr: ""
+            extracted_a2ui: move a2ui_lines
+            summary
+            interrupted: false
+            session_id: parser.session_id.clone()
+            detected_questions: parser.detected_questions.clone()
+        }
+    }
+
+    fn probe(kind: AgentKind) -> bool {
+        let prog = match kind {
+            AgentKind.Claude => "claude"
+            AgentKind.Antigravity => "agy"
+            AgentKind.OpenCode => "opencode"
+            AgentKind.Codex => "codex"
+            AgentKind.Shell => "sh"
+        }
+        let cmd = std.sys.command("sh")
+        cmd.args = ["-c", "command -v $prog >/dev/null 2>&1"]
+        cmd.timeout_ns = 3_000_000_000u64
+        let res = try { std.sys.run_bytes(cmd, 4096u64)? } catch { std.sys.IoError { .. } => return false }
+        exit_code_of(res.status) == 0i32
+    }
+
+    fn list_models(kind: AgentKind) -> Vec<ModelOption> {
+        match kind {
+            AgentKind.OpenCode => {
+                let cmd = std.sys.command("sh")
+                cmd.args = ["-c", "opencode models 2>/dev/null </dev/null"]
+                cmd.timeout_ns = 5_000_000_000u64
+                let res = try { std.sys.run_bytes(cmd, 256u64 * 1024u64)? } catch { std.sys.IoError { .. } => return models_for_agent(kind) }
+                let raw = std.text.from_utf8(res.stdout) ?? ""
+                let lines = raw.lines()
+                let parsed: Vec<ModelOption> = []
+                let enabled_cnt: u64 = 0u64
+                for i in 0..lines.len() {
+                    let t = lines[i].trim()
+                    if t.is_empty() || t.starts_with("[") || t.contains(" ") || !t.contains("/") {
+                        continue
+                    }
+                    let slash = try { t.find("/")? } catch { NotFound { .. } => continue }
+                    let short = t[slash + 1u64..t.len()].clone()
+                    let is_en = enabled_cnt < 5u64
+                    if is_en { enabled_cnt += 1u64 }
+                    parsed.push(ModelOption { id: t, label: short, enabled: is_en, custom: false })
+                }
+                if parsed.is_empty() { models_for_agent(kind) } else { merge_model_catalog(parsed, models_for_agent(kind)) }
+            }
+            AgentKind.Antigravity => {
+                let cmd = std.sys.command("sh")
+                cmd.args = ["-c", "agy models 2>/dev/null </dev/null"]
+                cmd.timeout_ns = 4_000_000_000u64
+                let res = try { std.sys.run_bytes(cmd, 65536u64)? } catch { std.sys.IoError { .. } => return models_for_agent(kind) }
+                if exit_code_of(res.status) != 0i32 {
+                    return models_for_agent(kind)
+                }
+                let raw = std.text.from_utf8(res.stdout) ?? ""
+                let lines = raw.lines()
+                let parsed: Vec<ModelOption> = []
+                for i in 0..lines.len() {
+                    let t = lines[i].trim()
+                    if t.is_empty() || t.starts_with("Fetching") || t.starts_with("Error") || t.starts_with("Available") {
+                        continue
+                    }
+                    let id = ""
+                    let label = ""
+                    if t.contains("\t") {
+                        let tab = t.find("\t") ?? t.len()
+                        id = t[0..tab].trim()
+                        let rest = t[tab + 1u64..t.len()].trim()
+                        if rest.contains("\t") {
+                            let tab2 = rest.find("\t") ?? rest.len()
+                            label = rest[0..tab2].trim()
+                        } else {
+                            label = rest
+                        }
+                    } else if t.contains(" ") {
+                        let sp = t.find(" ") ?? t.len()
+                        id = t[0..sp].trim()
+                        label = t[sp + 1u64..t.len()].trim()
+                    } else {
+                        id = t.clone()
+                        label = t.clone()
+                    }
+                    let base_id = strip_effort_id(id)
+                    let clean_label = strip_effort_label(label)
+                    if clean_label.is_empty() {
+                        clean_label = base_id.clone()
+                    }
+                    if !base_id.is_empty() && !base_id.starts_with("-") {
+                        let dup = for pi in 0..parsed.len() {
+                            if parsed[pi].id == base_id {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !dup {
+                            let allow_default = parsed.len() < 4u64 && !base_id.starts_with("claude-opus-5-5")
+                            parsed.push(ModelOption { id: base_id, label: clean_label, enabled: allow_default, custom: false })
+                        }
+                    }
+                }
+                if parsed.is_empty() { models_for_agent(kind) } else { merge_model_catalog(models_for_agent(kind), parsed) }
+            }
+            _ => models_for_agent(kind)
+        }
+    }
+}
+
+pub fn apply_agent_result_with_curation(
+    mut store: flesh.a2ui.SurfaceStore,
+    agent_name: str,
+    res: AgentRunResult,
+    mut logs: Vec<str>,
+    locked_keys: Vec<str>,
+    liked_keys: Vec<str>,
+) -> u64 {
+    logs.push("[$agent_name] ${res.summary}")
+    let out_lines = res.stdout.lines()
+    for i in 0..out_lines.len() {
+        let trimmed = out_lines[i].trim()
+        if !trimmed.is_empty() && !trimmed.starts_with("{") && trimmed != "```a2ui" && trimmed != "```" {
+            logs.push(trimmed)
+        }
+    }
+    if !res.stderr.trim().is_empty() {
+        let err_lines = res.stderr.lines()
+        for i in 0..err_lines.len() {
+            let trimmed = err_lines[i].trim()
+            if !trimmed.is_empty() {
+                logs.push("stderr: $trimmed")
+            }
+        }
+    }
+    if logs.len() > 240u64 {
+        let keep: Vec<str> = []
+        let start = logs.len() - 240u64
+        for i in start..logs.len() {
+            keep.push(logs[i].clone())
+        }
+        logs = move keep
+    }
+
+    let applied: u64 = 0
+    for i in 0..res.extracted_a2ui.len() {
+        applied += flesh.a2ui.store_apply_jsonl_with_curation(
+            mut store,
+            res.extracted_a2ui[i],
+            locked_keys,
+            liked_keys,
+        )
+    }
+
+    // Update console surface reactive data model
+    let log_arr: Vec<flesh.a2ui.JsonVal> = []
+    for i in 0..logs.len() {
+        log_arr.push(flesh.a2ui.json_str(logs[i].clone()))
+    }
+    flesh.a2ui.store_set_data_path(mut store, "agent-console", "/agent/logs", flesh.a2ui.JsonVal.Arr(move log_arr))
+    flesh.a2ui.store_set_data_path(mut store, "agent-console", "/agent/progress", flesh.a2ui.json_float(if res.ok { 1.0 } else { 0.0 }))
+    flesh.a2ui.store_set_data_path(mut store, "agent-console", "/agent/progress_label", flesh.a2ui.json_str(res.summary))
+    flesh.a2ui.store_set_data_path(mut store, "workspace", "/agent/status", flesh.a2ui.json_str(if res.ok { "Ready" } else { "Error" }))
+    flesh.a2ui.store_set_data_path(mut store, "workspace", "/agent/badge", flesh.a2ui.json_str("$agent_name · ${if res.ok { "Synced" } else { "Failed" }}"))
+
+    applied
+}
+
+pub fn apply_agent_result_with_locks(
+    mut store: flesh.a2ui.SurfaceStore,
+    agent_name: str,
+    res: AgentRunResult,
+    mut logs: Vec<str>,
+    locked_keys: Vec<str>,
+) -> u64 {
+    apply_agent_result_with_curation(mut store, agent_name, res, mut logs, locked_keys, [])
+}
+
+pub fn apply_agent_result(
+    mut store: flesh.a2ui.SurfaceStore,
+    agent_name: str,
+    res: AgentRunResult,
+    mut logs: Vec<str>,
+) -> u64 {
+    apply_agent_result_with_locks(mut store, agent_name, res, mut logs, [])
+}

@@ -1,0 +1,1323 @@
+namespace flesh.ui
+
+/// Outbound RPC request emitted by UI interactions in daemon-backed frontends
+/// (`apps/desktop` native Metal/Vulkan app and future clients).
+@derive(std.Json)
+pub struct RemoteRpc {
+    pub endpoint: str
+    pub body_json: str
+}
+
+/// Shared daemon-backed UI state wrapper that emits non-blocking `RemoteRpc` commands
+/// without ever executing CLI agents synchronously on the render thread.
+pub struct RemoteClientState {
+    pub state: FleshState
+    pub outbound: Vec<RemoteRpc> = []
+    pub dirty: bool = true
+}
+
+pub fn remote_push(mut app: RemoteClientState, endpoint: str, body_json: str) {
+    app.outbound.push(RemoteRpc { endpoint: endpoint.clone(), body_json: body_json.clone() })
+}
+
+fn remote_push_active_settings(mut app: RemoteClientState) {
+    let tgt = if app.state.settings_target_machine.trim().is_empty() {
+        "all"
+    } else {
+        app.state.settings_target_machine.trim()
+    }
+    if tgt == "all" {
+        remote_push(mut app, "/api/settings", std.json.encode(app.state.orch.settings))
+    } else {
+        let active_s = settings_read_active(app.state)
+        remote_push(mut app, "/api/mesh/settings/push", std.json.encode(flesh.mesh.SettingsPushReq {
+            target_machine_id: tgt
+            settings_json: std.json.encode(active_s)
+            reset_to_cluster: false
+        }))
+    }
+}
+
+fn remote_execute_radial(
+    mut app: RemoteClientState,
+    act: str,
+    mut cmds: ui.Cmds<Msg>,
+) {
+    let proj_idx = app.state.ctx_menu_idx
+    let active_idx = app.state.orch.active_idx
+    let sub_id = app.state.sub_ctx_id.clone()
+    let surf_id = app.state.rad_surf_id.clone()
+    let comp_id = app.state.rad_comp_id.clone()
+    let qid = app.state.rad_queue_id
+    app.state.ctx_menu_open = false
+    app.state.sub_ctx_open = false
+    app.state.rad_open = false
+    app.state.radial_slice = -1i64
+    app.state.radial_sub = -1i64
+    app.state.radial_open_t = 0.0f32
+    app.state.radial_sub_t = 0.0f32
+    match act {
+        "proj_raw" => remote_handle_msg(mut app, Msg.ProjectOpenRawChat(proj_idx), mut cmds)
+        "proj_ws" => remote_handle_msg(mut app, Msg.ProjectOpenWorkspace(proj_idx), mut cmds)
+        "proj_edit" => remote_handle_msg(mut app, Msg.ProjectEditWorkspace(proj_idx), mut cmds)
+        "proj_reset" => remote_handle_msg(mut app, Msg.ProjectResetWorkspace(proj_idx), mut cmds)
+        "proj_settings" => remote_handle_msg(mut app, Msg.OpenProjectSettings(proj_idx), mut cmds)
+        "proj_goal" => {
+            if proj_idx != app.state.orch.active_idx && proj_idx < app.state.orch.projects.len() {
+                remote_handle_msg(mut app, Msg.SelectProject(proj_idx), mut cmds)
+            }
+            remote_handle_msg(mut app, Msg.ToggleGoalEditor, mut cmds)
+        }
+        "proj_arch" => remote_handle_msg(mut app, Msg.ProjectToggleArchive(proj_idx), mut cmds)
+        "proj_rm" => remote_handle_msg(mut app, Msg.ProjectRemove(proj_idx), mut cmds)
+        "sb_toggle" => remote_handle_msg(mut app, Msg.ToggleSidebarCollapse, mut cmds)
+        "sb_archived" => remote_handle_msg(mut app, Msg.ToggleShowArchivedProjects, mut cmds)
+        "tpl_adaptive" => remote_handle_msg(mut app, Msg.ApplyStarterTemplate("adaptive"), mut cmds)
+        "tpl_minimal" => remote_handle_msg(mut app, Msg.ApplyStarterTemplate("minimal"), mut cmds)
+        "tpl_agent_first" => remote_handle_msg(mut app, Msg.ApplyStarterTemplate("agent-first"), mut cmds)
+        "sub_open" => remote_handle_msg(mut app, Msg.SelectSubagent(sub_id), mut cmds)
+        "sub_unarch" => remote_handle_msg(mut app, Msg.SubagentUnarchive(sub_id), mut cmds)
+        "sub_arch" => remote_handle_msg(mut app, Msg.SubagentArchive(sub_id), mut cmds)
+        "sub_stop" => remote_handle_msg(mut app, Msg.SubagentCancel(sub_id), mut cmds)
+        "sub_exit" => remote_handle_msg(mut app, Msg.ExitSubagentView, mut cmds)
+        "el_feedback" => remote_handle_msg(mut app, Msg.EditRequestChange { surface_id: surf_id, component_id: comp_id }, mut cmds)
+        "el_lock" => remote_handle_msg(mut app, Msg.EditToggleLock { surface_id: surf_id, component_id: comp_id }, mut cmds)
+        "el_like" => remote_handle_msg(mut app, Msg.EditToggleLike { surface_id: surf_id, component_id: comp_id }, mut cmds)
+        "el_remove" => remote_handle_msg(mut app, Msg.EditRemoveElement { surface_id: surf_id, component_id: comp_id }, mut cmds)
+        "q_force" => remote_handle_msg(mut app, Msg.QueuePromote(qid), mut cmds)
+        "q_select" => remote_handle_msg(mut app, Msg.QueueToggleSelect(qid), mut cmds)
+        "q_cancel" => remote_handle_msg(mut app, Msg.QueueRemove(qid), mut cmds)
+        "q_resume" => remote_handle_msg(mut app, Msg.QueueResume, mut cmds)
+        "q_clear_sel" => remote_handle_msg(mut app, Msg.QueueClearSelection, mut cmds)
+        "chat_ws" => remote_handle_msg(mut app, Msg.ProjectOpenWorkspace(active_idx), mut cmds)
+        "chat_scroll_bot" => remote_handle_msg(mut app, Msg.ChatScrollToBottom, mut cmds)
+        "glob_raw" => remote_handle_msg(mut app, Msg.ProjectOpenRawChat(active_idx), mut cmds)
+        "glob_edit" => remote_handle_msg(mut app, Msg.ToggleEditMode, mut cmds)
+        "glob_reset" => remote_handle_msg(mut app, Msg.ProjectResetWorkspace(active_idx), mut cmds)
+        "glob_usage" => remote_handle_msg(mut app, Msg.OpenUsage, mut cmds)
+        "glob_envs" => remote_handle_msg(mut app, Msg.OpenSettings(0u64), mut cmds)
+        "glob_settings" => remote_handle_msg(mut app, Msg.OpenSettings(1u64), mut cmds)
+        "glob_proj_cfg" => remote_handle_msg(mut app, Msg.OpenProjectSettings(active_idx), mut cmds)
+        "glob_goal" => remote_handle_msg(mut app, Msg.ToggleGoalEditor, mut cmds)
+        "glob_clear_goal" => remote_handle_msg(mut app, Msg.ClearGoal, mut cmds)
+        "glob_add_proj" => remote_handle_msg(mut app, Msg.ToggleAddProject, mut cmds)
+        _ => ()
+    }
+}
+
+/// Processes any `flesh.ui.Msg` optimistically on local `FleshState` and queues the matching
+/// daemon HTTP RPCs into `app.outbound`.
+pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    app.dirty = true
+    match move msg {
+        Msg.NavBack => {
+            let prev_idx = app.state.orch.active_idx
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.NavBack, mut cmds)
+            }
+            if app.state.orch.active_idx != prev_idx && app.state.orch.active_idx < app.state.orch.projects.len() {
+                let path = app.state.orch.projects[app.state.orch.active_idx].path.clone()
+                remote_push(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+            }
+        }
+        Msg.NavForward => {
+            let prev_idx = app.state.orch.active_idx
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.NavForward, mut cmds)
+            }
+            if app.state.orch.active_idx != prev_idx && app.state.orch.active_idx < app.state.orch.projects.len() {
+                let path = app.state.orch.projects[app.state.orch.active_idx].path.clone()
+                remote_push(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+            }
+        }
+        Msg.SelectProject(idx) => {
+            if idx < app.state.orch.projects.len() {
+                let path = app.state.orch.projects[idx].path.clone()
+                remote_push(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SelectProject(idx), mut cmds)
+            }
+        }
+        Msg.SubmitAddProject => {
+            let path = app.state.add_project_field.value.trim()
+            if !path.is_empty() {
+                remote_push(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path: path.clone() }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SubmitAddProject, mut cmds)
+            }
+        }
+        Msg.RadialRelease { x, y } => {
+            let act = resolve_radial_action(app.state, x, y)
+            remote_execute_radial(mut app, act, mut cmds)
+        }
+        Msg.RadialCommitAction(act) => {
+            remote_execute_radial(mut app, act, mut cmds)
+        }
+        Msg.ProjectOpenRawChat(idx) => {
+            if idx < app.state.orch.projects.len() && idx != app.state.orch.active_idx {
+                let path = app.state.orch.projects[idx].path.clone()
+                remote_push(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ProjectOpenRawChat(idx), mut cmds)
+            }
+        }
+        Msg.ProjectOpenWorkspace(idx) => {
+            if idx < app.state.orch.projects.len() && idx != app.state.orch.active_idx {
+                let path = app.state.orch.projects[idx].path.clone()
+                remote_push(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ProjectOpenWorkspace(idx), mut cmds)
+            }
+        }
+        Msg.ProjectEditWorkspace(idx) => {
+            if idx < app.state.orch.projects.len() && idx != app.state.orch.active_idx {
+                let path = app.state.orch.projects[idx].path.clone()
+                remote_push(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ProjectEditWorkspace(idx), mut cmds)
+            }
+        }
+        Msg.ProjectResetWorkspace(idx) => {
+            if idx < app.state.orch.projects.len() && idx != app.state.orch.active_idx {
+                let path = app.state.orch.projects[idx].path.clone()
+                remote_push(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+            }
+            remote_push(mut app, "/api/workspace/reset", "{}")
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ProjectResetWorkspace(idx), mut cmds)
+            }
+        }
+        Msg.ProjectToggleArchive(idx) => {
+            if idx < app.state.orch.projects.len() {
+                let path = app.state.orch.projects[idx].path.clone()
+                let next_arch = !flesh.agents.orchestrator_is_project_archived(app.state.orch, path)
+                remote_push(mut app, "/api/projects/archive", std.json.encode(flesh.agents.ArchiveProjectReq { path, archived: next_arch }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ProjectToggleArchive(idx), mut cmds)
+            }
+        }
+        Msg.SaveProjectConfig => {
+            if app.state.proj_settings_idx < app.state.orch.projects.len() {
+                let pid = app.state.orch.projects[app.state.proj_settings_idx].id.clone()
+                remote_push(mut app, "/api/projects/settings", std.json.encode(flesh.agents.UpdateProjectConfigReq {
+                    project_id: pid
+                    name: app.state.proj_name_field.value.trim()
+                    root_override: app.state.proj_root_override_field.value.trim()
+                }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SaveProjectConfig, mut cmds)
+            }
+        }
+        Msg.ResetProjectRootOverride => {
+            if app.state.proj_settings_idx < app.state.orch.projects.len() {
+                let pid = app.state.orch.projects[app.state.proj_settings_idx].id.clone()
+                remote_push(mut app, "/api/projects/settings", std.json.encode(flesh.agents.UpdateProjectConfigReq {
+                    project_id: pid
+                    name: app.state.proj_name_field.value.trim()
+                    root_override: ""
+                }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ResetProjectRootOverride, mut cmds)
+            }
+        }
+        Msg.AddProjectLink => {
+            let tgt = app.state.proj_link_target_field.value.trim()
+            if !tgt.is_empty() && app.state.proj_settings_idx < app.state.orch.projects.len() {
+                let pid = app.state.orch.projects[app.state.proj_settings_idx].id.clone()
+                remote_push(mut app, "/api/projects/links/add", std.json.encode(flesh.agents.AddProjectLinkReq {
+                    project_id: pid
+                    label: app.state.proj_link_label_field.value.trim()
+                    kind: app.state.proj_link_kind.clone()
+                    target: tgt
+                    notes: app.state.proj_link_notes_field.value.trim()
+                }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.AddProjectLink, mut cmds)
+            }
+        }
+        Msg.RemoveProjectLink { project_id, link_id } => {
+            remote_push(mut app, "/api/projects/links/remove", std.json.encode(flesh.agents.RemoveProjectLinkReq {
+                project_id: project_id.clone()
+                link_id: link_id.clone()
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.RemoveProjectLink { project_id, link_id }, mut cmds)
+            }
+        }
+        Msg.SaveProjectsBaseDir => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SaveProjectsBaseDir, mut cmds)
+            }
+            remote_push_active_settings(mut app)
+        }
+        Msg.ResetProjectsBaseDir => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ResetProjectsBaseDir, mut cmds)
+            }
+            remote_push_active_settings(mut app)
+        }
+        Msg.ProjectRemove(idx) => {
+            if idx < app.state.orch.projects.len() {
+                let path = app.state.orch.projects[idx].path.clone()
+                remote_push(mut app, "/api/projects/remove", std.json.encode(flesh.agents.RemoveProjectReq { path }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ProjectRemove(idx), mut cmds)
+            }
+        }
+        Msg.SelectAgent(kind) => {
+            remote_push(mut app, "/api/agent/select", std.json.encode(flesh.agents.SelectAgentReq {
+                agent: flesh.agents.agent_slug(kind)
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SelectAgent(kind), mut cmds)
+            }
+        }
+        Msg.SelectModel { agent, model } => {
+            remote_push(mut app, "/api/model/select", std.json.encode(flesh.agents.SelectModelReq {
+                agent: flesh.agents.agent_slug(agent)
+                model: model.clone()
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SelectModel { agent, model }, mut cmds)
+            }
+        }
+        Msg.SetEffortLevel(level) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SetEffortLevel(level), mut cmds)
+            }
+            remote_push(mut app, "/api/settings", std.json.encode(app.state.orch.settings))
+        }
+        Msg.CyclePermissionMode => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.CyclePermissionMode, mut cmds)
+            }
+            remote_push(mut app, "/api/settings", std.json.encode(app.state.orch.settings))
+        }
+        Msg.PickPermSliderMode(mode) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.PickPermSliderMode(mode), mut cmds)
+            }
+            remote_push(mut app, "/api/settings", std.json.encode(app.state.orch.settings))
+        }
+        Msg.SetPermissionMode(mode) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SetPermissionMode(mode), mut cmds)
+            }
+            remote_push_active_settings(mut app)
+        }
+        Msg.OpenUsage => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.OpenUsage, mut cmds)
+            }
+            remote_push(mut app, "/api/usage/refresh", "{}")
+        }
+        Msg.RefreshUsage => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.RefreshUsage, mut cmds)
+            }
+            remote_push(mut app, "/api/usage/refresh", "{}")
+        }
+        Msg.ToggleUsageDirection => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ToggleUsageDirection, mut cmds)
+            }
+            remote_push(mut app, "/api/settings", std.json.encode(app.state.orch.settings))
+        }
+        Msg.ToggleAgentUsageAccess => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ToggleAgentUsageAccess, mut cmds)
+            }
+            remote_push_active_settings(mut app)
+        }
+        Msg.TogglePipeSlash => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.TogglePipeSlash, mut cmds)
+            }
+            remote_push_active_settings(mut app)
+        }
+        Msg.ToggleInjectA2ui => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ToggleInjectA2ui, mut cmds)
+            }
+            remote_push_active_settings(mut app)
+        }
+        Msg.ToggleModelEnabled { agent, model } => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ToggleModelEnabled { agent, model }, mut cmds)
+            }
+            remote_push_active_settings(mut app)
+        }
+        Msg.MoveModelPriority { agent, model, move_up } => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.MoveModelPriority { agent, model, move_up }, mut cmds)
+            }
+            remote_push_active_settings(mut app)
+        }
+        Msg.ModelDragEnd => {
+            let was_dragging = !app.state.drag_model_id.is_empty()
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ModelDragEnd, mut cmds)
+            }
+            if was_dragging {
+                remote_push_active_settings(mut app)
+            }
+        }
+        Msg.AddCustomModel => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.AddCustomModel, mut cmds)
+            }
+            remote_push_active_settings(mut app)
+        }
+        Msg.RemoveCustomModel { agent, model } => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.RemoveCustomModel { agent, model }, mut cmds)
+            }
+            remote_push_active_settings(mut app)
+        }
+        Msg.SetAllModelsEnabled { agent, enabled } => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SetAllModelsEnabled { agent, enabled }, mut cmds)
+            }
+            remote_push_active_settings(mut app)
+        }
+        Msg.SetBodyFont(font_key) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SetBodyFont(font_key), mut cmds)
+            }
+            remote_push_active_settings(mut app)
+        }
+        Msg.SetMonoFont(font_key) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SetMonoFont(font_key), mut cmds)
+            }
+            remote_push_active_settings(mut app)
+        }
+        Msg.SetBloodSeepSpeed { pct, dragging, commit } => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SetBloodSeepSpeed { pct, dragging, commit }, mut cmds)
+            }
+            if commit {
+                remote_push_active_settings(mut app)
+            }
+        }
+        Msg.SetBloodFadeReach { pct, dragging, commit } => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SetBloodFadeReach { pct, dragging, commit }, mut cmds)
+            }
+            if commit {
+                remote_push_active_settings(mut app)
+            }
+        }
+        Msg.SetAgentTimeout(secs) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SetAgentTimeout(secs), mut cmds)
+            }
+            remote_push_active_settings(mut app)
+        }
+        Msg.SelectSettingsMachine(mid) => {
+            let target_id = mid.clone()
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SelectSettingsMachine(mid), mut cmds)
+            }
+            if settings_is_remote(app.state) {
+                remote_push(mut app, "/api/mesh/settings/fetch", std.json.encode(flesh.mesh.SettingsFetchReq {
+                    machine_id: target_id
+                }))
+            }
+        }
+        Msg.ConfigurePeerSettings(mid) => {
+            let target_id = mid.clone()
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ConfigurePeerSettings(mid), mut cmds)
+            }
+            if settings_is_remote(app.state) {
+                remote_push(mut app, "/api/mesh/settings/fetch", std.json.encode(flesh.mesh.SettingsFetchReq {
+                    machine_id: target_id
+                }))
+            }
+        }
+        Msg.SyncClusterSettingsNow => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SyncClusterSettingsNow, mut cmds)
+            }
+            remote_push(mut app, "/api/mesh/settings/push", std.json.encode(flesh.mesh.SettingsPushReq {
+                target_machine_id: "all"
+                settings_json: std.json.encode(app.state.orch.settings)
+                reset_to_cluster: false
+            }))
+        }
+        Msg.ResetMachineToCluster(mid) => {
+            let target_id = mid.clone()
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ResetMachineToCluster(mid), mut cmds)
+            }
+            remote_push(mut app, "/api/mesh/settings/push", std.json.encode(flesh.mesh.SettingsPushReq {
+                target_machine_id: target_id
+                settings_json: std.json.encode(app.state.orch.settings)
+                reset_to_cluster: true
+            }))
+        }
+        Msg.CopyText { label, text } => {
+            remote_push(mut app, "__local__:copy_text", text.clone())
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.CopyText { label, text }, mut cmds)
+            }
+        }
+        Msg.RefreshProviderModels => {
+            app.state.status_banner = "Refreshing provider model lists from CLI harnesses..."
+            remote_push(mut app, "/api/models/refresh", "{}")
+        }
+        Msg.SubagentUnarchive(id) => {
+            remote_push(mut app, "/api/agents/unarchive", std.json.encode(flesh.agents.UnarchiveAgentReq { target: id.clone(), message: "" }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SubagentUnarchive(id), mut cmds)
+            }
+        }
+        Msg.SubagentArchive(id) => {
+            remote_push(mut app, "/api/agents/archive", std.json.encode(flesh.agents.CancelAgentReq { target: id.clone() }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SubagentArchive(id), mut cmds)
+            }
+        }
+        Msg.SubagentCancel(id) => {
+            remote_push(mut app, "/api/agents/cancel", std.json.encode(flesh.agents.CancelAgentReq { target: id.clone() }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SubagentCancel(id), mut cmds)
+            }
+        }
+        Msg.SubmitSteer => {
+            let prompt = prompt_current_text(app.state).trim()
+            if !prompt.is_empty() || !app.state.pending_attachments.is_empty() || !app.state.pending_citations.is_empty() {
+                if !app.state.active_subagent_id.is_empty() && (!prompt.is_empty() || !app.state.pending_citations.is_empty()) {
+                    let tgt = app.state.active_subagent_id.clone()
+                    let cits = app.state.pending_citations.clone()
+                    prompt_set_programmatic(mut app.state, "")
+                    app.state.pending_attachments = []
+                    app.state.pending_citations = []
+                    let msg_txt = if cits.is_empty() {
+                        prompt
+                    } else {
+                        let q_lines: Vec<str> = []
+                        for ci in 0..cits.len() {
+                            q_lines.push("> [${cits[ci].id}] ${cits[ci].text}")
+                        }
+                        "${std.text.join(q_lines, "\n")}\n\n$prompt"
+                    }
+                    remote_push(mut app, "/api/agents/message", std.json.encode(flesh.agents.MessageAgentReq {
+                        target: tgt
+                        message: msg_txt
+                        from_id: ""
+                        from_handle: "user"
+                        mode: "steer"
+                    }))
+                    app.state.chat_pinned_bottom = true
+                    app.state.chat_has_unread = false
+                    app.state.chat_scroll_anim = false
+                    return
+                }
+                let atts = app.state.pending_attachments.clone()
+                let cits = app.state.pending_citations.clone()
+                prompt_set_programmatic(mut app.state, "")
+                app.state.pending_attachments = []
+                app.state.pending_citations = []
+                app.state.show_agent_picker = false
+                app.state.show_model_picker = false
+                app.state.chat_pinned_bottom = true
+                app.state.chat_has_unread = false
+                app.state.chat_scroll_anim = false
+                if prompt == "/settings" && atts.is_empty() && cits.is_empty() {
+                    app.state.show_settings = true
+                    app.state.settings_tab = 0u64
+                    app.state.status_banner = "Opened Settings"
+                } else {
+                    let m = flesh.agents.orchestrator_active_model(app.state.orch)
+                    let m_lbl = flesh.agents.model_display_label(app.state.orch.active_agent, m)
+                    app.state.status_banner = if app.state.orch.is_running {
+                        "Steering ${flesh.agents.agent_label(app.state.orch.active_agent)} ($m_lbl)..."
+                    } else {
+                        "Running ${flesh.agents.agent_label(app.state.orch.active_agent)} ($m_lbl)..."
+                    }
+                    remote_push(mut app, "/api/agent/prompt", std.json.encode(flesh.agents.PromptReq {
+                        prompt
+                        agent: flesh.agents.agent_slug(app.state.orch.active_agent)
+                        model: m
+                        mode: "steer"
+                        attachments: move atts
+                        citations: move cits
+                    }))
+                }
+            }
+        }
+        Msg.SubmitQueue => {
+            let prompt = prompt_current_text(app.state).trim()
+            if !prompt.is_empty() || !app.state.pending_attachments.is_empty() || !app.state.pending_citations.is_empty() {
+                if !app.state.active_subagent_id.is_empty() && (!prompt.is_empty() || !app.state.pending_citations.is_empty()) {
+                    let tgt = app.state.active_subagent_id.clone()
+                    let cits = app.state.pending_citations.clone()
+                    prompt_set_programmatic(mut app.state, "")
+                    app.state.pending_attachments = []
+                    app.state.pending_citations = []
+                    let msg_txt = if cits.is_empty() {
+                        prompt
+                    } else {
+                        let q_lines: Vec<str> = []
+                        for ci in 0..cits.len() {
+                            q_lines.push("> [${cits[ci].id}] ${cits[ci].text}")
+                        }
+                        "${std.text.join(q_lines, "\n")}\n\n$prompt"
+                    }
+                    remote_push(mut app, "/api/agents/message", std.json.encode(flesh.agents.MessageAgentReq {
+                        target: tgt
+                        message: msg_txt
+                        from_id: ""
+                        from_handle: "user"
+                        mode: "queue"
+                    }))
+                    return
+                }
+                let atts = app.state.pending_attachments.clone()
+                let cits = app.state.pending_citations.clone()
+                prompt_set_programmatic(mut app.state, "")
+                app.state.pending_attachments = []
+                app.state.pending_citations = []
+                app.state.show_agent_picker = false
+                app.state.show_model_picker = false
+                if prompt == "/settings" && atts.is_empty() && cits.is_empty() {
+                    app.state.show_settings = true
+                    app.state.settings_tab = 0u64
+                    app.state.status_banner = "Opened Settings"
+                } else {
+                    let m = flesh.agents.orchestrator_active_model(app.state.orch)
+                    app.state.status_banner = "Queued follow-up for ${flesh.agents.agent_label(app.state.orch.active_agent)}..."
+                    remote_push(mut app, "/api/agent/prompt", std.json.encode(flesh.agents.PromptReq {
+                        prompt
+                        agent: flesh.agents.agent_slug(app.state.orch.active_agent)
+                        model: m
+                        mode: "queue"
+                        attachments: move atts
+                        citations: move cits
+                    }))
+                }
+            }
+        }
+        Msg.CancelActiveRun => {
+            app.state.dying_prompt = if app.state.orch.active_prompt.is_empty() {
+                "Active turn"
+            } else {
+                app.state.orch.active_prompt.clone()
+            }
+            app.state.active_die_t = 0.001f32
+            app.state.orch.is_running = false
+            app.state.orch.active_prompt = ""
+            trigger_blood_swell(mut app.state, 1.45f32, -0.35f32)
+            app.state.status_banner = "Severed active run"
+            remote_push(mut app, "/api/agent/cancel", "{}")
+        }
+        Msg.QueuePromote(id) => {
+            app.state.status_banner = "Steering with queued message #$id..."
+            remote_push(mut app, "/api/agent/queue/promote", std.json.encode(flesh.agents.QueueItemReq { id }))
+        }
+        Msg.QueueRemove(id) => {
+            app.state.status_banner = "Removing queued message #$id..."
+            remote_push(mut app, "/api/agent/queue/remove", std.json.encode(flesh.agents.QueueItemReq { id }))
+        }
+        Msg.QueueResume => {
+            app.state.status_banner = "Resuming queued messages..."
+            remote_push(mut app, "/api/agent/queue/resume", "{}")
+        }
+        Msg.QueueMergeSelected => {
+            let ids = app.state.selected_queue_ids.clone()
+            if ids.len() >= 2u64 {
+                remote_push(mut app, "/api/agent/queue/merge", std.json.encode(flesh.agents.QueueIdsReq { ids }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.QueueMergeSelected, mut cmds)
+            }
+        }
+        Msg.QueueForceSendSelected => {
+            let ids = app.state.selected_queue_ids.clone()
+            if !ids.is_empty() {
+                remote_push(mut app, "/api/agent/queue/force-send", std.json.encode(flesh.agents.QueueIdsReq { ids }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.QueueForceSendSelected, mut cmds)
+            }
+        }
+        Msg.QueueCancelSelected => {
+            let ids = app.state.selected_queue_ids.clone()
+            if !ids.is_empty() {
+                remote_push(mut app, "/api/agent/queue/cancel", std.json.encode(flesh.agents.QueueIdsReq { ids }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.QueueCancelSelected, mut cmds)
+            }
+        }
+        Msg.SubQueueForceSend { target, ids } => {
+            if !ids.is_empty() {
+                remote_push(mut app, "/api/agents/queue/force-send", std.json.encode(flesh.agents.SubagentQueueIdsReq { target: target.clone(), ids: ids.clone() }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SubQueueForceSend { target, ids }, mut cmds)
+            }
+        }
+        Msg.SubQueueMerge { target, ids } => {
+            if ids.len() >= 2u64 {
+                remote_push(mut app, "/api/agents/queue/merge", std.json.encode(flesh.agents.SubagentQueueIdsReq { target: target.clone(), ids: ids.clone() }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SubQueueMerge { target, ids }, mut cmds)
+            }
+        }
+        Msg.SubQueueCancel { target, ids } => {
+            if !ids.is_empty() {
+                remote_push(mut app, "/api/agents/queue/cancel", std.json.encode(flesh.agents.SubagentQueueIdsReq { target: target.clone(), ids: ids.clone() }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SubQueueCancel { target, ids }, mut cmds)
+            }
+        }
+        Msg.SubQueueDragEnd => {
+            let was_dragging = app.state.drag_sub_queue_id != 0u64
+            let target = app.state.active_subagent_id.clone()
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SubQueueDragEnd, mut cmds)
+            }
+            if was_dragging && !target.is_empty() {
+                if flesh.agents.find_agent_idx(app.state.orch.subagents, target) is .Some(aidx) {
+                    let ids: Vec<u64> = []
+                    for i in 0..app.state.orch.subagents[aidx].message_queue.len() {
+                        ids.push(app.state.orch.subagents[aidx].message_queue[i].id)
+                    }
+                    if ids.len() >= 2u64 {
+                        remote_push(mut app, "/api/agents/queue/reorder", std.json.encode(flesh.agents.SubagentQueueIdsReq { target, ids: move ids }))
+                    }
+                }
+            }
+        }
+        Msg.SubmitGoal => {
+            let txt = app.state.goal_field.value.trim()
+            if !txt.is_empty() {
+                remote_push(mut app, "/api/goal/set", std.json.encode(flesh.agents.SetGoalReq { text: txt }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SubmitGoal, mut cmds)
+            }
+        }
+        Msg.ClearGoal => {
+            remote_push(mut app, "/api/goal/clear", "{}")
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ClearGoal, mut cmds)
+            }
+        }
+        Msg.QueueDragEnd => {
+            let was_dragging = app.state.drag_queue_id != 0u64
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.QueueDragEnd, mut cmds)
+            }
+            if was_dragging && app.state.orch.message_queue.len() >= 2u64 {
+                let ids: Vec<u64> = []
+                for i in 0..app.state.orch.message_queue.len() {
+                    ids.push(app.state.orch.message_queue[i].id)
+                }
+                remote_push(mut app, "/api/agent/queue/reorder", std.json.encode(flesh.agents.QueueReorderReq { ids: move ids }))
+            }
+        }
+        Msg.EditToggleLock { surface_id, component_id } => {
+            let cur = flesh.agents.orchestrator_ui_pref_status(app.state.orch, surface_id, component_id)
+            let next = if cur == "locked" { "indifferent" } else { "locked" }
+            remote_push(mut app, "/api/ui/pref", std.json.encode(flesh.agents.UiPrefReq {
+                surface_id: surface_id.clone()
+                component_id: component_id.clone()
+                status: next
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.EditToggleLock { surface_id, component_id }, mut cmds)
+            }
+        }
+        Msg.EditToggleLike { surface_id, component_id } => {
+            let cur = flesh.agents.orchestrator_ui_pref_status(app.state.orch, surface_id, component_id)
+            let next = if cur == "liked" { "indifferent" } else { "liked" }
+            remote_push(mut app, "/api/ui/pref", std.json.encode(flesh.agents.UiPrefReq {
+                surface_id: surface_id.clone()
+                component_id: component_id.clone()
+                status: next
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.EditToggleLike { surface_id, component_id }, mut cmds)
+            }
+        }
+        Msg.EditRemoveElement { surface_id, component_id } => {
+            remote_push(mut app, "/api/ui/remove", std.json.encode(flesh.agents.UiRemoveReq {
+                surface_id: surface_id.clone()
+                component_id: component_id.clone()
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.EditRemoveElement { surface_id, component_id }, mut cmds)
+            }
+        }
+        Msg.ApplyStarterTemplate(tpl) => {
+            remote_push(mut app, "/api/ui/template", std.json.encode(flesh.agents.ApplyTemplateReq {
+                template: tpl.clone()
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ApplyStarterTemplate(tpl), mut cmds)
+            }
+        }
+        Msg.RequestAttachFile => {
+            remote_push(mut app, "__local__:open_file_picker", "{}")
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.RequestAttachFile, mut cmds)
+            }
+        }
+        Msg.AdaptWorkspaceNow => {
+            app.state.status_banner = "Asking ${flesh.agents.agent_label(app.state.orch.active_agent)} to adapt workspace with A2UI..."
+            remote_push(mut app, "/api/a2ui/action", std.json.encode(flesh.agents.ActionReq {
+                surface_id: "workspace"
+                component_id: "btn_adapt_ui"
+                action: "adapt_workspace"
+                payload_json: "{}"
+            }))
+        }
+        Msg.A2uiAction { surface_id, component_id } => {
+            if flesh.a2ui.store_trigger_action(app.state.orch.store, surface_id, component_id) is .Some(act) {
+                app.state.status_banner = "Dispatching A2UI action '${act.name}' to daemon..."
+                remote_push(mut app, "/api/a2ui/action", std.json.encode(flesh.agents.ActionReq {
+                    surface_id: act.surface_id
+                    component_id: act.component_id
+                    action: act.name
+                    payload_json: flesh.a2ui.json_encode_val(act.payload)
+                }))
+            }
+        }
+        Msg.A2uiToggle { surface_id, path, next_val } => {
+            remote_push(mut app, "/api/a2ui/mutate", std.json.encode(flesh.agents.MutateReq {
+                surface_id: surface_id.clone()
+                path: path.clone()
+                value_json: if next_val { "true" } else { "false" }
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.A2uiToggle { surface_id, path, next_val }, mut cmds)
+            }
+        }
+        Msg.MeshGenerateInvite => {
+            app.state.show_pair_panel = true
+            remote_push(mut app, "/api/mesh/invite", "{}")
+        }
+        Msg.MeshSubmitJoin => {
+            let uri = app.state.mesh_pair_field.value.trim()
+            if !uri.is_empty() {
+                app.state.mesh_pair_field.set("")
+                app.state.status_banner = "Performing Ed25519 key-pinned handshake..."
+                remote_push(mut app, "/api/mesh/join", std.json.encode(flesh.mesh.JoinByUriReq { uri }))
+            }
+        }
+        Msg.MeshSelectPeer(mid) => {
+            remote_push(mut app, "/api/mesh/select", std.json.encode(flesh.mesh.PeerIdReq { machine_id: mid.clone() }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.MeshSelectPeer(mid), mut cmds)
+            }
+        }
+        Msg.MeshPingPeer(mid) => {
+            app.state.status_banner = "Pinging peer $mid with HMAC-SHA256..."
+            remote_push(mut app, "/api/mesh/check", std.json.encode(flesh.mesh.PeerIdReq { machine_id: mid }))
+        }
+        Msg.MeshRevokePeer(mid) => {
+            remote_push(mut app, "/api/mesh/revoke", std.json.encode(flesh.mesh.PeerIdReq { machine_id: mid.clone() }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.MeshRevokePeer(mid), mut cmds)
+            }
+        }
+        Msg.MeshToggleLocal => {
+            let next_en = !app.state.mesh.local_enabled
+            remote_push(mut app, "/api/mesh/local", std.json.encode(flesh.mesh.LocalEnabledReq { enabled: next_en }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.MeshToggleLocal, mut cmds)
+            }
+        }
+        Msg.MeshLinkAllPeers => {
+            if app.state.mesh.peers.len() >= 3u64 {
+                let a = app.state.mesh.peers[1].machine_id.clone()
+                let b = app.state.mesh.peers[2].machine_id.clone()
+                remote_push(mut app, "/api/mesh/link", std.json.encode(flesh.mesh.PeerLinkReq { from_id: a, to_id: b }))
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.MeshLinkAllPeers, mut cmds)
+            }
+        }
+        Msg.SecretPromptSubmit(pid) => {
+            let val = app.state.secret_input_field.value.clone()
+            remote_push(
+                mut app,
+                "/api/prompts/secret",
+                std.json.encode(flesh.agents.RespondSecretReq {
+                    prompt_id: pid.clone()
+                    value: val
+                    decline: false
+                }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SecretPromptSubmit(pid), mut cmds)
+            }
+        }
+        Msg.SecretPromptDecline(pid) => {
+            remote_push(
+                mut app,
+                "/api/prompts/secret",
+                std.json.encode(flesh.agents.RespondSecretReq {
+                    prompt_id: pid.clone()
+                    value: ""
+                    decline: true
+                }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SecretPromptDecline(pid), mut cmds)
+            }
+        }
+        Msg.QuestionSubmit(pid) => {
+            let ans = build_prompt_answers(app.state, pid)
+            remote_push(
+                mut app,
+                "/api/prompts/answer",
+                std.json.encode(flesh.agents.RespondQuestionReq {
+                    prompt_id: pid.clone()
+                    answers: move ans
+                    decline: false
+                }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.QuestionSubmit(pid), mut cmds)
+            }
+        }
+        Msg.QuestionDecline(pid) => {
+            remote_push(
+                mut app,
+                "/api/prompts/answer",
+                std.json.encode(flesh.agents.RespondQuestionReq {
+                    prompt_id: pid.clone()
+                    answers: []
+                    decline: true
+                }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.QuestionDecline(pid), mut cmds)
+            }
+        }
+        Msg.ApprovalRespond { prompt_id, decision } => {
+            remote_push(
+                mut app,
+                "/api/prompts/approve",
+                std.json.encode(flesh.agents.RespondApprovalReq {
+                    prompt_id: prompt_id.clone()
+                    decision: decision.clone()
+                    pattern: ""
+                }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ApprovalRespond { prompt_id, decision }, mut cmds)
+            }
+        }
+        Msg.RevokeApprovalRule(rule_id) => {
+            remote_push(
+                mut app,
+                "/api/approvals/revoke",
+                std.json.encode(flesh.agents.RevokeApprovalRuleReq { rule_id: rule_id.clone() }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.RevokeApprovalRule(rule_id), mut cmds)
+            }
+        }
+        Msg.CancelSchedule(sid) => {
+            remote_push(
+                mut app,
+                "/api/schedules/cancel",
+                std.json.encode(flesh.agents.ScheduleIdReq { id: sid.clone() }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.CancelSchedule(sid), mut cmds)
+            }
+        }
+        Msg.DismissNotification(nid) => {
+            remote_push(
+                mut app,
+                "/api/notifications/dismiss",
+                std.json.encode(flesh.agents.DismissNotifyReq { id: nid.clone() }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.DismissNotification(nid), mut cmds)
+            }
+        }
+        other => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, move other, mut cmds)
+            }
+        }
+    }
+}
+
+/// Applies a daemon `WorkspaceSnapshot` JSON payload onto `FleshState`.
+pub fn remote_apply_snapshot(mut state: FleshState, json_text: str) -> bool {
+    try {
+        let snap = std.json.decode<flesh.agents.WorkspaceSnapshot>(json_text)?
+        let st = flesh.a2ui.store_new()
+        let _ = flesh.a2ui.store_apply_jsonl(mut st, snap.a2ui_jsonl)
+        state.orch.store = move st
+        state.orch.active_agent = flesh.agents.parse_agent_kind(snap.active_agent)
+        state.orch.settings = snap.settings.clone()
+        state.orch.skills = snap.skills.clone()
+        state.orch.available_agents = snap.available_agents.clone()
+        state.orch.is_running = snap.is_running
+        state.orch.active_run_id = snap.active_run_id
+        state.orch.active_prompt = snap.active_prompt.clone()
+        state.orch.is_thinking = snap.is_thinking
+        state.orch.active_phase = snap.active_phase.clone()
+        state.orch.live_stream_text = snap.live_stream_text.clone()
+        state.orch.live_activities = snap.live_activities.clone()
+        state.orch.queue_paused = snap.queue_paused
+        if state.drag_queue_id == 0u64 {
+            state.orch.message_queue = snap.queue.clone()
+        }
+        state.orch.active_template = snap.active_template.clone()
+        state.orch.ui_prefs = snap.ui_prefs.clone()
+        state.orch.removed_ui_ids = snap.removed_ui_ids.clone()
+        state.orch.archived_paths = snap.archived_paths.clone()
+        state.orch.project_configs = snap.project_configs.clone()
+        state.orch.subagents = snap.subagents.clone()
+        state.orch.project_goals = snap.goals.clone()
+        state.orch.user_prompts = snap.user_prompts.clone()
+        state.orch.approval_rules = snap.approval_rules.clone()
+        state.orch.schedules = snap.schedules.clone()
+        state.orch.notifications = snap.notifications.clone()
+        state.orch.usage = snap.usage.clone()
+
+        let projs: Vec<flesh.project.Profile> = []
+        let active_idx: u64 = 0
+        for i in 0..snap.projects.len() {
+            let dto = snap.projects[i].clone()
+            let kind = match dto.stack {
+                "Blood" => flesh.project.Kind.Blood
+                "Rust" => flesh.project.Kind.Rust
+                "TypeScript / Node" => flesh.project.Kind.TypeScript
+                "Python" => flesh.project.Kind.Python
+                "Nix" => flesh.project.Kind.Nix
+                _ => flesh.project.Kind.Generic
+            }
+            if dto.id == snap.project_id {
+                active_idx = i
+            }
+            projs.push(flesh.project.sample_profile(dto.name, dto.path, kind))
+        }
+        if !projs.is_empty() {
+            state.orch.projects = move projs
+            state.orch.active_idx = active_idx
+        }
+        let m_lbl = flesh.agents.model_display_label(state.orch.active_agent, snap.active_model)
+        let run_note = if snap.is_running {
+            " · RUNNING (${snap.queue.len()} queued)"
+        } else if !snap.queue.is_empty() {
+            " · ${snap.queue.len()} queued"
+        } else {
+            ""
+        }
+        state.status_banner = "${snap.project_name} · ${snap.active_agent} ($m_lbl)$run_note"
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// Applies a daemon `mesh.Snapshot` JSON payload onto `FleshState`.
+pub fn remote_apply_mesh_snapshot(mut state: FleshState, json_text: str) -> bool {
+    try {
+        let msnap = std.json.decode<flesh.mesh.Snapshot>(json_text)?
+        state.mesh = move msnap
+        if !state.mesh.active_invite_uri.is_empty() {
+            state.show_pair_panel = true
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// Applies a remote peer settings fetch response onto `FleshState`.
+pub fn remote_apply_peer_settings(mut state: FleshState, json_text: str) -> bool {
+    try {
+        let pv = std.json.decode<flesh.mesh.PeerSettingsView>(json_text)?
+        state.remote_settings_loading = false
+        if pv.ok {
+            state.remote_settings_error = ""
+            state.remote_settings_hostname = pv.hostname.clone()
+            state.remote_settings_os_arch = pv.os_arch.clone()
+            state.remote_settings_agents = pv.available_agents.clone()
+            state.remote_settings_override = pv.settings_override
+            let _ = try {
+                let hs = std.json.decode<flesh.agents.HarnessSettings>(pv.settings_json)?
+                state.projects_base_field.set(hs.projects_base_dir.clone())
+                state.remote_settings = move hs
+                state.remote_settings_loaded = true
+                true
+            } catch { std.json.Bad { .. } => false }
+            state.status_banner = "Loaded live settings from ${pv.hostname}"
+        } else {
+            state.remote_settings_error = if pv.error.is_empty() { "Peer unreachable" } else { pv.error.clone() }
+            state.status_banner = state.remote_settings_error.clone()
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// Applies a settings push response onto `FleshState`.
+pub fn remote_apply_settings_push(mut state: FleshState, json_text: str) -> bool {
+    try {
+        let resp = std.json.decode<flesh.mesh.SettingsPushResp>(json_text)?
+        if resp.ok {
+            if resp.peer_view is .Some(pv) && pv.ok {
+                state.remote_settings_override = pv.settings_override
+                state.remote_settings_agents = pv.available_agents.clone()
+                let _ = try {
+                    let hs = std.json.decode<flesh.agents.HarnessSettings>(pv.settings_json)?
+                    state.remote_settings = move hs
+                    state.remote_settings_loaded = true
+                    true
+                } catch { std.json.Bad { .. } => false }
+            }
+            if resp.target_machine_id == "all" {
+                if resp.failed_peers.is_empty() {
+                    state.status_banner = "Synced cluster settings to ${resp.synced_peers} peer(s)"
+                } else {
+                    state.status_banner = "Synced ${resp.synced_peers} peer(s) (offline: ${std.text.join(resp.failed_peers, ", ")})"
+                }
+            } else {
+                state.status_banner = "Saved settings directly on remote machine"
+            }
+        } else {
+            state.status_banner = if resp.error.is_empty() { "Settings push failed" } else { resp.error }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn remote_step_panel(cur: f32, target_on: bool, dt: f32, open_ms: f32, close_ms: f32) -> (f32, bool) {
+    let goal = if target_on { 1.0f32 } else { 0.0f32 }
+    let diff = goal - cur
+    if diff > 0.004f32 || diff < -0.004f32 {
+        if dt <= 0.0f32 {
+            return (cur, true)
+        }
+        let next = if diff > 0.0f32 {
+            let v = cur + dt / open_ms
+            if v > 1.0f32 { 1.0f32 } else { v }
+        } else {
+            let v = cur - dt / close_ms
+            if v < 0.0f32 { 0.0f32 } else { v }
+        }
+        (next, true)
+    } else {
+        (goal, false)
+    }
+}
+
+/// Advances all smooth 60fps UI animations (drawers, popovers, Boney White sliding pills,
+/// sidebar collapse/expand, thinking shimmer, flatline death sequence). Returns `true` if
+/// any visual state changed and needs a redraw.
+pub fn remote_tick_fx(mut state: FleshState, dt_ms: f32) -> bool {
+    let dt = if dt_ms > 50.0f32 { 50.0f32 } else if dt_ms < 0.0f32 { 0.0f32 } else { dt_ms }
+    let changed = false
+
+    let (mp_next, mp_act) = remote_step_panel(state.model_picker_t, state.show_model_picker, dt, 185.0f32, 135.0f32)
+    state.model_picker_t = mp_next
+    if mp_act { changed = true }
+
+    let ap_path = flesh.agents.orchestrator_active_profile(state.orch).path
+    let ac_now = if state.ac_dismissed {
+        let e: Vec<flesh.agents.AutocompleteItem> = []
+        e
+    } else {
+        flesh.agents.compute_autocomplete_full(
+            prompt_current_text(state),
+            state.orch.active_agent,
+            state.orch.settings,
+            state.orch.skills,
+            state.orch.store,
+            state.orch.subagents,
+            ap_path,
+        )
+    }
+    let ac_open = !ac_now.is_empty()
+    if ac_open { state.ac_last_items = ac_now }
+    let (ac_next, ac_act) = remote_step_panel(state.ac_anim_t, ac_open, dt, 145.0f32, 115.0f32)
+    state.ac_anim_t = ac_next
+    if !ac_open && ac_next <= 0.004f32 && !state.ac_last_items.is_empty() {
+        state.ac_last_items = []
+    }
+    if ac_act { changed = true }
+
+    let (ge_next, ge_act) = remote_step_panel(state.goal_editor_t, state.show_goal_editor, dt, 165.0f32, 125.0f32)
+    state.goal_editor_t = ge_next
+    if ge_act { changed = true }
+
+    let g_opt = flesh.agents.orchestrator_active_goal(state.orch)
+    let g_open = g_opt.is_some()
+    if g_opt is .Some(g) {
+        let p = g.active && g.status == "pursuing"
+        state.last_goal_pursuing = p
+        state.last_goal_head = if p {
+            if g.iteration > 1u64 { "Pursuing goal · #${g.iteration}" } else { "Pursuing goal" }
+        } else if g.status == "achieved" {
+            "Goal achieved"
+        } else {
+            "Goal paused"
+        }
+        state.last_goal_text = g.text.replace("\r\n", " ").replace("\n", " ").trim()
+    }
+    let (gs_next, gs_act) = remote_step_panel(state.goal_strip_t, g_open, dt, 165.0f32, 125.0f32)
+    state.goal_strip_t = gs_next
+    if !g_open && gs_next <= 0.004f32 { state.last_goal_text = "" }
+    if gs_act { changed = true }
+
+    let (ap_next, ap_act) = remote_step_panel(state.add_proj_t, state.show_add_project, dt, 165.0f32, 125.0f32)
+    state.add_proj_t = ap_next
+    if ap_act { changed = true }
+
+    let (eb_next, eb_act) = remote_step_panel(state.edit_banner_t, state.edit_mode, dt, 160.0f32, 125.0f32)
+    state.edit_banner_t = eb_next
+    if eb_act { changed = true }
+
+    let want_pair = state.show_pair_panel || !state.mesh.active_invite_uri.is_empty()
+    let (pp_next, pp_act) = remote_step_panel(state.pair_panel_t, want_pair, dt, 170.0f32, 125.0f32)
+    state.pair_panel_t = pp_next
+    if pp_act { changed = true }
+
+    let (ea_next, ea_act) = remote_step_panel(state.env_adv_t, state.show_local_env_adv, dt, 165.0f32, 120.0f32)
+    state.env_adv_t = ea_next
+    if ea_act { changed = true }
+
+    let (pa_next, pa_act) = remote_step_panel(state.proj_adv_t, state.proj_settings_show_adv, dt, 165.0f32, 120.0f32)
+    state.proj_adv_t = pa_next
+    if pa_act { changed = true }
+
+    let (la_next, la_act) = remote_step_panel(state.layout_adv_t, state.show_layout_adv, dt, 165.0f32, 120.0f32)
+    state.layout_adv_t = la_next
+    if la_act { changed = true }
+
+    let (md_next, md_act) = remote_step_panel(state.mobile_drawer_t, state.show_mobile_drawer, dt, 175.0f32, 130.0f32)
+    state.mobile_drawer_t = md_next
+    if md_act { changed = true }
+
+    let (apill_next, apill_act) = remote_step_panel(state.activity_pill_t, state.activity_pill_hover, dt, 170.0f32, 135.0f32)
+    state.activity_pill_t = apill_next
+    if apill_act { changed = true }
+
+    // Permission slider open/close & bone pill slide
+    let (po_next, po_act) = remote_step_panel(state.perm_open_t, state.perm_slider_open, dt, 220.0f32, 220.0f32)
+    state.perm_open_t = po_next
+    if po_act { changed = true }
+
+    let b_diff = state.perm_bone_target - state.perm_bone_pos
+    let b_abs = if b_diff < 0.0f32 { -b_diff } else { b_diff }
+    if b_abs > 0.006f32 {
+        let alpha = dt / 68.0f32
+        let k = if alpha > 0.45f32 { 0.45f32 } else { alpha }
+        state.perm_bone_pos = state.perm_bone_pos + b_diff * k
+        let v_mag = if b_abs > 1.0f32 { 1.0f32 } else { b_abs }
+        state.perm_bone_vel = if b_diff >= 0.0f32 { v_mag } else { -v_mag }
+        changed = true
+    } else {
+        state.perm_bone_pos = state.perm_bone_target
+        if state.perm_bone_vel != 0.0f32 {
+            state.perm_bone_vel = 0.0f32
+            changed = true
+        }
+    }
+
+    // Sliding Boney White segmented pills
+    let seg_k = if dt > 0.0f32 {
+        let a = dt / 62.0f32
+        if a > 0.48f32 { 0.48f32 } else { a }
+    } else {
+        0.0f32
+    }
+    let ut_t = state.usage_tab.to_f32()
+    let ud_t = if state.orch.settings.usage_show_remaining { 0.0f32 } else { 1.0f32 }
+    let up_s = state.usage_provider_filter.clone()
+    let up_t = if up_s == "claude" { 1.0f32 } else if up_s == "antigravity" { 2.0f32 } else if up_s == "codex" { 3.0f32 } else if up_s == "opencode" { 4.0f32 } else { 0.0f32 }
+    let ev_t = if state.mesh_list_view { 1.0f32 } else { 0.0f32 }
+    let ef_s = state.orch.settings.effort_level.clone()
+    let ef_t = if ef_s == "low" { 0.0f32 } else if ef_s == "medium" { 1.0f32 } else if ef_s == "xhigh" { 3.0f32 } else { 2.0f32 }
+    let sc_t: f32 = 0.0f32
+    if state.settings_target_machine != "all" {
+        for pi in 0..state.mesh.peers.len() {
+            if state.mesh.peers[pi].machine_id == state.settings_target_machine {
+                sc_t = (pi + 1u64).to_f32()
+                break
+            }
+        }
+    }
+    let lk_s = state.proj_link_kind.clone()
+    let lk_t = if lk_s == "repo" { 1.0f32 } else if lk_s == "url" { 2.0f32 } else if lk_s == "ref" { 3.0f32 } else { 0.0f32 }
+    let to_sec = state.orch.settings.agent_timeout_sec
+    let to_t = if to_sec == 600u64 { 1.0f32 } else if to_sec == 1800u64 { 2.0f32 } else if to_sec == 3600u64 { 3.0f32 } else { 0.0f32 }
+
+    let d_ut = ut_t - state.seg_usage_tab_pos
+    if d_ut > 0.005f32 || d_ut < -0.005f32 { state.seg_usage_tab_pos = state.seg_usage_tab_pos + d_ut * seg_k; changed = true } else if state.seg_usage_tab_pos != ut_t { state.seg_usage_tab_pos = ut_t; changed = true }
+    let d_ud = ud_t - state.seg_usage_dir_pos
+    if d_ud > 0.005f32 || d_ud < -0.005f32 { state.seg_usage_dir_pos = state.seg_usage_dir_pos + d_ud * seg_k; changed = true } else if state.seg_usage_dir_pos != ud_t { state.seg_usage_dir_pos = ud_t; changed = true }
+    let d_up = up_t - state.seg_usage_prov_pos
+    if d_up > 0.005f32 || d_up < -0.005f32 { state.seg_usage_prov_pos = state.seg_usage_prov_pos + d_up * seg_k; changed = true } else if state.seg_usage_prov_pos != up_t { state.seg_usage_prov_pos = up_t; changed = true }
+    let d_ev = ev_t - state.seg_env_view_pos
+    if d_ev > 0.005f32 || d_ev < -0.005f32 { state.seg_env_view_pos = state.seg_env_view_pos + d_ev * seg_k; changed = true } else if state.seg_env_view_pos != ev_t { state.seg_env_view_pos = ev_t; changed = true }
+    let d_ef = ef_t - state.seg_effort_pos
+    if d_ef > 0.005f32 || d_ef < -0.005f32 { state.seg_effort_pos = state.seg_effort_pos + d_ef * seg_k; changed = true } else if state.seg_effort_pos != ef_t { state.seg_effort_pos = ef_t; changed = true }
+    let d_sc = sc_t - state.seg_scope_pos
+    if d_sc > 0.005f32 || d_sc < -0.005f32 { state.seg_scope_pos = state.seg_scope_pos + d_sc * seg_k; changed = true } else if state.seg_scope_pos != sc_t { state.seg_scope_pos = sc_t; changed = true }
+    let d_lk = lk_t - state.seg_link_kind_pos
+    if d_lk > 0.005f32 || d_lk < -0.005f32 { state.seg_link_kind_pos = state.seg_link_kind_pos + d_lk * seg_k; changed = true } else if state.seg_link_kind_pos != lk_t { state.seg_link_kind_pos = lk_t; changed = true }
+    let d_to = to_t - state.seg_timeout_pos
+    if d_to > 0.005f32 || d_to < -0.005f32 { state.seg_timeout_pos = state.seg_timeout_pos + d_to * seg_k; changed = true } else if state.seg_timeout_pos != to_t { state.seg_timeout_pos = to_t; changed = true }
+
+    // Active death sequence
+    if state.active_die_t > 0.0f32 {
+        let next_d = state.active_die_t + dt / 720.0f32
+        if next_d >= 1.0f32 {
+            state.active_die_t = 0.0f32
+            state.dying_prompt = ""
+        } else {
+            state.active_die_t = next_d
+        }
+        changed = true
+    }
+
+    // Sidebar collapse/expand spring
+    let sb_expanded_w = if state.sidebar_width < 200.0f32 { 200.0f32 } else if state.sidebar_width > 520.0f32 { 520.0f32 } else { state.sidebar_width }
+    let sb_target_w = if state.sidebar_collapsed {
+        56.0f32
+    } else {
+        sb_expanded_w
+    }
+    let sb_diff = sb_target_w - state.sidebar_anim_w
+    let sb_abs = if sb_diff < 0.0f32 { -sb_diff } else { sb_diff }
+    if sb_abs > 0.35f32 {
+        let alpha = dt / 54.0f32
+        let k = if alpha < 0.12f32 { 0.12f32 } else if alpha > 0.44f32 { 0.44f32 } else { alpha }
+        state.sidebar_anim_w = state.sidebar_anim_w + sb_diff * k
+        changed = true
+    } else if sb_abs > 0.001f32 {
+        state.sidebar_anim_w = sb_target_w
+        changed = true
+    }
+
+    // Thinking shimmer while agent is running
+    if state.orch.is_running {
+        let next_p = state.thinking_phase + dt / 1450.0f32
+        state.thinking_phase = if next_p >= 1.0f32 { next_p - 1.0f32 } else { next_p }
+        changed = true
+    }
+
+    changed
+}

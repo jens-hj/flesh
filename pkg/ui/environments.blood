@@ -1,0 +1,487 @@
+namespace flesh.ui
+
+fn filter_peers(peers: Vec<flesh.mesh.Peer>, query: str) -> Vec<flesh.mesh.Peer> {
+    let q = query.trim()
+    if q.is_empty() {
+        return peers.clone()
+    }
+    let out: Vec<flesh.mesh.Peer> = []
+    for i in 0..peers.len() {
+        let p = peers[i].clone()
+        if p.hostname.contains(q)
+            || p.endpoint.contains(q)
+            || p.transport.contains(q)
+            || p.fingerprint.contains(q)
+        {
+            out.push(move p)
+        }
+    }
+    out
+}
+
+fn short_id(s: str) -> str {
+    if s.len() > 8u64 { s[0..8u64].clone() } else { s.clone() }
+}
+
+fn peer_index_in(peers: Vec<flesh.mesh.Peer>, machine_id: str) -> Option<u64> {
+    for i in 0..peers.len() {
+        if peers[i].machine_id == machine_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn draw_legend_swatch(mut v: ui.View<Msg>, key: str, color: ui.Color, label: str) {
+    let sw_st = v.style(ui.Style { bg: .Some(color), radius: 2.0 })
+    let lbl_st = style_muted(mut v)
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        v.rect("sw", ui.Box { w: .Fixed(14.0), h: .Fixed(2.5), style: sw_st })
+        v.text("l", label, lbl_st)
+    }
+}
+
+pub fn draw_environments_tab(s: FleshState, mut v: ui.View<Msg>) {
+    let body_st = style_body(mut v)
+    let muted_st = style_muted(mut v)
+    let sec_st = style_section_label(mut v)
+    let code_st = style_code(mut v)
+    let code_box_st = style_code_box(mut v)
+
+    let filtered = filter_peers(s.mesh.peers, s.mesh_search_field.value)
+    let local_name = s.mesh.local.hostname.clone()
+
+    // 1. Local Environment card (clean & minimal; advanced mesh details live in the bottom Advanced card)
+    flesh_card(
+        mut v,
+        "env_local_card",
+        "This device · $local_name",
+        "",
+    ) { mut v =>
+        flesh_switch(
+            mut v,
+            "sw_local_env",
+            "Local environment — run agents on this computer (turn off to route exclusively to linked remote machines)",
+            s.mesh.local_enabled,
+            Msg.MeshToggleLocal,
+        )
+    }
+
+    // 2. Clean Pair a Machine panel (smoothly animated expand/collapse)
+    let want_pair = s.show_pair_panel || !s.mesh.active_invite_uri.is_empty()
+    if want_pair || s.pair_panel_t > 0.004f32 {
+        let est_h = if !s.mesh.active_invite_uri.is_empty() { 340.0f32 } else { 210.0f32 }
+        flesh_anim_reveal(mut v, "env_pair_anim", s.pair_panel_t, want_pair, est_h, false) { mut v, _e =>
+            flesh_card(
+                mut v,
+                "env_pair_card",
+                "Pair a Machine",
+                "Generate a one-time invite here and run it on your other machine, or paste an invite below.",
+            ) { mut v =>
+                // Generate invite side
+                v.row("inv_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("ilbl", "1. CONNECT ANOTHER MACHINE TO THIS ONE", sec_st)
+                    flesh_button(mut v, "btn_gen_inv", "Generate Invite", "primary", Msg.MeshGenerateInvite)
+                }
+                if !s.mesh.active_invite_uri.is_empty() {
+                    let onboard_cmd = flesh.mesh.mesh_onboard_command(s.mesh.local.endpoint.clone(), s.mesh.active_invite_uri.clone())
+                    let offboard_cmd = flesh.mesh.mesh_offboard_command(s.mesh.local.endpoint.clone())
+                    v.col("inv_box", ui.Box { gap: 6.0, style: code_box_st }) { mut v =>
+                        v.row("inv_meta", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                            v.text("im", "RUN THIS ON YOUR OTHER MACHINE", sec_st)
+                            v.row("im_r", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                flesh_badge(mut v, "ittl", "${s.mesh.active_invite_expires_in_s}s left", "ok")
+                                flesh_button(mut v, "btn_copy_onb", "Copy Command", "primary", Msg.CopyText { label: "onboard command", text: onboard_cmd.clone() })
+                            }
+                        }
+                        v.text_box("ionb", onboard_cmd, .Fill, .Hug, code_st)
+                        v.row("inv_off_row", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                            v.text("iofflbl", "Disconnect later:", muted_st)
+                            v.row("ioff_r", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                flesh_button(mut v, "btn_copy_uri", "Copy URI", "ghost", Msg.CopyText { label: "pairing URI", text: s.mesh.active_invite_uri.clone() })
+                                flesh_button(mut v, "btn_copy_off", "Copy Offboard", "ghost", Msg.CopyText { label: "offboard command", text: offboard_cmd })
+                            }
+                        }
+                    }
+                }
+
+                flesh_divider(mut v, "pair_div")
+
+                // Join remote machine side
+                v.text_box("jlbl", "2. OR JOIN ANOTHER MACHINE", .Fill, .Hug, sec_st)
+                v.row("join_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    flesh_field(
+                        mut v,
+                        "pair_uri",
+                        "Paste invite URI (flesh-pair://...)",
+                        s.mesh_pair_field,
+                        { move ch => Msg.MeshPairInput(move ch) },
+                    )
+                    flesh_button(mut v, "btn_join", "Link Machine", "primary", Msg.MeshSubmitJoin)
+                }
+            }
+        }
+    }
+
+    // 3. Environments Toolbar + Map / List View
+    let is_mobile_env = v.width() > 1.0f32 && v.width() < 780.0f32
+    flesh_card(mut v, "env_graph_card", "", "") { mut v =>
+        v.row("env_tb", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            v.row("tb_l", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                v.text("et", "Environments", style_card_title(mut v))
+                if !is_mobile_env {
+                    flesh_sliding_pill(
+                        mut v,
+                        "env_mode",
+                        ["Map", "List"],
+                        if s.mesh_list_view { 1u64 } else { 0u64 },
+                        s.seg_env_view_pos,
+                        66.0f32,
+                        25.0f32,
+                        false,
+                        { idx => Msg.MeshSetListView(idx == 1u64) },
+                    )
+                }
+            }
+            v.row("tb_r", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                if !is_mobile_env {
+                    flesh_button(mut v, "btn_inv", "Generate Invite", "secondary", Msg.MeshGenerateInvite)
+                }
+                flesh_button(
+                    mut v,
+                    "btn_add_env",
+                    if s.show_pair_panel { "Hide Pair" } else { "+ Pair" },
+                    "primary",
+                    Msg.MeshTogglePairPanel,
+                )
+            }
+        }
+
+        // Search input
+        v.row("search_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            flesh_field(
+                mut v,
+                "mesh_search",
+                "Find a machine by hostname, IP, transport, or fingerprint...",
+                s.mesh_search_field,
+                { move ch => Msg.MeshSearchInput(move ch) },
+            )
+        }
+
+        if !s.mesh_list_view && !is_mobile_env {
+            // ======================== INTERACTIVE VECTOR MAP VIEW ========================
+            // Concentric with parent Card (R=20, pad=12 -> map_bg R=8) with generous internal breathing room
+            let map_bg = v.style(ui.Style {
+                bg: .Some(col_bg_code())
+                border: .Some(col_border())
+                border_w: 1.0
+                radius: 8.0
+                pad: ui.Insets.all(14.0)
+            })
+            let row_h = 88.0f32
+            let row_gap = 10.0f32
+            let count = filtered.len()
+            let graph_h = if count == 0u64 {
+                200.0f32
+            } else {
+                let h = count.to_f32() * row_h + (count - 1u64).to_f32() * row_gap
+                if h < 220.0f32 { 220.0f32 } else { h }
+            }
+
+            // Capture graph geometry data for the Bezier canvas
+            let peer_statuses: Vec<str> = []
+            let peer_transports: Vec<str> = []
+            let peer_is_local: Vec<bool> = []
+            for i in 0..filtered.len() {
+                peer_statuses.push(filtered[i].status.clone())
+                peer_transports.push(filtered[i].transport.clone())
+                peer_is_local.push(filtered[i].is_local)
+            }
+            let cross_from: Vec<u64> = []
+            let cross_to: Vec<u64> = []
+            for i in 0..s.mesh.links.len() {
+                let lk = s.mesh.links[i].clone()
+                if lk.active && lk.from_id != s.mesh.local.machine_id {
+                    if peer_index_in(filtered.clone(), lk.from_id) is .Some(fi) {
+                        if peer_index_in(filtered.clone(), lk.to_id) is .Some(ti) {
+                            if fi != ti {
+                                cross_from.push(fi)
+                                cross_to.push(ti)
+                            }
+                        }
+                    }
+                }
+            }
+
+            v.col("map_box", ui.Box { gap: 12.0, style: map_bg }) { mut v =>
+                // Column captions
+                v.row("map_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("mh_l", "This app", muted_st)
+                    v.text("mh_m", "Encrypted Routes (Unlimited Mesh)", muted_st)
+                    v.text("mh_r", "Environments (${filtered.len()})", muted_st)
+                }
+
+                // 3-column graph: [This device hub] — [Bezier canvas] — [Unlimited machine cards]
+                v.row("map_stage", ui.Box { w: .Fill, h: .Fixed(graph_h), align: .Center, gap: 0.0 }) { mut v =>
+                    // Left hub: "This device" pill (boney-white rimmed hub)
+                    let hub_st = v.style(ui.Style {
+                        bg: .Some(col_bg_elevated())
+                        border: .Some(col_border_bone())
+                        border_w: 1.2
+                        radius: 99.0
+                        pad: ui.Insets.xy(16.0, 12.0)
+                    })
+                    let dot_on = style_pulse_dot(mut v, true)
+                    v.col("hub_col", ui.Box { w: .Fixed(164.0), h: .Fill, justify: .Center, align: .Center }) { mut v =>
+                        v.row("hub_pill", ui.Box { w: .Fill, align: .Center, justify: .Center, gap: 8.0, style: hub_st }) { mut v =>
+                            v.rect("hd", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot_on })
+                            v.text("hl", "This device", body_st)
+                        }
+                    }
+
+                    // Center vector canvas: subtle dot-matrix dither + smooth cubic Bezier links + peer arrows
+                    let canvas_w = 210.0f32
+                    v.canvas_static("mesh_edges", ui.Size { w: canvas_w, h: graph_h }, { mut ctx =>
+                        // Subtle Bayer-spaced fleshy dot matrix backdrop (keeps well under 256 stroke cap)
+                        let grid_x: u64 = 10u64
+                        let grid_y: u64 = 8u64
+                        let dx = canvas_w / (grid_x + 1u64).to_f32()
+                        let dy = graph_h / (grid_y + 1u64).to_f32()
+                        for gy in 1..=grid_y {
+                            for gx in 1..=grid_x {
+                                let b = BAYER4[(gy & 3u64) * 4u64 + (gx & 3u64)]
+                                if b < 10u8 {
+                                    let px = gx.to_f32() * dx
+                                    let py = gy.to_f32() * dy
+                                    let dc = if (gx + gy) % 3u64 == 0u64 {
+                                        ui.Color.with_alpha(col_flesh_rose(), 0.14f32)
+                                    } else {
+                                        ui.Color.with_alpha(col_bone(), 0.08f32)
+                                    }
+                                    ctx.line(
+                                        ui.canvas.Pt.new(px, py),
+                                        ui.canvas.Pt.new(px + 1.5f32, py),
+                                        ui.canvas.StrokeStyle { width: 1.5f32, ink: dc },
+                                    )
+                                }
+                            }
+                        }
+
+                        let y0 = graph_h * 0.5f32
+                        let p0 = ui.canvas.Pt.new(0.0f32, y0)
+                        let n = peer_statuses.len()
+                        let stride = row_h + row_gap
+                        let total_rows_h = if n == 0u64 { 0.0f32 } else { n.to_f32() * row_h + (n - 1u64).to_f32() * row_gap }
+                        let top_off = if graph_h > total_rows_h { (graph_h - total_rows_h) * 0.5f32 } else { 0.0f32 }
+
+                        for i in 0..n {
+                            let y1 = top_off + i.to_f32() * stride + row_h * 0.5f32
+                            let p1 = ui.canvas.Pt.new(canvas_w - 2.0f32, y1)
+                            let c1 = ui.canvas.Pt.new(canvas_w * 0.42f32, y0)
+                            let c2 = ui.canvas.Pt.new(canvas_w * 0.58f32, y1)
+                            let st_name = peer_statuses[i].clone()
+                            let is_in_use = st_name == "in_use"
+                            let is_off = st_name == "offline"
+
+                            if is_in_use {
+                                // Arterial glow underlay + bright vital line
+                                ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
+                                    width: 5.0f32
+                                    ink: ui.Color.with_alpha(col_vital(), 0.18f32)
+                                })
+                                ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
+                                    width: 2.2f32
+                                    ink: col_vital()
+                                })
+                            } else if is_off {
+                                ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
+                                    width: 1.5f32
+                                    ink: col_border_strong()
+                                    dash_period: 8.0f32
+                                    dash_duty: 0.45f32
+                                })
+                            } else {
+                                // Standby link (plus subtle crimson companion curve)
+                                ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
+                                    width: 1.7f32
+                                    ink: col_flesh_rose()
+                                })
+                            }
+
+                            // Endpoint node dot
+                            ctx.arc(
+                                ui.canvas.Pt.new(canvas_w - 5.0f32, y1),
+                                3.0f32,
+                                0.0f32,
+                                6.28318f32,
+                                ui.canvas.StrokeStyle {
+                                    width: 2.0f32
+                                    ink: if is_in_use { col_vital() } else if is_off { col_sinew_dim() } else { col_crimson_bright() }
+                                },
+                            )
+                        }
+
+                        // Peer-to-peer cross links (bone-ivory bracket + arrowhead)
+                        for k in 0..cross_from.len() {
+                            let fi = cross_from[k]
+                            let ti = cross_to[k]
+                            let yf = top_off + fi.to_f32() * stride + row_h * 0.5f32
+                            let yt = top_off + ti.to_f32() * stride + row_h * 0.5f32
+                            let x_rail = canvas_w - 26.0f32 - (k % 3u64).to_f32() * 14.0f32
+                            let link_st = ui.canvas.StrokeStyle { width: 2.0f32, ink: col_bone() }
+                            ctx.line(ui.canvas.Pt.new(canvas_w - 6.0f32, yf), ui.canvas.Pt.new(x_rail, yf), link_st)
+                            ctx.line(ui.canvas.Pt.new(x_rail, yf), ui.canvas.Pt.new(x_rail, yt), link_st)
+                            ctx.line(ui.canvas.Pt.new(x_rail, yt), ui.canvas.Pt.new(canvas_w - 10.0f32, yt), link_st)
+                            // Arrowhead pointing into target node
+                            ctx.tri_solid(
+                                ui.canvas.Pt.new(canvas_w - 6.0f32, yt),
+                                ui.canvas.Pt.new(canvas_w - 13.0f32, yt - 4.0f32),
+                                ui.canvas.Pt.new(canvas_w - 13.0f32, yt + 4.0f32),
+                                col_bone(),
+                                0u32,
+                            )
+                        }
+                    })
+
+                    // Right column: Unlimited machine cards aligned with Bezier endpoints
+                    v.col("nodes_col", ui.Box { w: .Fill, h: .Fill, gap: row_gap, justify: .Center }) { mut v =>
+                        for i in 0..filtered.len() {
+                            let p = filtered[i].clone()
+                            let is_active = p.status == "in_use"
+                            let is_off = p.status == "offline"
+                            let node_st = v.style(ui.Style {
+                                bg: .Some(if is_active { col_bg_selected() } else { col_bg_panel() })
+                                border: .Some(if is_active { col_vital_border() } else if is_off { col_border_soft() } else { col_border_strong() })
+                                border_w: 1.0
+                                radius: 8.0
+                                pad: ui.Insets.xy(12.0, 10.0)
+                            })
+                            let status_dot_st = v.style(ui.Style {
+                                bg: .Some(if is_active { col_vital() } else if is_off { col_sinew_dim() } else { col_flesh_rose() })
+                                radius: 99.0
+                            })
+                            let pid = p.machine_id.clone()
+                            v.col_ix(i, ui.Box { w: .Fill, h: .Fixed(row_h), gap: 4.0, justify: .SpaceBetween, style: node_st }) { mut v =>
+                                v.row("ntop", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                                    v.row("nl", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                                        v.rect("sd", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: status_dot_st })
+                                        v.text("nh", p.hostname.clone(), body_st)
+                                    }
+                                    v.row("nr", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                                        flesh_badge(mut v, "tr", p.transport.clone(), if is_active { "ok" } else { "muted" })
+                                        flesh_badge(
+                                            mut v,
+                                            "st",
+                                            if is_active { "In use" } else if is_off { "Offline" } else { "Standby" },
+                                            if is_active { "ok" } else if is_off { "muted" } else { "accent" },
+                                        )
+                                    }
+                                }
+                                let agents_str = if p.available_agents.is_empty() {
+                                    ""
+                                } else {
+                                    " · ${std.text.join(p.available_agents.clone(), ", ")}"
+                                }
+                                let os_str = if p.os_arch.is_empty() { "" } else { "${p.os_arch} · " }
+                                v.text_box(
+                                    "nmeta",
+                                    "$os_str${p.endpoint} · fp:${short_id(p.fingerprint)}$agents_str",
+                                    .Fill,
+                                    .Hug,
+                                    muted_st,
+                                )
+                                v.row("nact", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                                    if !is_active {
+                                        flesh_button(mut v, "use_${i}", "Use", "secondary", Msg.MeshSelectPeer(pid.clone()))
+                                    } else {
+                                        flesh_badge(mut v, "cur_${i}", "Active target", "ok")
+                                    }
+                                    flesh_button(mut v, "cfg_${i}", "Configure", "ghost", Msg.ConfigurePeerSettings(pid.clone()))
+                                    if !p.is_local {
+                                        flesh_button(mut v, "ping_${i}", "Ping", "ghost", Msg.MeshPingPeer(pid.clone()))
+                                        flesh_button(mut v, "rev_${i}", "Revoke", "danger", Msg.MeshRevokePeer(pid))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Legend & mesh totals footer
+                flesh_divider(mut v, "map_leg_div")
+                v.row("map_footer", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                    v.row("leg", ui.Box { w: .Hug, align: .Center, gap: 14.0 }) { mut v =>
+                        draw_legend_swatch(mut v, "l_use", col_vital(), "In use")
+                        draw_legend_swatch(mut v, "l_stb", col_flesh_rose(), "Standby")
+                        draw_legend_swatch(mut v, "l_off", col_border_strong(), "Offline (dashed)")
+                        draw_legend_swatch(mut v, "l_lnk", col_bone(), "Peer link")
+                    }
+                    v.text(
+                        "cnt",
+                        "${s.mesh.peers.len()} machines, ${s.mesh.links.len()} links · Unlimited mesh",
+                        muted_st,
+                    )
+                }
+            }
+        } else {
+            // ======================== LIST VIEW (FOR LARGE FLEETS) ========================
+            v.col("list_box", ui.Box { gap: 8.0 }) { mut v =>
+                for i in 0..filtered.len() {
+                    let p = filtered[i].clone()
+                    let is_active = p.status == "in_use"
+                    let item_st = style_nav_item(mut v, is_active)
+                    let pid = p.machine_id.clone()
+                    v.row_ix(i, ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0, style: item_st }) { mut v =>
+                        v.col("ll", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.row("lt", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                                v.text("lh", p.hostname.clone(), body_st)
+                                flesh_badge(mut v, "ltr", p.transport.clone(), "muted")
+                                flesh_badge(mut v, "lst", p.status.clone(), if is_active { "ok" } else { "accent" })
+                            }
+                            let l_agents = if p.available_agents.is_empty() {
+                                ""
+                            } else {
+                                " · ${std.text.join(p.available_agents.clone(), ", ")}"
+                            }
+                            let l_os = if p.os_arch.is_empty() { "" } else { "${p.os_arch} · " }
+                            v.text_box("lep", "$l_os${p.endpoint} · fp:${p.fingerprint}$l_agents", .Fill, .Hug, muted_st)
+                        }
+                        v.row("lr", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            if !is_active {
+                                flesh_button(mut v, "lu_${i}", "Use", "secondary", Msg.MeshSelectPeer(pid.clone()))
+                            }
+                            flesh_button(mut v, "lcfg_${i}", "Configure", "ghost", Msg.ConfigurePeerSettings(pid.clone()))
+                            if !p.is_local {
+                                flesh_button(mut v, "lp_${i}", "Ping", "ghost", Msg.MeshPingPeer(pid.clone()))
+                                flesh_button(mut v, "lrv_${i}", "Revoke", "danger", Msg.MeshRevokePeer(pid))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Unified Expandable Advanced Card at bottom of Environments tab (smoothly animated)
+    flesh_advanced_card(
+        mut v,
+        "env_adv_bottom",
+        "Identity, mesh transport & topology diagnostics",
+        s.show_local_env_adv,
+        s.env_adv_t,
+        215.0f32,
+        Msg.ToggleLocalEnvAdv,
+    ) { mut v =>
+        v.col("env_adv_box", ui.Box { gap: 5.0, style: code_box_st }) { mut v =>
+            v.text_box("env_adv_id_l", "ED25519 FINGERPRINT", .Fill, .Hug, sec_st)
+            v.text_box("env_adv_id_v", s.mesh.local.fingerprint.clone(), .Fill, .Hug, code_st)
+            v.text_box("env_adv_ep_l", "MESH ENDPOINT", .Fill, .Hug, sec_st)
+            v.text_box("env_adv_ep_v", s.mesh.local.endpoint.clone(), .Fill, .Hug, code_st)
+            v.text_box("env_adv_note", "Direct peer-to-peer Ed25519 + pairwise HMAC-SHA256 transport (zero cloud relay).", .Fill, .Hug, muted_st)
+        }
+        v.row("env_adv_acts", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            flesh_button(mut v, "btn_link_all", "Link Peers Together", "secondary", Msg.MeshLinkAllPeers)
+            flesh_button(mut v, "btn_demo_node", "+ Add Preview Node", "ghost", Msg.MeshAddDemoNode)
+        }
+    }
+}

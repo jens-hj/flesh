@@ -1,0 +1,481 @@
+namespace flesh.a2ui
+
+pub fn version() -> str { "0.9" }
+
+@derive(Eq)
+pub struct JsonField {
+    pub key: str
+    pub val: JsonVal
+}
+
+@derive(Eq)
+pub enum JsonVal {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(str)
+    Arr(Vec<JsonVal>)
+    Obj(Vec<JsonField>)
+}
+
+pub fn json_null() -> JsonVal { JsonVal.Null }
+pub fn json_bool(b: bool) -> JsonVal { JsonVal.Bool(b) }
+pub fn json_int(n: i64) -> JsonVal { JsonVal.Int(n) }
+pub fn json_float(x: f64) -> JsonVal { JsonVal.Float(x) }
+pub fn json_str(s: str) -> JsonVal { JsonVal.Str(s.clone()) }
+pub fn json_empty_obj() -> JsonVal { JsonVal.Obj([]) }
+
+pub fn json_obj_set(move obj: JsonVal, key: str, move val: JsonVal) -> JsonVal {
+    match move obj {
+        JsonVal.Obj(fields) => {
+            for i in 0..fields.len() {
+                if fields[i].key == key {
+                    fields[i] = JsonField { key: key.clone(), val: move val }
+                    return JsonVal.Obj(move fields)
+                }
+            }
+            fields.push(JsonField { key: key.clone(), val: move val })
+            JsonVal.Obj(move fields)
+        }
+        _ => {
+            let fields: Vec<JsonField> = [JsonField { key: key.clone(), val: move val }]
+            JsonVal.Obj(move fields)
+        }
+    }
+}
+
+pub fn json_val_display(v: JsonVal) -> str {
+    match v {
+        JsonVal.Null => ""
+        JsonVal.Bool(b) => if b { "true" } else { "false" }
+        JsonVal.Int(n) => "${n}"
+        JsonVal.Float(x) => "${x}"
+        JsonVal.Str(s) => s.clone()
+        JsonVal.Arr(xs) => "[${xs.len()} items]"
+        JsonVal.Obj(fs) => "{${fs.len()} fields}"
+    }
+}
+
+pub fn json_val_bool(v: JsonVal, fallback: bool) -> bool {
+    match v {
+        JsonVal.Bool(b) => b
+        JsonVal.Int(n) => n != 0
+        JsonVal.Str(s) => s == "true" || s == "1" || s == "yes"
+        _ => fallback
+    }
+}
+
+pub fn json_val_f64(v: JsonVal, fallback: f64) -> f64 {
+    match v {
+        JsonVal.Float(x) => x
+        JsonVal.Int(n) => n.to_f64()
+        JsonVal.Str(s) => std.num.parse_f64(s) ?? fallback
+        _ => fallback
+    }
+}
+
+fn unescape_pointer_seg(seg: str) -> str {
+    seg.replace("~1", "/").replace("~0", "~")
+}
+
+fn split_pointer(path: str) -> Vec<str> {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || trimmed == "/" {
+        return []
+    }
+    let body = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    let raw = body.split("/")
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let seg = raw[i].clone()
+        if !seg.is_empty() {
+            out.push(unescape_pointer_seg(seg))
+        }
+    }
+    out
+}
+
+pub fn json_get_path(root: JsonVal, path: str) -> Option<JsonVal> {
+    let segs = split_pointer(path)
+    json_get_segs(root, segs, 0)
+}
+
+fn json_get_segs(cur: JsonVal, segs: Vec<str>, idx: u64) -> Option<JsonVal> {
+    if idx >= segs.len() {
+        return .Some(cur.clone())
+    }
+    let key = segs[idx].clone()
+    match cur {
+        JsonVal.Obj(fields) => {
+            for i in 0..fields.len() {
+                if fields[i].key == key {
+                    return json_get_segs(fields[i].val.clone(), segs, idx + 1)
+                }
+            }
+            .None
+        }
+        JsonVal.Arr(items) => {
+            let parsed = try { std.num.parse_u64(key)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+            if parsed < items.len() {
+                json_get_segs(items[parsed].clone(), segs, idx + 1)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn json_set_path(move root: JsonVal, path: str, move val: JsonVal) -> JsonVal {
+    let segs = split_pointer(path)
+    if segs.is_empty() {
+        return move val
+    }
+    json_set_segs(move root, segs, 0, move val)
+}
+
+fn json_set_segs(move cur: JsonVal, segs: Vec<str>, idx: u64, move val: JsonVal) -> JsonVal {
+    let key = segs[idx].clone()
+    if idx + 1 >= segs.len() {
+        return json_obj_set(move cur, key, move val)
+    }
+    match move cur {
+        JsonVal.Obj(fields) => {
+            for i in 0..fields.len() {
+                if fields[i].key == key {
+                    let old = fields[i].val.clone()
+                    let updated = json_set_segs(move old, segs, idx + 1, move val)
+                    fields[i] = JsonField { key: key.clone(), val: move updated }
+                    return JsonVal.Obj(move fields)
+                }
+            }
+            let child = json_set_segs(json_empty_obj(), segs, idx + 1, move val)
+            fields.push(JsonField { key: key.clone(), val: move child })
+            JsonVal.Obj(move fields)
+        }
+        _ => {
+            let child = json_set_segs(json_empty_obj(), segs, idx + 1, move val)
+            let fields: Vec<JsonField> = [JsonField { key: key.clone(), val: move child }]
+            JsonVal.Obj(move fields)
+        }
+    }
+}
+
+fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let bs = std.bytes.of_str(s)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+pub fn json_write_val(mut out: std.bytes.Bytes, v: JsonVal) {
+    match v {
+        JsonVal.Null => out.push_str("null")
+        JsonVal.Bool(b) => if b { out.push_str("true") } else { out.push_str("false") }
+        JsonVal.Int(n) => out.push_i64(n)
+        JsonVal.Float(x) => out.push_str("${x}")
+        JsonVal.Str(s) => push_json_escaped(mut out, s)
+        JsonVal.Arr(xs) => {
+            out.push_byte(91u8)
+            for i in 0..xs.len() {
+                if i > 0 { out.push_byte(44u8) }
+                json_write_val(mut out, xs[i].clone())
+            }
+            out.push_byte(93u8)
+        }
+        JsonVal.Obj(fields) => {
+            out.push_byte(123u8)
+            for i in 0..fields.len() {
+                if i > 0 { out.push_byte(44u8) }
+                push_json_escaped(mut out, fields[i].key.clone())
+                out.push_byte(58u8)
+                json_write_val(mut out, fields[i].val.clone())
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+pub fn json_encode_val(v: JsonVal) -> str {
+    let out = std.bytes.Bytes.new()
+    json_write_val(mut out, v)
+    out.to_str() ?? "null"
+}
+
+@derive(Eq)
+pub struct BoundStr {
+    pub literal: str = ""
+    pub path: str = ""
+}
+
+pub fn bound_literal(s: str) -> BoundStr {
+    BoundStr { literal: s.clone(), path: "" }
+}
+
+pub fn bound_path(p: str, fallback: str = "") -> BoundStr {
+    BoundStr { literal: fallback.clone(), path: p.clone() }
+}
+
+@derive(Eq)
+pub struct ActionContextEntry {
+    pub key: str
+    pub value: BoundStr
+}
+
+@derive(Eq)
+pub struct ActionSpec {
+    pub name: str
+    pub context: Vec<ActionContextEntry> = []
+}
+
+@derive(Copy, Eq)
+pub enum ComponentKind {
+    Column
+    Row
+    Grid
+    Card
+    Tabs
+    Divider
+    Heading
+    Text
+    Badge
+    Metric
+    CodeBlock
+    LogView
+    Progress
+    Button
+    Switch
+    TextField
+}
+
+pub fn component_kind_name(k: ComponentKind) -> str {
+    match k {
+        ComponentKind.Column => "Column"
+        ComponentKind.Row => "Row"
+        ComponentKind.Grid => "Grid"
+        ComponentKind.Card => "Card"
+        ComponentKind.Tabs => "Tabs"
+        ComponentKind.Divider => "Divider"
+        ComponentKind.Heading => "Heading"
+        ComponentKind.Text => "Text"
+        ComponentKind.Badge => "Badge"
+        ComponentKind.Metric => "Metric"
+        ComponentKind.CodeBlock => "CodeBlock"
+        ComponentKind.LogView => "LogView"
+        ComponentKind.Progress => "Progress"
+        ComponentKind.Button => "Button"
+        ComponentKind.Switch => "Switch"
+        ComponentKind.TextField => "TextField"
+    }
+}
+
+pub fn parse_component_kind(name: str) -> ComponentKind {
+    match name {
+        "Column" => ComponentKind.Column
+        "Row" => ComponentKind.Row
+        "Grid" => ComponentKind.Grid
+        "Card" => ComponentKind.Card
+        "Tabs" => ComponentKind.Tabs
+        "Divider" => ComponentKind.Divider
+        "Heading" => ComponentKind.Heading
+        "Text" => ComponentKind.Text
+        "Badge" => ComponentKind.Badge
+        "Metric" => ComponentKind.Metric
+        "CodeBlock" => ComponentKind.CodeBlock
+        "LogView" => ComponentKind.LogView
+        "Progress" => ComponentKind.Progress
+        "Button" => ComponentKind.Button
+        "Switch" => ComponentKind.Switch
+        "CheckBox" => ComponentKind.Switch
+        "TextField" => ComponentKind.TextField
+        _ => ComponentKind.Text
+    }
+}
+
+@derive(Eq)
+pub struct Component {
+    pub id: str
+    pub kind: ComponentKind
+    pub label: BoundStr = BoundStr {}
+    pub text: BoundStr = BoundStr {}
+    pub subtext: BoundStr = BoundStr {}
+    pub variant: str = ""
+    pub action: Option<ActionSpec> = .None
+    pub bind_path: str = ""
+    pub checked: bool = false
+    pub value_f64: f64 = 0.0
+    pub columns: u64 = 2
+    pub children: Vec<str> = []
+    pub items: Vec<str> = []
+}
+
+@derive(std.Json, Eq)
+pub struct UiElementPref {
+    pub surface_id: str
+    pub component_id: str
+    pub label: str = ""
+    pub kind: str = ""
+    pub status: str = "indifferent"
+}
+
+@derive(Eq)
+pub struct Surface {
+    pub id: str
+    pub title: str
+    pub root_id: str
+    pub ready: bool = false
+    pub revision: u64 = 0
+    pub components: Vec<Component> = []
+    pub data: JsonVal = JsonVal.Obj([])
+}
+
+pub fn surface_new(id: str, title: str, root_id: str) -> Surface {
+    Surface {
+        id: id.clone()
+        title: title.clone()
+        root_id: root_id.clone()
+        ready: false
+        revision: 1
+        components: []
+        data: json_empty_obj()
+    }
+}
+
+pub fn surface_find_component(s: Surface, id: str) -> Option<Component> {
+    for i in 0..s.components.len() {
+        if s.components[i].id == id {
+            return .Some(s.components[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn surface_upsert_component(mut s: Surface, move comp: Component) {
+    let cid = comp.id.clone()
+    for i in 0..s.components.len() {
+        if s.components[i].id == cid {
+            s.components[i] = move comp
+            s.revision += 1
+            return
+        }
+    }
+    s.components.push(move comp)
+    s.revision += 1
+}
+
+pub fn surface_remove_component(mut s: Surface, component_id: str) -> bool {
+    if component_id == s.root_id {
+        return false
+    }
+    let removed = false
+    let next_comps: Vec<Component> = []
+    for i in 0..s.components.len() {
+        let c = s.components[i].clone()
+        if c.id == component_id {
+            removed = true
+        } else {
+            let next_children: Vec<str> = []
+            for ci in 0..c.children.len() {
+                if c.children[ci] != component_id {
+                    next_children.push(c.children[ci].clone())
+                }
+            }
+            c.children = move next_children
+            next_comps.push(move c)
+        }
+    }
+    if removed {
+        s.components = move next_comps
+        s.revision += 1
+    }
+    removed
+}
+
+pub fn surface_resolve_str(s: Surface, b: BoundStr) -> str {
+    if !b.path.is_empty() {
+        if json_get_path(s.data, b.path) is .Some(v) {
+            return json_val_display(v)
+        }
+    }
+    b.literal.clone()
+}
+
+pub fn surface_resolve_bool(s: Surface, path: str, fallback: bool) -> bool {
+    if !path.is_empty() {
+        if json_get_path(s.data, path) is .Some(v) {
+            return json_val_bool(v, fallback)
+        }
+    }
+    fallback
+}
+
+pub fn surface_resolve_f64(s: Surface, path: str, fallback: f64) -> f64 {
+    if !path.is_empty() {
+        if json_get_path(s.data, path) is .Some(v) {
+            return json_val_f64(v, fallback)
+        }
+    }
+    fallback
+}
+
+pub fn surface_resolve_str_list(s: Surface, path: str, fallback: Vec<str>) -> Vec<str> {
+    if !path.is_empty() {
+        if json_get_path(s.data, path) is .Some(v) {
+            match v {
+                JsonVal.Arr(xs) => {
+                    let out: Vec<str> = []
+                    for i in 0..xs.len() {
+                        out.push(json_val_display(xs[i]))
+                    }
+                    return out
+                }
+                _ => {}
+            }
+        }
+    }
+    fallback.clone()
+}
+
+@derive(Eq)
+pub enum Message {
+    CreateSurface { surface_id: str, title: str, root_id: str }
+    SurfaceUpdate { surface_id: str, components: Vec<Component> }
+    DataModelUpdate { surface_id: str, path: str, value: JsonVal }
+    BeginRendering { surface_id: str, root_id: str }
+    DeleteSurface { surface_id: str }
+}
+
+@derive(Eq)
+pub struct UserAction {
+    pub surface_id: str
+    pub component_id: str
+    pub name: str
+    pub payload: JsonVal
+}
+
+@derive(Show, Eq)
+pub struct ParseError {
+    pub message: str
+}

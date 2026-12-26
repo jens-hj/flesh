@@ -1,0 +1,572 @@
+namespace flesh.mesh
+
+@derive(std.Json, Eq)
+pub struct StoredPeer {
+    pub peer: Peer
+    pub shared_secret: str
+}
+
+@derive(std.Json, Eq)
+struct PersistedMesh {
+    peers: Vec<StoredPeer>
+    links: Vec<Link>
+    local_enabled: bool
+}
+
+pub struct State {
+    pub local: LocalIdentity
+    pub local_enabled: bool = true
+    pub active_machine_id: str
+    pub local_os_arch: str = ""
+    pub local_available_agents: Vec<str> = []
+    pub local_settings_override: bool = false
+    pub settings_rev: u64 = 0
+    pub stored_peers: Vec<StoredPeer> = []
+    pub links: Vec<Link> = []
+    pub invites: Vec<InviteToken> = []
+    pub persist_path: str = ""
+}
+
+fn short_fp(full_sha: str) -> str {
+    if full_sha.len() >= 16u64 {
+        full_sha[0..16u64].clone()
+    } else {
+        full_sha.clone()
+    }
+}
+
+fn detect_local_endpoint(port: u16) -> str needs { std.sys.Process } {
+    // Prefer Tailscale IPv4 if present, else primary LAN IPv4, else 127.0.0.1
+    let cmd = std.sys.command("sh")
+    cmd.args = [
+        "-c",
+        "(tailscale ip -4 2>/dev/null | head -n 1) || (ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($$i==\"src\") {print $$(i+1); exit}}') || echo 127.0.0.1",
+    ]
+    cmd.timeout_ns = 2_000_000_000u64
+    let res = try { std.sys.run_bytes(cmd, 4096u64)? } catch { std.sys.IoError { .. } => return "http://127.0.0.1:$port" }
+    let ip = (std.text.from_utf8(res.stdout) ?? "").trim()
+    if ip.is_empty() { "http://127.0.0.1:$port" } else { "http://$ip:$port" }
+}
+
+pub fn mesh_init(key_dir: str, endpoint_override: str, port: u16) -> State needs { std.sys.Fs, Crypto } {
+    let pubkey = Crypto.ensure_ed25519_pubkey(key_dir)
+    let digest = Crypto.sha256_hex(pubkey)
+    let fp = short_fp(digest)
+    let host = Crypto.hostname()
+    let endpoint = if !endpoint_override.is_empty() {
+        endpoint_override.clone()
+    } else {
+        "http://127.0.0.1:$port"
+    }
+    let local = LocalIdentity {
+        machine_id: fp.clone()
+        hostname: host
+        endpoint
+        fingerprint: fp.clone()
+        pubkey_b64: pubkey
+    }
+    let persist_path = if key_dir.is_empty() { "" } else { std.path.join(key_dir, "peers.json") }
+    let st = State {
+        local: move local
+        local_enabled: true
+        active_machine_id: fp
+        stored_peers: []
+        links: []
+        invites: []
+        persist_path: persist_path.clone()
+    }
+    if !persist_path.is_empty() {
+        mesh_load_persisted(mut st)
+    }
+    st
+}
+
+pub fn mesh_init_live(key_dir: str, endpoint_override: str, port: u16) -> State needs { std.sys.Fs, std.sys.Process, Crypto } {
+    let ep = if !endpoint_override.is_empty() {
+        endpoint_override.clone()
+    } else {
+        detect_local_endpoint(port)
+    }
+    mesh_init(key_dir, ep, port)
+}
+
+fn mesh_load_persisted(mut st: State) needs { std.sys.Fs } {
+    if st.persist_path.is_empty() { return }
+    let raw = try { std.sys.Fs.read_text(st.persist_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+    let parsed = try { std.json.decode<PersistedMesh>(raw)? } catch { std.json.Bad { .. } => return }
+    st.stored_peers = move parsed.peers
+    st.links = move parsed.links
+    st.local_enabled = parsed.local_enabled
+}
+
+pub fn mesh_save(st: State) needs { std.sys.Fs } {
+    if st.persist_path.is_empty() { return }
+    let data = PersistedMesh {
+        peers: st.stored_peers.clone()
+        links: st.links.clone()
+        local_enabled: st.local_enabled
+    }
+    let encoded = std.json.encode(data)
+    let saved = try {
+        std.sys.write_text(st.persist_path, encoded)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = saved
+}
+
+/// Mints a single-use, 256-bit CSPRNG, key-pinned pairing URI valid for 300s.
+pub fn mesh_create_invite(mut st: State) -> InviteToken needs { Crypto } {
+    let now = Crypto.now_unix_sec()
+    let tok = Crypto.random_hex(32u64)
+    let uri = format_pair_uri(st.local.endpoint, st.local.fingerprint, tok)
+    let inv = InviteToken {
+        uri: move uri
+        token: move tok
+        created_at: now
+        expires_at: now + 300u64
+        used: false
+    }
+    // Prune expired or used invites before appending
+    let live: Vec<InviteToken> = []
+    for i in 0..st.invites.len() {
+        if !st.invites[i].used && st.invites[i].expires_at > now {
+            live.push(st.invites[i].clone())
+        }
+    }
+    live.push(inv.clone())
+    st.invites = move live
+    inv
+}
+
+fn upsert_peer(mut st: State, move sp: StoredPeer) {
+    let id = sp.peer.machine_id.clone()
+    for i in 0..st.stored_peers.len() {
+        if st.stored_peers[i].peer.machine_id == id {
+            st.stored_peers[i] = move sp
+            return
+        }
+    }
+    st.stored_peers.push(move sp)
+}
+
+pub fn mesh_add_link(mut st: State, from_id: str, to_id: str, transport: str) {
+    if from_id == to_id || from_id.is_empty() || to_id.is_empty() {
+        return
+    }
+    for i in 0..st.links.len() {
+        if st.links[i].from_id == from_id && st.links[i].to_id == to_id {
+            st.links[i].active = true
+            st.links[i].transport = transport.clone()
+            return
+        }
+    }
+    st.links.push(Link {
+        from_id: from_id.clone()
+        to_id: to_id.clone()
+        transport: transport.clone()
+        access: "Full access"
+        active: true
+    })
+}
+
+/// Redeems a one-time pairing token from a remote machine, burning the token
+/// immediately and deriving a fresh 256-bit pairwise HMAC-SHA256 secret.
+pub fn mesh_accept_pair(mut st: State, req: PairHandshakeReq) -> PairHandshakeResp needs { std.sys.Fs, Crypto } {
+    mesh_accept_pair_with_settings(mut st, req, "")
+}
+
+pub fn mesh_accept_pair_with_settings(
+    mut st: State,
+    req: PairHandshakeReq,
+    cluster_settings_json: str,
+) -> PairHandshakeResp needs { std.sys.Fs, Crypto } {
+    let now = Crypto.now_unix_sec()
+    let matched_idx: Option<u64> = .None
+    for i in 0..st.invites.len() {
+        let inv = st.invites[i].clone()
+        if !inv.used && inv.expires_at >= now && ct_eq_str(inv.token, req.token) {
+            matched_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = matched_idx else {
+        return PairHandshakeResp {
+            ok: false
+            error: "Invalid, expired, or already-used pairing token"
+        }
+    }
+    // Burn token immediately (single-use)
+    st.invites[idx].used = true
+
+    if req.machine_id.is_empty() || req.pubkey_b64.is_empty() {
+        return PairHandshakeResp {
+            ok: false
+            error: "Peer identity missing machine_id or Ed25519 public key"
+        }
+    }
+    let expected_fp = short_fp(Crypto.sha256_hex(req.pubkey_b64))
+    if !req.fingerprint.is_empty() && !ct_eq_str(expected_fp, req.fingerprint) {
+        return PairHandshakeResp {
+            ok: false
+            error: "Peer fingerprint mismatch"
+        }
+    }
+
+    // Derive a unique 256-bit pairwise session secret via OS CSPRNG + HMAC
+    let entropy = Crypto.random_hex(32u64)
+    let shared_secret = Crypto.hmac_sha256_hex(entropy, "${st.local.machine_id}:${req.machine_id}:$now")
+    let transport = classify_transport(req.endpoint)
+
+    let peer = Peer {
+        machine_id: req.machine_id.clone()
+        hostname: if req.hostname.is_empty() { req.machine_id.clone() } else { req.hostname.clone() }
+        endpoint: req.endpoint.clone()
+        fingerprint: expected_fp
+        pubkey_b64: req.pubkey_b64.clone()
+        transport: transport.clone()
+        status: "standby"
+        is_local: false
+        links_out: 1u64
+        latency_ms: 4u64
+        active_projects: 1u64
+        os_arch: req.os_arch.clone()
+        available_agents: req.available_agents.clone()
+        settings_override: false
+    }
+    upsert_peer(mut st, StoredPeer { peer: move peer, shared_secret: shared_secret.clone() })
+    mesh_add_link(mut st, st.local.machine_id.clone(), req.machine_id, transport)
+    mesh_save(st)
+
+    let known: Vec<Peer> = []
+    for i in 0..st.stored_peers.len() {
+        if st.stored_peers[i].peer.machine_id != req.machine_id {
+            known.push(st.stored_peers[i].peer.clone())
+        }
+    }
+
+    PairHandshakeResp {
+        ok: true
+        error: ""
+        host_id: st.local.machine_id.clone()
+        host_hostname: st.local.hostname.clone()
+        host_endpoint: st.local.endpoint.clone()
+        host_fingerprint: st.local.fingerprint.clone()
+        host_pubkey_b64: st.local.pubkey_b64.clone()
+        shared_secret
+        known_peers: move known
+        cluster_settings_json: cluster_settings_json.clone()
+        host_os_arch: st.local_os_arch.clone()
+        host_available_agents: st.local_available_agents.clone()
+    }
+}
+
+/// Records the host after validating its pinned fingerprint against the pairing URI.
+pub fn mesh_complete_join(
+    mut st: State,
+    parsed_uri: ParsedPairUri,
+    resp: PairHandshakeResp,
+) -> Result<Peer, str> needs { std.sys.Fs, Crypto } {
+    if !resp.ok {
+        return .Err(if resp.error.is_empty() { "Remote peer rejected pairing" } else { resp.error.clone() })
+    }
+    let computed_fp = short_fp(Crypto.sha256_hex(resp.host_pubkey_b64))
+    if !ct_eq_str(computed_fp, parsed_uri.fingerprint) {
+        return .Err("Pinned Ed25519 fingerprint mismatch — possible MITM, aborting link")
+    }
+    let ep = if resp.host_endpoint.is_empty() { parsed_uri.endpoint.clone() } else { resp.host_endpoint.clone() }
+    let transport = classify_transport(ep)
+    let peer = Peer {
+        machine_id: resp.host_id.clone()
+        hostname: resp.host_hostname.clone()
+        endpoint: ep
+        fingerprint: computed_fp
+        pubkey_b64: resp.host_pubkey_b64.clone()
+        transport: transport.clone()
+        status: "standby"
+        is_local: false
+        links_out: 1u64
+        latency_ms: 4u64
+        active_projects: 1u64
+        os_arch: resp.host_os_arch.clone()
+        available_agents: resp.host_available_agents.clone()
+        settings_override: false
+    }
+    upsert_peer(mut st, StoredPeer { peer: peer.clone(), shared_secret: resp.shared_secret.clone() })
+    mesh_add_link(mut st, st.local.machine_id.clone(), peer.machine_id, transport)
+    mesh_save(st)
+    .Ok(move peer)
+}
+
+pub fn mesh_sign_request(secret_hex: str, ts: u64, method: str, path: str, body: str) -> str needs { Crypto } {
+    Crypto.hmac_sha256_hex(secret_hex, "$ts\n$method\n$path\n$body")
+}
+
+pub struct SignedRequest {
+    pub peer_id: str
+    pub ts: u64
+    pub sig: str
+    pub method: str
+    pub path: str
+    pub body: str
+}
+
+pub fn mesh_verify_request(
+    st: State,
+    req: SignedRequest,
+) -> bool needs { Crypto } {
+    let now = Crypto.now_unix_sec()
+    let delta = if now >= req.ts { now - req.ts } else { req.ts - now }
+    if delta > 30u64 {
+        return false
+    }
+    for i in 0..st.stored_peers.len() {
+        if st.stored_peers[i].peer.machine_id == req.peer_id {
+            let expected = mesh_sign_request(st.stored_peers[i].shared_secret, req.ts, req.method, req.path, req.body)
+            return ct_eq_str(expected, req.sig)
+        }
+    }
+    false
+}
+
+pub fn mesh_find_stored_peer(st: State, machine_id: str) -> Option<StoredPeer> {
+    for i in 0..st.stored_peers.len() {
+        if st.stored_peers[i].peer.machine_id == machine_id {
+            return .Some(st.stored_peers[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn mesh_mark_status(mut st: State, machine_id: str, status: str, latency_ms: u64) {
+    for i in 0..st.stored_peers.len() {
+        if st.stored_peers[i].peer.machine_id == machine_id {
+            st.stored_peers[i].peer.status = status.clone()
+            st.stored_peers[i].peer.latency_ms = latency_ms
+            return
+        }
+    }
+}
+
+pub fn mesh_update_peer_meta(
+    mut st: State,
+    machine_id: str,
+    os_arch: str,
+    available_agents: Vec<str>,
+    settings_override: bool,
+) needs { std.sys.Fs } {
+    for i in 0..st.stored_peers.len() {
+        if st.stored_peers[i].peer.machine_id == machine_id {
+            if !os_arch.is_empty() {
+                st.stored_peers[i].peer.os_arch = os_arch.clone()
+            }
+            if !available_agents.is_empty() {
+                st.stored_peers[i].peer.available_agents = available_agents.clone()
+            }
+            st.stored_peers[i].peer.settings_override = settings_override
+            mesh_save(st)
+            return
+        }
+    }
+}
+
+pub fn mesh_select_active(mut st: State, machine_id: str) {
+    if machine_id == st.local.machine_id {
+        st.active_machine_id = st.local.machine_id.clone()
+        return
+    }
+    for i in 0..st.stored_peers.len() {
+        if st.stored_peers[i].peer.machine_id == machine_id {
+            st.active_machine_id = machine_id.clone()
+            st.stored_peers[i].peer.status = "in_use"
+        } else if st.stored_peers[i].peer.status == "in_use" {
+            st.stored_peers[i].peer.status = "standby"
+        }
+    }
+}
+
+pub fn mesh_revoke_peer(mut st: State, machine_id: str) needs { std.sys.Fs } {
+    let next_peers: Vec<StoredPeer> = []
+    for i in 0..st.stored_peers.len() {
+        if st.stored_peers[i].peer.machine_id != machine_id {
+            next_peers.push(st.stored_peers[i].clone())
+        }
+    }
+    st.stored_peers = move next_peers
+
+    let next_links: Vec<Link> = []
+    for i in 0..st.links.len() {
+        if st.links[i].from_id != machine_id && st.links[i].to_id != machine_id {
+            next_links.push(st.links[i].clone())
+        }
+    }
+    st.links = move next_links
+
+    if st.active_machine_id == machine_id {
+        st.active_machine_id = st.local.machine_id.clone()
+    }
+    mesh_save(st)
+}
+
+fn count_links_out(links: Vec<Link>, id: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..links.len() {
+        if links[i].from_id == id && links[i].active {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn mesh_snapshot(st: State) -> Snapshot needs { Crypto } {
+    let now = Crypto.now_unix_sec()
+    let peers: Vec<Peer> = []
+    // Always include local machine first (or last — match T3's clear list)
+    let local_peer = Peer {
+        machine_id: st.local.machine_id.clone()
+        hostname: st.local.hostname.clone()
+        endpoint: st.local.endpoint.clone()
+        fingerprint: st.local.fingerprint.clone()
+        pubkey_b64: st.local.pubkey_b64.clone()
+        transport: "This device"
+        status: if !st.local_enabled {
+            "offline"
+        } else if st.active_machine_id == st.local.machine_id {
+            "in_use"
+        } else {
+            "standby"
+        }
+        is_local: true
+        links_out: count_links_out(st.links, st.local.machine_id)
+        latency_ms: 0u64
+        active_projects: 1u64
+        os_arch: st.local_os_arch.clone()
+        available_agents: st.local_available_agents.clone()
+        settings_override: st.local_settings_override
+    }
+    peers.push(move local_peer)
+
+    for i in 0..st.stored_peers.len() {
+        let p = st.stored_peers[i].peer.clone()
+        p.links_out = count_links_out(st.links, p.machine_id)
+        if st.active_machine_id == p.machine_id && p.status != "offline" {
+            p.status = "in_use"
+        }
+        peers.push(move p)
+    }
+
+    let inv_uri = ""
+    let inv_ttl: u64 = 0
+    for i in 0..st.invites.len() {
+        let inv = st.invites[i].clone()
+        if !inv.used && inv.expires_at > now {
+            inv_uri = inv.uri
+            inv_ttl = inv.expires_at - now
+        }
+    }
+
+    Snapshot {
+        local: st.local.clone()
+        local_enabled: st.local_enabled
+        active_machine_id: st.active_machine_id.clone()
+        peers: move peers
+        links: st.links.clone()
+        active_invite_uri: inv_uri
+        active_invite_expires_in_s: inv_ttl
+    }
+}
+
+/// Sample multi-machine mesh snapshot (5 machines!) for standalone WASM preview
+/// before connecting to a live flesh-daemon.
+pub fn mesh_demo_snapshot() -> Snapshot {
+    let local = LocalIdentity {
+        machine_id: "a91f4c20d8e1b001"
+        hostname: "j-nixos-d"
+        endpoint: "http://192.168.0.10:8787"
+        fingerprint: "a91f4c20d8e1b001"
+        pubkey_b64: "demo"
+    }
+    let peers: Vec<Peer> = [
+        Peer {
+            machine_id: "a91f4c20d8e1b001"
+            hostname: "j-nixos-d"
+            endpoint: "http://192.168.0.10:8787"
+            fingerprint: "a91f4c20d8e1b001"
+            pubkey_b64: "demo"
+            transport: "This device"
+            status: "in_use"
+            is_local: true
+            links_out: 3
+            latency_ms: 0
+            active_projects: 1
+        }
+        Peer {
+            machine_id: "6600aabbccdd0002"
+            hostname: "6600"
+            endpoint: "http://192.168.0.127:8787"
+            fingerprint: "6600aabbccdd0002"
+            pubkey_b64: "demo2"
+            transport: "Direct LAN"
+            status: "standby"
+            is_local: false
+            links_out: 1
+            latency_ms: 2
+            active_projects: 2
+        }
+        Peer {
+            machine_id: "mbp16f00d1230003"
+            hostname: "MacBook Pro"
+            endpoint: "http://100.64.0.14:8787"
+            fingerprint: "mbp16f00d1230003"
+            pubkey_b64: "demo3"
+            transport: "Tailscale / WG"
+            status: "standby"
+            is_local: false
+            links_out: 1
+            latency_ms: 11
+            active_projects: 3
+        }
+        Peer {
+            machine_id: "vps99deadbeef004"
+            hostname: "build-vps-eu"
+            endpoint: "https://build.mesh.local"
+            fingerprint: "vps99deadbeef004"
+            pubkey_b64: "demo4"
+            transport: "HTTPS Mesh"
+            status: "standby"
+            is_local: false
+            links_out: 0
+            latency_ms: 24
+            active_projects: 1
+        }
+        Peer {
+            machine_id: "deck001122330005"
+            hostname: "handheld-box"
+            endpoint: "http://100.64.0.42:8787"
+            fingerprint: "deck001122330005"
+            pubkey_b64: "demo5"
+            transport: "Tailscale / WG"
+            status: "offline"
+            is_local: false
+            links_out: 0
+            latency_ms: 0
+            active_projects: 0
+        }
+    ]
+    let links: Vec<Link> = [
+        Link { from_id: "a91f4c20d8e1b001", to_id: "6600aabbccdd0002", transport: "Direct LAN", access: "Full access", active: true }
+        Link { from_id: "a91f4c20d8e1b001", to_id: "mbp16f00d1230003", transport: "Tailscale / WG", access: "Full access", active: true }
+        Link { from_id: "a91f4c20d8e1b001", to_id: "vps99deadbeef004", transport: "HTTPS Mesh", access: "Full access", active: true }
+        Link { from_id: "mbp16f00d1230003", to_id: "6600aabbccdd0002", transport: "Direct LAN", access: "Full access", active: true }
+    ]
+    Snapshot {
+        local: move local
+        local_enabled: true
+        active_machine_id: "a91f4c20d8e1b001"
+        peers: move peers
+        links: move links
+        active_invite_uri: ""
+        active_invite_expires_in_s: 0
+    }
+}

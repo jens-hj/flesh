@@ -1,0 +1,532 @@
+namespace flesh.agents
+
+// ============================================================================
+// FLESH BUILT-IN USAGE TRACKER & PROVIDER RATE-LIMIT TELEMETRY
+// Tracks live per-provider token counts, USD spend, and session/weekly quota
+// windows from streaming agent runs + local provider session/cache telemetry.
+// Persists to ~/.config/flesh/usage.json and exposes agent-accessible snapshots
+// gated by HarnessSettings.allow_agent_usage_access.
+// ============================================================================
+
+@derive(std.Json, Eq)
+pub struct UsageWindow {
+    pub id: str
+    /// "claude" | "antigravity" | "codex" | "opencode"
+    pub provider: str
+    pub label: str
+    /// 0.0 .. 100.0 percentage USED (UI computes left = 100 - used_pct when reversed)
+    pub used_pct: f64 = 0.0
+    /// 0.0 .. 100.0 percentage of the window time elapsed (for Boney White pace tick)
+    pub pace_pct: f64 = 0.0
+    pub reset_label: str = ""
+    pub resets_at_unix: u64 = 0
+    pub window_minutes: u64 = 0
+    /// "live" | "session" | "estimated"
+    pub source: str = "live"
+}
+
+@derive(std.Json, Eq)
+pub struct ProviderUsageStats {
+    pub provider: str
+    pub label: str
+    pub turns: u64 = 0
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+    pub cache_read_tokens: u64 = 0
+    pub thinking_tokens: u64 = 0
+    pub cost_usd: f64 = 0.0
+}
+
+@derive(std.Json, Eq)
+pub struct UsageSnapshot {
+    pub windows: Vec<UsageWindow> = []
+    pub providers: Vec<ProviderUsageStats> = []
+    pub total_cost_usd: f64 = 0.0
+    pub total_tokens: u64 = 0
+    pub allow_agent_access: bool = true
+    pub updated_label: str = "Live"
+}
+
+pub struct RunUsageDelta {
+    pub provider: str
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+    pub cache_read_tokens: u64 = 0
+    pub thinking_tokens: u64 = 0
+    pub cost_usd: f64 = 0.0
+    pub has_5h_limit: bool = false
+    pub util_5h_pct: f64 = 0.0
+    pub reset_5h_unix: u64 = 0
+    pub has_7d_limit: bool = false
+    pub util_7d_pct: f64 = 0.0
+    pub reset_7d_unix: u64 = 0
+}
+
+pub fn usage_default_snapshot() -> UsageSnapshot {
+    UsageSnapshot {
+        windows: [
+            UsageWindow { id: "claude-5h", provider: "claude", label: "Session (5h)", used_pct: 0.0, pace_pct: 0.0, reset_label: "5h window", window_minutes: 300, source: "estimated" }
+            UsageWindow { id: "claude-7d", provider: "claude", label: "Weekly", used_pct: 0.0, pace_pct: 0.0, reset_label: "7d window", window_minutes: 10080, source: "estimated" }
+            UsageWindow { id: "agy-5h", provider: "antigravity", label: "Session", used_pct: 0.0, pace_pct: 0.0, reset_label: "5h window", window_minutes: 300, source: "estimated" }
+            UsageWindow { id: "agy-7d", provider: "antigravity", label: "Weekly", used_pct: 0.0, pace_pct: 0.0, reset_label: "7d window", window_minutes: 10080, source: "estimated" }
+            UsageWindow { id: "codex-7d", provider: "codex", label: "Weekly", used_pct: 0.0, pace_pct: 0.0, reset_label: "7d window", window_minutes: 10080, source: "estimated" }
+            UsageWindow { id: "codex-5h", provider: "codex", label: "Session", used_pct: 0.0, pace_pct: 0.0, reset_label: "5h window", window_minutes: 300, source: "estimated" }
+            UsageWindow { id: "opencode-5h", provider: "opencode", label: "Session", used_pct: 0.0, pace_pct: 0.0, reset_label: "5h window", window_minutes: 300, source: "estimated" }
+        ]
+        providers: [
+            ProviderUsageStats { provider: "claude", label: "Claude" }
+            ProviderUsageStats { provider: "antigravity", label: "Antigravity" }
+            ProviderUsageStats { provider: "codex", label: "Codex" }
+            ProviderUsageStats { provider: "opencode", label: "OpenCode" }
+        ]
+        total_cost_usd: 0.0
+        total_tokens: 0
+        allow_agent_access: true
+        updated_label: "Ready"
+    }
+}
+
+fn usage_disk_path(home_dir: str) -> str {
+    if home_dir.is_empty() { "" } else { std.path.join(home_dir, ".config/flesh/usage.json") }
+}
+
+pub fn load_saved_usage(home_dir: str) -> UsageSnapshot needs { std.sys.Fs } {
+    let p = usage_disk_path(home_dir)
+    if p.is_empty() {
+        return usage_default_snapshot()
+    }
+    let .Some(raw) = try_read_text(p) else { return usage_default_snapshot() }
+    let parsed = try { std.json.decode<UsageSnapshot>(raw)? } catch { std.json.Bad { .. } => return usage_default_snapshot() }
+    if parsed.windows.is_empty() || parsed.providers.is_empty() {
+        usage_default_snapshot()
+    } else {
+        parsed
+    }
+}
+
+pub fn save_usage_disk(home_dir: str, snap: UsageSnapshot) needs { std.sys.Fs } {
+    let p = usage_disk_path(home_dir)
+    if p.is_empty() { return }
+    let dir = std.path.join(home_dir, ".config/flesh")
+    if !try_make_dir_all(dir) { return }
+    let body = std.json.encode(snap)
+    let _ = try_write_text(p, body)
+}
+
+pub fn format_reset_countdown(resets_at_unix: u64, now_unix: u64) -> str {
+    if resets_at_unix <= now_unix {
+        return "soon"
+    }
+    let rem = resets_at_unix - now_unix
+    let days = rem / 86400u64
+    let hours = (rem % 86400u64) / 3600u64
+    let mins = (rem % 3600u64) / 60u64
+    if days > 0u64 {
+        "${days}d ${hours}h"
+    } else if hours > 0u64 {
+        "${hours}h ${mins}m"
+    } else {
+        "${if mins == 0u64 { 1u64 } else { mins }}m"
+    }
+}
+
+pub fn compute_window_pace_pct(resets_at_unix: u64, window_minutes: u64, now_unix: u64) -> f64 {
+    if resets_at_unix == 0u64 || window_minutes == 0u64 || resets_at_unix <= now_unix {
+        return 0.0
+    }
+    let total_sec = window_minutes * 60u64
+    let rem_sec = resets_at_unix - now_unix
+    if rem_sec >= total_sec {
+        return 0.0
+    }
+    let elapsed = total_sec - rem_sec
+    let pct = (elapsed.to_f64() * 100.0) / total_sec.to_f64()
+    if pct < 0.0 { 0.0 } else if pct > 100.0 { 100.0 } else { pct }
+}
+
+fn clamp_pct(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 100.0 { 100.0 } else { v }
+}
+
+pub fn usage_upsert_window(
+    mut snap: UsageSnapshot,
+    id: str,
+    provider: str,
+    label: str,
+    used_pct: f64,
+    resets_at_unix: u64,
+    window_minutes: u64,
+    now_unix: u64,
+    source: str,
+) {
+    let clamped = clamp_pct(used_pct)
+    let pace = if resets_at_unix > 0u64 && now_unix > 0u64 {
+        compute_window_pace_pct(resets_at_unix, window_minutes, now_unix)
+    } else {
+        0.0
+    }
+    let rlbl = if resets_at_unix > 0u64 && now_unix > 0u64 {
+        format_reset_countdown(resets_at_unix, now_unix)
+    } else if window_minutes >= 10080u64 {
+        "7d window"
+    } else if window_minutes > 0u64 {
+        "${window_minutes / 60u64}h window"
+    } else {
+        ""
+    }
+    for i in 0..snap.windows.len() {
+        if snap.windows[i].id == id {
+            snap.windows[i].used_pct = clamped
+            if pace > 0.0 { snap.windows[i].pace_pct = pace }
+            if !rlbl.is_empty() { snap.windows[i].reset_label = rlbl }
+            if resets_at_unix > 0u64 { snap.windows[i].resets_at_unix = resets_at_unix }
+            if window_minutes > 0u64 { snap.windows[i].window_minutes = window_minutes }
+            snap.windows[i].source = source.clone()
+            return
+        }
+    }
+    snap.windows.push(UsageWindow {
+        id: id.clone()
+        provider: provider.clone()
+        label: label.clone()
+        used_pct: clamped
+        pace_pct: pace
+        reset_label: rlbl
+        resets_at_unix
+        window_minutes
+        source: source.clone()
+    })
+}
+
+fn recompute_usage_totals(mut snap: UsageSnapshot) {
+    let tot_cost = 0.0
+    let tot_tok: u64 = 0u64
+    for i in 0..snap.providers.len() {
+        tot_cost += snap.providers[i].cost_usd
+        tot_tok += snap.providers[i].input_tokens
+            + snap.providers[i].output_tokens
+            + snap.providers[i].cache_read_tokens
+            + snap.providers[i].thinking_tokens
+    }
+    snap.total_cost_usd = tot_cost
+    snap.total_tokens = tot_tok
+}
+
+pub fn usage_record_delta(mut snap: UsageSnapshot, d: RunUsageDelta, now_unix: u64) {
+    let found = for i in 0..snap.providers.len() {
+        if snap.providers[i].provider == d.provider {
+            snap.providers[i].turns += 1u64
+            snap.providers[i].input_tokens += d.input_tokens
+            snap.providers[i].output_tokens += d.output_tokens
+            snap.providers[i].cache_read_tokens += d.cache_read_tokens
+            snap.providers[i].thinking_tokens += d.thinking_tokens
+            snap.providers[i].cost_usd += d.cost_usd
+            break true
+        }
+    } else {
+        false
+    }
+    if !found && !d.provider.is_empty() && d.provider != "shell" {
+        snap.providers.push(ProviderUsageStats {
+            provider: d.provider.clone()
+            label: d.provider.clone()
+            turns: 1u64
+            input_tokens: d.input_tokens
+            output_tokens: d.output_tokens
+            cache_read_tokens: d.cache_read_tokens
+            thinking_tokens: d.thinking_tokens
+            cost_usd: d.cost_usd
+        })
+    }
+
+    if d.has_5h_limit {
+        let wid = if d.provider == "claude" { "claude-5h" } else { "${d.provider}-5h" }
+        let wlbl = if d.provider == "claude" { "Session (5h)" } else { "Session" }
+        usage_upsert_window(mut snap, wid, d.provider, wlbl, d.util_5h_pct, d.reset_5h_unix, 300u64, now_unix, "live")
+    }
+    if d.has_7d_limit {
+        let wid = if d.provider == "claude" { "claude-7d" } else { "${d.provider}-7d" }
+        usage_upsert_window(mut snap, wid, d.provider, "Weekly", d.util_7d_pct, d.reset_7d_unix, 10080u64, now_unix, "live")
+    }
+    recompute_usage_totals(mut snap)
+    snap.updated_label = "Live"
+}
+
+fn jv_as_f64(v: flesh.a2ui.JsonVal) -> f64 {
+    match v {
+        flesh.a2ui.JsonVal.Float(n) => n
+        flesh.a2ui.JsonVal.Int(i) => i.to_f64()
+        _ => 0.0
+    }
+}
+
+fn jv_as_u64(v: flesh.a2ui.JsonVal) -> u64 {
+    match v {
+        flesh.a2ui.JsonVal.Int(i) => if i < 0i64 { 0u64 } else { i.to_u64() }
+        flesh.a2ui.JsonVal.Float(n) => if n < 0.0 { 0u64 } else { n.to_u64() }
+        _ => 0u64
+    }
+}
+
+fn jv_obj_f64(v: flesh.a2ui.JsonVal, key: str) -> f64 {
+    if jv_obj_get(v, key) is .Some(inner) { jv_as_f64(inner) } else { 0.0 }
+}
+
+fn jv_obj_u64(v: flesh.a2ui.JsonVal, key: str) -> u64 {
+    if jv_obj_get(v, key) is .Some(inner) { jv_as_u64(inner) } else { 0u64 }
+}
+
+/// Parses a Codex session JSONL `token_count` event line containing `payload.rate_limits`
+/// and `payload.info.total_token_usage`.
+pub fn parse_codex_session_rate_line(mut snap: UsageSnapshot, line: str, now_unix: u64) -> bool {
+    if !line.contains("\"rate_limits\"") {
+        return false
+    }
+    let parsed = try { flesh.a2ui.parse_json_val(line)? } catch { flesh.a2ui.ParseError { .. } => return false }
+    let payload = jv_obj_get(parsed, "payload") ?? return false
+    let rl = jv_obj_get(payload, "rate_limits") ?? return false
+    let updated = false
+
+    if jv_obj_get(rl, "primary") is .Some(prim) {
+        let used = jv_obj_f64(prim, "used_percent")
+        let win_min = jv_obj_u64(prim, "window_minutes")
+        let res_at = jv_obj_u64(prim, "resets_at")
+        let wid = if win_min >= 10000u64 { "codex-7d" } else { "codex-5h" }
+        let wlbl = if win_min >= 10000u64 { "Weekly" } else { "Session" }
+        usage_upsert_window(mut snap, wid, "codex", wlbl, used, res_at, if win_min > 0u64 { win_min } else { 10080u64 }, now_unix, "live")
+        updated = true
+    }
+    if jv_obj_get(rl, "secondary") is .Some(sec) {
+        let win_min = jv_obj_u64(sec, "window_minutes")
+        if win_min > 0u64 {
+            let used = jv_obj_f64(sec, "used_percent")
+            let res_at = jv_obj_u64(sec, "resets_at")
+            let wid = if win_min >= 10000u64 { "codex-7d" } else { "codex-5h" }
+            let wlbl = if win_min >= 10000u64 { "Weekly" } else { "Session" }
+            usage_upsert_window(mut snap, wid, "codex", wlbl, used, res_at, win_min, now_unix, "live")
+            updated = true
+        }
+    }
+    if updated {
+        snap.updated_label = "Synced"
+    }
+    updated
+}
+
+fn parse_rfc3339_unix(raw: str) -> u64 {
+    let t = raw.trim()
+    if t.is_empty() { return 0u64 }
+    let ts = try { std.time.parse_rfc3339(t)? } catch { std.Malformed { .. } => return 0u64 }
+    if ts.ns <= 0i64 { 0u64 } else { (ts.ns / 1_000_000_000i64).to_u64() }
+}
+
+/// Parses live Claude, Antigravity, and Codex/OpenAI rate-limit caches from
+/// `~/.cache/ai-usagebar/{anthropic,antigravity,openai}/usage.json`, falling back
+/// to non-expired `~/.codex/sessions/` JSONL entries when needed.
+pub fn probe_local_provider_usage(mut snap: UsageSnapshot, home_dir: str, now_unix: u64) needs { std.sys.Fs } {
+    if home_dir.is_empty() {
+        return
+    }
+    let got_live_codex = false
+
+    // 1. Live Claude quota cache (~/.cache/ai-usagebar/anthropic/usage.json)
+    let claude_path = std.path.join(home_dir, ".cache/ai-usagebar/anthropic/usage.json")
+    if try_read_text(claude_path) is .Some(claude_raw) && !claude_raw.is_empty() {
+        if try { flesh.a2ui.parse_json_val(claude_raw)? } catch { flesh.a2ui.ParseError { .. } => flesh.a2ui.JsonVal.Null } is flesh.a2ui.JsonVal.Obj(entries) {
+            let root = flesh.a2ui.JsonVal.Obj(move entries)
+            if jv_obj_get(root, "five_hour") is .Some(fh) {
+                let u = jv_obj_f64(fh, "utilization")
+                let ra = parse_rfc3339_unix(jv_obj_str(fh, "resets_at"))
+                usage_upsert_window(mut snap, "claude-5h", "claude", "Session (5h)", u, ra, 300u64, now_unix, "live")
+            }
+            if jv_obj_get(root, "seven_day") is .Some(sd) {
+                let u = jv_obj_f64(sd, "utilization")
+                let ra = parse_rfc3339_unix(jv_obj_str(sd, "resets_at"))
+                usage_upsert_window(mut snap, "claude-7d", "claude", "Weekly", u, ra, 10080u64, now_unix, "live")
+            }
+            snap.updated_label = "Live"
+        }
+    }
+
+    // 2. Live Antigravity quota cache (~/.cache/ai-usagebar/antigravity/usage.json)
+    let agy_path = std.path.join(home_dir, ".cache/ai-usagebar/antigravity/usage.json")
+    if try_read_text(agy_path) is .Some(agy_raw) && !agy_raw.is_empty() {
+        if try { flesh.a2ui.parse_json_val(agy_raw)? } catch { flesh.a2ui.ParseError { .. } => flesh.a2ui.JsonVal.Null } is flesh.a2ui.JsonVal.Obj(entries) {
+            let root = flesh.a2ui.JsonVal.Obj(move entries)
+            let sp = jv_obj_f64(root, "session_pct")
+            let sra = parse_rfc3339_unix(jv_obj_str(root, "session_reset"))
+            let wp = jv_obj_f64(root, "weekly_pct")
+            let wra = parse_rfc3339_unix(jv_obj_str(root, "weekly_reset"))
+            usage_upsert_window(mut snap, "agy-5h", "antigravity", "Session", sp, sra, 300u64, now_unix, "live")
+            usage_upsert_window(mut snap, "agy-7d", "antigravity", "Weekly", wp, wra, 10080u64, now_unix, "live")
+            snap.updated_label = "Live"
+        }
+    }
+
+    // 3. Live Codex / OpenAI quota cache (~/.cache/ai-usagebar/openai/usage.json)
+    let oai_path = std.path.join(home_dir, ".cache/ai-usagebar/openai/usage.json")
+    if try_read_text(oai_path) is .Some(oai_raw) && !oai_raw.is_empty() {
+        if try { flesh.a2ui.parse_json_val(oai_raw)? } catch { flesh.a2ui.ParseError { .. } => flesh.a2ui.JsonVal.Null } is flesh.a2ui.JsonVal.Obj(entries) {
+            let root = flesh.a2ui.JsonVal.Obj(move entries)
+            if jv_obj_get(root, "rate_limit") is .Some(rl) {
+                if jv_obj_get(rl, "primary_window") is .Some(pw) {
+                    let u = jv_obj_f64(pw, "used_percent")
+                    let wsec = jv_obj_u64(pw, "limit_window_seconds")
+                    let wmin = if wsec > 0u64 { wsec / 60u64 } else { 10080u64 }
+                    let ra = jv_obj_u64(pw, "reset_at")
+                    let wid = if wmin >= 10000u64 { "codex-7d" } else { "codex-5h" }
+                    let wlbl = if wmin >= 10000u64 { "Weekly" } else { "Session" }
+                    usage_upsert_window(mut snap, wid, "codex", wlbl, u, ra, wmin, now_unix, "live")
+                    got_live_codex = true
+                }
+                if jv_obj_get(rl, "secondary_window") is .Some(sw) {
+                    let wsec = jv_obj_u64(sw, "limit_window_seconds")
+                    if wsec > 0u64 {
+                        let u = jv_obj_f64(sw, "used_percent")
+                        let wmin = wsec / 60u64
+                        let ra = jv_obj_u64(sw, "reset_at")
+                        let wid = if wmin >= 10000u64 { "codex-7d" } else { "codex-5h" }
+                        let wlbl = if wmin >= 10000u64 { "Weekly" } else { "Session" }
+                        usage_upsert_window(mut snap, wid, "codex", wlbl, u, ra, wmin, now_unix, "live")
+                        got_live_codex = true
+                    }
+                }
+                if got_live_codex {
+                    snap.updated_label = "Live"
+                }
+            }
+        }
+    }
+
+    // 4. Fallback: scan latest local Codex session JSONL only if live OpenAI cache wasn't available
+    if !got_live_codex {
+        let codex_root = std.path.join(home_dir, ".codex/sessions")
+        let latest_path = ""
+        let years: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(codex_root)? } catch { std.sys.IoError { .. } => [] }
+        let best_y = ""
+        for yi in 0..years.len() {
+            if years[yi].name > best_y { best_y = years[yi].name.clone() }
+        }
+        if !best_y.is_empty() {
+            let y_dir = std.path.join(codex_root, best_y)
+            let months: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(y_dir)? } catch { std.sys.IoError { .. } => [] }
+            let best_m = ""
+            for mi in 0..months.len() {
+                if months[mi].name > best_m { best_m = months[mi].name.clone() }
+            }
+            if !best_m.is_empty() {
+                let m_dir = std.path.join(y_dir, best_m)
+                let days: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(m_dir)? } catch { std.sys.IoError { .. } => [] }
+                let day_names: Vec<str> = []
+                for di in 0..days.len() {
+                    day_names.push(days[di].name.clone())
+                }
+                day_names.sort()
+                let di = day_names.len()
+                let tries: u64 = 0u64
+                while di > 0u64 && tries < 7u64 && latest_path.is_empty() {
+                    di -= 1u64
+                    tries += 1u64
+                    let d_dir = std.path.join(m_dir, day_names[di])
+                    let files: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(d_dir)? } catch { std.sys.IoError { .. } => [] }
+                    let best_f = ""
+                    for fi in 0..files.len() {
+                        let fnm = files[fi].name.clone()
+                        if fnm.ends_with(".jsonl") && fnm > best_f {
+                            best_f = fnm
+                        }
+                    }
+                    if !best_f.is_empty() {
+                        latest_path = std.path.join(d_dir, best_f)
+                    }
+                }
+            }
+        }
+        if !latest_path.is_empty() {
+            if try_read_text(latest_path) is .Some(txt) && !txt.is_empty() {
+                let tail_txt = if txt.len() > 131072u64 {
+                    let start = txt.floor_char_boundary(txt.len() - 131072u64)
+                    txt[start..txt.len()].clone()
+                } else {
+                    txt
+                }
+                let lines = tail_txt.lines()
+                let i = lines.len()
+                let scanned: u64 = 0u64
+                while i > 0u64 && scanned < 160u64 {
+                    i -= 1u64
+                    scanned += 1u64
+                    if parse_codex_session_rate_line(mut snap, lines[i], now_unix) {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Refresh countdown labels & pace markers for all live windows
+    if now_unix > 0u64 {
+        for wi in 0..snap.windows.len() {
+            let ra = snap.windows[wi].resets_at_unix
+            let wm = snap.windows[wi].window_minutes
+            if ra > 0u64 {
+                if ra <= now_unix {
+                    snap.windows[wi].used_pct = 0.0
+                    snap.windows[wi].pace_pct = 0.0
+                    snap.windows[wi].reset_label = "reset"
+                } else {
+                    snap.windows[wi].reset_label = format_reset_countdown(ra, now_unix)
+                    snap.windows[wi].pace_pct = compute_window_pace_pct(ra, wm, now_unix)
+                }
+            }
+        }
+    }
+    recompute_usage_totals(mut snap)
+}
+
+pub fn filter_usage_snapshot(snap: UsageSnapshot, provider_filter: str) -> UsageSnapshot {
+    let pf = provider_filter.trim().lower()
+    if pf.is_empty() || pf == "all" {
+        return snap.clone()
+    }
+    let wins: Vec<UsageWindow> = []
+    for i in 0..snap.windows.len() {
+        if snap.windows[i].provider == pf {
+            wins.push(snap.windows[i].clone())
+        }
+    }
+    let provs: Vec<ProviderUsageStats> = []
+    for i in 0..snap.providers.len() {
+        if snap.providers[i].provider == pf {
+            provs.push(snap.providers[i].clone())
+        }
+    }
+    let out = UsageSnapshot {
+        windows: move wins
+        providers: move provs
+        allow_agent_access: snap.allow_agent_access
+        updated_label: snap.updated_label.clone()
+    }
+    recompute_usage_totals(mut out)
+    out
+}
+
+pub fn format_tokens_short(n: u64) -> str {
+    if n >= 1_000_000u64 {
+        let m10 = (n * 10u64) / 1_000_000u64
+        "${m10 / 10u64}.${m10 % 10u64}M"
+    } else if n >= 1_000u64 {
+        let k10 = (n * 10u64) / 1_000u64
+        "${k10 / 10u64}.${k10 % 10u64}k"
+    } else {
+        "$n"
+    }
+}
+
+pub fn format_usd_short(usd: f64) -> str {
+    let cents = if usd <= 0.0 { 0u64 } else { (usd * 100.0 + 0.5).to_u64() }
+    let dollars = cents / 100u64
+    let rem = cents % 100u64
+    let rem_s = if rem < 10u64 { "0$rem" } else { "$rem" }
+    "$$$dollars.$rem_s"
+}

@@ -1,0 +1,335 @@
+namespace flesh.project
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Blood
+    Rust
+    TypeScript
+    Python
+    Nix
+    Generic
+}
+
+pub fn project_kind_label(k: Kind) -> str {
+    match k {
+        Kind.Blood => "Blood"
+        Kind.Rust => "Rust"
+        Kind.TypeScript => "TypeScript / Node"
+        Kind.Python => "Python"
+        Kind.Nix => "Nix"
+        Kind.Generic => "Workspace"
+    }
+}
+
+pub fn project_kind_slug(k: Kind) -> str {
+    match k {
+        Kind.Blood => "blood"
+        Kind.Rust => "rust"
+        Kind.TypeScript => "typescript"
+        Kind.Python => "python"
+        Kind.Nix => "nix"
+        Kind.Generic => "generic"
+    }
+}
+
+@derive(Eq)
+pub struct QuickCommand {
+    pub id: str
+    pub label: str
+    pub command: str
+    pub variant: str
+}
+
+@derive(Eq)
+pub struct Profile {
+    pub id: str
+    pub name: str
+    pub path: str
+    pub kind: Kind
+    pub stack_tags: Vec<str>
+    pub has_git: bool
+    pub has_nix: bool
+    pub has_tests: bool
+    pub file_count: u64
+    pub key_files: Vec<str>
+    pub commands: Vec<QuickCommand>
+    pub summary: str
+}
+
+fn basename_of(path: str) -> str {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || trimmed == "/" {
+        return "workspace"
+    }
+    let clean = if trimmed.ends_with("/") && trimmed.len() > 1 {
+        trimmed[0..trimmed.len() - 1].clone()
+    } else {
+        trimmed
+    }
+    let parts = clean.split("/")
+    if parts.len() == 0 {
+        return "workspace"
+    }
+    let last = parts[parts.len() - 1].clone()
+    if last.is_empty() { "workspace" } else { last }
+}
+
+fn sanitize_id(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bs = std.bytes.of_str(name)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 95u8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(45u8)
+        }
+    }
+    let s = out.to_str() ?? "project"
+    if s.is_empty() { "project" } else { s }
+}
+
+fn has_entry(entries: Vec<std.sys.DirEntry>, name: str) -> bool {
+    for i in 0..entries.len() {
+        if entries[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn commands_for(kind: Kind, has_nix: bool) -> Vec<QuickCommand> {
+    let cmds: Vec<QuickCommand> = match kind {
+        Kind.Blood => [
+            QuickCommand { id: "cmd_check", label: "blood check", command: "blood check", variant: "primary" }
+            QuickCommand { id: "cmd_test", label: "blood test", command: "blood test", variant: "secondary" }
+            QuickCommand { id: "cmd_lint", label: "blood lint", command: "blood lint", variant: "ghost" }
+        ]
+        Kind.Rust => [
+            QuickCommand { id: "cmd_check", label: "cargo check", command: "cargo check", variant: "primary" }
+            QuickCommand { id: "cmd_test", label: "cargo test", command: "cargo test", variant: "secondary" }
+            QuickCommand { id: "cmd_clippy", label: "cargo clippy", command: "cargo clippy", variant: "ghost" }
+        ]
+        Kind.TypeScript => [
+            QuickCommand { id: "cmd_dev", label: "npm run dev", command: "npm run dev", variant: "primary" }
+            QuickCommand { id: "cmd_test", label: "npm test", command: "npm test", variant: "secondary" }
+            QuickCommand { id: "cmd_build", label: "npm run build", command: "npm run build", variant: "ghost" }
+        ]
+        Kind.Python => [
+            QuickCommand { id: "cmd_test", label: "pytest", command: "pytest", variant: "primary" }
+            QuickCommand { id: "cmd_lint", label: "ruff check", command: "ruff check .", variant: "secondary" }
+            QuickCommand { id: "cmd_type", label: "mypy", command: "mypy .", variant: "ghost" }
+        ]
+        Kind.Nix => [
+            QuickCommand { id: "cmd_flake", label: "nix flake check", command: "nix flake check", variant: "primary" }
+            QuickCommand { id: "cmd_status", label: "git status", command: "git status -sb", variant: "secondary" }
+        ]
+        Kind.Generic => [
+            QuickCommand { id: "cmd_status", label: "git status", command: "git status -sb", variant: "primary" }
+            QuickCommand { id: "cmd_ls", label: "list files", command: "ls -la", variant: "secondary" }
+        ]
+    }
+    if has_nix && kind != Kind.Nix {
+        cmds.push(QuickCommand { id: "cmd_nix", label: "nix flake check", command: "nix flake check", variant: "ghost" })
+    }
+    cmds
+}
+
+fn extract_quoted_after(text: str, key: str) -> str {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with(key) {
+            let rest = t[key.len()..t.len()].trim()
+            if rest.starts_with(":") || rest.starts_with("=") {
+                rest = rest[1u64..rest.len()].trim()
+            }
+            if rest.starts_with("\"") {
+                let inner = rest[1u64..rest.len()].clone()
+                if inner.contains("\"") {
+                    let end = inner.find("\"") ?? 0u64
+                    if end > 0u64 {
+                        return inner[0..end].trim()
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+fn root_pkg_name(raw: str) -> str {
+    let t = raw.trim()
+    if t.contains(".") {
+        let dot = t.find(".") ?? t.len()
+        if dot > 0u64 {
+            return t[0..dot].clone()
+        }
+    }
+    t
+}
+
+priv fn read_optional_manifest(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}
+
+fn detect_manifest_name(path: str, entries: Vec<std.sys.DirEntry>) -> str needs { std.sys.Fs } {
+    // 1. Direct Blood package manifest
+    if has_entry(entries, "package.blood") {
+        if read_optional_manifest(std.path.join(path, "package.blood")) is .Some(raw) {
+            let n = root_pkg_name(extract_quoted_after(raw, "name"))
+            if !n.is_empty() { return n }
+        }
+    }
+    // 2. Blood workspace manifest: inspect first member's package.blood for root namespace
+    if has_entry(entries, "workspace.blood") {
+        if read_optional_manifest(std.path.join(path, "workspace.blood")) is .Some(ws) {
+            let lines = ws.lines()
+            let in_members = false
+            for i in 0..lines.len() {
+                let t = lines[i].trim()
+                if t.starts_with("members") {
+                    in_members = true
+                }
+                if in_members && t.contains("\"") {
+                    let q1 = try { t.find("\"")? } catch { NotFound { .. } => continue }
+                    let after = t[q1 + 1u64..t.len()].clone()
+                    if after.contains("\"") {
+                        let q2 = try { after.find("\"")? } catch { NotFound { .. } => continue }
+                        let member = after[0..q2].trim()
+                        if !member.is_empty() {
+                            let pkg_path = std.path.join(std.path.join(path, member), "package.blood")
+                            if read_optional_manifest(pkg_path) is .Some(praw) {
+                                let n = root_pkg_name(extract_quoted_after(praw, "name"))
+                                if !n.is_empty() { return n }
+                            }
+                        }
+                    }
+                }
+                if in_members && t.contains("]") {
+                    break
+                }
+            }
+        }
+    }
+    // 3. Node / TypeScript package.json
+    if has_entry(entries, "package.json") {
+        if read_optional_manifest(std.path.join(path, "package.json")) is .Some(raw) {
+            let n = extract_quoted_after(raw, "\"name\"")
+            if !n.is_empty() { return n }
+        }
+    }
+    // 4. Rust Cargo.toml or Python pyproject.toml
+    if has_entry(entries, "Cargo.toml") {
+        if read_optional_manifest(std.path.join(path, "Cargo.toml")) is .Some(raw) {
+            let n = extract_quoted_after(raw, "name")
+            if !n.is_empty() { return n }
+        }
+    }
+    if has_entry(entries, "pyproject.toml") {
+        if read_optional_manifest(std.path.join(path, "pyproject.toml")) is .Some(raw) {
+            let n = extract_quoted_after(raw, "name")
+            if !n.is_empty() { return n }
+        }
+    }
+    ""
+}
+
+pub fn detect_project(path: str) -> Profile needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => [] }
+    let manifest_name = detect_manifest_name(path, entries)
+    let name = if manifest_name.is_empty() { basename_of(path) } else { manifest_name }
+    let id = sanitize_id(name)
+
+    let has_blood = has_entry(entries, "workspace.blood") || has_entry(entries, "package.blood")
+    let has_rust = has_entry(entries, "Cargo.toml")
+    let has_ts = has_entry(entries, "package.json") || has_entry(entries, "tsconfig.json")
+    let has_py = has_entry(entries, "pyproject.toml") || has_entry(entries, "requirements.txt")
+    let has_nix = has_entry(entries, "flake.nix") || has_entry(entries, "shell.nix")
+    let has_git = has_entry(entries, ".git")
+    let has_tests = has_entry(entries, "tests") || has_entry(entries, "test") || has_blood
+
+    let kind = if has_blood {
+        Kind.Blood
+    } else if has_rust {
+        Kind.Rust
+    } else if has_ts {
+        Kind.TypeScript
+    } else if has_py {
+        Kind.Python
+    } else if has_nix {
+        Kind.Nix
+    } else {
+        Kind.Generic
+    }
+
+    let tags: Vec<str> = [project_kind_label(kind)]
+    if has_nix && kind != Kind.Nix { tags.push("Nix Flake") }
+    if has_git { tags.push("Git") }
+    if has_entry(entries, "apps") { tags.push("Multi-App") }
+    if has_entry(entries, "pkg") { tags.push("Workspace Pkgs") }
+    if has_entry(entries, "Dockerfile") { tags.push("Docker") }
+
+    let key_files: Vec<str> = []
+    for i in 0..entries.len() {
+        let ename = entries[i].name.clone()
+        if !ename.starts_with(".") && key_files.len() < 12 {
+            key_files.push(ename)
+        }
+    }
+
+    let cmds = commands_for(kind, has_nix)
+    let summary = "${project_kind_label(kind)} workspace at $path (${entries.len()} top-level entries)"
+
+    Profile {
+        id
+        name: name.clone()
+        path: path.clone()
+        kind
+        stack_tags: move tags
+        has_git
+        has_nix
+        has_tests
+        file_count: entries.len()
+        key_files: move key_files
+        commands: move cmds
+        summary
+    }
+}
+
+pub fn sample_profile(name: str, path: str, kind: Kind) -> Profile {
+    let id = sanitize_id(name)
+    let tags: Vec<str> = [project_kind_label(kind), "Git", "A2UI Adaptive"]
+    let cmds = commands_for(kind, kind == Kind.Blood || kind == Kind.Nix)
+    let key_files: Vec<str> = match kind {
+        Kind.Blood => ["workspace.blood", "flake.nix", "pkg/", "apps/", "README.md"]
+        Kind.Rust => ["Cargo.toml", "src/main.rs", "src/lib.rs", "tests/"]
+        Kind.TypeScript => ["package.json", "tsconfig.json", "src/App.tsx", "vite.config.ts"]
+        Kind.Python => ["pyproject.toml", "src/", "tests/", "README.md"]
+        Kind.Nix => ["flake.nix", "flake.lock", "modules/"]
+        Kind.Generic => ["README.md", "src/"]
+    }
+    Profile {
+        id
+        name: name.clone()
+        path: path.clone()
+        kind
+        stack_tags: move tags
+        has_git: true
+        has_nix: kind == Kind.Blood || kind == Kind.Nix
+        has_tests: true
+        file_count: key_files.len()
+        key_files: move key_files
+        commands: move cmds
+        summary: "${project_kind_label(kind)} project at $path"
+    }
+}

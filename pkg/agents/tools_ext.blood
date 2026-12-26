@@ -1,0 +1,689 @@
+namespace flesh.agents
+
+// ============================================================================
+// 1. DESTRUCTIVE-ACTION / PRIVILEGE APPROVALS + PROJECT ALLOWLIST
+// ============================================================================
+
+@derive(std.Json)
+struct SavedApprovalRules {
+    pub rules: Vec<ApprovalRule> = []
+}
+
+fn approvals_file_path(home_dir: str) -> str {
+    if home_dir.is_empty() { "" } else { std.path.join(home_dir, ".config/flesh/approvals.json") }
+}
+
+pub fn load_saved_approval_rules(home_dir: str) -> Vec<ApprovalRule> needs { std.sys.Fs } {
+    let p = approvals_file_path(home_dir)
+    if p.is_empty() { return [] }
+    let .Some(raw) = try_read_text(p) else { return [] }
+    let parsed = try { std.json.decode<SavedApprovalRules>(raw)? } catch { std.json.Bad { .. } => return [] }
+    parsed.rules
+}
+
+fn save_approval_rules_disk(home_dir: str, rules: Vec<ApprovalRule>) needs { std.sys.Fs } {
+    let p = approvals_file_path(home_dir)
+    if p.is_empty() { return }
+    let dir = std.path.join(home_dir, ".config/flesh")
+    if !try_make_dir_all(dir) { return }
+    let body = std.json.encode(SavedApprovalRules { rules: rules.clone() })
+    let _ = try_write_text(p, body)
+}
+
+fn normalize_approval_pattern(cmd: str) -> str {
+    let t = cmd.trim()
+    if t.is_empty() { return "" }
+    // Collapse runs of whitespace so minor spacing differences still match
+    let parts = t.split(" ")
+    let kept: Vec<str> = []
+    for i in 0..parts.len() {
+        let s = parts[i].trim()
+        if !s.is_empty() { kept.push(s) }
+    }
+    std.text.join(kept, " ")
+}
+
+fn approval_pattern_matches(pattern: str, command: str) -> bool {
+    let pat = normalize_approval_pattern(pattern)
+    let cmd = normalize_approval_pattern(command)
+    if pat.is_empty() || cmd.is_empty() { return false }
+    if pat == "*" || pat == cmd { return true }
+    // Prefix match at a word boundary (e.g. "nixos-rebuild switch" matches "nixos-rebuild switch --flake .")
+    if pat.ends_with("*") {
+        let pfx = pat[0..pat.len() - 1u64].trim()
+        return !pfx.is_empty() && cmd.starts_with(pfx)
+    }
+    cmd.starts_with("$pat ")
+}
+
+pub fn orchestrator_check_approval_rule(o: Orchestrator, project_id: str, command: str) -> Option<ApprovalRule> {
+    for i in 0..o.approval_rules.len() {
+        if (o.approval_rules[i].project_id == project_id || o.approval_rules[i].project_id == "*") && approval_pattern_matches(o.approval_rules[i].pattern, command) {
+            return .Some(o.approval_rules[i].clone())
+        }
+    }
+    .None
+}
+
+pub struct ApprovalPromptSpec {
+    pub title: str
+    pub command: str
+    pub reason: str
+    pub risk: str = "high"
+    pub agent_id: str = ""
+    pub agent_handle: str = ""
+}
+
+/// Creates a destructive-action / privilege-escalation approval prompt.
+/// Returns `(UserPromptItem, auto_approved)`: if the project already has a matching
+/// "Always allow" rule, returns immediately with `status = "answered"`, `decision = "approved_always"`,
+/// and `auto_approved = true` without interrupting the user.
+pub fn orchestrator_create_approval_prompt(
+    mut o: Orchestrator,
+    spec: ApprovalPromptSpec,
+) -> (UserPromptItem, bool) {
+    let prof = orchestrator_active_profile(o)
+    let id = "apr-${o.next_prompt_seq}"
+    o.next_prompt_seq += 1u64
+    let eff_cmd = spec.command.trim()
+    let eff_title = if !spec.title.trim().is_empty() {
+        spec.title.trim()
+    } else if !eff_cmd.is_empty() {
+        "Approve command"
+    } else {
+        "Action Approval"
+    }
+    let rl = spec.risk.trim().lower()
+    let eff_risk = if rl == "low" || rl == "medium" || rl == "high" || rl == "critical" { rl } else { "high" }
+    let handle = if !spec.agent_handle.trim().is_empty() {
+        spec.agent_handle.trim()
+    } else if !spec.agent_id.trim().is_empty() {
+        if find_agent_idx(o.subagents, spec.agent_id) is .Some(ai) {
+            o.subagents[ai].handle.clone()
+        } else {
+            spec.agent_id.trim()
+        }
+    } else {
+        "workspace"
+    }
+
+    if orchestrator_check_approval_rule(o, prof.id, eff_cmd) is .Some(rule) {
+        let auto_item = UserPromptItem {
+            id: id.clone()
+            project_id: prof.id
+            project_path: prof.path
+            agent_id: spec.agent_id.trim()
+            agent_handle: handle
+            kind: "approval"
+            title: eff_title.clone()
+            reason: spec.reason.trim()
+            command: eff_cmd.clone()
+            risk: eff_risk.clone()
+            decision: "approved_always"
+            delivery: "inline"
+            ttl_hours: 0u64
+            blocking: false
+            source: "mcp"
+            questions: []
+            status: "answered"
+            answers: []
+            secret_path: ""
+        }
+        o.user_prompts.push(auto_item.clone())
+        o.logs.push("✓ Auto-approved (${rule.pattern}): $eff_cmd")
+        o.store.revision += 1u64
+        return (move auto_item, true)
+    }
+
+    let item = UserPromptItem {
+        id: id.clone()
+        project_id: prof.id
+        project_path: prof.path
+        agent_id: spec.agent_id.trim()
+        agent_handle: handle
+        kind: "approval"
+        title: eff_title.clone()
+        reason: spec.reason.trim()
+        command: eff_cmd.clone()
+        risk: eff_risk.clone()
+        decision: ""
+        delivery: "inline"
+        ttl_hours: 0u64
+        blocking: true
+        source: "mcp"
+        questions: []
+        status: "pending"
+        answers: []
+        secret_path: ""
+    }
+    o.user_prompts.push(item.clone())
+    o.logs.push("⚠ Approval requested [$eff_risk]: $eff_title — $eff_cmd")
+    o.store.revision += 1u64
+    (move item, false)
+}
+
+/// Resolves an approval prompt ("approve_once" | "approve_always" | "deny"),
+/// persists a project-scoped allowlist rule when "approve_always" is chosen,
+/// and automatically resumes the waiting agent/workspace with the user's decision.
+pub fn orchestrator_resolve_approval(
+    mut o: Orchestrator,
+    req: RespondApprovalReq,
+    now_unix: u64,
+) -> (Option<UserPromptItem>, bool) needs { std.sys.Fs, AgentRunner } {
+    let idx_opt: Option<u64> = .None
+    for i in 0..o.user_prompts.len() {
+        if o.user_prompts[i].id == req.prompt_id && o.user_prompts[i].kind == "approval" {
+            idx_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = idx_opt else { return (.None, false) }
+
+    let dl = req.decision.trim().lower()
+    let (status, dec_val, label) = if dl == "approve_once" || dl == "approved_once" || dl == "once" {
+        ("answered", "approved_once", "Approved once")
+    } else if dl == "approve_always" || dl == "approved_always" || dl == "always" {
+        ("answered", "approved_always", "Always allowed for project")
+    } else {
+        ("declined", "denied", "Denied")
+    }
+
+    o.user_prompts[idx].status = status
+    o.user_prompts[idx].decision = dec_val.clone()
+    let item = o.user_prompts[idx].clone()
+
+    if dec_val == "approved_always" {
+        let pat_raw = if !req.pattern.trim().is_empty() { req.pattern.trim() } else { item.command.clone() }
+        let pat = normalize_approval_pattern(pat_raw)
+        if !pat.is_empty() {
+            let dup = for ri in 0..o.approval_rules.len() {
+                if o.approval_rules[ri].project_id == item.project_id && o.approval_rules[ri].pattern == pat {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                let rid = "arule-${o.next_approval_rule_seq}"
+                o.next_approval_rule_seq += 1u64
+                o.approval_rules.push(ApprovalRule {
+                    id: rid
+                    project_id: item.project_id.clone()
+                    pattern: pat
+                    created_at_unix: now_unix
+                })
+                save_approval_rules_disk(o.home_dir, o.approval_rules)
+            }
+        }
+    }
+
+    o.logs.push("🛡 $label: ${item.title} (${item.command})")
+    o.store.revision += 1u64
+
+    let notice = if dec_val == "approved_once" {
+        "[Approval GRANTED (once) for '${item.title}' (${item.id}): `${item.command}` — you may execute this command now.]"
+    } else if dec_val == "approved_always" {
+        "[Approval GRANTED (always allow for project) for '${item.title}' (${item.id}): `${item.command}` — saved to project allowlist; you may execute this command now.]"
+    } else {
+        "[Approval DENIED by user for '${item.title}' (${item.id}): `${item.command}` — do NOT execute this action.]"
+    }
+
+    if !item.agent_id.is_empty() && item.agent_id != "workspace" {
+        let _ = orchestrator_message_agent(mut o, MessageAgentReq {
+            target: item.agent_id.clone()
+            message: notice
+            from_id: "user"
+            from_handle: "user"
+            mode: "queue"
+        })
+    } else {
+        let _ = orchestrator_submit_message(mut o, PromptReq {
+            prompt: notice
+            mode: "queue"
+        })
+    }
+    (.Some(move item), true)
+}
+
+pub fn orchestrator_revoke_approval_rule(mut o: Orchestrator, rule_id: str) -> bool needs { std.sys.Fs } {
+    let next: Vec<ApprovalRule> = []
+    let removed = false
+    for i in 0..o.approval_rules.len() {
+        if o.approval_rules[i].id == rule_id {
+            removed = true
+        } else {
+            next.push(o.approval_rules[i].clone())
+        }
+    }
+    if removed {
+        o.approval_rules = move next
+        save_approval_rules_disk(o.home_dir, o.approval_rules)
+        o.store.revision += 1u64
+    }
+    removed
+}
+
+// ============================================================================
+// 2. DAEMON TASK SCHEDULER (ONE-SHOT TIMERS, INTERVALS & 5-FIELD UTC CRON)
+// ============================================================================
+
+@derive(std.Json)
+struct SavedSchedules {
+    pub schedules: Vec<ScheduledTask> = []
+}
+
+fn schedules_file_path(home_dir: str) -> str {
+    if home_dir.is_empty() { "" } else { std.path.join(home_dir, ".config/flesh/schedules.json") }
+}
+
+pub fn load_saved_schedules(home_dir: str) -> Vec<ScheduledTask> needs { std.sys.Fs } {
+    let p = schedules_file_path(home_dir)
+    if p.is_empty() { return [] }
+    let .Some(raw) = try_read_text(p) else { return [] }
+    let parsed = try { std.json.decode<SavedSchedules>(raw)? } catch { std.json.Bad { .. } => return [] }
+    parsed.schedules
+}
+
+fn save_schedules_disk(home_dir: str, schedules: Vec<ScheduledTask>) needs { std.sys.Fs } {
+    let p = schedules_file_path(home_dir)
+    if p.is_empty() { return }
+    let dir = std.path.join(home_dir, ".config/flesh")
+    if !try_make_dir_all(dir) { return }
+    let body = std.json.encode(SavedSchedules { schedules: schedules.clone() })
+    let _ = try_write_text(p, body)
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try { .Some(std.num.parse_u64(t)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+fn cron_part_valid(part: str, min_v: u64, max_v: u64) -> bool {
+    let p = part.trim()
+    if p.is_empty() { return false }
+    let items = p.split(",")
+    for i in 0..items.len() {
+        let tok = items[i].trim()
+        if tok.is_empty() { return false }
+        let step_parts = tok.split("/")
+        if step_parts.len() > 2u64 { return false }
+        let base = step_parts[0].trim()
+        if step_parts.len() == 2u64 {
+            let .Some(step) = parse_u64_opt(step_parts[1]) else { return false }
+            if step == 0u64 { return false }
+        }
+        if base == "*" {
+            continue
+        }
+        let range_parts = base.split("-")
+        if range_parts.len() == 1u64 {
+            let .Some(v) = parse_u64_opt(range_parts[0]) else { return false }
+            if v < min_v || v > max_v { return false }
+        } else if range_parts.len() == 2u64 {
+            let .Some(a) = parse_u64_opt(range_parts[0]) else { return false }
+            let .Some(b) = parse_u64_opt(range_parts[1]) else { return false }
+            if a < min_v || b > max_v || a > b { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+fn cron_field_matches(part: str, val: u64, min_v: u64, max_v: u64, is_dow: bool) -> bool {
+    let items = part.trim().split(",")
+    for i in 0..items.len() {
+        let tok = items[i].trim()
+        let step_parts = tok.split("/")
+        let base = step_parts[0].trim()
+        let step: u64 = if step_parts.len() == 2u64 {
+            parse_u64_opt(step_parts[1]) ?? 1u64
+        } else {
+            1u64
+        }
+        if step == 0u64 { continue }
+        let (lo, hi) = if base == "*" {
+            (min_v, max_v)
+        } else {
+            let rp = base.split("-")
+            if rp.len() == 2u64 {
+                (parse_u64_opt(rp[0]) ?? min_v, parse_u64_opt(rp[1]) ?? max_v)
+            } else {
+                let single = parse_u64_opt(rp[0]) ?? 999u64
+                if step_parts.len() == 2u64 { (single, max_v) } else { (single, single) }
+            }
+        }
+        let check_val = val
+        let matched = check_val >= lo && check_val <= hi && ((check_val - lo) % step == 0u64)
+        if matched { return true }
+        // In cron, Sunday can be 0 or 7
+        if is_dow && val == 0u64 {
+            if 7u64 >= lo && 7u64 <= hi && ((7u64 - lo) % step == 0u64) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn split_cron_fields(expr: str) -> Vec<str> {
+    let raw = expr.trim().split(" ")
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let t = raw[i].trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+pub fn cron_validate(expr: str) -> bool {
+    let f = split_cron_fields(expr)
+    if f.len() != 5u64 { return false }
+    cron_part_valid(f[0], 0u64, 59u64)
+        && cron_part_valid(f[1], 0u64, 23u64)
+        && cron_part_valid(f[2], 1u64, 31u64)
+        && cron_part_valid(f[3], 1u64, 12u64)
+        && cron_part_valid(f[4], 0u64, 7u64)
+}
+
+fn weekday_to_cron(w: std.time.Weekday) -> u64 {
+    match w {
+        std.time.Weekday.Sun => 0u64
+        std.time.Weekday.Mon => 1u64
+        std.time.Weekday.Tue => 2u64
+        std.time.Weekday.Wed => 3u64
+        std.time.Weekday.Thu => 4u64
+        std.time.Weekday.Fri => 5u64
+        std.time.Weekday.Sat => 6u64
+    }
+}
+
+/// Computes the next UTC Unix epoch second strictly after `after_unix` matching a 5-field cron expression.
+/// Returns 0 if the expression is invalid or has no match within 366 days.
+pub fn cron_next_unix(expr: str, after_unix: u64) -> u64 {
+    let f = split_cron_fields(expr)
+    if f.len() != 5u64 || !cron_validate(expr) { return 0u64 }
+    // Start at the next whole minute boundary strictly after `after_unix`
+    let cand = (after_unix / 60u64 + 1u64) * 60u64
+    let limit = cand + 366u64 * 86400u64
+    let steps: u64 = 0u64
+    while cand < limit && steps < 600000u64 {
+        steps += 1u64
+        let ts = std.time.Timestamp { ns: cand.to_i64() * 1_000_000_000i64 }
+        let dt = std.time.utc(ts)
+        let mon = dt.date.month.to_u64()
+        let dom = dt.date.day.to_u64()
+        let dow = weekday_to_cron(std.time.weekday(dt.date))
+        let hr = dt.time.hour.to_u64()
+        let mn = dt.time.minute.to_u64()
+
+        if !cron_field_matches(f[3], mon, 1u64, 12u64, false)
+            || !cron_field_matches(f[2], dom, 1u64, 31u64, false)
+            || !cron_field_matches(f[4], dow, 0u64, 7u64, true)
+        {
+            // Fast-forward to 00:00 UTC of the next day
+            let rem_day = 86400u64 - (cand % 86400u64)
+            cand += rem_day
+            continue
+        }
+        if !cron_field_matches(f[1], hr, 0u64, 23u64, false) {
+            // Fast-forward to minute 00 of the next hour
+            let rem_hr = 3600u64 - (cand % 3600u64)
+            cand += rem_hr
+            continue
+        }
+        if !cron_field_matches(f[0], mn, 0u64, 59u64, false) {
+            cand += 60u64
+            continue
+        }
+        return cand
+    }
+    0u64
+}
+
+pub fn orchestrator_create_schedule(
+    mut o: Orchestrator,
+    req: CreateScheduleReq,
+    now_unix: u64,
+) -> Result<ScheduledTask, str> needs { std.sys.Fs } {
+    let prompt = req.prompt.trim()
+    if prompt.is_empty() {
+        return Result.Err("schedule prompt is required")
+    }
+    let cron_clean = req.cron.trim()
+    let (kind, next_run, interval_sec) = if !cron_clean.is_empty() {
+        if !cron_validate(cron_clean) {
+            return Result.Err("invalid 5-field cron expression: $cron_clean (expected: min hour dom month dow)")
+        }
+        let nxt = cron_next_unix(cron_clean, now_unix)
+        if nxt == 0u64 {
+            return Result.Err("cron expression has no upcoming run within 366 days: $cron_clean")
+        }
+        ("cron", nxt, 0u64)
+    } else if req.interval_seconds > 0u64 {
+        let iv = if req.interval_seconds < 10u64 { 10u64 } else { req.interval_seconds }
+        let nxt = if req.run_at_unix > now_unix {
+            req.run_at_unix
+        } else if req.delay_seconds > 0u64 {
+            now_unix + req.delay_seconds
+        } else {
+            now_unix + iv
+        }
+        ("interval", nxt, iv)
+    } else if req.run_at_unix > now_unix {
+        ("once", req.run_at_unix, 0u64)
+    } else if req.delay_seconds > 0u64 {
+        ("once", now_unix + req.delay_seconds, 0u64)
+    } else {
+        return Result.Err("specify one of: delay_seconds, run_at_unix, interval_seconds, or cron")
+    }
+
+    let prof = orchestrator_active_profile(o)
+    let id = "sch-${o.next_schedule_seq}"
+    o.next_schedule_seq += 1u64
+    let eff_title = if !req.title.trim().is_empty() {
+        req.title.trim()
+    } else if prompt.len() > 42u64 {
+        let cut = prompt.floor_char_boundary(42u64)
+        "${prompt[0..cut]}..."
+    } else {
+        prompt.clone()
+    }
+    let target = if req.target_agent.trim().is_empty() { "workspace" } else { req.target_agent.trim() }
+    let created_by = if req.created_by.trim().is_empty() { "agent" } else { req.created_by.trim() }
+    let task = ScheduledTask {
+        id: id.clone()
+        project_id: prof.id
+        project_path: prof.path
+        target_agent: target
+        title: eff_title.clone()
+        prompt
+        kind: kind.clone()
+        cron_expr: cron_clean
+        interval_sec
+        next_run_unix: next_run
+        last_run_unix: 0u64
+        run_count: 0u64
+        max_runs: req.max_runs
+        status: "active"
+        created_by
+    }
+    o.schedules.push(task.clone())
+    save_schedules_disk(o.home_dir, o.schedules)
+    o.logs.push("⏰ Scheduled ($kind): $eff_title")
+    o.store.revision += 1u64
+    Result.Ok(move task)
+}
+
+pub fn orchestrator_cancel_schedule(mut o: Orchestrator, id: str) -> Result<ScheduledTask, str> needs { std.sys.Fs } {
+    for i in 0..o.schedules.len() {
+        if o.schedules[i].id == id {
+            o.schedules[i].status = "cancelled"
+            let out = o.schedules[i].clone()
+            save_schedules_disk(o.home_dir, o.schedules)
+            o.logs.push("⏰ Cancelled schedule: ${out.title}")
+            o.store.revision += 1u64
+            return Result.Ok(move out)
+        }
+    }
+    Result.Err("schedule not found: $id")
+}
+
+pub fn orchestrator_list_schedules(o: Orchestrator, include_inactive: bool) -> Vec<ScheduledTask> {
+    let out: Vec<ScheduledTask> = []
+    for i in 0..o.schedules.len() {
+        if include_inactive || o.schedules[i].status == "active" {
+            out.push(o.schedules[i].clone())
+        }
+    }
+    out
+}
+
+/// Checks all active schedules against `now_unix` and dispatches any due tasks
+/// into their target agent or project workspace queue. Returns the number fired.
+pub fn orchestrator_tick_schedules(mut o: Orchestrator, now_unix: u64) -> u64 needs { std.sys.Fs, AgentRunner } {
+    if now_unix == 0u64 || o.schedules.is_empty() {
+        return 0u64
+    }
+    let fired: u64 = 0u64
+    let due_indices: Vec<u64> = []
+    for i in 0..o.schedules.len() {
+        let s = o.schedules[i].clone()
+        if s.status == "active" && s.next_run_unix > 0u64 && now_unix >= s.next_run_unix {
+            due_indices.push(i)
+        }
+    }
+    if due_indices.is_empty() {
+        return 0u64
+    }
+
+    for di in 0..due_indices.len() {
+        let idx = due_indices[di]
+        let sc = o.schedules[idx].clone()
+        let next_count = sc.run_count + 1u64
+        o.schedules[idx].run_count = next_count
+        o.schedules[idx].last_run_unix = now_unix
+
+        if sc.kind == "once" || (sc.max_runs > 0u64 && next_count >= sc.max_runs) {
+            o.schedules[idx].status = "completed"
+            o.schedules[idx].next_run_unix = 0u64
+        } else if sc.kind == "interval" && sc.interval_sec > 0u64 {
+            o.schedules[idx].next_run_unix = now_unix + sc.interval_sec
+        } else if sc.kind == "cron" && !sc.cron_expr.is_empty() {
+            let nxt = cron_next_unix(sc.cron_expr, now_unix)
+            if nxt > 0u64 {
+                o.schedules[idx].next_run_unix = nxt
+            } else {
+                o.schedules[idx].status = "completed"
+                o.schedules[idx].next_run_unix = 0u64
+            }
+        } else {
+            o.schedules[idx].status = "completed"
+            o.schedules[idx].next_run_unix = 0u64
+        }
+
+        let body = "[Scheduled task '${sc.title}' (${sc.id}, run #${next_count})]: ${sc.prompt}"
+        if !sc.target_agent.is_empty() && sc.target_agent != "workspace" && sc.target_agent != "@workspace" {
+            let _ = orchestrator_message_agent(mut o, MessageAgentReq {
+                target: sc.target_agent.clone()
+                message: body
+                from_id: "scheduler"
+                from_handle: "scheduler"
+                mode: "queue"
+            })
+        } else {
+            let _ = orchestrator_submit_message(mut o, PromptReq {
+                prompt: body
+                mode: "queue"
+            })
+        }
+        let _ = orchestrator_notify_user(mut o, NotifyUserReq {
+            title: "Scheduled: ${sc.title}"
+            body: "Dispatched run #${next_count} to ${sc.target_agent}"
+            level: "info"
+            agent_id: "scheduler"
+        }, now_unix)
+        o.logs.push("⏰ Fired scheduled task '${sc.title}' (run #${next_count})")
+        fired += 1u64
+    }
+
+    if fired > 0u64 {
+        save_schedules_disk(o.home_dir, o.schedules)
+        o.store.revision += 1u64
+    }
+    fired
+}
+
+// ============================================================================
+// 3. NON-BLOCKING USER NOTIFICATIONS (IN-APP TOASTS + BROWSER / MOBILE PUSH)
+// ============================================================================
+
+pub fn orchestrator_notify_user(
+    mut o: Orchestrator,
+    req: NotifyUserReq,
+    now_unix: u64,
+) -> UserNotification {
+    let prof = orchestrator_active_profile(o)
+    let seq = o.next_notify_seq
+    o.next_notify_seq += 1u64
+    let id = "ntf-$seq"
+    let lvl_raw = req.level.trim().lower()
+    let level = if lvl_raw == "success" || lvl_raw == "warning" || lvl_raw == "error" || lvl_raw == "info" {
+        lvl_raw
+    } else {
+        "info"
+    }
+    let handle = if !req.agent_id.trim().is_empty() {
+        if find_agent_idx(o.subagents, req.agent_id) is .Some(ai) {
+            o.subagents[ai].handle.clone()
+        } else {
+            req.agent_id.trim()
+        }
+    } else {
+        "workspace"
+    }
+    let eff_title = if req.title.trim().is_empty() { "FLESH Notice" } else { req.title.trim() }
+    let item = UserNotification {
+        id: id.clone()
+        seq
+        project_id: prof.id
+        project_name: prof.name
+        agent_handle: handle
+        title: eff_title.clone()
+        body: req.body.trim()
+        level: level.clone()
+        created_at_unix: now_unix
+        dismissed: false
+    }
+    o.notifications.push(item.clone())
+    // Keep ring capped to last 30 notifications
+    if o.notifications.len() > 30u64 {
+        let kept: Vec<UserNotification> = []
+        let start = o.notifications.len() - 30u64
+        for i in start..o.notifications.len() {
+            kept.push(o.notifications[i].clone())
+        }
+        o.notifications = move kept
+    }
+    let b_note = if item.body.is_empty() { "" } else { " — ${item.body}" }
+    o.logs.push("🔔 [$level] $eff_title$b_note")
+    o.store.revision += 1u64
+    item
+}
+
+pub fn orchestrator_dismiss_notification(mut o: Orchestrator, id: str) -> bool {
+    let changed = false
+    for i in 0..o.notifications.len() {
+        if id == "*" || o.notifications[i].id == id {
+            if !o.notifications[i].dismissed {
+                o.notifications[i].dismissed = true
+                changed = true
+            }
+        }
+    }
+    if changed {
+        o.store.revision += 1u64
+    }
+    changed
+}

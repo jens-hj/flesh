@@ -1,0 +1,216 @@
+#!/usr/bin/env sh
+# FLESH CLI — launch native FLESH GPU app, manage local daemon, and pair Ed25519 mesh nodes.
+set -eu
+
+FLESH_HOME="${FLESH_HOME:-$HOME/.flesh}"
+FLESH_PORT="${FLESH_PORT:-8787}"
+FLESH_URL="${FLESH_SERVER_URL:-http://127.0.0.1:${FLESH_PORT}}"
+OS_NAME="$(uname -s)"
+
+find_daemon_bin() {
+  for p in \
+    "${FLESH_DAEMON_BIN:-}" \
+    "/Applications/FLESH.app/Contents/MacOS/flesh-daemon" \
+    "$HOME/Applications/FLESH.app/Contents/MacOS/flesh-daemon" \
+    "$FLESH_HOME/bin/flesh-daemon" \
+    "$HOME/.local/bin/flesh-daemon" \
+    "./flesh-daemon"; do
+    if [ -n "$p" ] && [ -x "$p" ]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_web_root() {
+  for p in \
+    "${FLESH_WEB_ROOT:-}" \
+    "/Applications/FLESH.app/Contents/Resources/web" \
+    "$HOME/Applications/FLESH.app/Contents/Resources/web" \
+    "$FLESH_HOME/web" \
+    "$HOME/.local/share/flesh/web" \
+    "./apps/web"; do
+    if [ -n "$p" ] && [ -d "$p" ]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_desktop_bin() {
+  for p in \
+    "${FLESH_DESKTOP_BIN:-}" \
+    "/Applications/FLESH.app/Contents/MacOS/flesh-desktop" \
+    "$HOME/Applications/FLESH.app/Contents/MacOS/flesh-desktop" \
+    "$FLESH_HOME/bin/flesh-desktop" \
+    "$HOME/.local/bin/flesh-desktop" \
+    "./flesh-desktop"; do
+    if [ -n "$p" ] && [ -x "$p" ]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+daemon_start() {
+  if curl -sf "${FLESH_URL}/api/health" >/dev/null 2>&1; then
+    echo "flesh-daemon already running at ${FLESH_URL}"
+    return 0
+  fi
+  if [ "$OS_NAME" = "Darwin" ] && [ -f "$HOME/Library/LaunchAgents/sh.flesh.daemon.plist" ]; then
+    launchctl kickstart -k "gui/$(id -u)/sh.flesh.daemon" >/dev/null 2>&1 || \
+      launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/sh.flesh.daemon.plist" >/dev/null 2>&1 || true
+  elif [ "$OS_NAME" = "Linux" ] && command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files flesh-daemon.service >/dev/null 2>&1; then
+    systemctl --user start flesh-daemon.service || true
+  else
+    DBIN="$(find_daemon_bin || true)"
+    if [ -z "$DBIN" ]; then
+      echo "error: flesh-daemon not found. Re-run: curl -fsSL https://flesh.sh/install.sh | sh" >&2
+      exit 1
+    fi
+    WROOT="$(find_web_root || true)"
+    mkdir -p "$HOME/.cache/flesh"
+    if [ -n "$WROOT" ]; then
+      nohup "$DBIN" --port "$FLESH_PORT" --web-root "$WROOT" >"$HOME/.cache/flesh/daemon.log" 2>&1 </dev/null &
+    else
+      nohup "$DBIN" --port "$FLESH_PORT" >"$HOME/.cache/flesh/daemon.log" 2>&1 </dev/null &
+    fi
+  fi
+  i=0
+  while [ "$i" -lt 20 ]; do
+    if curl -sf "${FLESH_URL}/api/health" >/dev/null 2>&1; then
+      echo "flesh-daemon online at ${FLESH_URL}"
+      return 0
+    fi
+    sleep 0.15
+    i=$((i + 1))
+  done
+  echo "warning: flesh-daemon starting slowly — check $HOME/.cache/flesh/daemon.log" >&2
+}
+
+daemon_stop() {
+  if [ "$OS_NAME" = "Darwin" ] && [ -f "$HOME/Library/LaunchAgents/sh.flesh.daemon.plist" ]; then
+    launchctl bootout "gui/$(id -u)/sh.flesh.daemon" >/dev/null 2>&1 || true
+  elif [ "$OS_NAME" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl --user stop flesh-daemon.service >/dev/null 2>&1 || true
+  fi
+  pkill -x flesh-daemon >/dev/null 2>&1 || true
+  echo "flesh-daemon stopped"
+}
+
+daemon_status() {
+  if curl -sf "${FLESH_URL}/api/health" >/dev/null 2>&1; then
+    echo "Status: ONLINE (${FLESH_URL})"
+    curl -sf "${FLESH_URL}/api/mesh/status" | sed 's/^/Mesh:   /' || true
+    echo ""
+  else
+    echo "Status: OFFLINE (${FLESH_URL})"
+    exit 1
+  fi
+}
+
+cmd_usage() {
+  cat <<'EOF'
+FLESH — Dynamic Multi-Device A2UI Agent Orchestrator
+
+Usage:
+  flesh [path | flesh-pair://v1/...]   Launch native FLESH GPU desktop app
+  flesh --server <url>                 Connect native app to a remote FLESH daemon
+  flesh daemon start|stop|status|logs  Manage local flesh-daemon service
+  flesh invite                         Mint a single-use Ed25519 flesh-pair:// URI
+  flesh join <flesh-pair://v1/...>     Link this machine to an existing FLESH cluster
+  flesh status                         Show daemon & Ed25519 mesh status
+  flesh uninstall                      Remove FLESH binaries, app bundle, and services
+EOF
+}
+
+cmd_uninstall() {
+  daemon_stop >/dev/null 2>&1 || true
+  if [ "$OS_NAME" = "Darwin" ]; then
+    rm -f "$HOME/Library/LaunchAgents/sh.flesh.daemon.plist"
+    rm -rf "/Applications/FLESH.app" "$HOME/Applications/FLESH.app"
+  else
+    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/flesh-daemon.service"
+    rm -f "$HOME/.local/share/applications/flesh.desktop"
+    command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1 || true
+  fi
+  rm -rf "$FLESH_HOME" "$HOME/.local/share/flesh"
+  rm -f "$HOME/.local/bin/flesh" "$HOME/.local/bin/flesh-daemon" "$HOME/.local/bin/flesh-desktop"
+  echo "FLESH uninstalled cleanly. (Config in ~/.config/flesh preserved.)"
+}
+
+case "${1:-}" in
+  -h|--help|help)
+    cmd_usage
+    exit 0
+    ;;
+  daemon)
+    sub="${2:-status}"
+    case "$sub" in
+      start) daemon_start ;;
+      stop) daemon_stop ;;
+      restart) daemon_stop; daemon_start ;;
+      status) daemon_status ;;
+      logs) tail -n 80 -f "$HOME/.cache/flesh/daemon.log" ;;
+      *) echo "Unknown daemon command: $sub" >&2; exit 2 ;;
+    esac
+    exit 0
+    ;;
+  status)
+    daemon_status
+    exit 0
+    ;;
+  invite)
+    daemon_start >/dev/null
+    curl -sfX POST "${FLESH_URL}/api/mesh/invite"
+    echo ""
+    exit 0
+    ;;
+  join)
+    URI="${2:-}"
+    if [ -z "$URI" ]; then
+      echo "Usage: flesh join 'flesh-pair://v1/...'" >&2
+      exit 2
+    fi
+    daemon_start >/dev/null
+    curl -sfX POST "${FLESH_URL}/api/mesh/join" \
+      -H 'Content-Type: application/json' \
+      -d "{\"uri\":\"${URI}\"}"
+    echo ""
+    exit 0
+    ;;
+  uninstall)
+    cmd_uninstall
+    exit 0
+    ;;
+esac
+
+# Default: launch native GPU desktop app
+if [ "$OS_NAME" = "Darwin" ]; then
+  if [ "$#" -eq 0 ] && [ -d "/Applications/FLESH.app" ]; then
+    daemon_start >/dev/null 2>&1 || true
+    open -a "/Applications/FLESH.app"
+    exit 0
+  elif [ "$#" -eq 0 ] && [ -d "$HOME/Applications/FLESH.app" ]; then
+    daemon_start >/dev/null 2>&1 || true
+    open -a "$HOME/Applications/FLESH.app"
+    exit 0
+  fi
+fi
+
+DESKTOP_BIN="$(find_desktop_bin || true)"
+if [ -n "$DESKTOP_BIN" ]; then
+  daemon_start >/dev/null 2>&1 || true
+  exec "$DESKTOP_BIN" "$@"
+fi
+
+echo "Native flesh-desktop binary not installed on this platform; starting daemon at ${FLESH_URL}"
+daemon_start
+if [ "$OS_NAME" = "Darwin" ]; then
+  open "${FLESH_URL}"
+elif command -v xdg-open >/dev/null 2>&1; then
+  xdg-open "${FLESH_URL}" >/dev/null 2>&1 || true
+fi

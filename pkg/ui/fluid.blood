@@ -1,0 +1,437 @@
+namespace flesh.ui
+
+pub const FLUID_W: u64 = 96u64
+pub const FLUID_H: u64 = 56u64
+pub const FLUID_CELLS: u64 = 5376u64
+
+/// Pure-Blood 2D viscous blood fluid simulation with Björn Ottosson Oklab color mixing
+/// and 4x4 Bayer micro-dither. Renders directly into a reusable RGBA8 pixel buffer for
+/// zero-browser Metal/Vulkan GPU texture upload (`ui.Window.upload_external`).
+pub struct BloodFluid {
+    pub w: u64 = 96u64
+    pub h: u64 = 56u64
+    pub time_sec: f32 = 0.0f32
+    pub seep_speed_pct: u64 = 5u64
+    pub fade_reach_pct: u64 = 65u64
+    pub vx: Vec<f32>
+    pub vy: Vec<f32>
+    pub vx_tmp: Vec<f32>
+    pub vy_tmp: Vec<f32>
+    pub div: Vec<f32>
+    pub press: Vec<f32>
+    pub press_tmp: Vec<f32>
+    pub curl: Vec<f32>
+    pub dye_r: Vec<f32>
+    pub dye_g: Vec<f32>
+    pub dye_r_tmp: Vec<f32>
+    pub dye_g_tmp: Vec<f32>
+    pub pixels: Vec<u8>
+}
+
+pub fn blood_fluid_new() -> BloodFluid {
+    let n = FLUID_CELLS
+    let px = Vec.filled<u8>(n * 4u64, 0u8)
+    let f = BloodFluid {
+        w: FLUID_W
+        h: FLUID_H
+        time_sec: 0.0f32
+        seep_speed_pct: 5u64
+        fade_reach_pct: 65u64
+        vx: Vec.filled<f32>(n, 0.0f32)
+        vy: Vec.filled<f32>(n, 0.0f32)
+        vx_tmp: Vec.filled<f32>(n, 0.0f32)
+        vy_tmp: Vec.filled<f32>(n, 0.0f32)
+        div: Vec.filled<f32>(n, 0.0f32)
+        press: Vec.filled<f32>(n, 0.0f32)
+        press_tmp: Vec.filled<f32>(n, 0.0f32)
+        curl: Vec.filled<f32>(n, 0.0f32)
+        dye_r: Vec.filled<f32>(n, 0.0f32)
+        dye_g: Vec.filled<f32>(n, 0.0f32)
+        dye_r_tmp: Vec.filled<f32>(n, 0.0f32)
+        dye_g_tmp: Vec.filled<f32>(n, 0.0f32)
+        pixels: move px
+    }
+    // Seed an organic initial arterial bloom behind the top-left FLESH mark
+    blood_fluid_splat(mut f, 0.06f32, 0.09f32, 0.42f32, 0.28f32, 0.85f32, 0.45f32, 0.085f32)
+    blood_fluid_splat(mut f, 0.11f32, 0.16f32, 0.26f32, 0.34f32, 0.55f32, 0.30f32, 0.105f32)
+    blood_fluid_render_rgba(mut f)
+    move f
+}
+
+priv fn fluid_clamp_u64(v: i64, max_v: u64) -> u64 {
+    if v < 0i64 {
+        0u64
+    } else {
+        let u = v.to_u64()
+        if u > max_v { max_v } else { u }
+    }
+}
+
+priv fn fluid_idx(w: u64, x: u64, y: u64) -> u64 {
+    y * w + x
+}
+
+priv fn sample_bilinear(buf: [f32], w: u64, h: u64, fx: f32, fy: f32) -> f32 {
+    let max_x = (w - 1u64).to_f32()
+    let max_y = (h - 1u64).to_f32()
+    let cx = std.f32.clamp(fx, 0.0f32, max_x)
+    let cy = std.f32.clamp(fy, 0.0f32, max_y)
+    let x0 = std.f32.floor(cx).to_u64()
+    let y0 = std.f32.floor(cy).to_u64()
+    let x1 = if x0 + 1u64 < w { x0 + 1u64 } else { w - 1u64 }
+    let y1 = if y0 + 1u64 < h { y0 + 1u64 } else { h - 1u64 }
+    let tx = cx - x0.to_f32()
+    let ty = cy - y0.to_f32()
+    let v00 = buf[y0 * w + x0]
+    let v10 = buf[y0 * w + x1]
+    let v01 = buf[y1 * w + x0]
+    let v11 = buf[y1 * w + x1]
+    let a = v00 + (v10 - v00) * tx
+    let b = v01 + (v11 - v01) * tx
+    a + (b - a) * ty
+}
+
+/// Injects velocity and crimson dye at normalized coordinates `(nx, ny)` in `0..1`
+/// (top-left origin matching `ui.Window` screen coordinates).
+pub fn blood_fluid_splat(
+    mut f: BloodFluid,
+    nx: f32,
+    ny: f32,
+    dvx: f32,
+    dvy: f32,
+    dr: f32,
+    dg: f32,
+    radius: f32,
+) {
+    let w = f.w
+    let h = f.h
+    let aspect = w.to_f32() / h.to_f32()
+    let r2 = if radius < 0.01f32 { 0.0001f32 } else { radius * radius }
+    let inv_w = 1.0f32 / w.to_f32()
+    let inv_h = 1.0f32 / h.to_f32()
+    for y in 0..h {
+        let uv_y = (y.to_f32() + 0.5f32) * inv_h
+        let dy = uv_y - ny
+        let dy2 = dy * dy
+        if dy2 > r2 * 6.0f32 { continue }
+        for x in 0..w {
+            let uv_x = (x.to_f32() + 0.5f32) * inv_w
+            let dx = (uv_x - nx) * aspect
+            let d2 = dx * dx + dy2
+            if d2 > r2 * 6.0f32 { continue }
+            let g = std.f32.exp(-d2 / r2)
+            let idx = fluid_idx(w, x, y)
+            f.vx[idx] = std.f32.clamp(f.vx[idx] + dvx * g, -3.5f32, 3.5f32)
+            f.vy[idx] = std.f32.clamp(f.vy[idx] + dvy * g, -3.5f32, 3.5f32)
+            f.dye_r[idx] = std.f32.clamp(f.dye_r[idx] + dr * g, 0.0f32, 2.8f32)
+            f.dye_g[idx] = std.f32.clamp(f.dye_g[idx] + dg * g, 0.0f32, 2.4f32)
+        }
+    }
+}
+
+/// Triggers an arterial swell pulse from the top-left FLESH logo (matching web `triggerSwell`).
+pub fn blood_fluid_trigger_swell(mut f: BloodFluid, dir_x: f32, strength: f32) {
+    let s = std.f32.clamp(strength, 0.35f32, 2.2f32)
+    let dx = std.f32.clamp(dir_x, -2.0f32, 2.0f32)
+    let vx0 = (0.55f32 + 0.25f32 * dx) * s
+    let vy0 = 0.42f32 * s
+    blood_fluid_splat(mut f, 0.055f32, 0.075f32, vx0, vy0, 0.95f32 * s, 0.55f32 * s, 0.085f32)
+    blood_fluid_splat(mut f, 0.095f32, 0.135f32, vx0 * 0.72f32, vy0 * 0.88f32, 0.65f32 * s, 0.42f32 * s, 0.115f32)
+}
+
+/// Advances the incompressible viscous fluid simulation by `dt_sec` and updates `f.pixels`.
+pub fn blood_fluid_step(mut f: BloodFluid, dt_sec: f32) {
+    let dt = std.f32.clamp(dt_sec, 0.004f32, 0.040f32)
+    let speed_norm = if f.seep_speed_pct > 100u64 { 1.0f32 } else { f.seep_speed_pct.to_f32() / 100.0f32 }
+    // Subtle ambient speed scaling: 0% pauses ambient drift while still responding to swells
+    let sim_scale = 0.22f32 + speed_norm * 1.45f32
+    let eff_dt = dt * sim_scale
+    f.time_sec = f.time_sec + eff_dt
+
+    let w = f.w
+    let h = f.h
+    let n = w * h
+
+    // 1. Ambient arterial seep behind top-left FLESH logo when seep_speed_pct > 0
+    if f.seep_speed_pct > 0u64 {
+        let t = f.time_sec
+        let ang = 0.58f32 + 0.38f32 * std.f32.sin(t * 0.43f32) + 0.18f32 * std.f32.cos(t * 0.71f32)
+        let pulse = 0.55f32 + 0.45f32 * std.f32.sin(t * 0.62f32)
+        let amp = (0.14f32 + 0.68f32 * speed_norm) * eff_dt * 14.0f32
+        let ex = 0.042f32 + 0.014f32 * std.f32.sin(t * 0.37f32)
+        let ey = 0.068f32 + 0.016f32 * std.f32.cos(t * 0.29f32)
+        blood_fluid_splat(
+            mut f,
+            ex,
+            ey,
+            std.f32.cos(ang) * amp * (0.65f32 + 0.45f32 * pulse),
+            std.f32.sin(ang) * amp * (0.65f32 + 0.45f32 * pulse),
+            (0.18f32 + 0.35f32 * speed_norm) * eff_dt * 5.2f32,
+            (0.10f32 + 0.22f32 * speed_norm) * eff_dt * 4.4f32,
+            0.072f32,
+        )
+    }
+
+    // 2. Curl & vorticity confinement (velvety organic arterial wisps)
+    let curl_strength = 4.2f32
+    for y in 0..h {
+        let ym = fluid_clamp_u64(y.to_i64() - 1i64, h - 1u64)
+        let yp = fluid_clamp_u64(y.to_i64() + 1i64, h - 1u64)
+        for x in 0..w {
+            let xm = fluid_clamp_u64(x.to_i64() - 1i64, w - 1u64)
+            let xp = fluid_clamp_u64(x.to_i64() + 1i64, w - 1u64)
+            let dvydx = f.vy[fluid_idx(w, xp, y)] - f.vy[fluid_idx(w, xm, y)]
+            let dvxdy = f.vx[fluid_idx(w, x, yp)] - f.vx[fluid_idx(w, x, ym)]
+            f.curl[fluid_idx(w, x, y)] = 0.5f32 * (dvydx - dvxdy)
+        }
+    }
+    for y in 1..(h - 1u64) {
+        for x in 1..(w - 1u64) {
+            let idx = fluid_idx(w, x, y)
+            let cL = f.curl[fluid_idx(w, x - 1u64, y)]
+            let cR = f.curl[fluid_idx(w, x + 1u64, y)]
+            let cU = f.curl[fluid_idx(w, x, y - 1u64)]
+            let cD = f.curl[fluid_idx(w, x, y + 1u64)]
+            let aL = if cL < 0.0f32 { -cL } else { cL }
+            let aR = if cR < 0.0f32 { -cR } else { cR }
+            let aU = if cU < 0.0f32 { -cU } else { cU }
+            let aD = if cD < 0.0f32 { -cD } else { cD }
+            let gx = 0.5f32 * (aR - aL)
+            let gy = 0.5f32 * (aD - aU)
+            let len = std.f32.sqrt(gx * gx + gy * gy) + 0.0001f32
+            let c = f.curl[idx]
+            f.vx[idx] = std.f32.clamp(f.vx[idx] + (gy / len) * c * curl_strength * eff_dt, -3.5f32, 3.5f32)
+            f.vy[idx] = std.f32.clamp(f.vy[idx] - (gx / len) * c * curl_strength * eff_dt, -3.5f32, 3.5f32)
+        }
+    }
+
+    // 3. Divergence & 6-iteration Jacobi pressure projection
+    for y in 0..h {
+        let ym = fluid_clamp_u64(y.to_i64() - 1i64, h - 1u64)
+        let yp = fluid_clamp_u64(y.to_i64() + 1i64, h - 1u64)
+        for x in 0..w {
+            let xm = fluid_clamp_u64(x.to_i64() - 1i64, w - 1u64)
+            let xp = fluid_clamp_u64(x.to_i64() + 1i64, w - 1u64)
+            let idx = fluid_idx(w, x, y)
+            f.div[idx] = 0.5f32 * (
+                f.vx[fluid_idx(w, xp, y)] - f.vx[fluid_idx(w, xm, y)]
+                + f.vy[fluid_idx(w, x, yp)] - f.vy[fluid_idx(w, x, ym)]
+            )
+            f.press[idx] = f.press[idx] * 0.72f32
+        }
+    }
+    for _iter in 0..6u64 {
+        for y in 0..h {
+            let ym = fluid_clamp_u64(y.to_i64() - 1i64, h - 1u64)
+            let yp = fluid_clamp_u64(y.to_i64() + 1i64, h - 1u64)
+            for x in 0..w {
+                let xm = fluid_clamp_u64(x.to_i64() - 1i64, w - 1u64)
+                let xp = fluid_clamp_u64(x.to_i64() + 1i64, w - 1u64)
+                let idx = fluid_idx(w, x, y)
+                let sum_p = f.press[fluid_idx(w, xm, y)]
+                    + f.press[fluid_idx(w, xp, y)]
+                    + f.press[fluid_idx(w, x, ym)]
+                    + f.press[fluid_idx(w, x, yp)]
+                f.press_tmp[idx] = (sum_p - f.div[idx]) * 0.25f32
+            }
+        }
+        for i in 0..n {
+            f.press[i] = f.press_tmp[i]
+        }
+    }
+    for y in 0..h {
+        let ym = fluid_clamp_u64(y.to_i64() - 1i64, h - 1u64)
+        let yp = fluid_clamp_u64(y.to_i64() + 1i64, h - 1u64)
+        for x in 0..w {
+            let xm = fluid_clamp_u64(x.to_i64() - 1i64, w - 1u64)
+            let xp = fluid_clamp_u64(x.to_i64() + 1i64, w - 1u64)
+            let idx = fluid_idx(w, x, y)
+            f.vx[idx] = f.vx[idx] - 0.5f32 * (f.press[fluid_idx(w, xp, y)] - f.press[fluid_idx(w, xm, y)])
+            f.vy[idx] = f.vy[idx] - 0.5f32 * (f.press[fluid_idx(w, x, yp)] - f.press[fluid_idx(w, x, ym)])
+        }
+    }
+
+    // 4. Semi-Lagrangian advection of velocity & 2-channel crimson dye
+    let vel_damp = 1.0f32 / (1.0f32 + 1.45f32 * eff_dt)
+    let reach_norm = if f.fade_reach_pct > 100u64 { 1.0f32 } else { f.fade_reach_pct.to_f32() / 100.0f32 }
+    // Higher fade_reach_pct -> slower dissipation -> crimson feathers further across the obsidian canvas
+    let dye_diss = std.f32.lerp(1.15f32, 0.22f32, reach_norm)
+    let dye_damp = 1.0f32 / (1.0f32 + dye_diss * eff_dt)
+    let adv_scale = eff_dt * 18.0f32
+
+    for y in 0..h {
+        let fy_base = y.to_f32()
+        for x in 0..w {
+            let idx = fluid_idx(w, x, y)
+            let sx = x.to_f32() - f.vx[idx] * adv_scale
+            let sy = fy_base - f.vy[idx] * adv_scale
+            f.vx_tmp[idx] = sample_bilinear(f.vx.view_of(), w, h, sx, sy) * vel_damp
+            f.vy_tmp[idx] = sample_bilinear(f.vy.view_of(), w, h, sx, sy) * vel_damp
+            f.dye_r_tmp[idx] = sample_bilinear(f.dye_r.view_of(), w, h, sx, sy) * dye_damp
+            f.dye_g_tmp[idx] = sample_bilinear(f.dye_g.view_of(), w, h, sx, sy) * dye_damp
+        }
+    }
+    for i in 0..n {
+        f.vx[i] = f.vx_tmp[i]
+        f.vy[i] = f.vy_tmp[i]
+        f.dye_r[i] = f.dye_r_tmp[i]
+        f.dye_g[i] = f.dye_g_tmp[i]
+    }
+
+    blood_fluid_render_rgba(mut f)
+}
+
+priv fn lin_to_srgb(c: f32) -> f32 {
+    let cc = std.f32.clamp(c, 0.0f32, 1.0f32)
+    if cc <= 0.0031308f32 {
+        cc * 12.92f32
+    } else {
+        1.055f32 * std.f32.pow(cc, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+/// Converts Oklab `(L, a, b)` directly to clamped sRGB `(r, g, b)` (Björn Ottosson).
+pub fn oklab_to_srgb(l_ch: f32, a_ch: f32, b_ch: f32) -> (f32, f32, f32) {
+    let l_ = l_ch + 0.3963377774f32 * a_ch + 0.2158037573f32 * b_ch
+    let m_ = l_ch - 0.1055613458f32 * a_ch - 0.0638541728f32 * b_ch
+    let s_ = l_ch - 0.0894841775f32 * a_ch - 1.2914855480f32 * b_ch
+    let l = l_ * l_ * l_
+    let m = m_ * m_ * m_
+    let s = s_ * s_ * s_
+    let rl = 4.0767416621f32 * l - 3.3077115913f32 * m + 0.2309699292f32 * s
+    let gl = -1.2684380046f32 * l + 2.6097574011f32 * m - 0.3413193965f32 * s
+    let bl = -0.0041960863f32 * l - 0.7034186147f32 * m + 1.7076147010f32 * s
+    (lin_to_srgb(rl), lin_to_srgb(gl), lin_to_srgb(bl))
+}
+
+priv fn bayer4_offset(x: u64, y: u64) -> f32 {
+    let idx = ((y & 3u64) << 2u64) | (x & 3u64)
+    let m: f32 = match idx {
+        0u64 => 0.0f32
+        1u64 => 8.0f32
+        2u64 => 2.0f32
+        3u64 => 10.0f32
+        4u64 => 12.0f32
+        5u64 => 4.0f32
+        6u64 => 14.0f32
+        7u64 => 6.0f32
+        8u64 => 3.0f32
+        9u64 => 11.0f32
+        10u64 => 1.0f32
+        11u64 => 9.0f32
+        12u64 => 15.0f32
+        13u64 => 7.0f32
+        14u64 => 13.0f32
+        _ => 5.0f32
+    }
+    (m / 16.0f32) - 0.5f32
+}
+
+/// Renders the dye field into `f.pixels` (straight RGBA8 sRGB) using strictly monotonic
+/// Oklab lightness (`L >= #0B0A0B`) so crimson feathering never creates a dark-trench rim.
+pub fn blood_fluid_render_rgba(mut f: BloodFluid) {
+    let w = f.w
+    let h = f.h
+    let reach_norm = if f.fade_reach_pct > 100u64 { 1.0f32 } else { f.fade_reach_pct.to_f32() / 100.0f32 }
+    let sp = std.f32.lerp(0.55f32, 1.85f32, reach_norm)
+    let halo_gamma = std.f32.lerp(1.05f32, 0.62f32, std.f32.clamp((sp - 0.5f32) / 1.5f32, 0.0f32, 1.0f32))
+
+    // Exact Oklab coordinates of obsidian #0B0A0B + strictly monotonic crimson stops
+    let obs_l = 0.1465f32
+    let obs_a = 0.0022f32
+    let obs_b = -0.0015f32
+
+    let aura_l = obs_l + 0.014f32
+    let aura_a = 0.028f32
+    let aura_b = 0.006f32
+
+    let ven_l = obs_l + 0.046f32
+    let ven_a = 0.058f32
+    let ven_b = 0.016f32
+
+    let art_l = obs_l + 0.098f32
+    let art_a = 0.086f32
+    let art_b = 0.029f32
+
+    let fresh_l = obs_l + 0.168f32
+    let fresh_a = 0.114f32
+    let fresh_b = 0.043f32
+
+    for y in 0..h {
+        let ym = fluid_clamp_u64(y.to_i64() - 1i64, h - 1u64)
+        let yp = fluid_clamp_u64(y.to_i64() + 1i64, h - 1u64)
+        for x in 0..w {
+            let xm = fluid_clamp_u64(x.to_i64() - 1i64, w - 1u64)
+            let xp = fluid_clamp_u64(x.to_i64() + 1i64, w - 1u64)
+            let idx = fluid_idx(w, x, y)
+            let dr = f.dye_r[idx]
+            let dg = f.dye_g[idx]
+
+            let d = 1.0f32 - std.f32.exp(-dr * (0.95f32 + 0.35f32 * sp))
+            let v = 1.0f32 - std.f32.exp(-dg * 1.05f32)
+            let halo = if d <= 0.0001f32 { 0.0f32 } else { std.f32.pow(std.f32.clamp(d, 0.0f32, 1.0f32), halo_gamma) }
+
+            let gx = f.dye_r[fluid_idx(w, xp, y)] - f.dye_r[fluid_idx(w, xm, y)]
+            let gy = f.dye_r[fluid_idx(w, x, yp)] - f.dye_r[fluid_idx(w, x, ym)]
+            let ridge = std.f32.clamp(std.f32.sqrt(gx * gx + gy * gy) * 1.25f32, 0.0f32, 1.0f32)
+                * std.f32.smoothstep(0.08f32, 0.60f32, d)
+
+            let mut_l = obs_l
+            let mut_a = obs_a
+            let mut_b = obs_b
+
+            let t_aura = std.f32.smoothstep(0.002f32, 0.22f32, halo)
+            mut_l = std.f32.lerp(mut_l, aura_l, t_aura)
+            mut_a = std.f32.lerp(mut_a, aura_a, t_aura)
+            mut_b = std.f32.lerp(mut_b, aura_b, t_aura)
+
+            let t_ven = std.f32.smoothstep(0.050f32, 0.46f32, halo)
+            mut_l = std.f32.lerp(mut_l, ven_l, t_ven)
+            mut_a = std.f32.lerp(mut_a, ven_a, t_ven)
+            mut_b = std.f32.lerp(mut_b, ven_b, t_ven)
+
+            let t_art = std.f32.smoothstep(0.22f32, 0.76f32, d * 0.85f32 + v * 0.25f32)
+            mut_l = std.f32.lerp(mut_l, art_l, t_art)
+            mut_a = std.f32.lerp(mut_a, art_a, t_art)
+            mut_b = std.f32.lerp(mut_b, art_b, t_art)
+
+            let t_fresh = std.f32.smoothstep(0.58f32, 0.98f32, d) * 0.66f32
+            mut_l = std.f32.lerp(mut_l, fresh_l, t_fresh)
+            mut_a = std.f32.lerp(mut_a, fresh_a, t_fresh)
+            mut_b = std.f32.lerp(mut_b, fresh_b, t_fresh)
+
+            mut_l = mut_l + 0.024f32 * ridge * 0.42f32
+            mut_a = mut_a + 0.014f32 * ridge * 0.42f32
+            mut_b = mut_b + 0.005f32 * ridge * 0.42f32
+
+            let (sr, sg, sb) = oklab_to_srgb(mut_l, mut_a, mut_b)
+            let dith = (bayer4_offset(x, y) / 255.0f32) * 1.35f32
+            let r_u8 = (std.f32.clamp(sr + dith, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+            let g_u8 = (std.f32.clamp(sg + dith, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+            let b_u8 = (std.f32.clamp(sb + dith, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+
+            let p = idx * 4u64
+            f.pixels[p] = r_u8
+            f.pixels[p + 1u64] = g_u8
+            f.pixels[p + 2u64] = b_u8
+            f.pixels[p + 3u64] = 255u8
+        }
+    }
+}
+
+test "oklab blood fluid renders monotonic obsidian-to-crimson RGBA8 frame" {
+    let f = blood_fluid_new()
+    assert f.pixels.len() == FLUID_CELLS * 4u64
+    // Far bottom-right corner starts near #0B0A0B obsidian (11, 10, 11) +/- dither
+    let corner = (FLUID_CELLS - 1u64) * 4u64
+    assert f.pixels[corner] >= 9u8 && f.pixels[corner] <= 14u8
+    assert f.pixels[corner + 3u64] == 255u8
+
+    // Triggering a swell and stepping increases red channel near top-left emitter without NaN
+    blood_fluid_trigger_swell(mut f, 0.5f32, 1.4f32)
+    blood_fluid_step(mut f, 0.016f32)
+    blood_fluid_step(mut f, 0.016f32)
+    let hot = fluid_idx(FLUID_W, 5u64, 5u64) * 4u64
+    assert f.pixels[hot] > f.pixels[corner]
+    assert f.pixels[hot] >= f.pixels[hot + 1u64]
+}

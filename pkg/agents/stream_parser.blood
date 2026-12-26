@@ -1,0 +1,994 @@
+namespace flesh.agents
+
+// ============================================================================
+// UNIVERSAL NDJSON LIVE STREAM PARSER
+// Parses real-time streaming output from Claude Code (--output-format stream-json
+// --include-partial-messages), Antigravity agy (--output-format stream-json),
+// Codex (codex exec --json), OpenCode (opencode run --format json), and Shell.
+// Produces structured ActivityItems (thinking, command, read, edit, search,
+// task, tool) plus incremental live_stream_text for token-by-token UI streaming.
+// ============================================================================
+
+pub struct StreamParserState {
+    pub kind: AgentKind
+    pub activities: Vec<ActivityItem> = []
+    pub stream_text: str = ""
+    pub saw_text_delta: bool = false
+    pub thinking_text: str = ""
+    pub is_thinking: bool = true
+    pub active_phase: str = "Thinking"
+    pub active_block_kind: str = ""
+    pub active_tool_idx: i64 = -1
+    pub active_tool_json: str = ""
+    pub next_act_seq: u64 = 1
+    pub final_result_text: str = ""
+    pub session_id: str = ""
+    pub usage_delta: RunUsageDelta = RunUsageDelta { provider: "" }
+    pub has_usage_delta: bool = false
+    pub detected_questions: Vec<QuestionItem> = []
+    pub dirty: bool = false
+}
+
+pub fn stream_parser_new(kind: AgentKind) -> StreamParserState {
+    StreamParserState {
+        kind
+        is_thinking: kind != AgentKind.Shell
+        active_phase: if kind == AgentKind.Shell { "Running command" } else { "Thinking" }
+        usage_delta: RunUsageDelta { provider: agent_slug(kind) }
+    }
+}
+
+fn jv_obj_get(v: flesh.a2ui.JsonVal, key: str) -> Option<flesh.a2ui.JsonVal> {
+    match v {
+        flesh.a2ui.JsonVal.Obj(entries) => {
+            for i in 0..entries.len() {
+                if entries[i].key == key {
+                    return .Some(entries[i].val.clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn jv_as_str(v: flesh.a2ui.JsonVal) -> str {
+    match v {
+        flesh.a2ui.JsonVal.Str(s) => s.clone()
+        _ => ""
+    }
+}
+
+fn jv_as_bool(v: flesh.a2ui.JsonVal) -> bool {
+    match v {
+        flesh.a2ui.JsonVal.Bool(b) => b
+        _ => false
+    }
+}
+
+fn jv_obj_str(v: flesh.a2ui.JsonVal, key: str) -> str {
+    if jv_obj_get(v, key) is .Some(inner) {
+        jv_as_str(inner)
+    } else {
+        ""
+    }
+}
+
+fn jv_obj_bool(v: flesh.a2ui.JsonVal, key: str) -> bool {
+    if jv_obj_get(v, key) is .Some(inner) {
+        jv_as_bool(inner)
+    } else {
+        false
+    }
+}
+
+fn truncate_str_safe(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    "${s[0..cut]}..."
+}
+
+fn short_path_label(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() {
+        return ""
+    }
+    let parts = t.split("/")
+    if parts.len() >= 2u64 {
+        let a = parts[parts.len() - 2u64].clone()
+        let b = parts[parts.len() - 1u64].clone()
+        if !a.is_empty() && !b.is_empty() {
+            return "$a/$b"
+        }
+    }
+    if !parts.is_empty() {
+        parts[parts.len() - 1u64].clone()
+    } else {
+        t
+    }
+}
+
+pub fn classify_tool_kind(raw_name: str) -> str {
+    let n = raw_name.lower()
+    if n.contains("bash") || n.contains("command") || n.contains("shell") || n == "exec" || n.contains("terminal") {
+        "command"
+    } else if n.contains("read") || n.contains("view_file") || n.contains("list_dir") || n.contains("cat") || n.contains("inspect") {
+        "read"
+    } else if n.contains("edit") || n.contains("write") || n.contains("patch") || n.contains("file_change") || n.contains("create_file") {
+        "edit"
+    } else if n.contains("grep") || n.contains("glob") || n.contains("search") || n.contains("find") || n.contains("web") {
+        "search"
+    } else if n.contains("step") || n.contains("todo") || n.contains("task") || n.contains("plan") {
+        "task"
+    } else {
+        "tool"
+    }
+}
+
+fn phase_for_tool_kind(kind: str) -> str {
+    match kind {
+        "command" => "Running command"
+        "read" => "Reading files"
+        "edit" => "Editing files"
+        "search" => "Searching"
+        "task" => "Updating tasks"
+        "thinking" => "Thinking"
+        _ => "Using tool"
+    }
+}
+
+fn parse_question_items_from_input(inp: flesh.a2ui.JsonVal) -> Vec<QuestionItem> {
+    let out: Vec<QuestionItem> = []
+    let qs_val = match jv_obj_get(inp, "questions") {
+        .Some(v) => v
+        .None => return out
+    }
+    match qs_val {
+        flesh.a2ui.JsonVal.Arr(arr) => {
+            for i in 0..arr.len() {
+                let q = arr[i].clone()
+                let q_text = jv_obj_str(q, "question")
+                if q_text.is_empty() {
+                    q_text = jv_obj_str(q, "prompt")
+                }
+                if q_text.is_empty() { continue }
+                let qid = jv_obj_str(q, "id")
+                if qid.is_empty() { qid = "q${i + 1u64}" }
+                let hdr = jv_obj_str(q, "header")
+                let multi = jv_obj_bool(q, "multiSelect")
+                    || jv_obj_bool(q, "multi_select")
+                    || jv_obj_bool(q, "is_multi_select")
+                let opts: Vec<QuestionOption> = []
+                if jv_obj_get(q, "options") is .Some(flesh.a2ui.JsonVal.Arr(oarr)) {
+                    for oi in 0..oarr.len() {
+                        match oarr[oi].clone() {
+                            flesh.a2ui.JsonVal.Str(lbl) => {
+                                if !lbl.trim().is_empty() {
+                                    opts.push(QuestionOption { label: lbl.trim(), description: "" })
+                                }
+                            }
+                            flesh.a2ui.JsonVal.Obj(entries) => {
+                                let ov = flesh.a2ui.JsonVal.Obj(move entries)
+                                let lbl = jv_obj_str(ov, "label")
+                                if lbl.is_empty() { lbl = jv_obj_str(ov, "text") }
+                                let desc = jv_obj_str(ov, "description")
+                                if !lbl.trim().is_empty() {
+                                    opts.push(QuestionOption { label: lbl.trim(), description: desc.trim() })
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                out.push(QuestionItem {
+                    id: qid
+                    header: hdr
+                    question: q_text
+                    options: move opts
+                    multi_select: multi
+                    allow_other: true
+                })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn maybe_capture_plan_questions(mut p: StreamParserState, tname: str, inp: flesh.a2ui.JsonVal) {
+    let n = tname.lower()
+    if n == "askuserquestion" || n == "ask_question" || n == "request_user_input" || n == "ask_user_question" {
+        let qs = parse_question_items_from_input(inp)
+        if !qs.is_empty() {
+            p.detected_questions = move qs
+            p.dirty = true
+        }
+    }
+}
+
+fn summarize_tool_call(name: str, kind: str, input: flesh.a2ui.JsonVal) -> (str, str) {
+    let summary_hint = jv_obj_str(input, "toolSummary")
+    if summary_hint.is_empty() {
+        summary_hint = jv_obj_str(input, "description")
+    }
+    let cmd = jv_obj_str(input, "command")
+    if cmd.is_empty() { cmd = jv_obj_str(input, "CommandLine") }
+    if cmd.is_empty() { cmd = jv_obj_str(input, "cmd") }
+
+    let path = jv_obj_str(input, "file_path")
+    if path.is_empty() { path = jv_obj_str(input, "Path") }
+    if path.is_empty() { path = jv_obj_str(input, "path") }
+    if path.is_empty() { path = jv_obj_str(input, "TargetFile") }
+    if path.is_empty() { path = jv_obj_str(input, "AbsolutePath") }
+
+    let query = jv_obj_str(input, "pattern")
+    if query.is_empty() { query = jv_obj_str(input, "query") }
+    if query.is_empty() { query = jv_obj_str(input, "Query") }
+
+    let title = if kind == "command" {
+        if !summary_hint.is_empty() {
+            summary_hint.clone()
+        } else if !cmd.is_empty() {
+            let one = cmd.replace("\n", " ").trim()
+            "Run `${truncate_str_safe(one, 64u64)}`"
+        } else {
+            "Run command"
+        }
+    } else if kind == "read" {
+        if !path.is_empty() {
+            "Read ${short_path_label(path)}"
+        } else if !summary_hint.is_empty() {
+            summary_hint.clone()
+        } else {
+            "Read file"
+        }
+    } else if kind == "edit" {
+        if !path.is_empty() {
+            "Edit ${short_path_label(path)}"
+        } else if !summary_hint.is_empty() {
+            summary_hint.clone()
+        } else {
+            "Edit file"
+        }
+    } else if kind == "search" {
+        if !query.is_empty() {
+            "Search `${truncate_str_safe(query, 48u64)}`"
+        } else if !path.is_empty() {
+            "Search ${short_path_label(path)}"
+        } else if !summary_hint.is_empty() {
+            summary_hint.clone()
+        } else {
+            "Search workspace"
+        }
+    } else if !summary_hint.is_empty() {
+        summary_hint.clone()
+    } else if !path.is_empty() {
+        "$name · ${short_path_label(path)}"
+    } else if !name.is_empty() {
+        name.clone()
+    } else {
+        "Tool action"
+    }
+
+    let detail = if !cmd.is_empty() {
+        "$ $cmd"
+    } else if !path.is_empty() {
+        path
+    } else if !query.is_empty() {
+        query
+    } else {
+        ""
+    }
+    (title, detail)
+}
+
+fn find_activity_idx(acts: Vec<ActivityItem>, id: str) -> Option<u64> {
+    if id.is_empty() {
+        return .None
+    }
+    for i in 0..acts.len() {
+        if acts[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn upsert_activity(
+    mut p: StreamParserState,
+    item: ActivityItem,
+) -> u64 {
+    let real_id = if item.id.is_empty() {
+        let n = p.next_act_seq
+        p.next_act_seq += 1u64
+        "act-$n"
+    } else {
+        item.id.clone()
+    }
+    if find_activity_idx(p.activities, real_id) is .Some(idx) {
+        if !item.title.is_empty() { p.activities[idx].title = item.title.clone() }
+        if !item.detail.is_empty() { p.activities[idx].detail = truncate_str_safe(item.detail, 2400u64) }
+        if !item.status.is_empty() { p.activities[idx].status = item.status.clone() }
+        p.dirty = true
+        return idx
+    }
+    if p.activities.len() >= 64u64 {
+        let trimmed: Vec<ActivityItem> = []
+        for i in 1..p.activities.len() {
+            trimmed.push(p.activities[i].clone())
+        }
+        p.activities = move trimmed
+    }
+    let idx = p.activities.len()
+    p.activities.push(ActivityItem {
+        id: real_id
+        kind: item.kind.clone()
+        title: item.title.clone()
+        detail: truncate_str_safe(item.detail, 2400u64)
+        status: item.status.clone()
+    })
+    p.dirty = true
+    idx
+}
+
+fn append_thinking_chunk(mut p: StreamParserState, chunk: str) {
+    if chunk.is_empty() {
+        return
+    }
+    p.is_thinking = true
+    p.active_phase = "Thinking"
+    if p.thinking_text.len() < 4000u64 {
+        p.thinking_text.push(chunk)
+    }
+    // Extract concise first meaningful sentence/line for the preview
+    let clean = p.thinking_text.trim()
+    let preview = truncate_str_safe(clean.replace("\n", " "), 140u64)
+    // Update the latest thinking activity if it is currently running, else create one
+    let last_i = if !p.activities.is_empty() { p.activities.len() - 1u64 } else { 0u64 }
+    if !p.activities.is_empty() && p.activities[last_i].kind == "thinking" && p.activities[last_i].status == "running" {
+        p.activities[last_i].title = if preview.is_empty() { "Thinking" } else { preview }
+        p.activities[last_i].detail = truncate_str_safe(clean, 2400u64)
+        p.dirty = true
+    } else {
+        let _ = upsert_activity(mut p, ActivityItem {
+            id: ""
+            kind: "thinking"
+            title: if preview.is_empty() { "Thinking" } else { preview }
+            detail: clean
+            status: "running"
+        })
+    }
+}
+
+fn finish_running_thinking(mut p: StreamParserState) {
+    p.is_thinking = false
+    for i in 0..p.activities.len() {
+        if p.activities[i].kind == "thinking" && p.activities[i].status == "running" {
+            p.activities[i].status = "done"
+            p.dirty = true
+        }
+    }
+}
+
+fn append_stream_text(mut p: StreamParserState, chunk: str) {
+    if chunk.is_empty() {
+        return
+    }
+    finish_running_thinking(mut p)
+    p.active_phase = "Responding"
+    if p.stream_text.len() < 128u64 * 1024u64 {
+        p.stream_text.push(chunk)
+    }
+    p.dirty = true
+}
+
+fn mark_tool_done(mut p: StreamParserState, tool_id: str, output: str, is_err: bool) {
+    let target_idx: Option<u64> = find_activity_idx(p.activities, tool_id)
+    if target_idx is .None {
+        // Fallback: latest running non-thinking tool activity
+        let i = p.activities.len()
+        while i > 0u64 {
+            i -= 1u64
+            if p.activities[i].kind != "thinking" && p.activities[i].status == "running" {
+                target_idx = .Some(i)
+                break
+            }
+        }
+    }
+    if target_idx is .Some(idx) {
+        p.activities[idx].status = if is_err { "error" } else { "done" }
+        let out_t = output.trim()
+        if !out_t.is_empty() {
+            let prev = p.activities[idx].detail.clone()
+            let combined = if prev.is_empty() {
+                out_t
+            } else {
+                "$prev\n\n$out_t"
+            }
+            p.activities[idx].detail = truncate_str_safe(combined, 2400u64)
+        }
+        p.dirty = true
+    }
+}
+
+fn extract_tool_result_text(v: flesh.a2ui.JsonVal) -> str {
+    match v {
+        flesh.a2ui.JsonVal.Str(s) => s.clone()
+        flesh.a2ui.JsonVal.Arr(items) => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                let t = jv_obj_str(items[i], "text")
+                if !t.is_empty() {
+                    parts.push(t)
+                }
+            }
+            std.text.join(parts, "\n")
+        }
+        flesh.a2ui.JsonVal.Obj(_) => {
+            let t = jv_obj_str(v, "text")
+            if !t.is_empty() { return t }
+            let o = jv_obj_str(v, "output")
+            if !o.is_empty() { return o }
+            jv_obj_str(v, "stdout")
+        }
+        _ => ""
+    }
+}
+
+fn handle_claude_stream_event(mut p: StreamParserState, ev: flesh.a2ui.JsonVal) {
+    let etype = jv_obj_str(ev, "type")
+    if etype == "content_block_start" {
+        if jv_obj_get(ev, "content_block") is .Some(cb) {
+            let ctype = jv_obj_str(cb, "type")
+            p.active_block_kind = ctype.clone()
+            if ctype == "thinking" {
+                p.is_thinking = true
+                p.active_phase = "Thinking"
+                p.thinking_text = ""
+                let _ = upsert_activity(mut p, ActivityItem { id: "", kind: "thinking", title: "Thinking", detail: "", status: "running" })
+            } else if ctype == "tool_use" {
+                finish_running_thinking(mut p)
+                let tname = jv_obj_str(cb, "name")
+                let tid = jv_obj_str(cb, "id")
+                let tkind = classify_tool_kind(tname)
+                p.active_phase = phase_for_tool_kind(tkind)
+                p.active_tool_json = ""
+                let idx = upsert_activity(mut p, ActivityItem {
+                    id: tid
+                    kind: tkind
+                    title: if tname.is_empty() { "Using tool" } else { tname }
+                    detail: ""
+                    status: "running"
+                })
+                p.active_tool_idx = idx.to_i64()
+            } else if ctype == "text" {
+                finish_running_thinking(mut p)
+                p.active_phase = "Responding"
+            }
+        }
+        return
+    }
+    if etype == "content_block_delta" {
+        if jv_obj_get(ev, "delta") is .Some(delta) {
+            let dtype = jv_obj_str(delta, "type")
+            if dtype == "text_delta" {
+                p.saw_text_delta = true
+                append_stream_text(mut p, jv_obj_str(delta, "text"))
+            } else if dtype == "thinking_delta" {
+                append_thinking_chunk(mut p, jv_obj_str(delta, "thinking"))
+            } else if dtype == "input_json_delta" {
+                let pj = jv_obj_str(delta, "partial_json")
+                if !pj.is_empty() && p.active_tool_json.len() < 8192u64 {
+                    p.active_tool_json.push(pj)
+                }
+            }
+        }
+        return
+    }
+    if etype == "content_block_stop" {
+        if p.active_block_kind == "thinking" {
+            finish_running_thinking(mut p)
+        } else if p.active_block_kind == "tool_use" && p.active_tool_idx >= 0i64 {
+            let idx = p.active_tool_idx.to_u64()
+            if idx < p.activities.len() && !p.active_tool_json.is_empty() {
+                if try { flesh.a2ui.parse_json_val(p.active_tool_json)? } catch { flesh.a2ui.ParseError { .. } => flesh.a2ui.JsonVal.Null } is flesh.a2ui.JsonVal.Obj(entries) {
+                    let inp = flesh.a2ui.JsonVal.Obj(move entries)
+                    let cur_name = p.activities[idx].title.clone()
+                    let cur_kind = p.activities[idx].kind.clone()
+                    maybe_capture_plan_questions(mut p, cur_name, inp)
+                    let (t, d) = summarize_tool_call(cur_name, cur_kind, inp)
+                    p.activities[idx].title = t
+                    if !d.is_empty() { p.activities[idx].detail = truncate_str_safe(d, 2400u64) }
+                    p.dirty = true
+                }
+            }
+            p.active_tool_idx = -1i64
+            p.active_tool_json = ""
+        }
+        p.active_block_kind = ""
+    }
+}
+
+fn handle_assistant_content_blocks(mut p: StreamParserState, content: flesh.a2ui.JsonVal) {
+    match content {
+        flesh.a2ui.JsonVal.Arr(blocks) => {
+            for i in 0..blocks.len() {
+                let b = blocks[i].clone()
+                let btype = jv_obj_str(b, "type")
+                if btype == "thinking" {
+                    let th = jv_obj_str(b, "thinking")
+                    if th.is_empty() { th = jv_obj_str(b, "text") }
+                    if !th.is_empty() && p.thinking_text.is_empty() {
+                        let prev = truncate_str_safe(th.trim().replace("\n", " "), 140u64)
+                        let _ = upsert_activity(mut p, ActivityItem { id: "", kind: "thinking", title: prev, detail: th.trim(), status: "done" })
+                    }
+                } else if btype == "tool_use" {
+                    finish_running_thinking(mut p)
+                    let tname = jv_obj_str(b, "name")
+                    let tid = jv_obj_str(b, "id")
+                    let tkind = classify_tool_kind(tname)
+                    p.active_phase = phase_for_tool_kind(tkind)
+                    let inp = jv_obj_get(b, "input") ?? flesh.a2ui.JsonVal.Null
+                    maybe_capture_plan_questions(mut p, tname, inp)
+                    let (title, detail) = summarize_tool_call(tname, tkind, inp)
+                    let _ = upsert_activity(mut p, ActivityItem { id: tid, kind: tkind, title, detail, status: "running" })
+                } else if btype == "text" {
+                    let txt = jv_obj_str(b, "text")
+                    if !txt.is_empty() && !p.saw_text_delta {
+                        if !p.stream_text.is_empty() {
+                            append_stream_text(mut p, "\n")
+                        }
+                        append_stream_text(mut p, txt)
+                    }
+                }
+            }
+        }
+        flesh.a2ui.JsonVal.Str(s) => {
+            if !s.is_empty() && !p.saw_text_delta {
+                append_stream_text(mut p, s)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_codex_item(mut p: StreamParserState, ev_type: str, item: flesh.a2ui.JsonVal) {
+    let itype = jv_obj_str(item, "type")
+    let iid = jv_obj_str(item, "id")
+    let is_done = ev_type == "item.completed"
+    let status = if is_done {
+        if jv_obj_str(item, "status") == "failed" { "error" } else { "done" }
+    } else {
+        "running"
+    }
+
+    if itype == "reasoning" {
+        let txt = jv_obj_str(item, "text")
+        if txt.is_empty() { txt = jv_obj_str(item, "summary") }
+        let prev = if txt.is_empty() { "Thinking" } else { truncate_str_safe(txt.trim().replace("\n", " "), 140u64) }
+        p.is_thinking = !is_done
+        p.active_phase = "Thinking"
+        let _ = upsert_activity(mut p, ActivityItem { id: iid, kind: "thinking", title: prev, detail: txt.trim(), status })
+        return
+    }
+    if itype == "command_execution" {
+        finish_running_thinking(mut p)
+        let cmd = jv_obj_str(item, "command")
+        let out = jv_obj_str(item, "aggregated_output")
+        let verb = if is_done { "Ran" } else { "Running" }
+        let title = if cmd.is_empty() { "$verb command" } else { "$verb `${truncate_str_safe(cmd.replace("\n", " ").trim(), 64u64)}`" }
+        let detail = if out.is_empty() { "$ $cmd" } else { "$ $cmd\n\n$out" }
+        p.active_phase = "Running command"
+        let _ = upsert_activity(mut p, ActivityItem { id: iid, kind: "command", title, detail, status })
+        return
+    }
+    if itype == "file_change" {
+        finish_running_thinking(mut p)
+        let paths: Vec<str> = []
+        if jv_obj_get(item, "changes") is .Some(flesh.a2ui.JsonVal.Arr(ch)) {
+            for i in 0..ch.len() {
+                let fp = jv_obj_str(ch[i], "path")
+                if !fp.is_empty() { paths.push(short_path_label(fp)) }
+            }
+        }
+        let title = if paths.is_empty() {
+            "Edited files"
+        } else {
+            "Edited ${std.text.join(paths, ", ")}"
+        }
+        p.active_phase = "Editing files"
+        let _ = upsert_activity(mut p, ActivityItem { id: iid, kind: "edit", title, detail: std.text.join(paths, "\n"), status })
+        return
+    }
+    if itype == "web_search" {
+        finish_running_thinking(mut p)
+        let q = jv_obj_str(item, "query")
+        p.active_phase = "Searching"
+        let _ = upsert_activity(mut p, ActivityItem { id: iid, kind: "search", title: "Search `${truncate_str_safe(q, 54u64)}`", detail: q, status })
+        return
+    }
+    if itype == "mcp_tool_call" {
+        finish_running_thinking(mut p)
+        let tool = jv_obj_str(item, "tool")
+        let srv = jv_obj_str(item, "server")
+        let tkind = classify_tool_kind(tool)
+        let title = if !srv.is_empty() && !tool.is_empty() { "$srv.$tool" } else if !tool.is_empty() { tool } else { "Tool call" }
+        p.active_phase = phase_for_tool_kind(tkind)
+        let _ = upsert_activity(mut p, ActivityItem { id: iid, kind: tkind, title, detail: "", status })
+        return
+    }
+    if itype == "agent_message" {
+        let txt = jv_obj_str(item, "text")
+        if !txt.is_empty() {
+            if is_done {
+                p.final_result_text = txt.clone()
+                if p.stream_text.is_empty() || txt.len() > p.stream_text.len() {
+                    finish_running_thinking(mut p)
+                    p.stream_text = txt
+                    p.active_phase = "Responding"
+                    p.dirty = true
+                }
+            } else {
+                finish_running_thinking(mut p)
+                p.stream_text = txt
+                p.active_phase = "Responding"
+                p.dirty = true
+            }
+        }
+    }
+}
+
+fn handle_agy_event(mut p: StreamParserState, ev_name: str, obj: flesh.a2ui.JsonVal) {
+    if ev_name == "thinking" || ev_name == "thought" || ev_name == "reasoning" {
+        let txt = jv_obj_str(obj, "delta")
+        if txt.is_empty() { txt = jv_obj_str(obj, "thinking") }
+        if txt.is_empty() { txt = jv_obj_str(obj, "text") }
+        if txt.is_empty() { txt = jv_obj_str(obj, "content") }
+        if txt.is_empty() {
+            if jv_obj_get(obj, "thinking") is .Some(th_obj) {
+                txt = jv_obj_str(th_obj, "text")
+                if txt.is_empty() { txt = jv_obj_str(th_obj, "delta") }
+            }
+        }
+        if !txt.is_empty() {
+            append_thinking_chunk(mut p, txt)
+        } else {
+            p.is_thinking = true
+            p.active_phase = "Thinking"
+            p.dirty = true
+        }
+        return
+    }
+
+    if ev_name == "text" || ev_name == "delta" || ev_name == "text_delta" || ev_name == "content" || ev_name == "message" || ev_name == "assistant" {
+        let txt = jv_obj_str(obj, "delta")
+        if txt.is_empty() { txt = jv_obj_str(obj, "text") }
+        if txt.is_empty() { txt = jv_obj_str(obj, "content") }
+        if txt.is_empty() {
+            if jv_obj_get(obj, "message") is .Some(msg_obj) {
+                txt = jv_obj_str(msg_obj, "text")
+                if txt.is_empty() { txt = jv_obj_str(msg_obj, "content") }
+                if jv_obj_get(msg_obj, "content") is .Some(flesh.a2ui.JsonVal.Arr(arr)) {
+                    handle_assistant_content_blocks(mut p, flesh.a2ui.JsonVal.Arr(move arr))
+                    return
+                }
+            }
+        }
+        if !txt.is_empty() {
+            p.saw_text_delta = true
+            append_stream_text(mut p, txt)
+        }
+        return
+    }
+
+    if ev_name == "tool_call" || ev_name == "tool_use" || ev_name == "tool_start" || ev_name == "action" {
+        finish_running_thinking(mut p)
+        let inner = jv_obj_get(obj, "tool_call")
+            ?? jv_obj_get(obj, "tool")
+            ?? obj.clone()
+        let name = jv_obj_str(inner, "name")
+        if name.is_empty() { name = jv_obj_str(inner, "tool_name") }
+        if name.is_empty() { name = jv_obj_str(obj, "name") }
+        let tid = jv_obj_str(inner, "id")
+        if tid.is_empty() { tid = jv_obj_str(inner, "call_id") }
+        let inp = jv_obj_get(inner, "input")
+            ?? jv_obj_get(inner, "arguments")
+            ?? jv_obj_get(inner, "args")
+            ?? jv_obj_get(obj, "input")
+            ?? flesh.a2ui.JsonVal.Null
+        let tkind = classify_tool_kind(name)
+        p.active_phase = phase_for_tool_kind(tkind)
+        let (title, detail) = summarize_tool_call(name, tkind, inp)
+        let _ = upsert_activity(mut p, ActivityItem { id: tid, kind: tkind, title, detail, status: "running" })
+        return
+    }
+
+    if ev_name == "tool_result" || ev_name == "tool_end" || ev_name == "tool_response" {
+        let inner = jv_obj_get(obj, "tool_result") ?? obj.clone()
+        let tid = jv_obj_str(inner, "id")
+        if tid.is_empty() { tid = jv_obj_str(inner, "call_id") }
+        if tid.is_empty() { tid = jv_obj_str(inner, "tool_use_id") }
+        let is_err = jv_obj_bool(inner, "is_error") || !jv_obj_str(inner, "error").is_empty()
+        let out = extract_tool_result_text(jv_obj_get(inner, "output") ?? jv_obj_get(inner, "result") ?? inner)
+        mark_tool_done(mut p, tid, out, is_err)
+        return
+    }
+
+    if ev_name == "result" {
+        finish_running_thinking(mut p)
+        for i in 0..p.activities.len() {
+            if p.activities[i].status == "running" {
+                p.activities[i].status = "done"
+            }
+        }
+        if jv_obj_get(obj, "result") is .Some(res_obj) {
+            let resp = jv_obj_str(res_obj, "response")
+            if resp.is_empty() { resp = jv_obj_str(res_obj, "text") }
+            if !resp.is_empty() {
+                p.final_result_text = resp.clone()
+                if p.stream_text.is_empty() {
+                    p.stream_text = resp
+                }
+            }
+            if jv_obj_get(res_obj, "usage") is .Some(u) {
+                p.usage_delta.input_tokens = jv_obj_u64(u, "input_tokens")
+                p.usage_delta.output_tokens = jv_obj_u64(u, "output_tokens")
+                p.usage_delta.thinking_tokens = jv_obj_u64(u, "thinking_tokens")
+                p.usage_delta.cache_read_tokens = jv_obj_u64(u, "cache_read_tokens")
+                p.has_usage_delta = true
+            }
+            let err_s = jv_obj_str(res_obj, "error")
+            if !err_s.is_empty() {
+                let _ = upsert_activity(mut p, ActivityItem { id: "err-final", kind: "error", title: truncate_str_safe(err_s, 96u64), detail: err_s, status: "error" })
+            }
+        }
+        p.dirty = true
+    }
+}
+
+/// Feeds one newline-delimited stdout line into the streaming parser.
+pub fn stream_parser_feed_line(mut p: StreamParserState, raw_line: str) {
+    let trimmed = raw_line.trim()
+    if trimmed.is_empty() {
+        return
+    }
+
+    // Shell runs stream raw lines directly without JSON parsing
+    if p.kind == AgentKind.Shell {
+        if !p.stream_text.is_empty() {
+            append_stream_text(mut p, "\n")
+        }
+        append_stream_text(mut p, raw_line)
+        return
+    }
+
+    // Non-JSON line fallback (plain text / status notices / stderr merged to stdout)
+    if !trimmed.starts_with("{") {
+        // Ignore Codex's harmless stdin notice
+        if trimmed.starts_with("Reading additional input from stdin.") {
+            return
+        }
+        if !p.stream_text.is_empty() {
+            append_stream_text(mut p, "\n")
+        }
+        append_stream_text(mut p, raw_line)
+        return
+    }
+
+    let parsed = try { flesh.a2ui.parse_json_val(trimmed)? } catch {
+        flesh.a2ui.ParseError { .. } => {
+            if !p.stream_text.is_empty() {
+                append_stream_text(mut p, "\n")
+            }
+            append_stream_text(mut p, raw_line)
+            return
+        }
+    }
+
+    // Capture native harness session/conversation/thread ID from any event frame
+    let sid = jv_obj_str(parsed, "session_id")
+    if sid.is_empty() { sid = jv_obj_str(parsed, "conversation_id") }
+    if sid.is_empty() { sid = jv_obj_str(parsed, "conversationId") }
+    if sid.is_empty() { sid = jv_obj_str(parsed, "thread_id") }
+    if sid.is_empty() { sid = jv_obj_str(parsed, "sessionID") }
+    if sid.is_empty() {
+        if jv_obj_get(parsed, "result") is .Some(res_obj) {
+            sid = jv_obj_str(res_obj, "session_id")
+            if sid.is_empty() { sid = jv_obj_str(res_obj, "conversation_id") }
+            if sid.is_empty() { sid = jv_obj_str(res_obj, "conversationId") }
+        }
+    }
+    if !sid.is_empty() {
+        p.session_id = sid
+    }
+
+    // 1. Antigravity `agy --output-format stream-json` uses `"event"` top-level discriminator
+    let agy_ev = jv_obj_str(parsed, "event")
+    if !agy_ev.is_empty() {
+        handle_agy_event(mut p, agy_ev, parsed)
+        return
+    }
+
+    // 2. Claude Code / Codex / OpenCode use `"type"` top-level discriminator
+    let ev_type = jv_obj_str(parsed, "type")
+    if ev_type == "stream_event" {
+        if jv_obj_get(parsed, "event") is .Some(inner) {
+            handle_claude_stream_event(mut p, inner)
+        }
+        return
+    }
+    if ev_type == "assistant" {
+        if jv_obj_get(parsed, "message") is .Some(msg_obj) {
+            if jv_obj_get(msg_obj, "content") is .Some(cnt) {
+                handle_assistant_content_blocks(mut p, cnt)
+            }
+        }
+        return
+    }
+    if ev_type == "user" {
+        if jv_obj_get(parsed, "message") is .Some(msg_obj) {
+            if jv_obj_get(msg_obj, "content") is .Some(flesh.a2ui.JsonVal.Arr(blocks)) {
+                for i in 0..blocks.len() {
+                    let b = blocks[i].clone()
+                    if jv_obj_str(b, "type") == "tool_result" {
+                        let tid = jv_obj_str(b, "tool_use_id")
+                        let is_err = jv_obj_bool(b, "is_error")
+                        let out = extract_tool_result_text(jv_obj_get(b, "content") ?? flesh.a2ui.JsonVal.Null)
+                        mark_tool_done(mut p, tid, out, is_err)
+                    }
+                }
+            }
+        }
+        return
+    }
+    if ev_type == "result" {
+        finish_running_thinking(mut p)
+        for i in 0..p.activities.len() {
+            if p.activities[i].status == "running" {
+                p.activities[i].status = "done"
+            }
+        }
+        let res_txt = jv_obj_str(parsed, "result")
+        if !res_txt.is_empty() {
+            p.final_result_text = res_txt.clone()
+            if p.stream_text.is_empty() {
+                p.stream_text = res_txt
+            }
+        }
+        let cost = jv_obj_f64(parsed, "total_cost_usd")
+        if cost > 0.0 {
+            p.usage_delta.cost_usd = cost
+            p.has_usage_delta = true
+        }
+        if jv_obj_get(parsed, "usage") is .Some(u) {
+            p.usage_delta.input_tokens = jv_obj_u64(u, "input_tokens")
+            p.usage_delta.output_tokens = jv_obj_u64(u, "output_tokens")
+            p.usage_delta.cache_read_tokens = jv_obj_u64(u, "cache_read_input_tokens")
+            p.has_usage_delta = true
+        }
+        p.dirty = true
+        return
+    }
+    if ev_type == "rate_limit_event" {
+        if jv_obj_get(parsed, "rate_limit_info") is .Some(rli) {
+            let rtype = jv_obj_str(rli, "rateLimitType")
+            let util = jv_obj_f64(rli, "utilization")
+            let res_at = jv_obj_u64(rli, "resetsAt")
+            if rtype == "five_hour" {
+                p.usage_delta.has_5h_limit = true
+                p.usage_delta.util_5h_pct = util * 100.0
+                p.usage_delta.reset_5h_unix = res_at
+                p.has_usage_delta = true
+            } else if rtype == "seven_day" {
+                p.usage_delta.has_7d_limit = true
+                p.usage_delta.util_7d_pct = util * 100.0
+                p.usage_delta.reset_7d_unix = res_at
+                p.has_usage_delta = true
+            }
+            if jv_obj_get(rli, "unifiedWindows") is .Some(uw) {
+                if jv_obj_get(uw, "five_hour") is .Some(fh) {
+                    p.usage_delta.has_5h_limit = true
+                    p.usage_delta.util_5h_pct = jv_obj_f64(fh, "utilization") * 100.0
+                    p.usage_delta.reset_5h_unix = jv_obj_u64(fh, "resetsAt")
+                    p.has_usage_delta = true
+                }
+                if jv_obj_get(uw, "seven_day") is .Some(sd) {
+                    p.usage_delta.has_7d_limit = true
+                    p.usage_delta.util_7d_pct = jv_obj_f64(sd, "utilization") * 100.0
+                    p.usage_delta.reset_7d_unix = jv_obj_u64(sd, "resetsAt")
+                    p.has_usage_delta = true
+                }
+            }
+        }
+        return
+    }
+
+    // Codex JSONL events
+    if ev_type == "turn.started" || ev_type == "thread.started" {
+        p.is_thinking = true
+        p.active_phase = "Thinking"
+        p.dirty = true
+        return
+    }
+    if ev_type == "item.started" || ev_type == "item.updated" || ev_type == "item.completed" {
+        if jv_obj_get(parsed, "item") is .Some(item) {
+            handle_codex_item(mut p, ev_type, item)
+        }
+        return
+    }
+    if ev_type == "turn.completed" {
+        finish_running_thinking(mut p)
+        for i in 0..p.activities.len() {
+            if p.activities[i].status == "running" {
+                p.activities[i].status = "done"
+            }
+        }
+        if jv_obj_get(parsed, "usage") is .Some(u) {
+            p.usage_delta.input_tokens = jv_obj_u64(u, "input_tokens")
+            p.usage_delta.output_tokens = jv_obj_u64(u, "output_tokens")
+            p.usage_delta.cache_read_tokens = jv_obj_u64(u, "cached_input_tokens")
+            p.usage_delta.thinking_tokens = jv_obj_u64(u, "reasoning_output_tokens")
+            p.has_usage_delta = true
+        }
+        p.dirty = true
+        return
+    }
+
+    // OpenCode JSONL events
+    if ev_type == "text" {
+        let txt = jv_obj_str(parsed, "text")
+        if txt.is_empty() {
+            if jv_obj_get(parsed, "part") is .Some(part) {
+                txt = jv_obj_str(part, "text")
+            }
+        }
+        if !txt.is_empty() {
+            p.saw_text_delta = true
+            append_stream_text(mut p, txt)
+        }
+        return
+    }
+    if ev_type == "reasoning" {
+        let txt = jv_obj_str(parsed, "text")
+        if txt.is_empty() {
+            if jv_obj_get(parsed, "part") is .Some(part) {
+                txt = jv_obj_str(part, "text")
+            }
+        }
+        append_thinking_chunk(mut p, txt)
+        return
+    }
+    if ev_type == "tool_use" || ev_type == "tool" {
+        finish_running_thinking(mut p)
+        let part = jv_obj_get(parsed, "part") ?? parsed
+        let name = jv_obj_str(part, "tool")
+        if name.is_empty() { name = jv_obj_str(part, "name") }
+        let tid = jv_obj_str(part, "callID")
+        if tid.is_empty() { tid = jv_obj_str(part, "id") }
+        let st_obj = jv_obj_get(part, "state") ?? flesh.a2ui.JsonVal.Null
+        let inp = jv_obj_get(st_obj, "input") ?? jv_obj_get(part, "input") ?? flesh.a2ui.JsonVal.Null
+        let st_str = jv_obj_str(st_obj, "status")
+        let out_str = jv_obj_str(st_obj, "output")
+        let tkind = classify_tool_kind(name)
+        let (title, detail) = summarize_tool_call(name, tkind, inp)
+        let full_detail = if out_str.is_empty() { detail } else if detail.is_empty() { out_str } else { "$detail\n\n$out_str" }
+        let status = if st_str == "completed" { "done" } else if st_str == "error" { "error" } else { "running" }
+        let _ = upsert_activity(mut p, ActivityItem { id: tid, kind: tkind, title, detail: full_detail, status })
+        return
+    }
+
+    // System init / hooks / rate limits -> keep thinking indicator alive, don't pollute chat text
+    if ev_type == "system" || ev_type == "rate_limit_event" || ev_type == "step_start" || ev_type == "step_finish" {
+        return
+    }
+}
+
+pub fn stream_parser_final_text(p: StreamParserState) -> str {
+    if !p.stream_text.trim().is_empty() {
+        p.stream_text.clone()
+    } else {
+        p.final_result_text.clone()
+    }
+}

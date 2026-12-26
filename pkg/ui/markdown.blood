@@ -1,0 +1,1012 @@
+namespace flesh.ui
+
+// ============================================================================
+// NATIVE FLESH RICH MARKDOWN RENDERER (user messages, agent responses, logs)
+// Supports headings, bullet/numbered/task lists, blockquotes, fenced code
+// blocks, horizontal rules, inline **bold**, *italic*, `code`, ~~strike~~,
+// [links](url), @ui/@agent/$skill tokens, and automatic word-wrapping.
+// ============================================================================
+
+@derive(Eq, Copy)
+enum MdSpanKind {
+    Plain
+    Bold
+    Italic
+    BoldItalic
+    Code
+    Strike
+    Link
+    Token
+}
+
+@derive(Eq)
+struct MdSpan {
+    kind: MdSpanKind
+    text: str
+}
+
+fn md_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+fn md_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn md_is_token_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8 || b == 45u8 || b == 46u8 || b == 58u8
+}
+
+fn md_find_str(s: str, needle: str, from: u64) -> Option<u64> {
+    if needle.is_empty() || from >= s.len() {
+        return .None
+    }
+    try { .Some(s.find_from(needle, from)?) } catch { NotFound => .None }
+}
+
+fn md_push_span(mut out: Vec<MdSpan>, kind: MdSpanKind, text: str) {
+    if text.is_empty() {
+        return
+    }
+    if !out.is_empty() && out[out.len() - 1u64].kind == kind && kind != MdSpanKind.Code && kind != MdSpanKind.Token {
+        out[out.len() - 1u64].text.push(text)
+    } else {
+        out.push(MdSpan { kind, text: text.clone() })
+    }
+}
+
+fn md_parse_inline(raw: str) -> Vec<MdSpan> {
+    let out: Vec<MdSpan> = []
+    let bs = std.bytes.of_str(raw)
+    let n = bs.len()
+    let i = 0u64
+    let plain_start = 0u64
+
+    while i < n {
+        let b = bs[i]
+
+        // Inline code: supports CommonMark single or multi-backtick spans (`...`, ``...``, ```...```)
+        if b == 96u8 {
+            let ticks = 0u64
+            while i + ticks < n && bs[i + ticks] == 96u8 {
+                ticks += 1u64
+            }
+            let delim = raw[i..i + ticks].clone()
+            if md_find_str(raw, delim, i + ticks) is .Some(end) && end > i + ticks {
+                if i > plain_start {
+                    md_push_span(mut out, MdSpanKind.Plain, raw[plain_start..i].clone())
+                }
+                let inner_code = raw[i + ticks..end].trim()
+                if !inner_code.is_empty() {
+                    md_push_span(mut out, MdSpanKind.Code, inner_code)
+                }
+                i = end + ticks
+                plain_start = i
+                continue
+            } else {
+                // Unmatched backtick run: keep verbatim as plain text
+                i += ticks
+                continue
+            }
+        }
+
+        // Bold+Italic: ***...***
+        if b == 42u8 && i + 2u64 < n && bs[i + 1u64] == 42u8 && bs[i + 2u64] == 42u8 {
+            if md_find_str(raw, "***", i + 3u64) is .Some(end) && end > i + 3u64 {
+                if i > plain_start {
+                    md_push_span(mut out, MdSpanKind.Plain, raw[plain_start..i].clone())
+                }
+                md_push_span(mut out, MdSpanKind.BoldItalic, raw[i + 3u64..end].clone())
+                i = end + 3u64
+                plain_start = i
+                continue
+            }
+        }
+
+        // Bold: **...** or __...__
+        if (b == 42u8 || b == 95u8) && i + 1u64 < n && bs[i + 1u64] == b {
+            let delim = if b == 42u8 { "**" } else { "__" }
+            if md_find_str(raw, delim, i + 2u64) is .Some(end) && end > i + 2u64 {
+                if i > plain_start {
+                    md_push_span(mut out, MdSpanKind.Plain, raw[plain_start..i].clone())
+                }
+                // Handle inline `code` nested inside bold spans cleanly
+                let inner = raw[i + 2u64..end].clone()
+                if inner.contains("`") {
+                    let sub = md_parse_inline(inner)
+                    for si in 0..sub.len() {
+                        let sk = if sub[si].kind == MdSpanKind.Plain { MdSpanKind.Bold } else { sub[si].kind }
+                        md_push_span(mut out, sk, sub[si].text)
+                    }
+                } else {
+                    md_push_span(mut out, MdSpanKind.Bold, inner)
+                }
+                i = end + 2u64
+                plain_start = i
+                continue
+            }
+        }
+
+        // Strikethrough: ~~...~~
+        if b == 126u8 && i + 1u64 < n && bs[i + 1u64] == 126u8 {
+            if md_find_str(raw, "~~", i + 2u64) is .Some(end) && end > i + 2u64 {
+                if i > plain_start {
+                    md_push_span(mut out, MdSpanKind.Plain, raw[plain_start..i].clone())
+                }
+                md_push_span(mut out, MdSpanKind.Strike, raw[i + 2u64..end].clone())
+                i = end + 2u64
+                plain_start = i
+                continue
+            }
+        }
+
+        // Italic: *...* or _..._ (avoid snake_case mid-word underscores)
+        let prev_ok = i == 0u64 || md_is_space(bs[i - 1u64]) || bs[i - 1u64] == 40u8
+        if (b == 42u8 || (b == 95u8 && prev_ok)) && i + 1u64 < n && !md_is_space(bs[i + 1u64]) && bs[i + 1u64] != b {
+            let needle = if b == 42u8 { "*" } else { "_" }
+            if md_find_str(raw, needle, i + 1u64) is .Some(end) && end > i + 1u64 && !md_is_space(bs[end - 1u64]) {
+                if i > plain_start {
+                    md_push_span(mut out, MdSpanKind.Plain, raw[plain_start..i].clone())
+                }
+                let inner = raw[i + 1u64..end].clone()
+                if inner.contains("`") {
+                    let sub = md_parse_inline(inner)
+                    for si in 0..sub.len() {
+                        let sk = if sub[si].kind == MdSpanKind.Plain { MdSpanKind.Italic } else { sub[si].kind }
+                        md_push_span(mut out, sk, sub[si].text)
+                    }
+                } else {
+                    md_push_span(mut out, MdSpanKind.Italic, inner)
+                }
+                i = end + 1u64
+                plain_start = i
+                continue
+            }
+        }
+
+        // Markdown link: [label](url)
+        if b == 91u8 {
+            if md_find_str(raw, "](", i + 1u64) is .Some(mid) {
+                if md_find_str(raw, ")", mid + 2u64) is .Some(end) && mid > i + 1u64 {
+                    if i > plain_start {
+                        md_push_span(mut out, MdSpanKind.Plain, raw[plain_start..i].clone())
+                    }
+                    md_push_span(mut out, MdSpanKind.Link, raw[i + 1u64..mid].clone())
+                    i = end + 1u64
+                    plain_start = i
+                    continue
+                }
+            }
+        }
+
+        // FLESH tokens at word boundary: @ui[...], @agent, $skill
+        if (b == 64u8 || b == 36u8) && (i == 0u64 || md_is_space(bs[i - 1u64]) || bs[i - 1u64] == 40u8) {
+            if b == 64u8 && i + 4u64 < n && raw[i..i + 4u64] == "@ui[" {
+                if md_find_str(raw, "]", i + 4u64) is .Some(end) {
+                    if i > plain_start {
+                        md_push_span(mut out, MdSpanKind.Plain, raw[plain_start..i].clone())
+                    }
+                    md_push_span(mut out, MdSpanKind.Token, raw[i..end + 1u64].clone())
+                    i = end + 1u64
+                    plain_start = i
+                    continue
+                }
+            } else {
+                let j = i + 1u64
+                while j < n && md_is_token_char(bs[j]) {
+                    j += 1u64
+                }
+                if j > i + 1u64 {
+                    if i > plain_start {
+                        md_push_span(mut out, MdSpanKind.Plain, raw[plain_start..i].clone())
+                    }
+                    md_push_span(mut out, MdSpanKind.Token, raw[i..j].clone())
+                    i = j
+                    plain_start = i
+                    continue
+                }
+            }
+        }
+
+        i += 1u64
+    }
+
+    if plain_start < n {
+        md_push_span(mut out, MdSpanKind.Plain, raw[plain_start..n].clone())
+    }
+    out
+}
+
+fn md_span_font(kind: MdSpanKind, size: f32, default_italic: bool) -> ui.Font {
+    match kind {
+        MdSpanKind.Bold => ui.Font.sized(size, 2u8)
+        MdSpanKind.Italic => ui.Font.sized(size, 18u8)
+        MdSpanKind.BoldItalic => ui.Font.sized(size, 19u8)
+        MdSpanKind.Code => ui.Font.sized(size - 0.8f32, 4u8)
+        MdSpanKind.Token => ui.Font.sized(size - 0.5f32, 1u8)
+        _ => ui.Font.sized(size, if default_italic { 18u8 } else { 0u8 })
+    }
+}
+
+fn md_split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let i = 0u64
+    while i < n {
+        let start = i
+        if md_is_space(bs[i]) {
+            while i < n && md_is_space(bs[i]) {
+                i += 1u64
+            }
+        } else {
+            while i < n && !md_is_space(bs[i]) {
+                i += 1u64
+            }
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+/// Browser-calibrated width estimator matching real IBM Plex Sans / JetBrains Mono
+/// metrics so inline Markdown tokens never leave giant gaps (proportional OutlineText
+/// over-estimation) or spill outside inline code pills (mono OutlineText under-estimation).
+fn md_count_utf8_chars(s: str) -> u64 {
+    let bs = std.bytes.of_str(s)
+    let count = 0u64
+    for i in 0..bs.len() {
+        if (bs[i] & 0xC0u8) != 0x80u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+fn md_mono_width(s: str, size: f32) -> f32 {
+    let chars = md_count_utf8_chars(s).to_f32()
+    // JetBrains Mono / IBM Plex Mono / Geist Mono advance is 0.600em per glyph
+    let w = chars * size * 0.608f32 + 2.0f32
+    if w < 10.0f32 { 10.0f32 } else { w }
+}
+
+fn md_prop_width(s: str, size: f32, is_bold: bool) -> f32 {
+    let bs = std.bytes.of_str(s)
+    let em = 0.0f32
+    let i = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        if b >= 128u8 {
+            // Multi-byte UTF-8 punctuation (em-dash, curly quotes, ellipsis, etc.)
+            let adv = if b == 0xE2u8 && i + 2u64 < bs.len() && bs[i + 1u64] == 0x80u8 && (bs[i + 2u64] == 0x94u8 || bs[i + 2u64] == 0x93u8) {
+                0.90f32
+            } else {
+                0.56f32
+            }
+            em += adv
+            i += 1u64
+            while i < bs.len() && (bs[i] & 0xC0u8) == 0x80u8 {
+                i += 1u64
+            }
+            continue
+        }
+        let adv = if b == 32u8 || b == 9u8 {
+            0.255f32
+        } else if b == 105u8 || b == 108u8 || b == 73u8 || b == 33u8 || b == 124u8 || b == 46u8 || b == 44u8 || b == 58u8 || b == 59u8 || b == 39u8 {
+            // i l I ! | . , : ; '
+            0.27f32
+        } else if b == 102u8 || b == 106u8 || b == 114u8 || b == 116u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 47u8 || b == 92u8 || b == 45u8 || b == 34u8 {
+            // f j r t ( ) [ ] / \ - "
+            0.36f32
+        } else if b == 109u8 || b == 119u8 {
+            // m w
+            0.82f32
+        } else if b == 77u8 || b == 87u8 {
+            // M W
+            0.88f32
+        } else if b == 64u8 || b == 37u8 {
+            // @ %
+            0.90f32
+        } else if b >= 65u8 && b <= 90u8 {
+            // A-Z
+            0.66f32
+        } else if b == 99u8 || b == 101u8 || b == 107u8 || b == 115u8 || b == 118u8 || b == 120u8 || b == 121u8 || b == 122u8 || b == 97u8 || b == 49u8 || b == 63u8 {
+            // a c e k s v x y z 1 ?
+            0.515f32
+        } else {
+            // b d g h n o p q u digits + symbols
+            0.57f32
+        }
+        em += adv
+        i += 1u64
+    }
+    let scale = if is_bold { 1.045f32 } else { 1.0f32 }
+    let w = em * size * scale + 1.0f32
+    if w < 3.0f32 { 3.0f32 } else { w }
+}
+
+fn md_calibrated_span_w(sp: MdSpan, size: f32) -> f32 {
+    match sp.kind {
+        MdSpanKind.Code => md_mono_width(sp.text, size - 0.8f32) + 14.0f32
+        MdSpanKind.Token => md_prop_width(sp.text, size - 0.5f32, true) + 14.0f32
+        MdSpanKind.Bold | MdSpanKind.BoldItalic | MdSpanKind.Link => md_prop_width(sp.text, size, true)
+        _ => md_prop_width(sp.text, size, false)
+    }
+}
+
+fn md_render_inline_wrapped(
+    mut v: ui.View<Msg>,
+    key: str,
+    raw: str,
+    max_w: f32,
+    size: f32,
+    base_col: ui.Color,
+    default_italic: bool,
+) {
+    let spans = md_parse_inline(raw)
+    if spans.is_empty() {
+        return
+    }
+    let avail = if max_w > 120.0f32 { max_w } else { 120.0f32 }
+    // Pack styled word-fragments into wrapped visual lines using browser-calibrated font metrics
+    let lines: Vec<Vec<MdSpan>> = []
+    let cur_line: Vec<MdSpan> = []
+    let cur_w = 0.0f32
+
+    for si in 0..spans.len() {
+        let sp = spans[si].clone()
+        if sp.kind == MdSpanKind.Code || sp.kind == MdSpanKind.Token {
+            let w = md_calibrated_span_w(sp, size)
+            if !cur_line.is_empty() && cur_w + w > avail {
+                lines.push(move cur_line)
+                cur_line = []
+                cur_w = 0.0f32
+            }
+            cur_line.push(sp)
+            cur_w += w
+        } else {
+            let is_b = sp.kind == MdSpanKind.Bold || sp.kind == MdSpanKind.BoldItalic || sp.kind == MdSpanKind.Link
+            let pieces = md_split_words(sp.text)
+            for pi in 0..pieces.len() {
+                let piece = pieces[pi].clone()
+                let is_sp = !piece.is_empty() && md_is_space(std.bytes.of_str(piece)[0])
+                if is_sp && cur_line.is_empty() {
+                    continue
+                }
+                let pw = md_prop_width(piece, size, is_b)
+                if !is_sp && !cur_line.is_empty() && cur_w + pw > avail {
+                    lines.push(move cur_line)
+                    cur_line = []
+                    cur_w = 0.0f32
+                }
+                md_push_span(mut cur_line, sp.kind, piece)
+                cur_w += pw
+            }
+        }
+    }
+    if !cur_line.is_empty() {
+        lines.push(move cur_line)
+    }
+
+    let plain_st = v.style(ui.Style {
+        color: .Some(base_col)
+        font: ui.Font.sized(size, if default_italic { 18u8 } else { 0u8 })
+    })
+    let bold_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xF7F2EBu32, 1.0))
+        font: ui.Font.sized(size, 2u8)
+    })
+    let italic_st = v.style(ui.Style {
+        color: .Some(base_col)
+        font: ui.Font.sized(size, 18u8)
+    })
+    let bi_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xF7F2EBu32, 1.0))
+        font: ui.Font.sized(size, 19u8)
+    })
+    let strike_st = v.style(ui.Style {
+        color: .Some(col_sinew_dim())
+        font: ui.Font.sized(size, 0u8)
+    })
+    let link_st = v.style(ui.Style {
+        color: .Some(col_flesh_rose())
+        font: ui.Font.sized(size, 1u8)
+    })
+    let code_pill_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x28141Au32, 0.92))
+        border: .Some(ui.Color.with_alpha(col_flesh_rose(), 0.28f32))
+        border_w: 1.0
+        radius: 4.5
+        pad: ui.Insets.xy(5.0, 1.5)
+    })
+    let code_txt_st = v.style(ui.Style {
+        color: .Some(col_marrow_code())
+        font: ui.Font.sized(size - 0.8f32, 4u8)
+        text_align: .Some(.Center)
+        text_trim: .Cap
+    })
+    let tok_pill_st = v.style(ui.Style {
+        bg: .Some(ui.Color.with_alpha(col_crimson(), 0.22f32))
+        border: .Some(ui.Color.with_alpha(col_flesh_rose(), 0.30f32))
+        border_w: 1.0
+        radius: 4.5
+        pad: ui.Insets.xy(5.0, 1.5)
+    })
+    let tok_txt_st = v.style(ui.Style {
+        color: .Some(col_flesh_rose())
+        font: ui.Font.sized(size - 0.5f32, 1u8)
+        text_align: .Some(.Center)
+        text_trim: .Cap
+    })
+
+    let line_h = size * 1.4f32
+    v.col(key, ui.Box { w: .Fill, gap: 3.5 }) { mut v =>
+        for li in 0..lines.len() {
+            let line = lines[li].clone()
+            v.row("l_${li}", ui.Box { w: .Fill, h: .Fixed(line_h + 2.0f32), align: .Center, gap: 0.0 }) { mut v =>
+                for si in 0..line.len() {
+                    let sp = line[si].clone()
+                    match sp.kind {
+                        MdSpanKind.Code => {
+                            let mw = md_mono_width(sp.text, size - 0.8f32)
+                            let capped_mw = if mw > avail - 14.0f32 { avail - 14.0f32 } else { mw }
+                            v.row("cw_${si}", ui.Box { w: .Hug, h: .Hug, align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+                                v.row("c_${si}", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: code_pill_st }) { mut v =>
+                                    v.text_box("ct", sp.text, .Fixed(capped_mw), .Hug, code_txt_st)
+                                }
+                            }
+                        }
+                        MdSpanKind.Token => {
+                            let tw = md_prop_width(sp.text, size - 0.5f32, true)
+                            v.row("kw_${si}", ui.Box { w: .Hug, h: .Hug, align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+                                v.row("k_${si}", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: tok_pill_st }) { mut v =>
+                                    v.text_box("kt", sp.text, .Fixed(tw), .Hug, tok_txt_st)
+                                }
+                            }
+                        }
+                        MdSpanKind.Bold => {
+                            let sw = md_prop_width(sp.text, size, true)
+                            v.row("b_${si}", ui.Box { w: .Fixed(sw), h: .Fixed(line_h), align: .Center }) { mut v =>
+                                v.text_box("t", sp.text, .Fixed(sw), .Fixed(line_h), bold_st)
+                            }
+                        }
+                        MdSpanKind.Italic => {
+                            let sw = md_prop_width(sp.text, size, false)
+                            v.row("i_${si}", ui.Box { w: .Fixed(sw), h: .Fixed(line_h), align: .Center }) { mut v =>
+                                v.text_box("t", sp.text, .Fixed(sw), .Fixed(line_h), italic_st)
+                            }
+                        }
+                        MdSpanKind.BoldItalic => {
+                            let sw = md_prop_width(sp.text, size, true)
+                            v.row("bi_${si}", ui.Box { w: .Fixed(sw), h: .Fixed(line_h), align: .Center }) { mut v =>
+                                v.text_box("t", sp.text, .Fixed(sw), .Fixed(line_h), bi_st)
+                            }
+                        }
+                        MdSpanKind.Strike => {
+                            let sw = md_prop_width(sp.text, size, false)
+                            v.row("s_${si}", ui.Box { w: .Fixed(sw), h: .Fixed(line_h), align: .Center }) { mut v =>
+                                v.text_box("t", sp.text, .Fixed(sw), .Fixed(line_h), strike_st)
+                            }
+                        }
+                        MdSpanKind.Link => {
+                            let sw = md_prop_width(sp.text, size, true)
+                            v.row("a_${si}", ui.Box { w: .Fixed(sw), h: .Fixed(line_h), align: .Center }) { mut v =>
+                                v.text_box("t", sp.text, .Fixed(sw), .Fixed(line_h), link_st)
+                            }
+                        }
+                        MdSpanKind.Plain => {
+                            let sw = md_prop_width(sp.text, size, false)
+                            v.row("p_${si}", ui.Box { w: .Fixed(sw), h: .Fixed(line_h), align: .Center }) { mut v =>
+                                v.text_box("t", sp.text, .Fixed(sw), .Fixed(line_h), plain_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn md_count_leading_spaces(line: str) -> u64 {
+    let bs = std.bytes.of_str(line)
+    let n = 0u64
+    while n < bs.len() && md_is_space(bs[n]) {
+        n += 1u64
+    }
+    n
+}
+
+fn md_ordered_prefix(trimmed: str) -> Option<(str, str)> {
+    let bs = std.bytes.of_str(trimmed)
+    let i = 0u64
+    while i < bs.len() && md_is_digit(bs[i]) {
+        i += 1u64
+    }
+    if i == 0u64 || i + 2u64 > bs.len() {
+        return .None
+    }
+    if bs[i] == 46u8 && bs[i + 1u64] == 32u8 {
+        return .Some((trimmed[0u64..i + 1u64].clone(), trimmed[i + 2u64..bs.len()].clone()))
+    }
+    .None
+}
+
+fn md_is_hr(trimmed: str) -> bool {
+    trimmed == "---" || trimmed == "***" || trimmed == "___" || trimmed == "----" || trimmed == "-----"
+}
+
+fn md_wrap_mono_line(mut v: ui.View<Msg>, line: str, max_w: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    if line.is_empty() {
+        out.push(" ")
+        return out
+    }
+    let font = ui.Font.sized(12.0, 4u8)
+    let avail = if max_w > 120.0f32 { max_w } else { 120.0f32 }
+    if v.measure_text(line.clone(), font) <= avail {
+        out.push(line.clone())
+        return out
+    }
+    let char_w = v.measure_text("M", font)
+    let per_line = if char_w > 1.0f32 { (avail / char_w).to_u64() } else { 72u64 }
+    let lim = if per_line > 20u64 { per_line } else { 20u64 }
+    let bs = std.bytes.of_str(line)
+    let pos = 0u64
+    while pos < bs.len() {
+        let end = if pos + lim < bs.len() { pos + lim } else { bs.len() }
+        // Advance end past any UTF-8 continuation bytes so slicing never splits a codepoint
+        while end < bs.len() && (bs[end] & 0xC0u8) == 0x80u8 {
+            end += 1u64
+        }
+        out.push(line[pos..end].clone())
+        pos = end
+    }
+    out
+}
+
+/// Renders a full Markdown document (headings, lists, task checkboxes, blockquotes,
+/// fenced code blocks, horizontal rules, inline bold/italic/code/tokens) with automatic
+/// word-wrapping that never clips horizontally.
+pub fn flesh_render_markdown(mut v: ui.View<Msg>, key: str, text: str, max_w: f32) {
+    let raw_lines = text.split("\n")
+    let h1_st = v.style(ui.Style { color: .Some(col_bone()), font: ui.Font.sized(16.5, 16u8) })
+    let h2_st = v.style(ui.Style { color: .Some(col_bone()), font: ui.Font.sized(15.0, 17u8) })
+    let h3_st = v.style(ui.Style { color: .Some(col_flesh_rose()), font: ui.Font.sized(13.8, 17u8) })
+    let num_st = v.style(ui.Style { color: .Some(col_flesh_rose()), font: ui.Font.sized(12.5, 2u8) })
+    let code_box_st = style_code_box(mut v)
+    let code_st = style_code(mut v)
+    let sec_st = style_section_label(mut v)
+    let dot_st = v.style(ui.Style { bg: .Some(col_flesh_rose()), radius: 99.0 })
+    let qbar_st = v.style(ui.Style { bg: .Some(col_crimson_bright()), radius: 2.0 })
+    let chk_off_st = v.style(ui.Style {
+        bg: .Some(col_bg_track())
+        border: .Some(col_border_bone())
+        border_w: 1.2
+        radius: 3.5
+    })
+    let chk_on_st = v.style(ui.Style {
+        bg: .Some(col_crimson())
+        border: .Some(col_crimson_bright())
+        border_w: 1.2
+        radius: 3.5
+    })
+
+    v.col(key, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        let i = 0u64
+        let block_ix = 0u64
+        while i < raw_lines.len() {
+            let line = raw_lines[i].clone()
+            let trimmed = line.trim()
+            if trimmed.is_empty() {
+                i += 1u64
+                continue
+            }
+
+            // 1. Fenced code block ```lang ... ```
+            if trimmed.starts_with("```") {
+                let lang = trimmed[3u64..trimmed.len()].trim()
+                let code_lines: Vec<str> = []
+                i += 1u64
+                while i < raw_lines.len() && !raw_lines[i].trim().starts_with("```") {
+                    code_lines.push(raw_lines[i].clone())
+                    i += 1u64
+                }
+                if i < raw_lines.len() {
+                    i += 1u64
+                }
+                v.col("fb_${block_ix}", ui.Box { w: .Fill, gap: 4.0, style: code_box_st }) { mut v =>
+                    if !lang.is_empty() {
+                        v.text("fl", lang.upper(), sec_st)
+                    }
+                    for ci in 0..code_lines.len() {
+                        let wrapped = md_wrap_mono_line(mut v, code_lines[ci].clone(), max_w - 28.0f32)
+                        for wi in 0..wrapped.len() {
+                            v.text("cl_${ci}_${wi}", wrapped[wi].clone(), code_st)
+                        }
+                    }
+                }
+                block_ix += 1u64
+                continue
+            }
+
+            // 2. Horizontal rule
+            if md_is_hr(trimmed) {
+                flesh_divider(mut v, "hr_${block_ix}")
+                i += 1u64
+                block_ix += 1u64
+                continue
+            }
+
+            // 3. Headings (#, ##, ###)
+            if trimmed.starts_with("### ") {
+                v.text_box("h3_${block_ix}", trimmed[4u64..trimmed.len()].clone(), .Fill, .Hug, h3_st)
+                i += 1u64
+                block_ix += 1u64
+                continue
+            }
+            if trimmed.starts_with("## ") {
+                v.col("h2_${block_ix}", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text_box("ht", trimmed[3u64..trimmed.len()].clone(), .Fill, .Hug, h2_st)
+                    flesh_divider(mut v, "hd")
+                }
+                i += 1u64
+                block_ix += 1u64
+                continue
+            }
+            if trimmed.starts_with("# ") {
+                v.col("h1_${block_ix}", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                    v.text_box("ht", trimmed[2u64..trimmed.len()].clone(), .Fill, .Hug, h1_st)
+                    flesh_divider(mut v, "hd")
+                }
+                i += 1u64
+                block_ix += 1u64
+                continue
+            }
+
+            // 4. Task list item (- [ ] / - [x])
+            let indent = md_count_leading_spaces(line)
+            let pad_l = if indent >= 4u64 { 24.0f32 } else if indent >= 2u64 { 14.0f32 } else { 2.0f32 }
+            if trimmed.starts_with("- [ ] ") || trimmed.starts_with("* [ ] ") || trimmed.starts_with("- [x] ") || trimmed.starts_with("- [X] ") || trimmed.starts_with("* [x] ") || trimmed.starts_with("* [X] ") {
+                let done = trimmed[3u64..4u64] == "x" || trimmed[3u64..4u64] == "X"
+                let body = trimmed[6u64..trimmed.len()].clone()
+                v.row("tk_${block_ix}", ui.Box { w: .Fill, align: .Start, gap: 8.0, pad: ui.Insets { top: 0.0, bottom: 0.0, left: pad_l, right: 0.0 } }) { mut v =>
+                    v.row("cb_w", ui.Box { w: .Fixed(14.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                        v.row("cb", ui.Box { w: .Fixed(13.0), h: .Fixed(13.0), align: .Center, justify: .Center, style: if done { chk_on_st } else { chk_off_st } }) { mut v =>
+                            if done {
+                                flesh_check_icon(mut v, "ck")
+                            }
+                        }
+                    }
+                    md_render_inline_wrapped(mut v, "tb", body, max_w - pad_l - 24.0f32, 13.0, if done { col_sinew() } else { col_bone() }, false)
+                }
+                i += 1u64
+                block_ix += 1u64
+                continue
+            }
+
+            // 5. Unordered bullet list (- / * / +)
+            if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+                let body = trimmed[2u64..trimmed.len()].clone()
+                v.row("ul_${block_ix}", ui.Box { w: .Fill, align: .Start, gap: 8.0, pad: ui.Insets { top: 0.0, bottom: 0.0, left: pad_l, right: 0.0 } }) { mut v =>
+                    v.row("bd_w", ui.Box { w: .Fixed(10.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                        v.rect("bd", ui.Box { w: .Fixed(4.5), h: .Fixed(4.5), style: dot_st })
+                    }
+                    md_render_inline_wrapped(mut v, "ub", body, max_w - pad_l - 20.0f32, 13.0, col_bone(), false)
+                }
+                i += 1u64
+                block_ix += 1u64
+                continue
+            }
+
+            // 6. Ordered list (1. / 2. / ...)
+            if md_ordered_prefix(trimmed) is .Some((num, body)) {
+                v.row("ol_${block_ix}", ui.Box { w: .Fill, align: .Start, gap: 6.0, pad: ui.Insets { top: 0.0, bottom: 0.0, left: pad_l, right: 0.0 } }) { mut v =>
+                    v.row("nw", ui.Box { w: .Fixed(22.0), h: .Fixed(18.0), align: .Center, justify: .End }) { mut v =>
+                        v.text("n", num, num_st)
+                    }
+                    md_render_inline_wrapped(mut v, "ob", body, max_w - pad_l - 30.0f32, 13.0, col_bone(), false)
+                }
+                i += 1u64
+                block_ix += 1u64
+                continue
+            }
+
+            // 7. Blockquote (> ...)
+            if trimmed.starts_with("> ") || trimmed == ">" {
+                let body = if trimmed.len() > 2u64 { trimmed[2u64..trimmed.len()].clone() } else { "" }
+                v.row("bq_${block_ix}", ui.Box { w: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+                    v.rect("qb", ui.Box { w: .Fixed(2.5), h: .Fixed(18.0), style: qbar_st })
+                    md_render_inline_wrapped(mut v, "qtxt", body, max_w - 22.0f32, 12.8, col_sinew(), true)
+                }
+                i += 1u64
+                block_ix += 1u64
+                continue
+            }
+
+            // 8. Standard wrapped Markdown paragraph line
+            md_render_inline_wrapped(mut v, "p_${block_ix}", trimmed, max_w, 13.0, col_bone(), false)
+            i += 1u64
+            block_ix += 1u64
+        }
+    }
+}
+
+fn md_has_markup(s: str) -> bool {
+    s.contains("**") || s.contains("`") || s.contains("\n") || s.starts_with("# ") || s.starts_with("## ") || s.starts_with("- ") || s.starts_with("* ")
+}
+
+fn flesh_agent_relay_icon(mut v: ui.View<Msg>, key: str) {
+    v.canvas_static(key, ui.Size { w: 14.0f32, h: 14.0f32 }, { mut ctx =>
+        let st = ui.canvas.StrokeStyle { width: 1.25f32, ink: col_flesh_rose(), caps: 1u32 }
+        let st2 = ui.canvas.StrokeStyle { width: 1.15f32, ink: ui.Color.with_alpha(col_bone(), 0.72f32), caps: 1u32 }
+        // Front speech bubble
+        ctx.line(ui.canvas.Pt.new(2.0f32, 3.0f32), ui.canvas.Pt.new(8.8f32, 3.0f32), st)
+        ctx.line(ui.canvas.Pt.new(8.8f32, 3.0f32), ui.canvas.Pt.new(8.8f32, 7.6f32), st)
+        ctx.line(ui.canvas.Pt.new(8.8f32, 7.6f32), ui.canvas.Pt.new(4.8f32, 7.6f32), st)
+        ctx.line(ui.canvas.Pt.new(4.8f32, 7.6f32), ui.canvas.Pt.new(2.6f32, 9.4f32), st)
+        ctx.line(ui.canvas.Pt.new(2.6f32, 9.4f32), ui.canvas.Pt.new(2.6f32, 7.6f32), st)
+        ctx.line(ui.canvas.Pt.new(2.6f32, 7.6f32), ui.canvas.Pt.new(2.0f32, 7.6f32), st)
+        ctx.line(ui.canvas.Pt.new(2.0f32, 7.6f32), ui.canvas.Pt.new(2.0f32, 3.0f32), st)
+        // Rear overlapping reply bubble
+        ctx.line(ui.canvas.Pt.new(10.0f32, 5.4f32), ui.canvas.Pt.new(12.2f32, 5.4f32), st2)
+        ctx.line(ui.canvas.Pt.new(12.2f32, 5.4f32), ui.canvas.Pt.new(12.2f32, 10.0f32), st2)
+        ctx.line(ui.canvas.Pt.new(12.2f32, 10.0f32), ui.canvas.Pt.new(11.0f32, 10.0f32), st2)
+        ctx.line(ui.canvas.Pt.new(11.0f32, 10.0f32), ui.canvas.Pt.new(11.0f32, 11.6f32), st2)
+        ctx.line(ui.canvas.Pt.new(11.0f32, 11.6f32), ui.canvas.Pt.new(9.0f32, 10.0f32), st2)
+        ctx.line(ui.canvas.Pt.new(9.0f32, 10.0f32), ui.canvas.Pt.new(6.2f32, 10.0f32), st2)
+    })
+}
+
+fn flesh_msg_chevron(mut v: ui.View<Msg>, key: str, expanded: bool) {
+    v.canvas_static(key, ui.Size { w: 11.0f32, h: 11.0f32 }, { mut ctx =>
+        let st = ui.canvas.StrokeStyle { width: 1.4f32, ink: col_sinew(), caps: 1u32 }
+        if expanded {
+            ctx.line(ui.canvas.Pt.new(2.5f32, 7.2f32), ui.canvas.Pt.new(5.5f32, 3.8f32), st)
+            ctx.line(ui.canvas.Pt.new(5.5f32, 3.8f32), ui.canvas.Pt.new(8.5f32, 7.2f32), st)
+        } else {
+            ctx.line(ui.canvas.Pt.new(2.5f32, 3.8f32), ui.canvas.Pt.new(5.5f32, 7.2f32), st)
+            ctx.line(ui.canvas.Pt.new(5.5f32, 7.2f32), ui.canvas.Pt.new(8.5f32, 3.8f32), st)
+        }
+    })
+}
+
+/// Detects agent-to-agent messages in workspace or subagent transcripts and returns
+/// `.Some((author_handle, meta_tag, body))`. User messages return `.None`.
+fn md_extract_agent_msg(trimmed: str) -> Option<(str, str, str)> {
+    // 1. `[Result from subagent @handle (id)]: body`
+    if trimmed.starts_with("[Result from subagent @") {
+        let end_b = try { trimmed.find("]: ")? } catch { NotFound { .. } => return .None }
+        let hdr = trimmed[23u64..end_b].clone()
+        let sp = hdr.find(" ") ?? hdr.len()
+        let author = hdr[0u64..sp].trim()
+        let body = trimmed[end_b + 3u64..trimmed.len()].trim()
+        if !author.is_empty() {
+            return .Some(("@$author", "Result", body))
+        }
+    }
+
+    // 2. `[Message from @sender]: body` (optionally prefixed by `> [Agent · Model] `, `>> [STEER] `, `+ [QUEUED] `, `>> [FORCE SEND] `, `> `)
+    let marker = "[Message from @"
+    if trimmed.contains(marker) {
+        let m_pos = try { trimmed.find(marker)? } catch { NotFound { .. } => return .None }
+        let after_at = m_pos + marker.len()
+        let rest = trimmed[after_at..trimmed.len()].clone()
+        let end_rel = try { rest.find("]: ")? } catch { NotFound { .. } => return .None }
+        let sender = rest[0u64..end_rel].trim()
+        if sender.is_empty() || sender.lower() == "user" {
+            return .None
+        }
+        let body = rest[end_rel + 3u64..rest.len()].trim()
+        let meta = if trimmed.starts_with(">> [FORCE SEND]") {
+            "Force Sent"
+        } else if trimmed.starts_with(">> [STEER]") {
+            "Steered"
+        } else if trimmed.starts_with("+ [QUEUED]") {
+            "Queued"
+        } else if trimmed.starts_with("> [") {
+            if md_find_str(trimmed, "] ", 3u64) is .Some(eb) && eb < m_pos {
+                trimmed[3u64..eb].clone()
+            } else {
+                "Agent message"
+            }
+        } else {
+            "Agent message"
+        }
+        return .Some(("@$sender", meta, body))
+    }
+    .None
+}
+
+fn md_single_line_preview(s: str, max_chars: u64) -> str {
+    let one = s.replace("\r\n", " ").replace("\n", " ").trim()
+    if one.len() <= max_chars {
+        return one
+    }
+    let cut = one.floor_char_boundary(max_chars)
+    "${one[0u64..cut]}…"
+}
+
+/// Renders a live chat / agent event stream with distinct styled User Message cards (`YOU`),
+/// T3-style collapsed-by-default Agent-to-Agent message pills (showing sender author, clickable
+/// to expand), subtle status lines, and full Markdown agent responses.
+pub fn flesh_render_chat_stream_ex(
+    mut v: ui.View<Msg>,
+    key: str,
+    lines: Vec<str>,
+    max_w: f32,
+    expanded_agent_msgs: Vec<str>,
+) {
+    let muted_st = style_muted(mut v)
+    let user_card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1B1619u32, 0.94))
+        border: .Some(col_border_strong())
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(12.0, 9.0)
+    })
+    let ag_card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x171216u32, 0.94))
+        border: .Some(col_border_accent())
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(12.0, 9.0)
+    })
+    let ag_pill_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x181316u32, 0.94))
+        hover_bg: .Some(col_bg_elevated())
+        pressed_bg: .Some(col_bg_selected())
+        border: .Some(col_border())
+        border_w: 1.0
+        radius: 99.0
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+    let ag_author_st = v.style(ui.Style {
+        color: .Some(col_flesh_rose())
+        font: ui.Font.sized(12.0, 1u8)
+    })
+    let ag_prev_st = v.style(ui.Style {
+        color: .Some(col_bone())
+        font: ui.Font.sized(12.0, 0u8)
+    })
+    let meta_st = v.style(ui.Style {
+        color: .Some(col_sinew())
+        font: ui.Font.sized(11.5, 0u8)
+    })
+    let dot_st = v.style(ui.Style { bg: .Some(col_flesh_rose()), radius: 99.0 })
+
+    // Keep recent 80 lines so long multi-turn conversations stay responsive
+    let start = if lines.len() > 80u64 { lines.len() - 80u64 } else { 0u64 }
+    let i = start
+    let turn_ix = 0u64
+
+    v.col(key.clone(), ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        if lines.is_empty() {
+            v.text_box("empty", "(no messages yet)", .Fill, .Hug, muted_st)
+        } else {
+            while i < lines.len() {
+                let ln = lines[i].clone()
+                let trimmed = ln.trim()
+
+                // Agent-to-agent messages: show author badge + collapsed pill by default (click to expand)
+                if md_extract_agent_msg(trimmed) is .Some((author, meta, body)) {
+                    let mkey = "${key}_am_${turn_ix}"
+                    let is_open = expanded_agent_msgs.contains(mkey.clone())
+                    if is_open {
+                        v.col("am_${turn_ix}", ui.Box { w: .Fill, gap: 6.0, style: ag_card_st }) { mut v =>
+                            v.row("ah", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                                v.on_click(Msg.ToggleAgentMsgExpand(mkey.clone()))
+                                v.row("ahl", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                                    flesh_agent_relay_icon(mut v, "ai")
+                                    flesh_badge(mut v, "ab", author.clone(), "accent")
+                                    v.text("am", meta.clone(), meta_st)
+                                }
+                                flesh_msg_chevron(mut v, "ac", true)
+                            }
+                            flesh_render_markdown(mut v, "amd", body, max_w - 28.0f32)
+                        }
+                    } else {
+                        let prev = md_single_line_preview(body, 68u64)
+                        v.row("amw_${turn_ix}", ui.Box { w: .Fill, justify: .End }) { mut v =>
+                            v.row("amp_${turn_ix}", ui.Box { w: .Hug, align: .Center, gap: 7.0, style: ag_pill_st }) { mut v =>
+                                v.on_click(Msg.ToggleAgentMsgExpand(mkey.clone()))
+                                flesh_agent_relay_icon(mut v, "ai")
+                                v.text("aa", author, ag_author_st)
+                                v.text("ap", prev, ag_prev_st)
+                                flesh_msg_chevron(mut v, "ac", false)
+                            }
+                        }
+                    }
+                    i += 1u64
+                    turn_ix += 1u64
+                    continue
+                }
+
+                // Skip noisy internal `>> DISPATCH [...]` trace when the clean `> [...]` user turn follows
+                if trimmed.starts_with(">> DISPATCH ") {
+                    if i + 1u64 < lines.len() && lines[i + 1u64].trim().starts_with("> [") {
+                        i += 1u64
+                        continue
+                    }
+                    v.row("st_${turn_ix}", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        flesh_badge(mut v, "sb", "DISPATCH", "muted")
+                        v.text_box("sm", trimmed[12u64..trimmed.len()].clone(), .Fill, .Hug, meta_st)
+                    }
+                    i += 1u64
+                    turn_ix += 1u64
+                    continue
+                }
+
+                // Steer / interrupt status event
+                if trimmed.starts_with(">> STEER ") {
+                    v.row("st_${turn_ix}", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        flesh_badge(mut v, "sb", "STEER", "accent")
+                        v.text_box("sm", trimmed[9u64..trimmed.len()].clone(), .Fill, .Hug, meta_st)
+                    }
+                    i += 1u64
+                    turn_ix += 1u64
+                    continue
+                }
+
+                // User message: `> [Agent · Model] prompt...`
+                if trimmed.starts_with("> [") {
+                    let header = "YOU"
+                    let body = trimmed[2u64..trimmed.len()].clone()
+                    if md_find_str(trimmed, "] ", 3u64) is .Some(end_br) {
+                        header = trimmed[3u64..end_br].clone()
+                        body = trimmed[end_br + 2u64..trimmed.len()].clone()
+                    }
+                    v.col("usr_${turn_ix}", ui.Box { w: .Fill, gap: 6.0, style: user_card_st }) { mut v =>
+                        v.row("uh", ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                            flesh_badge(mut v, "ub", "YOU", "bone")
+                            v.text("um", header, meta_st)
+                        }
+                        flesh_render_markdown(mut v, "umd", body, max_w - 28.0f32)
+                    }
+                    i += 1u64
+                    turn_ix += 1u64
+                    continue
+                }
+
+                // Agent status line: `[Antigravity] ...` / `[Claude Code] ...`
+                if trimmed.starts_with("[") && trimmed.contains("] ") && !trimmed.contains("](") {
+                    v.row("ev_${turn_ix}", ui.Box { w: .Fill, align: .Center, gap: 7.0, pad: ui.Insets.xy(2.0, 2.0) }) { mut v =>
+                        v.rect("ed", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: dot_st })
+                        v.text_box("et", trimmed, .Fill, .Hug, meta_st)
+                    }
+                    i += 1u64
+                    turn_ix += 1u64
+                    continue
+                }
+
+                // Group consecutive Agent Response lines into a single Markdown document so
+                // multi-line lists, headings, and fenced ``` code blocks render cohesively!
+                let acc = ln
+                i += 1u64
+                while i < lines.len() {
+                    let peek = lines[i].trim()
+                    if md_extract_agent_msg(peek).is_some() {
+                        break
+                    }
+                    if peek.starts_with(">> DISPATCH ") || peek.starts_with(">> STEER ") || peek.starts_with("> [") {
+                        break
+                    }
+                    if peek.starts_with("[") && peek.contains("] ") && !peek.contains("](") {
+                        break
+                    }
+                    acc = "$acc\n${lines[i]}"
+                    i += 1u64
+                }
+                flesh_render_markdown(mut v, "ag_${turn_ix}", acc, max_w)
+                turn_ix += 1u64
+            }
+        }
+    }
+}
+
+pub fn flesh_render_chat_stream(mut v: ui.View<Msg>, key: str, lines: Vec<str>, max_w: f32) {
+    let empty_exp: Vec<str> = []
+    flesh_render_chat_stream_ex(mut v, key, lines, max_w, empty_exp)
+}

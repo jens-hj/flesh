@@ -1,0 +1,1556 @@
+namespace flesh.daemon
+
+const ROUTE_HEALTH: u32 = 1u32
+const ROUTE_WORKSPACE: u32 = 2u32
+const ROUTE_OPEN_PROJECT: u32 = 3u32
+const ROUTE_SELECT_AGENT: u32 = 4u32
+const ROUTE_SELECT_MODEL: u32 = 5u32
+const ROUTE_SETTINGS: u32 = 6u32
+const ROUTE_PROMPT: u32 = 7u32
+const ROUTE_ACTION: u32 = 8u32
+const ROUTE_MUTATE: u32 = 9u32
+const ROUTE_MESH_STATUS: u32 = 10u32
+const ROUTE_MESH_INVITE: u32 = 11u32
+const ROUTE_MESH_PAIR: u32 = 12u32
+const ROUTE_MESH_JOIN: u32 = 13u32
+const ROUTE_MESH_PING: u32 = 14u32
+const ROUTE_MESH_CHECK: u32 = 15u32
+const ROUTE_MESH_SELECT: u32 = 16u32
+const ROUTE_MESH_LINK: u32 = 17u32
+const ROUTE_MESH_REVOKE: u32 = 18u32
+const ROUTE_MESH_LOCAL: u32 = 19u32
+const ROUTE_CANCEL: u32 = 23u32
+const ROUTE_QUEUE_PROMOTE: u32 = 24u32
+const ROUTE_QUEUE_REMOVE: u32 = 25u32
+const ROUTE_QUEUE_RESUME: u32 = 26u32
+const ROUTE_QUEUE_REORDER: u32 = 79u32
+const ROUTE_QUEUE_MERGE: u32 = 95u32
+const ROUTE_QUEUE_CANCEL_MANY: u32 = 96u32
+const ROUTE_QUEUE_FORCE_SEND: u32 = 97u32
+const ROUTE_AGENTS_QUEUE_MERGE: u32 = 98u32
+const ROUTE_AGENTS_QUEUE_CANCEL: u32 = 99u32
+const ROUTE_AGENTS_QUEUE_FORCE_SEND: u32 = 100u32
+const ROUTE_AGENTS_QUEUE_REORDER: u32 = 101u32
+const ROUTE_UI_PREF: u32 = 27u32
+const ROUTE_UI_REMOVE: u32 = 28u32
+const ROUTE_UI_TEMPLATE: u32 = 29u32
+const ROUTE_ATTACH_UPLOAD: u32 = 54u32
+const ROUTE_MODELS_REFRESH: u32 = 55u32
+const ROUTE_REMOVE_PROJECT: u32 = 57u32
+const ROUTE_ARCHIVE_PROJECT: u32 = 58u32
+const ROUTE_WORKSPACE_RESET: u32 = 59u32
+const ROUTE_PROJECT_SETTINGS: u32 = 81u32
+const ROUTE_PROJECT_LINK_ADD: u32 = 82u32
+const ROUTE_PROJECT_LINK_REMOVE: u32 = 83u32
+const ROUTE_USAGE: u32 = 87u32
+const ROUTE_USAGE_REFRESH: u32 = 88u32
+const ROUTE_AGENTS_USAGE: u32 = 89u32
+const ROUTE_GOAL_SET: u32 = 91u32
+const ROUTE_GOAL_CLEAR: u32 = 92u32
+const ROUTE_PROMPT_SECRET: u32 = 120u32
+const ROUTE_PROMPT_ANSWER: u32 = 121u32
+const ROUTE_PROMPT_APPROVE: u32 = 122u32
+const ROUTE_APPROVAL_REVOKE: u32 = 123u32
+const ROUTE_SCHEDULES_LIST: u32 = 124u32
+const ROUTE_SCHEDULES_CREATE: u32 = 125u32
+const ROUTE_SCHEDULES_CANCEL: u32 = 126u32
+const ROUTE_NOTIFY_SEND: u32 = 127u32
+const ROUTE_NOTIFY_DISMISS: u32 = 128u32
+const ROUTE_MCP: u32 = 63u32
+const ROUTE_AGENTS_LIST: u32 = 64u32
+const ROUTE_AGENTS_SPAWN: u32 = 65u32
+const ROUTE_AGENTS_MESSAGE: u32 = 66u32
+const ROUTE_AGENTS_RETURN: u32 = 67u32
+const ROUTE_AGENTS_UNARCHIVE: u32 = 68u32
+const ROUTE_AGENTS_ARCHIVE: u32 = 69u32
+const ROUTE_AGENTS_CANCEL: u32 = 70u32
+const ROUTE_INDEX: u32 = 20u32
+const ROUTE_STATIC: u32 = 21u32
+const ROUTE_STATIC_UIWEB: u32 = 22u32
+const ROUTE_STATIC_FONTS: u32 = 78u32
+const ROUTE_STATIC_LOGOS: u32 = 129u32
+const ROUTE_STATIC_NODE: u32 = 109u32
+const ROUTE_MESH_SETTINGS_GET: u32 = 110u32
+const ROUTE_MESH_SETTINGS_SYNC: u32 = 111u32
+const ROUTE_MESH_SETTINGS_FETCH: u32 = 112u32
+const ROUTE_MESH_SETTINGS_PUSH: u32 = 113u32
+const ROUTE_MESH_REVOKE_NOTIFY: u32 = 114u32
+// Every POST route registered via `add_post_route` automatically registers a unique
+// CORS OPTIONS preflight route at `ROUTE_OPT_BASE + post_id`.
+const ROUTE_OPT_BASE: u32 = 1000u32
+
+fn add_post_route(mut b: http.RouterBuilder, path: str, id: u32) fails { http.RouteConflict } {
+    b.add(http.Method.Post, path, id)?
+    b.add(http.Method.Options, path, ROUTE_OPT_BASE + id)?
+}
+
+fn bump_cancel_gen(cancel_gen: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _ = std.sync.Shared.with(cancel_gen, { a => a.fetch_add(1u64, std.sync.Ordering.SeqCst) })
+}
+
+fn verify_mesh_hmac(
+    mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
+    req: http.Request,
+    path: str,
+) -> Option<(str, str)> needs { flesh.mesh.Crypto } {
+    let peer_id = req.header("X-Flesh-Peer") ?? ""
+    let ts_str = req.header("X-Flesh-Ts") ?? "0"
+    let sig = req.header("X-Flesh-Sig") ?? ""
+    let ts = std.num.parse_u64(ts_str) ?? 0u64
+    let body_s = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    let verified = std.sync.Shared.with_mutex(mesh, { m =>
+        flesh.mesh.mesh_verify_request(m, flesh.mesh.SignedRequest {
+            peer_id: peer_id.clone()
+            ts
+            sig: sig.clone()
+            method: "POST"
+            path: path.clone()
+            body: body_s.clone()
+        })
+    })
+    if verified {
+        .Some((peer_id, body_s))
+    } else {
+        .None
+    }
+}
+
+fn with_cors(move r: http.Response) -> http.Response {
+    r.with_header("Access-Control-Allow-Origin", "*")
+        .with_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        .with_header("Access-Control-Allow-Headers", "Content-Type, X-Flesh-Peer, X-Flesh-Ts, X-Flesh-Sig")
+}
+
+fn json_ok<T: std.Json>(val: T) -> http.Response {
+    with_cors(http.Response.json<T>(200u16, val))
+}
+
+fn serve_static_file(web_root: str, rel_path: str) -> http.Response needs { std.sys.Fs } {
+    if rel_path.contains("..") {
+        return with_cors(http.Response.error_json(400u16, "bad_path", "invalid path"))
+    }
+    let full = std.path.join(web_root, rel_path)
+    let bytes = try { std.sys.Fs.read(full)? } catch {
+        std.sys.IoError { .. } => return with_cors(http.Response.error_json(404u16, "not_found", "file not found: $rel_path"))
+    }
+    let ct = if rel_path.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if rel_path.ends_with(".js") || rel_path.ends_with(".mjs") {
+        "application/javascript; charset=utf-8"
+    } else if rel_path.ends_with(".sh") {
+        "text/x-shellscript; charset=utf-8"
+    } else if rel_path.ends_with(".wasm") {
+        "application/wasm"
+    } else if rel_path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if rel_path.ends_with(".svg") {
+        "image/svg+xml"
+    } else if rel_path.ends_with(".woff2") {
+        "font/woff2"
+    } else if rel_path.ends_with(".ttf") {
+        "font/ttf"
+    } else {
+        "application/octet-stream"
+    }
+    with_cors(http.Response.bytes(200u16, move bytes)
+        .with_content_type(ct)
+        .with_header("Cache-Control", "no-store"))
+}
+
+fn scripts_dir_from_web_root(web_root: str) -> str {
+    let p1 = std.path.parent(web_root) ?? "."
+    let p2 = std.path.parent(p1) ?? "."
+    std.path.join(p2, "scripts")
+}
+
+fn send_signed_mesh_post(
+    local_id: str,
+    sp: flesh.mesh.StoredPeer,
+    path: str,
+    body_s: str,
+) -> Option<http.ClientResponse> needs { flesh.mesh.Crypto, http.Client } {
+    let ts = flesh.mesh.Crypto.now_unix_sec()
+    let sig = flesh.mesh.mesh_sign_request(sp.shared_secret, ts, "POST", path, body_s)
+    let url = "${sp.peer.endpoint}$path"
+    try {
+        let req = http.ClientRequest.post(url)
+            .with_text_body(body_s)
+            .with_header("Content-Type", "application/json")?
+            .with_header("X-Flesh-Peer", local_id)?
+            .with_header("X-Flesh-Ts", "$ts")?
+            .with_header("X-Flesh-Sig", sig)?
+            .with_timeout(http.ClientTimeout { total_ms: 5_000 })
+        .Some(http.Client.execute(req)?)
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => .None
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .None
+    }
+}
+
+fn fanout_cluster_settings(
+    mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
+    settings_json: str,
+    reset_to_cluster: bool,
+) -> (u64, Vec<str>) needs { std.sys.Fs, flesh.mesh.Crypto, http.Client } {
+    let (local_id, peers, rev) = std.sync.Shared.with_mutex(mesh, { mut m =>
+        m.settings_rev += 1u64
+        (m.local.machine_id.clone(), m.stored_peers.clone(), m.settings_rev)
+    })
+    let sync_req = flesh.mesh.SettingsSyncReq {
+        scope: "cluster"
+        settings_json: settings_json.clone()
+        rev
+        origin_id: local_id.clone()
+        reset_to_cluster
+    }
+    let body_s = std.json.encode(sync_req)
+    let ok_cnt: u64 = 0u64
+    let failed: Vec<str> = []
+    for i in 0..peers.len() {
+        let sp = peers[i].clone()
+        match send_signed_mesh_post(local_id, sp, "/api/mesh/settings/sync", body_s) {
+            .Some(resp) if resp.status == 200u16 => {
+                ok_cnt += 1u64
+                let pv = try { resp.json<flesh.mesh.PeerSettingsView>()? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => flesh.mesh.PeerSettingsView { ok: false } }
+                if pv.ok {
+                    std.sync.Shared.with_mutex(mesh, { mut m =>
+                        flesh.mesh.mesh_mark_status(mut m, sp.peer.machine_id.clone(), "standby", 3u64)
+                        flesh.mesh.mesh_update_peer_meta(mut m, sp.peer.machine_id.clone(), pv.os_arch, pv.available_agents, pv.settings_override)
+                    })
+                }
+            }
+            _ => {
+                failed.push(sp.peer.hostname.clone())
+            }
+        }
+    }
+    (ok_cnt, move failed)
+}
+
+fn fetch_peer_settings(
+    state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
+    mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
+    machine_id: str,
+) -> flesh.mesh.PeerSettingsView needs { std.sys.Fs, flesh.mesh.Crypto, http.Client } {
+    let (local, local_os, local_ov, rev, sp_opt) = std.sync.Shared.with_mutex(mesh, { m =>
+        (
+            m.local.clone(),
+            m.local_os_arch.clone(),
+            m.local_settings_override,
+            m.settings_rev,
+            flesh.mesh.mesh_find_stored_peer(m, machine_id.clone()),
+        )
+    })
+    if machine_id.is_empty() || machine_id == "all" || machine_id == local.machine_id {
+        let (s_json, avail) = std.sync.Shared.with_mutex(state, { o =>
+            (std.json.encode(o.settings.clone()), o.available_agents.clone())
+        })
+        return flesh.mesh.PeerSettingsView {
+            ok: true
+            error: ""
+            machine_id: local.machine_id
+            hostname: local.hostname
+            os_arch: local_os
+            available_agents: move avail
+            settings_json: move s_json
+            settings_override: local_ov
+            rev
+        }
+    }
+    let .Some(sp) = move sp_opt else {
+        return flesh.mesh.PeerSettingsView { ok: false, error: "Peer not found: $machine_id" }
+    }
+    match send_signed_mesh_post(local.machine_id, sp.clone(), "/api/mesh/settings/get", "{}") {
+        .Some(resp) if resp.status == 200u16 => {
+            let pv = try { resp.json<flesh.mesh.PeerSettingsView>()? } catch {
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => return flesh.mesh.PeerSettingsView { ok: false, error: "Invalid peer settings response" }
+            }
+            std.sync.Shared.with_mutex(mesh, { mut m =>
+                flesh.mesh.mesh_mark_status(mut m, sp.peer.machine_id.clone(), "standby", 3u64)
+                flesh.mesh.mesh_update_peer_meta(mut m, sp.peer.machine_id.clone(), pv.os_arch.clone(), pv.available_agents.clone(), pv.settings_override)
+            })
+            pv
+        }
+        _ => {
+            std.sync.Shared.with_mutex(mesh, { mut m =>
+                flesh.mesh.mesh_mark_status(mut m, sp.peer.machine_id.clone(), "offline", 0u64)
+            })
+            flesh.mesh.PeerSettingsView {
+                ok: false
+                error: "Could not reach ${sp.peer.hostname} at ${sp.peer.endpoint}"
+                machine_id: sp.peer.machine_id
+                hostname: sp.peer.hostname
+                os_arch: sp.peer.os_arch
+                available_agents: sp.peer.available_agents
+            }
+        }
+    }
+}
+
+fn push_peer_settings(
+    state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
+    mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
+    req: flesh.mesh.SettingsPushReq,
+) -> flesh.mesh.SettingsPushResp needs { std.sys.Fs, flesh.mesh.Crypto, http.Client } {
+    let target = req.target_machine_id.trim()
+    let (local_id, sp_opt, rev_now) = std.sync.Shared.with_mutex(mesh, { m =>
+        (m.local.machine_id.clone(), flesh.mesh.mesh_find_stored_peer(m, target.clone()), m.settings_rev)
+    })
+    if target.is_empty() || target == "all" {
+        let parsed = try { std.json.decode<flesh.agents.HarnessSettings>(req.settings_json)? } catch {
+            std.json.Bad { .. } => return flesh.mesh.SettingsPushResp { ok: false, error: "Invalid HarnessSettings JSON" }
+        }
+        let clean_json = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_update_settings(mut o, parsed)
+            std.json.encode(o.settings.clone())
+        })
+        std.sync.Shared.with_mutex(mesh, { mut m => m.local_settings_override = false })
+        let (ok_cnt, failed) = fanout_cluster_settings(mesh, clean_json, req.reset_to_cluster)
+        return flesh.mesh.SettingsPushResp {
+            ok: true
+            target_machine_id: "all"
+            synced_peers: ok_cnt
+            failed_peers: move failed
+        }
+    }
+    if target == local_id {
+        let parsed = try { std.json.decode<flesh.agents.HarnessSettings>(req.settings_json)? } catch {
+            std.json.Bad { .. } => return flesh.mesh.SettingsPushResp { ok: false, error: "Invalid HarnessSettings JSON" }
+        }
+        std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_update_settings(mut o, parsed)
+        })
+        std.sync.Shared.with_mutex(mesh, { mut m => m.local_settings_override = !req.reset_to_cluster })
+        let pv = fetch_peer_settings(state, mesh, local_id.clone())
+        return flesh.mesh.SettingsPushResp {
+            ok: true
+            target_machine_id: local_id
+            synced_peers: 1u64
+            peer_view: .Some(move pv)
+        }
+    }
+    let .Some(sp) = move sp_opt else {
+        return flesh.mesh.SettingsPushResp { ok: false, error: "Unknown machine_id: $target" }
+    }
+    let sync_req = flesh.mesh.SettingsSyncReq {
+        scope: if req.reset_to_cluster { "cluster" } else { "machine" }
+        settings_json: req.settings_json.clone()
+        rev: rev_now + 1u64
+        origin_id: local_id.clone()
+        reset_to_cluster: req.reset_to_cluster
+    }
+    let body_s = std.json.encode(sync_req)
+    match send_signed_mesh_post(local_id, sp.clone(), "/api/mesh/settings/sync", body_s) {
+        .Some(resp) if resp.status == 200u16 => {
+            let pv = try { resp.json<flesh.mesh.PeerSettingsView>()? } catch {
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => flesh.mesh.PeerSettingsView { ok: true, machine_id: sp.peer.machine_id.clone(), hostname: sp.peer.hostname.clone(), settings_json: req.settings_json.clone(), settings_override: !req.reset_to_cluster }
+            }
+            std.sync.Shared.with_mutex(mesh, { mut m =>
+                flesh.mesh.mesh_mark_status(mut m, sp.peer.machine_id.clone(), "standby", 3u64)
+                flesh.mesh.mesh_update_peer_meta(mut m, sp.peer.machine_id.clone(), pv.os_arch.clone(), pv.available_agents.clone(), pv.settings_override)
+            })
+            flesh.mesh.SettingsPushResp {
+                ok: true
+                target_machine_id: sp.peer.machine_id
+                synced_peers: 1u64
+                peer_view: .Some(move pv)
+            }
+        }
+        _ => {
+            std.sync.Shared.with_mutex(mesh, { mut m =>
+                flesh.mesh.mesh_mark_status(mut m, sp.peer.machine_id.clone(), "offline", 0u64)
+            })
+            flesh.mesh.SettingsPushResp {
+                ok: false
+                error: "Failed to push settings to ${sp.peer.hostname}"
+                target_machine_id: sp.peer.machine_id
+                failed_peers: [sp.peer.hostname]
+            }
+        }
+    }
+}
+
+fn perform_remote_join(
+    mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
+    raw_uri: str,
+) -> Result<flesh.mesh.Snapshot, str> needs { std.sys.Fs, flesh.mesh.Crypto, http.Client } {
+    let .Some(parsed) = flesh.mesh.parse_pair_uri(raw_uri) else {
+        return .Err("Invalid pairing URI — expected flesh-pair://v1/<host:port>/<fingerprint>/<token>")
+    }
+    let (local, local_os, local_agents) = std.sync.Shared.with_mutex(mesh, { m =>
+        (m.local.clone(), m.local_os_arch.clone(), m.local_available_agents.clone())
+    })
+    let hs = flesh.mesh.PairHandshakeReq {
+        token: parsed.token.clone()
+        machine_id: local.machine_id
+        hostname: local.hostname
+        endpoint: local.endpoint
+        fingerprint: local.fingerprint
+        pubkey_b64: local.pubkey_b64
+        os_arch: local_os
+        available_agents: local_agents
+    }
+    let url = "${parsed.endpoint}/api/mesh/pair"
+    let req = http.ClientRequest.post(url)
+        .with_json(hs)
+        .with_timeout(http.ClientTimeout { total_ms: 8_000 })
+    let resp = try { http.Client.execute(req)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Err("Could not reach remote flesh-daemon at ${parsed.endpoint}")
+    }
+    let pair_resp = try { resp.json<flesh.mesh.PairHandshakeResp>()? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Err("Remote peer returned invalid pairing response (HTTP ${resp.status})")
+    }
+    let joined = std.sync.Shared.with_mutex(mesh, { mut m =>
+        flesh.mesh.mesh_complete_join(mut m, parsed.clone(), pair_resp)
+    })
+    match move joined {
+        .Ok(_) => {
+            let snap = std.sync.Shared.with_mutex(mesh, { m => flesh.mesh.mesh_snapshot(m) })
+            .Ok(move snap)
+        }
+        .Err(msg) => .Err(move msg)
+    }
+}
+
+fn perform_remote_ping(
+    mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
+    machine_id: str,
+) -> flesh.mesh.Snapshot needs { std.sys.Fs, flesh.mesh.Crypto, http.Client } {
+    let found = std.sync.Shared.with_mutex(mesh, { m =>
+        (m.local.machine_id.clone(), flesh.mesh.mesh_find_stored_peer(m, machine_id.clone()))
+    })
+    let (local_id, sp_opt) = move found
+    if sp_opt is .Some(sp) {
+        match send_signed_mesh_post(local_id, sp.clone(), "/api/mesh/ping", "{}") {
+            .Some(resp) if resp.status == 200u16 => {
+                let pr_opt: Option<flesh.mesh.PingResp> = try { .Some(resp.json<flesh.mesh.PingResp>()?) } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => .None }
+                std.sync.Shared.with_mutex(mesh, { mut m =>
+                    flesh.mesh.mesh_mark_status(mut m, machine_id.clone(), "standby", 3u64)
+                    if pr_opt is .Some(pr) {
+                        flesh.mesh.mesh_update_peer_meta(mut m, machine_id.clone(), pr.os_arch, pr.available_agents, pr.settings_override)
+                    }
+                })
+            }
+            _ => {
+                std.sync.Shared.with_mutex(mesh, { mut m =>
+                    flesh.mesh.mesh_mark_status(mut m, machine_id.clone(), "offline", 0u64)
+                })
+            }
+        }
+    }
+    std.sync.Shared.with_mutex(mesh, { m => flesh.mesh.mesh_snapshot(m) })
+}
+
+pub fn run_one_worker_job(
+    state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
+    cancel_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> bool needs { std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto } {
+    let picked: Option<(flesh.agents.PreparedJob, u64)> = std.sync.Shared.with_mutex(state, { mut o =>
+        let gen_now = std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) })
+        match flesh.agents.orchestrator_begin_next_job(mut o) {
+            .Some(prep) => Option.Some((move prep, gen_now))
+            .None => Option.None
+        }
+    })
+    if picked is .Some((prep, my_gen)) {
+        // Execute the CLI/agent completely outside the orchestrator mutex while
+        // streaming structured NDJSON tool/thinking/text events live into state!
+        let res = flesh.agents.AgentRunner.run_streaming(prep.req, cancel_gen, my_gen, state)
+
+        let now_u = flesh.mesh.Crypto.now_unix_sec()
+        std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_finish_job(mut o, prep.job, res)
+            flesh.agents.orchestrator_refresh_usage(mut o, now_u)
+        })
+        return true
+    }
+
+    // No main project job pending — check if any spawned/messaged subagent has pending work
+    let sub_picked: Option<(str, flesh.agents.AgentRequest, u64)> = std.sync.Shared.with_mutex(state, { mut o =>
+        flesh.agents.orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787")
+    })
+    let .Some((sub_id, sub_req, _sub_gen)) = move sub_picked else { return false }
+    let sub_gen_now = std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) })
+    let sub_res = flesh.agents.AgentRunner.run_cancelable(sub_req, cancel_gen, sub_gen_now)
+    std.sync.Shared.with_mutex(state, { mut o =>
+        flesh.agents.orchestrator_finish_subagent_job(mut o, sub_id, sub_res)
+    })
+    true
+}
+
+pub layer DaemonApp(
+    state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
+    mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
+    cancel_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+    wakeup: std.sync.Sink<u64>,
+    web_root: str,
+): http.App needs { std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/api/health", ROUTE_HEALTH)?
+        b.add(http.Method.Get, "/api/workspace", ROUTE_WORKSPACE)?
+        add_post_route(mut b, "/api/projects/open", ROUTE_OPEN_PROJECT)?
+        add_post_route(mut b, "/api/projects/remove", ROUTE_REMOVE_PROJECT)?
+        add_post_route(mut b, "/api/projects/archive", ROUTE_ARCHIVE_PROJECT)?
+        add_post_route(mut b, "/api/projects/settings", ROUTE_PROJECT_SETTINGS)?
+        add_post_route(mut b, "/api/projects/links/add", ROUTE_PROJECT_LINK_ADD)?
+        add_post_route(mut b, "/api/projects/links/remove", ROUTE_PROJECT_LINK_REMOVE)?
+        add_post_route(mut b, "/api/workspace/reset", ROUTE_WORKSPACE_RESET)?
+        add_post_route(mut b, "/api/agent/select", ROUTE_SELECT_AGENT)?
+        add_post_route(mut b, "/api/model/select", ROUTE_SELECT_MODEL)?
+        add_post_route(mut b, "/api/settings", ROUTE_SETTINGS)?
+        add_post_route(mut b, "/api/agent/prompt", ROUTE_PROMPT)?
+        add_post_route(mut b, "/api/agent/cancel", ROUTE_CANCEL)?
+        add_post_route(mut b, "/api/agent/queue/promote", ROUTE_QUEUE_PROMOTE)?
+        add_post_route(mut b, "/api/agent/queue/remove", ROUTE_QUEUE_REMOVE)?
+        add_post_route(mut b, "/api/agent/queue/resume", ROUTE_QUEUE_RESUME)?
+        add_post_route(mut b, "/api/agent/queue/reorder", ROUTE_QUEUE_REORDER)?
+        add_post_route(mut b, "/api/agent/queue/merge", ROUTE_QUEUE_MERGE)?
+        add_post_route(mut b, "/api/agent/queue/cancel", ROUTE_QUEUE_CANCEL_MANY)?
+        add_post_route(mut b, "/api/agent/queue/force-send", ROUTE_QUEUE_FORCE_SEND)?
+        add_post_route(mut b, "/api/agents/queue/merge", ROUTE_AGENTS_QUEUE_MERGE)?
+        add_post_route(mut b, "/api/agents/queue/cancel", ROUTE_AGENTS_QUEUE_CANCEL)?
+        add_post_route(mut b, "/api/agents/queue/force-send", ROUTE_AGENTS_QUEUE_FORCE_SEND)?
+        add_post_route(mut b, "/api/agents/queue/reorder", ROUTE_AGENTS_QUEUE_REORDER)?
+        add_post_route(mut b, "/api/a2ui/action", ROUTE_ACTION)?
+        add_post_route(mut b, "/api/a2ui/mutate", ROUTE_MUTATE)?
+        add_post_route(mut b, "/api/ui/pref", ROUTE_UI_PREF)?
+        add_post_route(mut b, "/api/ui/remove", ROUTE_UI_REMOVE)?
+        add_post_route(mut b, "/api/ui/template", ROUTE_UI_TEMPLATE)?
+        add_post_route(mut b, "/api/attachments/upload", ROUTE_ATTACH_UPLOAD)?
+        add_post_route(mut b, "/api/models/refresh", ROUTE_MODELS_REFRESH)?
+        b.add(http.Method.Get, "/api/usage", ROUTE_USAGE)?
+        add_post_route(mut b, "/api/usage/refresh", ROUTE_USAGE_REFRESH)?
+        b.add(http.Method.Get, "/api/agents/usage", ROUTE_AGENTS_USAGE)?
+        add_post_route(mut b, "/api/goal/set", ROUTE_GOAL_SET)?
+        add_post_route(mut b, "/api/goal/clear", ROUTE_GOAL_CLEAR)?
+        add_post_route(mut b, "/api/prompts/secret", ROUTE_PROMPT_SECRET)?
+        add_post_route(mut b, "/api/prompts/answer", ROUTE_PROMPT_ANSWER)?
+        add_post_route(mut b, "/api/prompts/approve", ROUTE_PROMPT_APPROVE)?
+        add_post_route(mut b, "/api/approvals/revoke", ROUTE_APPROVAL_REVOKE)?
+        b.add(http.Method.Get, "/api/schedules", ROUTE_SCHEDULES_LIST)?
+        add_post_route(mut b, "/api/schedules/create", ROUTE_SCHEDULES_CREATE)?
+        add_post_route(mut b, "/api/schedules/cancel", ROUTE_SCHEDULES_CANCEL)?
+        add_post_route(mut b, "/api/notifications/send", ROUTE_NOTIFY_SEND)?
+        add_post_route(mut b, "/api/notifications/dismiss", ROUTE_NOTIFY_DISMISS)?
+        add_post_route(mut b, "/mcp", ROUTE_MCP)?
+        b.add(http.Method.Get, "/api/agents", ROUTE_AGENTS_LIST)?
+        add_post_route(mut b, "/api/agents/spawn", ROUTE_AGENTS_SPAWN)?
+        add_post_route(mut b, "/api/agents/message", ROUTE_AGENTS_MESSAGE)?
+        add_post_route(mut b, "/api/agents/return", ROUTE_AGENTS_RETURN)?
+        add_post_route(mut b, "/api/agents/unarchive", ROUTE_AGENTS_UNARCHIVE)?
+        add_post_route(mut b, "/api/agents/archive", ROUTE_AGENTS_ARCHIVE)?
+        add_post_route(mut b, "/api/agents/cancel", ROUTE_AGENTS_CANCEL)?
+        b.add(http.Method.Get, "/api/mesh/status", ROUTE_MESH_STATUS)?
+        add_post_route(mut b, "/api/mesh/invite", ROUTE_MESH_INVITE)?
+        add_post_route(mut b, "/api/mesh/pair", ROUTE_MESH_PAIR)?
+        add_post_route(mut b, "/api/mesh/join", ROUTE_MESH_JOIN)?
+        add_post_route(mut b, "/api/mesh/ping", ROUTE_MESH_PING)?
+        add_post_route(mut b, "/api/mesh/check", ROUTE_MESH_CHECK)?
+        add_post_route(mut b, "/api/mesh/select", ROUTE_MESH_SELECT)?
+        add_post_route(mut b, "/api/mesh/link", ROUTE_MESH_LINK)?
+        add_post_route(mut b, "/api/mesh/revoke", ROUTE_MESH_REVOKE)?
+        add_post_route(mut b, "/api/mesh/revoke-notify", ROUTE_MESH_REVOKE_NOTIFY)?
+        add_post_route(mut b, "/api/mesh/local", ROUTE_MESH_LOCAL)?
+        add_post_route(mut b, "/api/mesh/settings/get", ROUTE_MESH_SETTINGS_GET)?
+        add_post_route(mut b, "/api/mesh/settings/sync", ROUTE_MESH_SETTINGS_SYNC)?
+        add_post_route(mut b, "/api/mesh/settings/fetch", ROUTE_MESH_SETTINGS_FETCH)?
+        add_post_route(mut b, "/api/mesh/settings/push", ROUTE_MESH_SETTINGS_PUSH)?
+        b.add(http.Method.Get, "/", ROUTE_INDEX)?
+        b.add(http.Method.Get, "/ui-web/{file}", ROUTE_STATIC_UIWEB)?
+        b.add(http.Method.Get, "/fonts/{file}", ROUTE_STATIC_FONTS)?
+        b.add(http.Method.Get, "/logos/{file}", ROUTE_STATIC_LOGOS)?
+        b.add(http.Method.Get, "/node/{file}", ROUTE_STATIC_NODE)?
+        b.add(http.Method.Get, "/{file}", ROUTE_STATIC)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid = req.route_id()
+        if rid >= ROUTE_OPT_BASE {
+            return with_cors(http.Response.no_content())
+        }
+        if rid == ROUTE_GOAL_SET {
+            let body = try { req.json<flesh.agents.SetGoalReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"text\": \"...\"}"))
+            }
+            let (snap, should_wake) = std.sync.Shared.with_mutex(state, { mut o =>
+                let out = flesh.agents.orchestrator_set_goal(mut o, body.text.clone())
+                (flesh.agents.orchestrator_snapshot(o), out.wake_worker)
+            })
+            if should_wake {
+                let _ = wakeup.try_send(1u64)
+            }
+            return json_ok(snap)
+        }
+        if rid == ROUTE_GOAL_CLEAR {
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                flesh.agents.orchestrator_clear_goal(mut o)
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_PROMPT_SECRET {
+            let body = try { req.json<flesh.agents.RespondSecretReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"prompt_id\",\"value\",\"decline\"}"))
+            }
+            let now_u = flesh.mesh.Crypto.now_unix_sec()
+            let res_and_snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let (r, wake) = flesh.agents.orchestrator_resolve_secret_with_time(mut o, body, now_u)
+                (move r, wake, flesh.agents.orchestrator_snapshot(o))
+            })
+            let (r, wake, snap) = move res_and_snap
+            return match move r {
+                .Ok(_) => {
+                    if wake {
+                        let _ = wakeup.try_send(1u64)
+                    }
+                    json_ok(snap)
+                }
+                .Err(msg) => with_cors(http.Response.error_json(400u16, "secret_failed", msg))
+            }
+        }
+        if rid == ROUTE_PROMPT_ANSWER {
+            let body = try { req.json<flesh.agents.RespondQuestionReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"prompt_id\",\"answers\",\"decline\"}"))
+            }
+            let res = std.sync.Shared.with_mutex(state, { mut o =>
+                let (opt, wake) = flesh.agents.orchestrator_resolve_question(mut o, body.clone())
+                (opt.is_some(), wake, flesh.agents.orchestrator_snapshot(o))
+            })
+            let (ok, wake, snap) = move res
+            if !ok {
+                return with_cors(http.Response.error_json(404u16, "prompt_not_found", "prompt not found"))
+            }
+            if wake {
+                let _ = wakeup.try_send(1u64)
+            }
+            return json_ok(snap)
+        }
+        if rid == ROUTE_PROMPT_APPROVE {
+            let body = try { req.json<flesh.agents.RespondApprovalReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"prompt_id\",\"decision\"}"))
+            }
+            let now_u = flesh.mesh.Crypto.now_unix_sec()
+            let res = std.sync.Shared.with_mutex(state, { mut o =>
+                let (opt, wake) = flesh.agents.orchestrator_resolve_approval(mut o, body.clone(), now_u)
+                (opt.is_some(), wake, flesh.agents.orchestrator_snapshot(o))
+            })
+            let (ok, wake, snap) = move res
+            if !ok {
+                return with_cors(http.Response.error_json(404u16, "prompt_not_found", "approval prompt not found"))
+            }
+            if wake {
+                let _ = wakeup.try_send(1u64)
+            }
+            return json_ok(snap)
+        }
+        if rid == ROUTE_APPROVAL_REVOKE {
+            let body = try { req.json<flesh.agents.RevokeApprovalRuleReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"rule_id\":\"...\"}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_revoke_approval_rule(mut o, body.rule_id.clone())
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_SCHEDULES_LIST {
+            let list = std.sync.Shared.with_mutex(state, { o =>
+                flesh.agents.orchestrator_list_schedules(o, true)
+            })
+            return json_ok(list)
+        }
+        if rid == ROUTE_SCHEDULES_CREATE {
+            let body = try { req.json<flesh.agents.CreateScheduleReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected schedule JSON"))
+            }
+            let now_u = flesh.mesh.Crypto.now_unix_sec()
+            let res = std.sync.Shared.with_mutex(state, { mut o =>
+                let r = flesh.agents.orchestrator_create_schedule(mut o, body.clone(), now_u)
+                (move r, flesh.agents.orchestrator_snapshot(o))
+            })
+            let (r, snap) = move res
+            return match move r {
+                .Ok(_) => json_ok(snap)
+                .Err(msg) => with_cors(http.Response.error_json(400u16, "bad_schedule", msg))
+            }
+        }
+        if rid == ROUTE_SCHEDULES_CANCEL {
+            let body = try { req.json<flesh.agents.ScheduleIdReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"id\":\"...\"}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_cancel_schedule(mut o, body.id.clone())
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_NOTIFY_SEND {
+            let body = try { req.json<flesh.agents.NotifyUserReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"title\":\"...\"}"))
+            }
+            let now_u = flesh.mesh.Crypto.now_unix_sec()
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_notify_user(mut o, body.clone(), now_u)
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_NOTIFY_DISMISS {
+            let body = try { req.json<flesh.agents.DismissNotifyReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"id\":\"...\"}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_dismiss_notification(mut o, body.id.clone())
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_USAGE {
+            let now_u = flesh.mesh.Crypto.now_unix_sec()
+            let usage = std.sync.Shared.with_mutex(state, { mut o =>
+                flesh.agents.orchestrator_refresh_usage(mut o, now_u)
+                o.usage.clone()
+            })
+            return json_ok(usage)
+        }
+        if rid == ROUTE_USAGE_REFRESH {
+            let now_u = flesh.mesh.Crypto.now_unix_sec()
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                flesh.agents.orchestrator_refresh_usage(mut o, now_u)
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_AGENTS_USAGE {
+            let now_u = flesh.mesh.Crypto.now_unix_sec()
+            let res = std.sync.Shared.with_mutex(state, { mut o =>
+                if !o.settings.allow_agent_usage_access {
+                    (false, flesh.agents.usage_default_snapshot())
+                } else {
+                    flesh.agents.orchestrator_refresh_usage(mut o, now_u)
+                    (true, o.usage.clone())
+                }
+            })
+            let (allowed, usage) = move res
+            if !allowed {
+                return with_cors(http.Response.error_json(403u16, "usage_access_disabled", "Agent access to FLESH usage data is disabled in settings"))
+            }
+            return json_ok(usage)
+        }
+        if rid == ROUTE_MCP {
+            let raw = std.text.from_utf8_lossy(req.body_bytes())
+            return handle_mcp_request(raw, state, cancel_gen, wakeup)
+        }
+        if rid == ROUTE_AGENTS_LIST {
+            let list = std.sync.Shared.with_mutex(state, { o => o.subagents.clone() })
+            return json_ok(list)
+        }
+        if rid == ROUTE_AGENTS_SPAWN {
+            let body = try { req.json<flesh.agents.SpawnAgentReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"task\": \"...\"}"))
+            }
+            let res = std.sync.Shared.with_mutex(state, { mut o =>
+                let r = flesh.agents.orchestrator_spawn_agent(mut o, body.clone())
+                (move r, flesh.agents.orchestrator_snapshot(o))
+            })
+            let (r, snap) = move res
+            return match move r {
+                .Ok(_) => {
+                    let _ = wakeup.try_send(1u64)
+                    json_ok(snap)
+                }
+                .Err(e) => with_cors(http.Response.error_json(400u16, "spawn_failed", e))
+            }
+        }
+        if rid == ROUTE_AGENTS_MESSAGE {
+            let body = try { req.json<flesh.agents.MessageAgentReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\", \"message\": \"...\"}"))
+            }
+            let res = std.sync.Shared.with_mutex(state, { mut o =>
+                let r = flesh.agents.orchestrator_message_agent(mut o, body.clone())
+                (move r, flesh.agents.orchestrator_snapshot(o))
+            })
+            let (r, snap) = move res
+            return match move r {
+                .Ok((_, should_interrupt)) => {
+                    if should_interrupt {
+                        bump_cancel_gen(cancel_gen)
+                    }
+                    let _ = wakeup.try_send(1u64)
+                    json_ok(snap)
+                }
+                .Err(e) => with_cors(http.Response.error_json(404u16, "message_failed", e))
+            }
+        }
+        if rid == ROUTE_AGENTS_RETURN {
+            let body = try { req.json<flesh.agents.ReturnResultReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"agent_id\": \"...\", \"summary\": \"...\"}"))
+            }
+            let res = std.sync.Shared.with_mutex(state, { mut o =>
+                let r = flesh.agents.orchestrator_return_result(mut o, body.clone())
+                (move r, flesh.agents.orchestrator_snapshot(o))
+            })
+            let (r, snap) = move res
+            return match move r {
+                .Ok(_) => {
+                    let _ = wakeup.try_send(1u64)
+                    json_ok(snap)
+                }
+                .Err(e) => with_cors(http.Response.error_json(404u16, "return_failed", e))
+            }
+        }
+        if rid == ROUTE_AGENTS_UNARCHIVE {
+            let body = try { req.json<flesh.agents.UnarchiveAgentReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\"}"))
+            }
+            let res = std.sync.Shared.with_mutex(state, { mut o =>
+                let r = flesh.agents.orchestrator_unarchive_agent(mut o, body.clone())
+                (move r, flesh.agents.orchestrator_snapshot(o))
+            })
+            let (r, snap) = move res
+            return match move r {
+                .Ok(_) => {
+                    if !body.message.trim().is_empty() {
+                        let _ = wakeup.try_send(1u64)
+                    }
+                    json_ok(snap)
+                }
+                .Err(e) => with_cors(http.Response.error_json(404u16, "unarchive_failed", e))
+            }
+        }
+        if rid == ROUTE_AGENTS_ARCHIVE {
+            let body = try { req.json<flesh.agents.CancelAgentReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\"}"))
+            }
+            let res = std.sync.Shared.with_mutex(state, { mut o =>
+                let r = flesh.agents.orchestrator_archive_agent(mut o, body.target.clone())
+                (move r, flesh.agents.orchestrator_snapshot(o))
+            })
+            let (r, snap) = move res
+            return match move r {
+                .Ok(_) => json_ok(snap)
+                .Err(e) => with_cors(http.Response.error_json(404u16, "archive_failed", e))
+            }
+        }
+        if rid == ROUTE_AGENTS_CANCEL {
+            let body = try { req.json<flesh.agents.CancelAgentReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\"}"))
+            }
+            let res = std.sync.Shared.with_mutex(state, { mut o =>
+                let r = flesh.agents.orchestrator_cancel_subagent(mut o, body.target.clone())
+                (move r, flesh.agents.orchestrator_snapshot(o))
+            })
+            let (r, snap) = move res
+            return match move r {
+                .Ok(_) => {
+                    bump_cancel_gen(cancel_gen)
+                    json_ok(snap)
+                }
+                .Err(e) => with_cors(http.Response.error_json(404u16, "cancel_failed", e))
+            }
+        }
+        if rid == ROUTE_HEALTH {
+            let agents = std.sync.Shared.with_mutex(state, { o => o.available_agents.clone() })
+            return json_ok(flesh.agents.HealthResp {
+                ok: true
+                version: flesh.a2ui.version()
+                agents: move agents
+            })
+        }
+        if rid == ROUTE_WORKSPACE {
+            let snap = std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_snapshot(o) })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_OPEN_PROJECT {
+            let body = try { req.json<flesh.agents.OpenProjectReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"path\": \"...\"}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                flesh.agents.orchestrator_open_project(mut o, body.path.clone())
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_REMOVE_PROJECT {
+            let body = try { req.json<flesh.agents.RemoveProjectReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"path\": \"...\"}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_remove_project(mut o, body.path.clone())
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_ARCHIVE_PROJECT {
+            let body = try { req.json<flesh.agents.ArchiveProjectReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"path\": \"...\", \"archived\": true}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                flesh.agents.orchestrator_set_project_archived(mut o, body.path.clone(), body.archived)
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_WORKSPACE_RESET {
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                flesh.agents.orchestrator_reset_workspace(mut o)
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_SELECT_AGENT {
+            let body = try { req.json<flesh.agents.SelectAgentReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"agent\": \"...\"}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                flesh.agents.orchestrator_select_agent(mut o, flesh.agents.parse_agent_kind(body.agent.clone()))
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_SELECT_MODEL {
+            let body = try { req.json<flesh.agents.SelectModelReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"agent\": \"...\", \"model\": \"...\"}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                if !body.effort.is_empty() {
+                    flesh.agents.orchestrator_set_effort(mut o, body.effort.clone())
+                }
+                if !body.agent.is_empty() || !body.model.is_empty() {
+                    flesh.agents.orchestrator_select_model(mut o, body.agent.clone(), body.model.clone())
+                }
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_SETTINGS {
+            let body = try { req.json<flesh.agents.HarnessSettings>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "invalid settings payload"))
+            }
+            let (snap, clean_json) = std.sync.Shared.with_mutex(state, { mut o =>
+                flesh.agents.orchestrator_update_settings(mut o, body.clone())
+                (flesh.agents.orchestrator_snapshot(o), std.json.encode(o.settings.clone()))
+            })
+            // By default, settings apply to all projects across all connected machines!
+            let _ = fanout_cluster_settings(mesh, clean_json, false)
+            return json_ok(snap)
+        }
+        if rid == ROUTE_PROMPT {
+            let body = try { req.json<flesh.agents.PromptReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"prompt\": \"...\"}"))
+            }
+            let (snap, should_wake) = std.sync.Shared.with_mutex(state, { mut o =>
+                let out = flesh.agents.orchestrator_submit_message(mut o, body.clone())
+                if out.interrupt_active {
+                    bump_cancel_gen(cancel_gen)
+                }
+                (flesh.agents.orchestrator_snapshot(o), out.wake_worker)
+            })
+            if should_wake {
+                let _ = wakeup.try_send(1u64)
+            }
+            return json_ok(snap)
+        }
+        if rid == ROUTE_CANCEL {
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                if flesh.agents.orchestrator_cancel_active(mut o) {
+                    bump_cancel_gen(cancel_gen)
+                }
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_QUEUE_PROMOTE {
+            let body = try { req.json<flesh.agents.QueueItemReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"id\": 1}"))
+            }
+            let (snap, should_wake) = std.sync.Shared.with_mutex(state, { mut o =>
+                let out = flesh.agents.orchestrator_promote_queued(mut o, body.id)
+                if out.interrupt_active {
+                    bump_cancel_gen(cancel_gen)
+                }
+                (flesh.agents.orchestrator_snapshot(o), out.wake_worker)
+            })
+            if should_wake {
+                let _ = wakeup.try_send(1u64)
+            }
+            return json_ok(snap)
+        }
+        if rid == ROUTE_QUEUE_REMOVE {
+            let body = try { req.json<flesh.agents.QueueItemReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"id\": 1}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_remove_queued(mut o, body.id)
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_QUEUE_REORDER {
+            let body = try { req.json<flesh.agents.QueueReorderReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"ids\": [1, 2]}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_reorder_queued(mut o, body.ids)
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_QUEUE_MERGE {
+            let body = try { req.json<flesh.agents.QueueIdsReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"ids\": [1, 2]}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_merge_queued(mut o, body.ids, body.separator)
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_QUEUE_CANCEL_MANY {
+            let body = try { req.json<flesh.agents.QueueIdsReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"ids\": [1, 2]}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_cancel_queued_many(mut o, body.ids)
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_QUEUE_FORCE_SEND {
+            let body = try { req.json<flesh.agents.QueueIdsReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"ids\": [1, 2]}"))
+            }
+            let (snap, should_wake) = std.sync.Shared.with_mutex(state, { mut o =>
+                let out = flesh.agents.orchestrator_force_send_queued(mut o, body.ids)
+                if out.interrupt_active {
+                    bump_cancel_gen(cancel_gen)
+                }
+                (flesh.agents.orchestrator_snapshot(o), out.wake_worker)
+            })
+            if should_wake {
+                let _ = wakeup.try_send(1u64)
+            }
+            return json_ok(snap)
+        }
+        if rid == ROUTE_AGENTS_QUEUE_MERGE {
+            let body = try { req.json<flesh.agents.SubagentQueueIdsReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\", \"ids\": [1, 2]}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_merge_agent_queue(mut o, body.target.clone(), body.ids, body.separator)
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_AGENTS_QUEUE_CANCEL {
+            let body = try { req.json<flesh.agents.SubagentQueueIdsReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\", \"ids\": [1]}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_cancel_agent_queue(mut o, body.target.clone(), body.ids)
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_AGENTS_QUEUE_FORCE_SEND {
+            let body = try { req.json<flesh.agents.SubagentQueueIdsReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\", \"ids\": [1]}"))
+            }
+            let (snap, should_wake) = std.sync.Shared.with_mutex(state, { mut o =>
+                let r = flesh.agents.orchestrator_force_send_agent_queue(mut o, body.target.clone(), body.ids)
+                let wake = match move r {
+                    .Ok((_, should_interrupt)) => {
+                        if should_interrupt {
+                            bump_cancel_gen(cancel_gen)
+                        }
+                        true
+                    }
+                    .Err(_) => false
+                }
+                (flesh.agents.orchestrator_snapshot(o), wake)
+            })
+            if should_wake {
+                let _ = wakeup.try_send(1u64)
+            }
+            return json_ok(snap)
+        }
+        if rid == ROUTE_AGENTS_QUEUE_REORDER {
+            let body = try { req.json<flesh.agents.SubagentQueueIdsReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\", \"ids\": [1, 2]}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_reorder_agent_queue(mut o, body.target.clone(), body.ids)
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_QUEUE_RESUME {
+            let (snap, should_wake) = std.sync.Shared.with_mutex(state, { mut o =>
+                let w = flesh.agents.orchestrator_resume_queue(mut o)
+                (flesh.agents.orchestrator_snapshot(o), w)
+            })
+            if should_wake {
+                let _ = wakeup.try_send(1u64)
+            }
+            return json_ok(snap)
+        }
+        if rid == ROUTE_ACTION {
+            let body = try { req.json<flesh.agents.ActionReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "invalid action payload"))
+            }
+            let payload = try { flesh.a2ui.parse_json_val(body.payload_json)? } catch { flesh.a2ui.ParseError { .. } => flesh.a2ui.json_empty_obj() }
+            let preq = if body.action == "run_command" {
+                let cmd = if flesh.a2ui.json_get_path(payload, "/command") is .Some(v) {
+                    flesh.a2ui.json_val_display(v)
+                } else {
+                    "git status -sb"
+                }
+                flesh.agents.PromptReq { prompt: cmd, agent: "shell", mode: "steer" }
+            } else if body.action == "adapt_workspace" {
+                flesh.agents.PromptReq { prompt: "/adapt", agent: "", mode: "steer" }
+            } else {
+                let prompt = "The user triggered A2UI action '${body.action}' on surface '${body.surface_id}' component '${body.component_id}' with payload ${body.payload_json}. Respond and update the A2UI surface if appropriate."
+                flesh.agents.PromptReq { prompt, agent: "", mode: "steer" }
+            }
+            let (snap, should_wake) = std.sync.Shared.with_mutex(state, { mut o =>
+                let out = flesh.agents.orchestrator_submit_message(mut o, preq.clone())
+                if out.interrupt_active {
+                    bump_cancel_gen(cancel_gen)
+                }
+                (flesh.agents.orchestrator_snapshot(o), out.wake_worker)
+            })
+            if should_wake {
+                let _ = wakeup.try_send(1u64)
+            }
+            return json_ok(snap)
+        }
+        if rid == ROUTE_MUTATE {
+            let body = try { req.json<flesh.agents.MutateReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "invalid mutate payload"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                flesh.agents.orchestrator_mutate(mut o, body.clone())
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_UI_PREF {
+            let body = try { req.json<flesh.agents.UiPrefReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "invalid ui pref payload"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                flesh.agents.orchestrator_set_ui_pref(mut o, body.surface_id.clone(), body.component_id.clone(), body.status.clone())
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_UI_REMOVE {
+            let body = try { req.json<flesh.agents.UiRemoveReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "invalid ui remove payload"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_remove_ui_element(mut o, body.surface_id.clone(), body.component_id.clone())
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_UI_TEMPLATE {
+            let body = try { req.json<flesh.agents.ApplyTemplateReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "invalid template payload"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                flesh.agents.orchestrator_apply_template(mut o, body.template.clone())
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_ATTACH_UPLOAD {
+            let body = try { req.json<flesh.agents.UploadAttachmentReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"name\",\"mime\",\"data_b64\"}"))
+            }
+            let res = std.sync.Shared.with_mutex(state, { mut o =>
+                flesh.agents.orchestrator_save_attachment(mut o, body.clone())
+            })
+            match move res {
+                .Ok(att) => return json_ok(att)
+                .Err(msg) => return with_cors(http.Response.error_json(400u16, "upload_failed", msg))
+            }
+        }
+        if rid == ROUTE_PROJECT_SETTINGS {
+            let body = try { req.json<flesh.agents.UpdateProjectConfigReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"project_id\",\"name\",\"root_override\"}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_update_project_config(mut o, body.clone())
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_PROJECT_LINK_ADD {
+            let body = try { req.json<flesh.agents.AddProjectLinkReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"project_id\",\"label\",\"kind\",\"target\"}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_add_project_link(mut o, body.clone())
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_PROJECT_LINK_REMOVE {
+            let body = try { req.json<flesh.agents.RemoveProjectLinkReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"project_id\",\"link_id\"}"))
+            }
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_remove_project_link(mut o, body.clone())
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_MODELS_REFRESH {
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                flesh.agents.orchestrator_refresh_models(mut o)
+                flesh.agents.orchestrator_snapshot(o)
+            })
+            return json_ok(snap)
+        }
+
+        // ---- Zero-account cryptographic peer-to-peer mesh endpoints ----
+        if rid == ROUTE_MESH_STATUS {
+            let snap = std.sync.Shared.with_mutex(mesh, { m => flesh.mesh.mesh_snapshot(m) })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_MESH_INVITE {
+            let snap = std.sync.Shared.with_mutex(mesh, { mut m =>
+                let _ = flesh.mesh.mesh_create_invite(mut m)
+                flesh.mesh.mesh_snapshot(m)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_MESH_PAIR {
+            let body = try { req.json<flesh.mesh.PairHandshakeReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "invalid pair handshake"))
+            }
+            let cur_settings_json = std.sync.Shared.with_mutex(state, { o =>
+                std.json.encode(o.settings.clone())
+            })
+            let resp = std.sync.Shared.with_mutex(mesh, { mut m =>
+                flesh.mesh.mesh_accept_pair_with_settings(mut m, body.clone(), cur_settings_json.clone())
+            })
+            let status: u16 = if resp.ok { 200u16 } else { 403u16 }
+            return with_cors(http.Response.json<flesh.mesh.PairHandshakeResp>(status, resp))
+        }
+        if rid == ROUTE_MESH_JOIN {
+            let body = try { req.json<flesh.mesh.JoinByUriReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"uri\": \"flesh-pair://...\"}"))
+            }
+            match perform_remote_join(mesh, body.uri) {
+                .Ok(snap) => return json_ok(snap)
+                .Err(msg) => return with_cors(http.Response.error_json(400u16, "pair_failed", msg))
+            }
+        }
+        if rid == ROUTE_MESH_PING {
+            let .Some((_, _)) = verify_mesh_hmac(mesh, req, "/api/mesh/ping") else {
+                return with_cors(http.Response.error_json(401u16, "unauthorized", "invalid peer HMAC signature or expired timestamp"))
+            }
+            let reply = std.sync.Shared.with_mutex(mesh, { m =>
+                flesh.mesh.PingResp {
+                    ok: true
+                    machine_id: m.local.machine_id.clone()
+                    hostname: m.local.hostname.clone()
+                    fingerprint: m.local.fingerprint.clone()
+                    ts: flesh.mesh.Crypto.now_unix_sec()
+                    os_arch: m.local_os_arch.clone()
+                    available_agents: m.local_available_agents.clone()
+                    settings_override: m.local_settings_override
+                }
+            })
+            return json_ok(reply)
+        }
+        if rid == ROUTE_MESH_CHECK {
+            let body = try { req.json<flesh.mesh.PeerIdReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"machine_id\": \"...\"}"))
+            }
+            let snap = perform_remote_ping(mesh, body.machine_id)
+            return json_ok(snap)
+        }
+        if rid == ROUTE_MESH_SELECT {
+            let body = try { req.json<flesh.mesh.PeerIdReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"machine_id\": \"...\"}"))
+            }
+            let snap = std.sync.Shared.with_mutex(mesh, { mut m =>
+                flesh.mesh.mesh_select_active(mut m, body.machine_id.clone())
+                flesh.mesh.mesh_snapshot(m)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_MESH_LINK {
+            let body = try { req.json<flesh.mesh.PeerLinkReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"from_id\": \"...\", \"to_id\": \"...\"}"))
+            }
+            let snap = std.sync.Shared.with_mutex(mesh, { mut m =>
+                flesh.mesh.mesh_add_link(mut m, body.from_id.clone(), body.to_id.clone(), "Direct Peer")
+                flesh.mesh.mesh_save(m)
+                flesh.mesh.mesh_snapshot(m)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_MESH_REVOKE {
+            let body = try { req.json<flesh.mesh.PeerIdReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"machine_id\": \"...\"}"))
+            }
+            // Best-effort notify remote peer so both machines unlink cleanly
+            let (local_id, sp_opt) = std.sync.Shared.with_mutex(mesh, { m =>
+                (m.local.machine_id.clone(), flesh.mesh.mesh_find_stored_peer(m, body.machine_id.clone()))
+            })
+            if sp_opt is .Some(sp) {
+                let nbody = std.json.encode(flesh.mesh.PeerIdReq { machine_id: local_id.clone() })
+                let _ = send_signed_mesh_post(local_id, sp, "/api/mesh/revoke-notify", nbody)
+            }
+            let snap = std.sync.Shared.with_mutex(mesh, { mut m =>
+                flesh.mesh.mesh_revoke_peer(mut m, body.machine_id.clone())
+                flesh.mesh.mesh_snapshot(m)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_MESH_REVOKE_NOTIFY {
+            let .Some((peer_id, _)) = verify_mesh_hmac(mesh, req, "/api/mesh/revoke-notify") else {
+                return with_cors(http.Response.error_json(401u16, "unauthorized", "invalid peer HMAC signature"))
+            }
+            let snap = std.sync.Shared.with_mutex(mesh, { mut m =>
+                flesh.mesh.mesh_revoke_peer(mut m, peer_id)
+                flesh.mesh.mesh_snapshot(m)
+            })
+            return json_ok(snap)
+        }
+        if rid == ROUTE_MESH_SETTINGS_GET {
+            let .Some((_, _)) = verify_mesh_hmac(mesh, req, "/api/mesh/settings/get") else {
+                return with_cors(http.Response.error_json(401u16, "unauthorized", "invalid peer HMAC signature"))
+            }
+            let pv = fetch_peer_settings(state, mesh, "")
+            return json_ok(pv)
+        }
+        if rid == ROUTE_MESH_SETTINGS_SYNC {
+            let .Some((_, body_s)) = verify_mesh_hmac(mesh, req, "/api/mesh/settings/sync") else {
+                return with_cors(http.Response.error_json(401u16, "unauthorized", "invalid peer HMAC signature"))
+            }
+            let sync_req = try { std.json.decode<flesh.mesh.SettingsSyncReq>(body_s)? } catch {
+                std.json.Bad { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "invalid settings sync payload"))
+            }
+            let incoming = try { std.json.decode<flesh.agents.HarnessSettings>(sync_req.settings_json)? } catch {
+                std.json.Bad { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "invalid HarnessSettings JSON"))
+            }
+            std.sync.Shared.with_mutex(state, { mut o =>
+                let next_s = incoming.clone()
+                if sync_req.scope == "cluster" {
+                    // Preserve machine-local projects_base_dir on cluster-wide sync
+                    next_s.projects_base_dir = o.settings.projects_base_dir.clone()
+                }
+                flesh.agents.orchestrator_update_settings(mut o, next_s)
+            })
+            std.sync.Shared.with_mutex(mesh, { mut m =>
+                if sync_req.rev > m.settings_rev {
+                    m.settings_rev = sync_req.rev
+                }
+                if sync_req.scope == "machine" {
+                    m.local_settings_override = !sync_req.reset_to_cluster
+                } else if sync_req.reset_to_cluster {
+                    m.local_settings_override = false
+                }
+            })
+            let pv = fetch_peer_settings(state, mesh, "")
+            return json_ok(pv)
+        }
+        if rid == ROUTE_MESH_SETTINGS_FETCH {
+            let body = try { req.json<flesh.mesh.SettingsFetchReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"machine_id\": \"...\"}"))
+            }
+            let pv = fetch_peer_settings(state, mesh, body.machine_id)
+            return json_ok(pv)
+        }
+        if rid == ROUTE_MESH_SETTINGS_PUSH {
+            let body = try { req.json<flesh.mesh.SettingsPushReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"target_machine_id\", \"settings_json\"}"))
+            }
+            let resp = push_peer_settings(state, mesh, body)
+            return json_ok(resp)
+        }
+        if rid == ROUTE_MESH_LOCAL {
+            let body = try { req.json<flesh.mesh.LocalEnabledReq>()? } catch {
+                http.Answered { .. } => return with_cors(http.Response.error_json(400u16, "bad_json", "expected {\"enabled\": true|false}"))
+            }
+            let snap = std.sync.Shared.with_mutex(mesh, { mut m =>
+                m.local_enabled = body.enabled
+                flesh.mesh.mesh_save(m)
+                flesh.mesh.mesh_snapshot(m)
+            })
+            return json_ok(snap)
+        }
+
+        if rid == ROUTE_INDEX {
+            return serve_static_file(web_root, "index.html")
+        }
+        if rid == ROUTE_STATIC_UIWEB {
+            let file = req.param(0) ?? "host.js"
+            return serve_static_file(web_root, "ui-web/$file")
+        }
+        if rid == ROUTE_STATIC_FONTS {
+            let file = req.param(0) ?? "fonts.css"
+            return serve_static_file(web_root, "fonts/$file")
+        }
+        if rid == ROUTE_STATIC_LOGOS {
+            let file = req.param(0) ?? "claude.svg"
+            return serve_static_file(web_root, "logos/$file")
+        }
+        if rid == ROUTE_STATIC_NODE {
+            let file = req.param(0) ?? "flesh-node.mjs"
+            return serve_static_file(scripts_dir_from_web_root(web_root), file)
+        }
+        if rid == ROUTE_STATIC {
+            let file = req.param(0) ?? "index.html"
+            if file == "join.sh" || file == "leave.sh" {
+                return serve_static_file(scripts_dir_from_web_root(web_root), file)
+            }
+            return serve_static_file(web_root, file)
+        }
+        with_cors(http.Response.error_json(404u16, "not_found", "route not found"))
+    }
+}
+
+priv fn try_write_stdout(msg: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(msg)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        flesh.agents.AgentRunner.Live,
+        flesh.mesh.Crypto.Live,
+    } {
+        let args = std.os.args()
+        let port: u16 = 8787u16
+        let project_paths: Vec<str> = []
+        let web_root = "apps/web"
+        let endpoint_override = ""
+        let mesh_dir_override = ""
+        let pair_uri = ""
+
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--port" && i + 1 < args.len() {
+                port = (std.num.parse_u64(args[i + 1].clone()) ?? 8787u64).to_u16()
+                i += 2
+            } else if a == "--web-root" && i + 1 < args.len() {
+                web_root = args[i + 1].clone()
+                i += 2
+            } else if a == "--endpoint" && i + 1 < args.len() {
+                endpoint_override = args[i + 1].clone()
+                i += 2
+            } else if a == "--mesh-dir" && i + 1 < args.len() {
+                mesh_dir_override = args[i + 1].clone()
+                i += 2
+            } else if a == "--pair" && i + 1 < args.len() {
+                pair_uri = args[i + 1].clone()
+                i += 2
+            } else {
+                project_paths.push(a)
+                i += 1
+            }
+        }
+        if project_paths.is_empty() {
+            project_paths.push(".")
+        }
+
+        let home_dir = std.sys.Env.var("HOME") ?? ""
+        let mesh_dir = if !mesh_dir_override.is_empty() {
+            mesh_dir_override
+        } else if !home_dir.is_empty() {
+            std.path.join(home_dir, ".config/flesh/mesh")
+        } else {
+            ".flesh-mesh"
+        }
+
+        let now_boot = flesh.mesh.Crypto.now_unix_sec()
+        let orch = flesh.agents.orchestrator_new_with_home(project_paths, home_dir)
+        let _ = flesh.agents.orchestrator_cleanup_expired_secrets(mut orch, now_boot)
+        flesh.agents.orchestrator_refresh_usage(mut orch, now_boot)
+        let local_agents_list = orch.available_agents.clone()
+        let shared = std.sync.Shared.new_mutex<flesh.agents.Orchestrator>(move orch)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let mesh_state = flesh.mesh.mesh_init_live(mesh_dir, endpoint_override, port)
+        mesh_state.local_os_arch = "linux/x86_64"
+        mesh_state.local_available_agents = move local_agents_list
+        let shared_mesh = std.sync.Shared.new_mutex<flesh.mesh.State>(move mesh_state)
+        defer std.sync.Shared.release_mutex(move shared_mesh)
+
+        let cancel_gen = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move cancel_gen)
+
+        let wakeup_ch = std.sync.Channel.new<u64>(64u64)
+        defer std.sync.Channel.release(move wakeup_ch)
+        let wakeup_sink = wakeup_ch.sink()
+        defer std.sync.Sink.release(move wakeup_sink)
+
+        if !pair_uri.is_empty() {
+            match perform_remote_join(shared_mesh, pair_uri) {
+                .Ok(snap) => {
+                    let _ = try_write_stdout("Paired with remote machine (${snap.peers.len()} machines in mesh)\n")
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("flesh-daemon --pair failed: $msg")
+                }
+            }
+        }
+
+        let local_info = std.sync.Shared.with_mutex(shared_mesh, { m => m.local.clone() })
+        let _ = try_write_stdout("flesh-daemon listening on http://127.0.0.1:$port (mesh: ${local_info.hostname} · fp:${local_info.fingerprint} · ${local_info.endpoint})\n")
+
+        scope {
+            let worker = fork {
+                loop {
+                    match wakeup_ch.recv_timeout(1_000_000_000u64) {
+                        .Ok(_) => {}
+                        .Err(std.sync.RecvTimeoutError.Timeout) => {
+                            let now_u = flesh.mesh.Crypto.now_unix_sec()
+                            std.sync.Shared.with_mutex(shared, { mut o =>
+                                let _ = flesh.agents.orchestrator_cleanup_expired_secrets(mut o, now_u)
+                                let _ = flesh.agents.orchestrator_tick_schedules(mut o, now_u)
+                            })
+                        }
+                        .Err(std.sync.RecvTimeoutError.Closed) => break
+                    }
+                    while run_one_worker_job(shared, cancel_gen) {}
+                }
+            }
+
+            let code = provide { DaemonApp(shared, shared_mesh, cancel_gen, wakeup_sink, web_root) } {
+                try {
+                    http.serve(port)?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("flesh-daemon I/O error (port $port)")
+                        1u8
+                    }
+                    _ => {
+                        std.sys.Stdio.eprintln("flesh-daemon route conflict")
+                        1u8
+                    }
+                }
+            }
+
+            std.sync.Sink.close(wakeup_sink)
+            std.tasks.Task.join_ok(move worker)
+            code
+        }
+    }
+}

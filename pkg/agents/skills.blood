@@ -1,0 +1,538 @@
+namespace flesh.agents
+
+fn has_skill_name(skills: Vec<SkillInfo>, name: str) -> bool {
+    for i in 0..skills.len() {
+        if skills[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn scan_skills_dir(dir: str, source: str, mut out: Vec<SkillInfo>) needs { std.sys.Fs } {
+    if dir.is_empty() { return }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for i in 0..entries.len() {
+        let ename = entries[i].name.clone()
+        if ename.starts_with(".") || has_skill_name(out, ename) {
+            continue
+        }
+        let skill_md = std.path.join(std.path.join(dir, ename), "SKILL.md")
+        let exists = try { std.sys.Fs.exists(skill_md)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            out.push(SkillInfo {
+                name: ename
+                source: source.clone()
+                path: skill_md
+            })
+        }
+    }
+}
+
+/// Discovers project-local (`.agents/skills`) and user-level (`~/.claude/skills`,
+/// `~/.codex/skills`, `~/.agents/skills`) SKILL.md definitions.
+pub fn discover_skills(project_path: str, home_dir: str) -> Vec<SkillInfo> needs { std.sys.Fs } {
+    let out: Vec<SkillInfo> = []
+    scan_skills_dir(std.path.join(project_path, ".agents/skills"), "project", mut out)
+    if !home_dir.is_empty() {
+        scan_skills_dir(std.path.join(home_dir, ".agents/skills"), "user", mut out)
+        scan_skills_dir(std.path.join(home_dir, ".claude/skills"), "claude", mut out)
+        scan_skills_dir(std.path.join(home_dir, ".codex/skills"), "codex", mut out)
+    }
+    out
+}
+
+pub fn find_skill(skills: Vec<SkillInfo>, name: str) -> Option<SkillInfo> {
+    for i in 0..skills.len() {
+        if skills[i].name == name {
+            return .Some(skills[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn load_skill_body(skill: SkillInfo) -> str needs { std.sys.Fs } {
+    let .Some(raw) = try_read_text(skill.path) else { return "" }
+    if raw.len() > 10000u64 {
+        let cut = raw.floor_char_boundary(10000u64)
+        "${raw[0..cut]}\n...(truncated)"
+    } else {
+        raw
+    }
+}
+
+@derive(Eq)
+pub enum PromptDirective {
+    Model { arg: str }
+    Agent { arg: str }
+    ListSkills
+    Adapt
+    Goal { arg: str }
+    ClearLogs
+    OpenSettings
+    InvokeSkill { name: str, rest: str }
+    HarnessSlash { raw: str }
+    Plain { text: str, referenced_skills: Vec<str> }
+}
+
+fn split_first_word(s: str) -> (str, str) {
+    let t = s.trim()
+    let sp = try { t.find(" ")? } catch { NotFound { .. } => return (t, "") }
+    let head = t[0..sp].clone()
+    let tail = t[sp + 1..t.len()].trim()
+    (head, tail)
+}
+
+fn is_skill_ident_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 95u8
+}
+
+/// Extracts `$skill-name` tokens from a prompt.
+pub fn extract_dollar_skills(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == 36u8 {
+            let prev_ok = i == 0u64 || bs[i - 1] == 32u8 || bs[i - 1] == 10u8 || bs[i - 1] == 9u8
+            if prev_ok && i + 1 < bs.len() && is_skill_ident_byte(bs[i + 1]) {
+                let start = i + 1
+                let j = start
+                while j < bs.len() && is_skill_ident_byte(bs[j]) {
+                    j += 1
+                }
+                let tok = s[start..j].clone()
+                if !tok.is_empty() && !out.contains(tok.clone()) {
+                    out.push(tok)
+                }
+                i = j
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Parses slash commands (`/model`, `/agent`, `/skills`, `/adapt`, `/clear`, `/settings`,
+/// `/skill:<name> ...`, or harness-passthrough `/...`) and `$skill` invocations.
+pub fn parse_prompt_directive(raw: str) -> PromptDirective {
+    let t = raw.trim()
+    if t.starts_with("/skill:") {
+        let (head, rest) = split_first_word(t)
+        let name = head[7..head.len()].clone()
+        if !name.is_empty() {
+            return PromptDirective.InvokeSkill { name, rest }
+        }
+    }
+    if t.starts_with("$") {
+        let (head, rest) = split_first_word(t)
+        let name = head[1..head.len()].clone()
+        if !name.is_empty() {
+            return PromptDirective.InvokeSkill { name, rest }
+        }
+    }
+    if t.starts_with("/") {
+        let (head, rest) = split_first_word(t)
+        if head == "/model" || head == "/models" {
+            return PromptDirective.Model { arg: rest }
+        }
+        if head == "/agent" || head == "/vessel" {
+            return PromptDirective.Agent { arg: rest }
+        }
+        if head == "/skills" {
+            return PromptDirective.ListSkills
+        }
+        if head == "/adapt" {
+            return PromptDirective.Adapt
+        }
+        if head == "/goal" {
+            return PromptDirective.Goal { arg: rest }
+        }
+        if head == "/clear" {
+            return PromptDirective.ClearLogs
+        }
+        if head == "/settings" {
+            return PromptDirective.OpenSettings
+        }
+        return PromptDirective.HarnessSlash { raw: t }
+    }
+    let refs = extract_dollar_skills(t)
+    PromptDirective.Plain { text: t, referenced_skills: move refs }
+}
+
+@derive(Eq)
+pub struct AutocompleteItem {
+    pub insert_text: str
+    pub display: str
+    pub detail: str
+    pub kind: str
+}
+
+fn find_last_token_start(s: str) -> u64 {
+    let bs = std.bytes.of_str(s)
+    let i = bs.len()
+    while i > 0u64 {
+        let b = bs[i - 1u64]
+        if b == 32u8 || b == 10u8 || b == 9u8 {
+            return i
+        }
+        i -= 1u64
+    }
+    0u64
+}
+
+fn push_ac(mut out: Vec<AutocompleteItem>, item: AutocompleteItem) {
+    if out.len() >= 8u64 {
+        return
+    }
+    for i in 0..out.len() {
+        if out[i].display == item.display {
+            return
+        }
+    }
+    out.push(item.clone())
+}
+
+fn matches_query(haystack: str, query_low: str) -> bool {
+    query_low.is_empty() || haystack.lower().contains(query_low)
+}
+
+/// Computes context-aware inline autocomplete suggestions for:
+/// - `/model <id>`, `/agent <vessel>`, `/skill:<name>`
+/// - built-in Flesh `/commands` & harness `/slash` passthrough commands
+/// - `$skill` invocations anywhere in the prompt
+/// - `@ui[surface:component]` references to live A2UI elements
+pub fn compute_autocomplete_with_settings(
+    input: str,
+    active_agent: AgentKind,
+    settings: HarnessSettings,
+    skills: Vec<SkillInfo>,
+    store: flesh.a2ui.SurfaceStore,
+) -> Vec<AutocompleteItem> {
+    let pipe_slash = settings.pipe_slash_commands
+    let out: Vec<AutocompleteItem> = []
+    if input.is_empty() {
+        return out
+    }
+
+    // 1. Argument completion for `/model <query>` (uses enabled models in priority order!)
+    if input.starts_with("/model ") || input.starts_with("/models ") {
+        let sp = try { input.find(" ")? } catch { NotFound => return out }
+        let q = input[sp + 1u64..input.len()].trim().lower()
+        let ms = settings_enabled_models_for(settings, active_agent)
+        for i in 0..ms.len() {
+            let m = ms[i].clone()
+            if matches_query(m.id, q) || matches_query(m.label, q) {
+                let tag = if i == 0u64 { " · default" } else { "" }
+                push_ac(mut out, AutocompleteItem {
+                    insert_text: "/model ${m.id}"
+                    display: m.label
+                    detail: "${agent_label(active_agent)} · ${m.id}$tag"
+                    kind: "MODEL"
+                })
+            }
+        }
+        return out
+    }
+
+    // 2. Argument completion for `/agent <query>`
+    if input.starts_with("/agent ") || input.starts_with("/vessel ") {
+        let sp = try { input.find(" ")? } catch { NotFound => return out }
+        let q = input[sp + 1u64..input.len()].trim().lower()
+        let kinds: Vec<AgentKind> = [
+            AgentKind.Claude,
+            AgentKind.Antigravity,
+            AgentKind.OpenCode,
+            AgentKind.Codex,
+            AgentKind.Shell,
+        ]
+        for i in 0..kinds.len() {
+            let k = kinds[i]
+            let slug = agent_slug(k)
+            let lbl = agent_label(k)
+            if matches_query(slug, q) || matches_query(lbl, q) {
+                push_ac(mut out, AutocompleteItem {
+                    insert_text: "/agent $slug"
+                    display: lbl
+                    detail: "Switch vessel -> $slug"
+                    kind: "AGENT"
+                })
+            }
+        }
+        return out
+    }
+
+    // 2b. Argument completion for `/goal <query>`
+    if input.starts_with("/goal ") {
+        let q = input[6u64..input.len()].trim().lower()
+        if q.is_empty() || "clear".starts_with(q) {
+            push_ac(mut out, AutocompleteItem {
+                insert_text: "/goal clear"
+                display: "/goal clear"
+                detail: "Stop pursuing & clear active persistent goal"
+                kind: "CMD"
+            })
+        }
+        return out
+    }
+
+    let tok_start = find_last_token_start(input)
+    if tok_start >= input.len() {
+        return out
+    }
+    let prefix = input[0..tok_start].clone()
+    let tok = input[tok_start..input.len()].clone()
+
+    // 3. `$skill` completion anywhere in the prompt
+    if tok.starts_with("$") {
+        let q = tok[1..tok.len()].lower()
+        // Prefix matches first
+        for i in 0..skills.len() {
+            let sk = skills[i].clone()
+            if q.is_empty() || sk.name.lower().starts_with(q) {
+                push_ac(mut out, AutocompleteItem {
+                    insert_text: "${prefix}$$${sk.name} "
+                    display: "$$${sk.name}"
+                    detail: "${sk.source} skill"
+                    kind: "SKILL"
+                })
+            }
+        }
+        // Substring matches second
+        for i in 0..skills.len() {
+            let sk = skills[i].clone()
+            if !q.is_empty() && sk.name.lower().contains(q) {
+                push_ac(mut out, AutocompleteItem {
+                    insert_text: "${prefix}$$${sk.name} "
+                    display: "$$${sk.name}"
+                    detail: "${sk.source} skill"
+                    kind: "SKILL"
+                })
+            }
+        }
+        return out
+    }
+
+    // 4. `/skill:<name>` completion
+    if tok.starts_with("/skill:") {
+        let q = tok[7..tok.len()].lower()
+        for i in 0..skills.len() {
+            let sk = skills[i].clone()
+            if q.is_empty() || sk.name.lower().starts_with(q) {
+                push_ac(mut out, AutocompleteItem {
+                    insert_text: "${prefix}/skill:${sk.name} "
+                    display: "/skill:${sk.name}"
+                    detail: "${sk.source} skill"
+                    kind: "SKILL"
+                })
+            }
+        }
+        for i in 0..skills.len() {
+            let sk = skills[i].clone()
+            if !q.is_empty() && sk.name.lower().contains(q) {
+                push_ac(mut out, AutocompleteItem {
+                    insert_text: "${prefix}/skill:${sk.name} "
+                    display: "/skill:${sk.name}"
+                    detail: "${sk.source} skill"
+                    kind: "SKILL"
+                })
+            }
+        }
+        return out
+    }
+
+    // 5. Leading `/` slash commands (built-in Flesh commands + harness slash commands + skills)
+    if tok.starts_with("/") && tok_start == 0u64 {
+        let q = tok[1..tok.len()].lower()
+        let builtins: Vec<(str, str, str, str)> = [
+            ("/model ", "/model", "Switch model for active agent", "CMD"),
+            ("/goal ", "/goal", "Set a persistent goal — never settles until reached", "CMD"),
+            ("/agent ", "/agent", "Switch active agent vessel", "CMD"),
+            ("/skill:", "/skill:<name>", "Invoke a discovered skill", "CMD"),
+            ("/skills", "/skills", "List all discovered skills", "CMD"),
+            ("/settings", "/settings", "Open Settings & Environments", "CMD"),
+            ("/clear", "/clear", "Clear live agent event stream & history", "CMD"),
+            ("/adapt", "/adapt", "Incrementally adapt workspace UI", "CMD"),
+        ]
+        for i in 0..builtins.len() {
+            let (ins, disp, det, knd) = builtins[i].clone()
+            if matches_query(disp, q) || matches_query(det, q) {
+                push_ac(mut out, AutocompleteItem {
+                    insert_text: ins
+                    display: disp
+                    detail: det
+                    kind: knd
+                })
+            }
+        }
+        if pipe_slash {
+            let harness: Vec<(str, str, str)> = [
+                ("/plan ", "/plan", "Step-by-step planning (harness)"),
+                ("/compact", "/compact", "Compact context window (harness)"),
+                ("/review ", "/review", "Review current diff / PR (harness)"),
+                ("/commit", "/commit", "Generate commit message (harness)"),
+                ("/boost ", "/boost", "Deep analysis & verification (harness)"),
+            ]
+            for i in 0..harness.len() {
+                let (ins, disp, det) = harness[i].clone()
+                if matches_query(disp, q) || matches_query(det, q) {
+                    push_ac(mut out, AutocompleteItem {
+                        insert_text: ins
+                        display: disp
+                        detail: det
+                        kind: "HARNESS"
+                    })
+                }
+            }
+        }
+        // Also surface matching skills under `/<query>` when query is non-empty
+        if !q.is_empty() {
+            for i in 0..skills.len() {
+                let sk = skills[i].clone()
+                if sk.name.lower().contains(q) {
+                    push_ac(mut out, AutocompleteItem {
+                        insert_text: "/skill:${sk.name} "
+                        display: "/skill:${sk.name}"
+                        detail: "${sk.source} skill"
+                        kind: "SKILL"
+                    })
+                }
+            }
+        }
+        return out
+    }
+
+    // 6. `@` live A2UI element reference completion (`@ui[surface:component]`)
+    if tok.starts_with("@") {
+        let q = tok[1..tok.len()].lower()
+        for si in 0..store.surfaces.len() {
+            let surf = store.surfaces[si].clone()
+            for ci in 0..surf.components.len() {
+                let c = surf.components[ci].clone()
+                if c.id == surf.root_id { continue }
+                match c.kind {
+                    flesh.a2ui.ComponentKind.Column | flesh.a2ui.ComponentKind.Row => continue
+                    _ => {}
+                }
+                let ref_str = "@ui[${surf.id}:${c.id}]"
+                let lbl = flesh.a2ui.surface_resolve_str(surf, c.label)
+                let txt = if lbl.is_empty() { flesh.a2ui.surface_resolve_str(surf, c.text) } else { lbl }
+                let kname = flesh.a2ui.component_kind_name(c.kind)
+                if matches_query(ref_str, q) || matches_query(txt, q) || matches_query(kname, q) {
+                    let det = if txt.is_empty() { kname } else { "$kname · $txt" }
+                    push_ac(mut out, AutocompleteItem {
+                        insert_text: "${prefix}$ref_str "
+                        display: ref_str
+                        detail: det
+                        kind: "UI"
+                    })
+                }
+            }
+        }
+        return out
+    }
+
+    out
+}
+
+/// Context-aware autocomplete including project-first `@agent` mention ranking:
+///   1. Same-project active agents matching prefix (then substring)
+///   2. Same-project archived agents matching prefix (then substring)
+///   3. Cross-project active agents (immediately promoted to top if none in same project match!)
+///   4. Cross-project archived agents
+///   5. `@ui[surface:component]` element refs
+pub fn compute_autocomplete_full(
+    input: str,
+    active_agent: AgentKind,
+    settings: HarnessSettings,
+    skills: Vec<SkillInfo>,
+    store: flesh.a2ui.SurfaceStore,
+    agents: Vec<AgentNode>,
+    active_project_path: str,
+) -> Vec<AutocompleteItem> {
+    let tok_start = find_last_token_start(input)
+    let prefix = input[0..tok_start].clone()
+    let tok = input[tok_start..input.len()].clone()
+    if tok.starts_with("@") && !tok.starts_with("@ui[") {
+        let q = tok[1..tok.len()].lower()
+        let out: Vec<AutocompleteItem> = []
+
+        // 4-pass project-first ranking:
+        // pass 0: same-project active (starts_with)
+        // pass 1: same-project active (contains)
+        // pass 2: same-project archived (starts_with/contains)
+        // pass 3: other-project active (starts_with)
+        // pass 4: other-project active (contains)
+        // pass 5: other-project archived (starts_with/contains)
+        for pass in 0..6u64 {
+            let want_same = pass < 3u64
+            let want_arch = pass == 2u64 || pass == 5u64
+            let prefix_only = pass == 0u64 || pass == 3u64
+            for i in 0..agents.len() {
+                let ag = agents[i].clone()
+                let is_same = !active_project_path.is_empty() && ag.project_path == active_project_path
+                if is_same != want_same { continue }
+                let is_arch = ag.status == "archived"
+                if is_arch != want_arch { continue }
+
+                let h_low = ag.handle.lower()
+                let t_low = ag.title.lower()
+                let matched = if q.is_empty() {
+                    true
+                } else if prefix_only {
+                    h_low.starts_with(q) || t_low.starts_with(q)
+                } else {
+                    h_low.contains(q) || t_low.contains(q)
+                }
+                if !matched { continue }
+
+                let disp = "@${ag.handle}"
+                let already = for j in 0..out.len() {
+                    if out[j].display == disp {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if already { continue }
+
+                let proj_note = if is_same { "this project" } else { ag.project_id.clone() }
+                let st_note = if is_arch { "archived · auto-unarchives" } else { ag.status.clone() }
+                let det = "$proj_note · $st_note"
+                push_ac(mut out, AutocompleteItem {
+                    insert_text: "${prefix}@${ag.handle} "
+                    display: disp
+                    detail: det
+                    kind: "AGENT"
+                })
+            }
+        }
+
+        // Append @ui[...] component references after agent matches (or when typing @ui)
+        if q.is_empty() || "ui".starts_with(q) || q.starts_with("ui") || out.is_empty() {
+            let ui_items = compute_autocomplete_with_settings(input, active_agent, settings, skills, store)
+            for ui_i in 0..ui_items.len() {
+                push_ac(mut out, ui_items[ui_i].clone())
+            }
+        }
+        return out
+    }
+    compute_autocomplete_with_settings(input, active_agent, settings, skills, store)
+}
+
+pub fn compute_autocomplete(
+    input: str,
+    active_agent: AgentKind,
+    skills: Vec<SkillInfo>,
+    store: flesh.a2ui.SurfaceStore,
+    pipe_slash: bool,
+) -> Vec<AutocompleteItem> {
+    let s = settings_default()
+    s.pipe_slash_commands = pipe_slash
+    compute_autocomplete_with_settings(input, active_agent, s, skills, store)
+}

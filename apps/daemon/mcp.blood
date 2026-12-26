@@ -1,0 +1,626 @@
+namespace flesh.daemon
+
+fn mcp_str_arg(args: flesh.a2ui.JsonVal, key: str) -> str {
+    match flesh.a2ui.json_get_path(args, "/$key") {
+        .Some(v) => flesh.a2ui.json_val_display(v)
+        .None => ""
+    }
+}
+
+fn mcp_bool_arg(args: flesh.a2ui.JsonVal, key: str, default_val: bool) -> bool {
+    match flesh.a2ui.json_get_path(args, "/$key") {
+        .Some(flesh.a2ui.JsonVal.Bool(b)) => b
+        .Some(flesh.a2ui.JsonVal.Str(s)) => s == "true" || s == "1"
+        _ => default_val
+    }
+}
+
+fn mcp_u64_arr_arg(args: flesh.a2ui.JsonVal, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match flesh.a2ui.json_get_path(args, "/$key") {
+        .Some(flesh.a2ui.JsonVal.Arr(items)) => {
+            for i in 0..items.len() {
+                match items[i] {
+                    flesh.a2ui.JsonVal.Int(n) => if n >= 0i64 { out.push(n.to_u64()) }
+                    flesh.a2ui.JsonVal.Float(f) => if f >= 0.0 { out.push(f.to_u64()) }
+                    flesh.a2ui.JsonVal.Str(s) => {
+                        let v = try { std.num.parse_u64(s.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+                        if v > 0u64 {
+                            out.push(v)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn mcp_u64_arg(args: flesh.a2ui.JsonVal, key: str, default_val: u64) -> u64 {
+    match flesh.a2ui.json_get_path(args, "/$key") {
+        .Some(flesh.a2ui.JsonVal.Int(n)) => if n >= 0i64 { n.to_u64() } else { default_val }
+        .Some(flesh.a2ui.JsonVal.Float(f)) => if f >= 0.0 { f.to_u64() } else { default_val }
+        .Some(flesh.a2ui.JsonVal.Str(s)) => try { std.num.parse_u64(s.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => default_val }
+        _ => default_val
+    }
+}
+
+fn mcp_questions_arg(args: flesh.a2ui.JsonVal) -> Vec<flesh.agents.QuestionItem> {
+    let out: Vec<flesh.agents.QuestionItem> = []
+    let qs_val = match flesh.a2ui.json_get_path(args, "/questions") {
+        .Some(v) => v
+        .None => return out
+    }
+    match qs_val {
+        flesh.a2ui.JsonVal.Arr(items) => {
+            for i in 0..items.len() {
+                let q = items[i].clone()
+                let qtext = mcp_str_arg(q, "question")
+                if qtext.is_empty() { qtext = mcp_str_arg(q, "prompt") }
+                if qtext.is_empty() { continue }
+                let qid = mcp_str_arg(q, "id")
+                if qid.is_empty() { qid = "q${i + 1u64}" }
+                let hdr = mcp_str_arg(q, "header")
+                let multi = mcp_bool_arg(q, "multi_select", false)
+                    || mcp_bool_arg(q, "is_multi_select", false)
+                    || mcp_bool_arg(q, "multiSelect", false)
+                let allow_other = mcp_bool_arg(q, "allow_other", true)
+                let opts: Vec<flesh.agents.QuestionOption> = []
+                if flesh.a2ui.json_get_path(q, "/options") is .Some(flesh.a2ui.JsonVal.Arr(oarr)) {
+                    for oi in 0..oarr.len() {
+                        match oarr[oi].clone() {
+                            flesh.a2ui.JsonVal.Str(lbl) => {
+                                if !lbl.trim().is_empty() {
+                                    opts.push(flesh.agents.QuestionOption { label: lbl.trim(), description: "" })
+                                }
+                            }
+                            flesh.a2ui.JsonVal.Obj(entries) => {
+                                let ov = flesh.a2ui.JsonVal.Obj(move entries)
+                                let lbl = mcp_str_arg(ov, "label")
+                                if lbl.is_empty() { lbl = mcp_str_arg(ov, "text") }
+                                let desc = mcp_str_arg(ov, "description")
+                                if !lbl.trim().is_empty() {
+                                    opts.push(flesh.agents.QuestionOption { label: lbl.trim(), description: desc.trim() })
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                out.push(flesh.agents.QuestionItem {
+                    id: qid
+                    header: hdr
+                    question: qtext
+                    options: move opts
+                    multi_select: multi
+                    allow_other
+                })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn mcp_json_rpc_ok(id_json: str, result_json: str) -> http.Response {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$result_json}"
+    with_cors(
+        http.Response.text(200u16, body)
+            .with_header("Content-Type", "application/json; charset=utf-8"),
+    )
+}
+
+fn mcp_json_rpc_err(id_json: str, code: i64, msg: str) -> http.Response {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":$code,\"message\":${std.json.encode(msg)}}}"
+    with_cors(
+        http.Response.text(200u16, body)
+            .with_header("Content-Type", "application/json; charset=utf-8"),
+    )
+}
+
+fn mcp_tool_text_result(id_json: str, text: str, is_error: bool) -> http.Response {
+    let res = "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":${if is_error { "true" } else { "false" }}}"
+    mcp_json_rpc_ok(id_json, res)
+}
+
+fn mcp_tools_list_json() -> str {
+    """
+{"tools":[
+  {"name":"flesh_spawn_agent","description":"Spawn a FLESH subagent with an initial task instruction. Returns its agent_id and @handle immediately while it runs asynchronously.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Initial task instruction for the subagent"},"name":{"type":"string","description":"Optional short @handle slug (e.g. auth-audit)"},"parent_id":{"type":"string","description":"Optional parent agent id"},"project":{"type":"string","description":"Optional target project name, id, or path (defaults to current project)"},"harness":{"type":"string","description":"Optional harness: claude, codex, antigravity, opencode, shell"},"model":{"type":"string","description":"Optional model id"},"effort":{"type":"string","description":"Optional effort level: low, medium, high, xhigh"},"isolation":{"type":"string","enum":["shared","worktree"],"description":"shared or worktree"}},"required":["task"]}},
+  {"name":"flesh_message_agent","description":"Send a message to any FLESH agent by @handle or id (or @workspace), even in another project. Automatically unarchives the target if archived. Supports mode='steer' (default: interrupts active turn & jumps to front) or mode='queue' (appends FIFO without interrupting).","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target @handle, agent_id, or @workspace"},"message":{"type":"string","description":"Message content"},"from_id":{"type":"string","description":"Optional sender agent_id"},"mode":{"type":"string","enum":["steer","queue"],"default":"steer","description":"steer (default) interrupts active turn & jumps to front; queue appends FIFO without interrupting"}},"required":["target","message"]}},
+  {"name":"flesh_return_result","description":"Return the complete final result to the parent agent/workspace and auto-archive yourself.","inputSchema":{"type":"object","properties":{"agent_id":{"type":"string","description":"Your agent_id or @handle"},"summary":{"type":"string","description":"Concise one-line answer/outcome"},"details":{"type":"string","description":"Full result answering/completing the task"}},"required":["agent_id","summary"]}},
+  {"name":"flesh_unarchive_agent","description":"Explicitly unarchive an archived agent and optionally send a new follow-up message.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target @handle or agent_id"},"message":{"type":"string","description":"Optional follow-up instruction"}},"required":["target"]}},
+  {"name":"flesh_list_agents","description":"List active and archived FLESH agents across all projects with their @handles, hierarchy, status, and returned summaries.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Optional project filter"},"include_archived":{"type":"boolean","description":"Include archived agents (default true)"}}}},
+  {"name":"flesh_read_agent","description":"Read an agent's returned result and recent transcript logs without waking or unarchiving it.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target @handle or agent_id"}},"required":["target"]}},
+  {"name":"flesh_cancel_agent","description":"Stop/cancel a running subagent.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target @handle or agent_id"}},"required":["target"]}},
+  {"name":"flesh_get_agent_queue","description":"Inspect the ordered queued messages waiting for a subagent or @workspace.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target @handle, agent_id, or @workspace"}},"required":["target"]}},
+  {"name":"flesh_merge_agent_queue","description":"Merge two or more queued messages (in the exact order of ids) into a single queued message.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target @handle, agent_id, or @workspace"},"ids":{"type":"array","items":{"type":"integer"},"description":"Ordered list of 2+ queued message IDs to merge into one"},"separator":{"type":"string","description":"Optional separator between merged messages (default blank line)"}},"required":["target","ids"]}},
+  {"name":"flesh_cancel_agent_queue","description":"Cancel/remove one or more queued messages from a subagent or @workspace queue.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target @handle, agent_id, or @workspace"},"ids":{"type":"array","items":{"type":"integer"},"description":"Queued message IDs to cancel"}},"required":["target","ids"]}},
+  {"name":"flesh_force_send_agent_queue","description":"Force-send one or more queued messages immediately (interrupting the active turn). Force-sending 2+ messages atomically merges them into one single steered message.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target @handle, agent_id, or @workspace"},"ids":{"type":"array","items":{"type":"integer"},"description":"Ordered list of 1+ queued message IDs to force-send atomically"}},"required":["target","ids"]}},
+  {"name":"flesh_reorder_agent_queue","description":"Reorder the queued messages for a subagent or @workspace to match the given ordered list of message IDs.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target @handle, agent_id, or @workspace"},"ids":{"type":"array","items":{"type":"integer"},"description":"Desired ordered list of queued message IDs"}},"required":["target","ids"]}},
+  {"name":"flesh_get_usage","description":"Retrieve live FLESH usage telemetry: provider rate-limit windows (Session/Weekly % used, pace %, reset countdowns), token counts, and USD spend. Requires user permission (allow_agent_usage_access).","inputSchema":{"type":"object","properties":{"provider":{"type":"string","description":"Optional provider filter: all, claude, antigravity, codex, opencode"}}}},
+  {"name":"flesh_complete_goal","description":"Mark the active persistent FLESH goal for the current project as 100% achieved and verified, ending the autonomous persistence loop.","inputSchema":{"type":"object","properties":{"summary":{"type":"string","description":"Concise summary of how the goal was achieved and verified"}},"required":["summary"]}},
+  {"name":"flesh_request_secret","description":"Ask the user securely for a password, API token, PIN, pairing code, or sudo password. Kept completely out of chat and logs: written to a private 0600 file readable for ttl_hours (default 24h). End your turn after calling this; FLESH automatically resumes you with the private file path once the user clicks Save securely (for sudo: sudo -S -p '' <cmd> < path).","inputSchema":{"type":"object","properties":{"title":{"type":"string","description":"Short label shown to the user (e.g. 'sudo password', 'Modrinth API token')"},"reason":{"type":"string","description":"Why this secret is needed"},"agent_id":{"type":"string","description":"Optional calling agent_id"},"delivery":{"type":"string","enum":["file"],"default":"file","description":"Private 0600 file path delivery"},"ttl_hours":{"type":"integer","default":24,"description":"How many hours the private file remains valid (1-168)"}},"required":["title","reason"]}},
+  {"name":"flesh_ask_user","description":"Interview the user with a structured multiple-choice / free-text questionnaire (like native Plan Mode). End your turn after calling this; FLESH displays the interactive card and automatically resumes you with the user's structured answers.","inputSchema":{"type":"object","properties":{"title":{"type":"string","description":"Short questionnaire title"},"reason":{"type":"string","description":"Optional context sentence"},"agent_id":{"type":"string","description":"Optional calling agent_id"},"questions":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"header":{"type":"string"},"question":{"type":"string"},"multi_select":{"type":"boolean"},"allow_other":{"type":"boolean"},"options":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"description":{"type":"string"}},"required":["label"]}}},"required":["question"]}}},"required":["questions"]}},
+  {"name":"flesh_ask_user_async","description":"Send a non-blocking async question (Codex-style) to the user. Returns immediately with prompt_id so you can keep working without pausing; when the user answers later, FLESH delivers the answer automatically and makes it readable via flesh_check_question.","inputSchema":{"type":"object","properties":{"title":{"type":"string","description":"Short title"},"reason":{"type":"string","description":"Optional context"},"agent_id":{"type":"string","description":"Optional calling agent_id"},"questions":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"header":{"type":"string"},"question":{"type":"string"},"multi_select":{"type":"boolean"},"allow_other":{"type":"boolean"},"options":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"description":{"type":"string"}},"required":["label"]}}},"required":["question"]}}},"required":["questions"]}},
+  {"name":"flesh_check_question","description":"Check the status and answers (or secret file path / approval decision) of any prompt by prompt_id, or list all prompts if prompt_id is omitted.","inputSchema":{"type":"object","properties":{"prompt_id":{"type":"string","description":"Optional prompt_id returned by flesh_ask_user_async, flesh_ask_user, flesh_request_secret, or flesh_request_approval"}}}},
+  {"name":"flesh_request_approval","description":"Request explicit user approval before running a destructive or privileged action (e.g. rm -rf, git push --force, production deploy, nixos-rebuild switch). Shows an approval card with exact command preview + Approve once / Always allow for project / Deny. If already allowed by a project rule, returns auto_approved=true immediately; otherwise end your turn and FLESH automatically resumes you once the user decides.","inputSchema":{"type":"object","properties":{"title":{"type":"string","description":"Short action summary (e.g. 'Force-push main', 'Rebuild NixOS system')"},"command":{"type":"string","description":"Exact command or action preview shown to the user"},"reason":{"type":"string","description":"Why this action is necessary and what it affects"},"risk":{"type":"string","enum":["low","medium","high","critical"],"default":"high","description":"Risk level badge"},"agent_id":{"type":"string","description":"Optional calling agent_id"}},"required":["command"]}},
+  {"name":"flesh_schedule_task","description":"Create a one-shot timer, recurring interval, or 5-field UTC cron job inside the FLESH daemon. Persists across daemon restarts and automatically dispatches the prompt into the project workspace or target agent when due.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"Instruction prompt dispatched when the schedule fires"},"title":{"type":"string","description":"Optional short display title"},"target_agent":{"type":"string","default":"workspace","description":"Target @handle, agent_id, or 'workspace'"},"delay_seconds":{"type":"integer","description":"One-shot delay in seconds from now"},"run_at_unix":{"type":"integer","description":"One-shot exact UTC Unix epoch timestamp"},"interval_seconds":{"type":"integer","description":"Recurring interval in seconds (min 10s)"},"cron":{"type":"string","description":"Standard 5-field UTC cron expression: 'min hour dom month dow' (e.g. '0 5 * * *' or '*/15 * * * *')"},"max_runs":{"type":"integer","default":0,"description":"Optional max trigger count (0 = unlimited)"}},"required":["prompt"]}},
+  {"name":"flesh_list_schedules","description":"List scheduled timers and cron jobs in the FLESH daemon.","inputSchema":{"type":"object","properties":{"include_inactive":{"type":"boolean","default":false,"description":"Include completed and cancelled schedules"}}}},
+  {"name":"flesh_cancel_schedule","description":"Cancel an active scheduled task or cron job by id.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"Schedule id returned by flesh_schedule_task"}},"required":["id"]}},
+  {"name":"flesh_notify_user","description":"Send a lightweight non-blocking toast and browser/mobile push notification to the user (works over Tailscale HTTPS for background milestone or error alerts).","inputSchema":{"type":"object","properties":{"title":{"type":"string","description":"Short notification headline"},"body":{"type":"string","description":"Optional details"},"level":{"type":"string","enum":["info","success","warning","error"],"default":"info","description":"Notification severity"},"agent_id":{"type":"string","description":"Optional calling agent_id"}},"required":["title"]}},
+  {"name":"flesh_ui_inject","description":"Surgically inject or update A2UI components directly into the live FLESH workspace without rewriting the entire UI tree. Use position='above' (prepend), 'below' (append), 'replace' (in-place upsert by id), or 'new_tab' (open a new workspace surface tab). Honors all user Locked and Liked elements.","inputSchema":{"type":"object","properties":{"components":{"type":"array","description":"Array of A2UI component objects (each with id, component, and properties such as label, text, children, items, etc.)"},"position":{"type":"string","enum":["below","above","replace","new_tab"],"default":"below","description":"Where to place the injected component(s)"},"surface_id":{"type":"string","default":"workspace","description":"Target surface id (defaults to 'workspace', or new id for 'new_tab')"},"title":{"type":"string","description":"Tab title when position='new_tab'"},"anchor_id":{"type":"string","description":"Optional existing component id to insert immediately above or below"}},"required":["components"]}}
+]}
+"""
+}
+
+/// Handles JSON-RPC 2.0 MCP requests at `POST /mcp` so Claude, Codex, Antigravity,
+/// and OpenCode can natively invoke all FLESH multi-agent coordination tools.
+pub fn handle_mcp_request(
+    raw_body: str,
+    state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
+    cancel_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+    wakeup: std.sync.Sink<u64>,
+) -> http.Response needs { std.sys.Fs, flesh.mesh.Crypto } {
+    let root = try { flesh.a2ui.parse_json_val(raw_body)? } catch {
+        flesh.a2ui.ParseError { .. } => return mcp_json_rpc_err("null", -32700i64, "invalid JSON-RPC payload")
+    }
+    let id_json = match flesh.a2ui.json_get_path(root, "/id") {
+        .Some(v) => flesh.a2ui.json_encode_val(v)
+        .None => "null"
+    }
+    let method = match flesh.a2ui.json_get_path(root, "/method") {
+        .Some(v) => flesh.a2ui.json_val_display(v)
+        .None => ""
+    }
+
+    if method == "initialize" {
+        return mcp_json_rpc_ok(
+            id_json,
+            "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"flesh\",\"version\":\"0.1.0\"}}",
+        )
+    }
+    if method == "notifications/initialized" || method == "ping" {
+        return mcp_json_rpc_ok(id_json, "{}")
+    }
+    if method == "tools/list" {
+        return mcp_json_rpc_ok(id_json, mcp_tools_list_json())
+    }
+    if method != "tools/call" {
+        return mcp_json_rpc_err(id_json, -32601i64, "method not found: $method")
+    }
+
+    let tool_name = match flesh.a2ui.json_get_path(root, "/params/name") {
+        .Some(v) => flesh.a2ui.json_val_display(v)
+        .None => ""
+    }
+    let args = match flesh.a2ui.json_get_path(root, "/params/arguments") {
+        .Some(v) => v
+        .None => flesh.a2ui.JsonVal.Obj([])
+    }
+
+    if tool_name == "flesh_spawn_agent" {
+        let req = flesh.agents.SpawnAgentReq {
+            task: mcp_str_arg(args, "task")
+            name: mcp_str_arg(args, "name")
+            parent_id: mcp_str_arg(args, "parent_id")
+            project: mcp_str_arg(args, "project")
+            harness: mcp_str_arg(args, "harness")
+            model: mcp_str_arg(args, "model")
+            effort: mcp_str_arg(args, "effort")
+            permission_mode: mcp_str_arg(args, "permission_mode")
+            isolation: if mcp_str_arg(args, "isolation") == "worktree" { "worktree" } else { "shared" }
+        }
+        let res = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_spawn_agent(mut o, req)
+        })
+        return match move res {
+            .Ok(node) => {
+                let _ = wakeup.try_send(1u64)
+                mcp_tool_text_result(id_json, std.json.encode(node), false)
+            }
+            .Err(err) => mcp_tool_text_result(id_json, err, true)
+        }
+    }
+
+    if tool_name == "flesh_message_agent" {
+        let req = flesh.agents.MessageAgentReq {
+            target: mcp_str_arg(args, "target")
+            message: mcp_str_arg(args, "message")
+            from_id: mcp_str_arg(args, "from_id")
+            from_handle: mcp_str_arg(args, "from_handle")
+            mode: if mcp_str_arg(args, "mode").lower() == "queue" { "queue" } else { "steer" }
+        }
+        let res = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_message_agent(mut o, req)
+        })
+        return match move res {
+            .Ok((node, should_interrupt)) => {
+                if should_interrupt {
+                    bump_cancel_gen(cancel_gen)
+                }
+                let _ = wakeup.try_send(1u64)
+                mcp_tool_text_result(id_json, std.json.encode(node), false)
+            }
+            .Err(err) => mcp_tool_text_result(id_json, err, true)
+        }
+    }
+
+    if tool_name == "flesh_return_result" {
+        let req = flesh.agents.ReturnResultReq {
+            agent_id: mcp_str_arg(args, "agent_id")
+            summary: mcp_str_arg(args, "summary")
+            details: mcp_str_arg(args, "details")
+        }
+        let res = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_return_result(mut o, req)
+        })
+        return match move res {
+            .Ok(node) => {
+                let _ = wakeup.try_send(1u64)
+                mcp_tool_text_result(id_json, std.json.encode(node), false)
+            }
+            .Err(err) => mcp_tool_text_result(id_json, err, true)
+        }
+    }
+
+    if tool_name == "flesh_unarchive_agent" {
+        let req = flesh.agents.UnarchiveAgentReq {
+            target: mcp_str_arg(args, "target")
+            message: mcp_str_arg(args, "message")
+        }
+        let res = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_unarchive_agent(mut o, req)
+        })
+        return match move res {
+            .Ok(node) => {
+                if !req.message.trim().is_empty() {
+                    let _ = wakeup.try_send(1u64)
+                }
+                mcp_tool_text_result(id_json, std.json.encode(node), false)
+            }
+            .Err(err) => mcp_tool_text_result(id_json, err, true)
+        }
+    }
+
+    if tool_name == "flesh_list_agents" {
+        let proj_filter = mcp_str_arg(args, "project").lower()
+        let inc_arch = mcp_bool_arg(args, "include_archived", true)
+        let list = std.sync.Shared.with_mutex(state, { o =>
+            let out: Vec<flesh.agents.AgentNode> = []
+            for i in 0..o.subagents.len() {
+                let a = o.subagents[i].clone()
+                if !inc_arch && a.status == "archived" { continue }
+                if !proj_filter.is_empty()
+                    && !a.project_id.lower().contains(proj_filter)
+                    && !a.project_path.lower().contains(proj_filter)
+                {
+                    continue
+                }
+                out.push(move a)
+            }
+            out
+        })
+        return mcp_tool_text_result(id_json, std.json.encode(list), false)
+    }
+
+    if tool_name == "flesh_read_agent" {
+        let target = mcp_str_arg(args, "target")
+        let found = std.sync.Shared.with_mutex(state, { o =>
+            match flesh.agents.find_agent_idx(o.subagents, target) {
+                .Some(idx) => Option.Some(o.subagents[idx].clone())
+                .None => Option.None
+            }
+        })
+        return match move found {
+            .Some(node) => mcp_tool_text_result(id_json, std.json.encode(node), false)
+            .None => mcp_tool_text_result(id_json, "agent not found: $target", true)
+        }
+    }
+
+    if tool_name == "flesh_cancel_agent" {
+        let target = mcp_str_arg(args, "target")
+        let res = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_cancel_subagent(mut o, target)
+        })
+        return match move res {
+            .Ok(node) => {
+                bump_cancel_gen(cancel_gen)
+                mcp_tool_text_result(id_json, std.json.encode(node), false)
+            }
+            .Err(err) => mcp_tool_text_result(id_json, err, true)
+        }
+    }
+
+    if tool_name == "flesh_get_usage" {
+        let prov = mcp_str_arg(args, "provider")
+        let now_u = flesh.mesh.Crypto.now_unix_sec()
+        let allowed_and_snap = std.sync.Shared.with_mutex(state, { mut o =>
+            if !o.settings.allow_agent_usage_access {
+                (false, flesh.agents.usage_default_snapshot())
+            } else {
+                flesh.agents.orchestrator_refresh_usage(mut o, now_u)
+                (true, flesh.agents.filter_usage_snapshot(o.usage, prov))
+            }
+        })
+        let (allowed, snap) = move allowed_and_snap
+        if !allowed {
+            return mcp_tool_text_result(id_json, "Agent access to FLESH usage data is disabled by the user in Usage settings.", true)
+        }
+        return mcp_tool_text_result(id_json, std.json.encode(snap), false)
+    }
+
+    if tool_name == "flesh_complete_goal" {
+        let summary = mcp_str_arg(args, "summary")
+        let done = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_complete_goal(mut o, summary)
+        })
+        if done {
+            return mcp_tool_text_result(id_json, "{\"ok\":true,\"status\":\"achieved\"}", false)
+        }
+        return mcp_tool_text_result(id_json, "No active persistent goal on the current project.", false)
+    }
+
+    if tool_name == "flesh_get_agent_queue" {
+        let target = mcp_str_arg(args, "target")
+        let res = std.sync.Shared.with_mutex(state, { o =>
+            flesh.agents.orchestrator_get_agent_queue(o, target)
+        })
+        return match move res {
+            .Ok(q) => mcp_tool_text_result(id_json, std.json.encode(q), false)
+            .Err(err) => mcp_tool_text_result(id_json, err, true)
+        }
+    }
+
+    if tool_name == "flesh_merge_agent_queue" {
+        let target = mcp_str_arg(args, "target")
+        let ids = mcp_u64_arr_arg(args, "ids")
+        let sep = mcp_str_arg(args, "separator")
+        let res = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_merge_agent_queue(mut o, target, ids, sep)
+        })
+        return match move res {
+            .Ok(merged) => mcp_tool_text_result(id_json, std.json.encode(merged), false)
+            .Err(err) => mcp_tool_text_result(id_json, err, true)
+        }
+    }
+
+    if tool_name == "flesh_cancel_agent_queue" {
+        let target = mcp_str_arg(args, "target")
+        let ids = mcp_u64_arr_arg(args, "ids")
+        let res = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_cancel_agent_queue(mut o, target, ids)
+        })
+        return match move res {
+            .Ok(removed) => mcp_tool_text_result(id_json, "{\"ok\":true,\"cancelled\":$removed}", false)
+            .Err(err) => mcp_tool_text_result(id_json, err, true)
+        }
+    }
+
+    if tool_name == "flesh_force_send_agent_queue" {
+        let target = mcp_str_arg(args, "target")
+        let ids = mcp_u64_arr_arg(args, "ids")
+        let res = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_force_send_agent_queue(mut o, target, ids)
+        })
+        return match move res {
+            .Ok((sent, should_interrupt)) => {
+                if should_interrupt {
+                    bump_cancel_gen(cancel_gen)
+                }
+                let _ = wakeup.try_send(1u64)
+                mcp_tool_text_result(id_json, std.json.encode(sent), false)
+            }
+            .Err(err) => mcp_tool_text_result(id_json, err, true)
+        }
+    }
+
+    if tool_name == "flesh_reorder_agent_queue" {
+        let target = mcp_str_arg(args, "target")
+        let ids = mcp_u64_arr_arg(args, "ids")
+        let res = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_reorder_agent_queue(mut o, target, ids)
+        })
+        return match move res {
+            .Ok(q) => mcp_tool_text_result(id_json, std.json.encode(q), false)
+            .Err(err) => mcp_tool_text_result(id_json, err, true)
+        }
+    }
+
+    if tool_name == "flesh_request_secret" {
+        let title = mcp_str_arg(args, "title")
+        let reason = mcp_str_arg(args, "reason")
+        let agent_id = mcp_str_arg(args, "agent_id")
+        let delivery = mcp_str_arg(args, "delivery")
+        let ttl = mcp_u64_arg(args, "ttl_hours", 24u64)
+        let now_u = flesh.mesh.Crypto.now_unix_sec()
+        let created = std.sync.Shared.with_mutex(state, { mut o =>
+            let _ = flesh.agents.orchestrator_cleanup_expired_secrets(mut o, now_u)
+            flesh.agents.orchestrator_create_secret_prompt(mut o, flesh.agents.SecretPromptSpec {
+                title
+                reason
+                agent_id
+                delivery
+                ttl_hours: ttl
+            })
+        })
+        let out = "{\"prompt_id\":${std.json.encode(created.id)},\"status\":\"pending\",\"wait_for_user\":true,\"delivery\":\"file\",\"ttl_hours\":${created.ttl_hours},\"note\":\"Secret request displayed securely in FLESH UI (kept out of chat). End your turn and wait — FLESH will automatically resume you with the private 0600 file path as soon as the user clicks Save securely or Decline.\"}"
+        return mcp_tool_text_result(id_json, out, false)
+    }
+
+    if tool_name == "flesh_ask_user" {
+        let title = mcp_str_arg(args, "title")
+        let reason = mcp_str_arg(args, "reason")
+        let agent_id = mcp_str_arg(args, "agent_id")
+        let qs = mcp_questions_arg(args)
+        if qs.is_empty() {
+            return mcp_tool_text_result(id_json, "at least one question is required", true)
+        }
+        let created = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_create_question_prompt(mut o, flesh.agents.QuestionPromptSpec {
+                title
+                reason
+                agent_id
+                blocking: true
+                source: "mcp"
+                questions: qs
+            })
+        })
+        let out = "{\"prompt_id\":${std.json.encode(created.id)},\"status\":\"pending\",\"wait_for_user\":true,\"note\":\"Questionnaire displayed in FLESH UI. End your turn and wait — FLESH will automatically resume you with the user's structured answers as soon as they submit.\"}"
+        return mcp_tool_text_result(id_json, out, false)
+    }
+
+    if tool_name == "flesh_ask_user_async" {
+        let title = mcp_str_arg(args, "title")
+        let reason = mcp_str_arg(args, "reason")
+        let agent_id = mcp_str_arg(args, "agent_id")
+        let qs = mcp_questions_arg(args)
+        if qs.is_empty() {
+            return mcp_tool_text_result(id_json, "at least one question is required", true)
+        }
+        let created = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_create_question_prompt(mut o, flesh.agents.QuestionPromptSpec {
+                title
+                reason
+                agent_id
+                blocking: false
+                source: "mcp"
+                questions: qs
+            })
+        })
+        let out = "{\"prompt_id\":${std.json.encode(created.id)},\"status\":\"pending\",\"non_blocking\":true,\"note\":\"Question queued asynchronously for the user. Continue working; their answer will be delivered automatically when submitted and can also be polled via flesh_check_question.\"}"
+        return mcp_tool_text_result(id_json, out, false)
+    }
+
+    if tool_name == "flesh_check_question" {
+        let pid = mcp_str_arg(args, "prompt_id")
+        let now_u = flesh.mesh.Crypto.now_unix_sec()
+        if pid.is_empty() {
+            let all = std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_cleanup_expired_secrets(mut o, now_u)
+                o.user_prompts.clone()
+            })
+            return mcp_tool_text_result(id_json, std.json.encode(all), false)
+        }
+        let found = std.sync.Shared.with_mutex(state, { mut o =>
+            let _ = flesh.agents.orchestrator_cleanup_expired_secrets(mut o, now_u)
+            flesh.agents.orchestrator_get_prompt(o, pid)
+        })
+        return match move found {
+            .Some(item) => mcp_tool_text_result(id_json, std.json.encode(item), false)
+            .None => mcp_tool_text_result(id_json, "prompt not found: $pid", true)
+        }
+    }
+
+    if tool_name == "flesh_request_approval" {
+        let title = mcp_str_arg(args, "title")
+        let command = mcp_str_arg(args, "command")
+        let reason = mcp_str_arg(args, "reason")
+        let risk = mcp_str_arg(args, "risk")
+        let agent_id = mcp_str_arg(args, "agent_id")
+        if command.trim().is_empty() {
+            return mcp_tool_text_result(id_json, "command is required", true)
+        }
+        let (created, auto_ok) = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_create_approval_prompt(mut o, flesh.agents.ApprovalPromptSpec {
+                title
+                command
+                reason
+                risk
+                agent_id
+            })
+        })
+        if auto_ok {
+            let out = "{\"prompt_id\":${std.json.encode(created.id)},\"status\":\"answered\",\"decision\":\"approved_always\",\"auto_approved\":true,\"wait_for_user\":false,\"note\":\"Matched project Always Allow rule — you may execute this command immediately.\"}"
+            return mcp_tool_text_result(id_json, out, false)
+        }
+        let out = "{\"prompt_id\":${std.json.encode(created.id)},\"status\":\"pending\",\"wait_for_user\":true,\"auto_approved\":false,\"risk\":${std.json.encode(created.risk)},\"note\":\"Approval card displayed in FLESH UI with exact command preview. End your turn and wait — FLESH will automatically resume you as soon as the user chooses Approve once, Always allow for project, or Deny.\"}"
+        return mcp_tool_text_result(id_json, out, false)
+    }
+
+    if tool_name == "flesh_schedule_task" {
+        let now_u = flesh.mesh.Crypto.now_unix_sec()
+        let req = flesh.agents.CreateScheduleReq {
+            title: mcp_str_arg(args, "title")
+            prompt: mcp_str_arg(args, "prompt")
+            target_agent: mcp_str_arg(args, "target_agent")
+            delay_seconds: mcp_u64_arg(args, "delay_seconds", 0u64)
+            run_at_unix: mcp_u64_arg(args, "run_at_unix", 0u64)
+            interval_seconds: mcp_u64_arg(args, "interval_seconds", 0u64)
+            cron: mcp_str_arg(args, "cron")
+            max_runs: mcp_u64_arg(args, "max_runs", 0u64)
+            created_by: "agent"
+        }
+        let res = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_create_schedule(mut o, req, now_u)
+        })
+        return match move res {
+            .Ok(task) => mcp_tool_text_result(id_json, std.json.encode(task), false)
+            .Err(err) => mcp_tool_text_result(id_json, err, true)
+        }
+    }
+
+    if tool_name == "flesh_list_schedules" {
+        let inc = mcp_bool_arg(args, "include_inactive", false)
+        let list = std.sync.Shared.with_mutex(state, { o =>
+            flesh.agents.orchestrator_list_schedules(o, inc)
+        })
+        return mcp_tool_text_result(id_json, std.json.encode(list), false)
+    }
+
+    if tool_name == "flesh_cancel_schedule" {
+        let sid = mcp_str_arg(args, "id")
+        let res = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_cancel_schedule(mut o, sid)
+        })
+        return match move res {
+            .Ok(task) => mcp_tool_text_result(id_json, std.json.encode(task), false)
+            .Err(err) => mcp_tool_text_result(id_json, err, true)
+        }
+    }
+
+    if tool_name == "flesh_notify_user" {
+        let now_u = flesh.mesh.Crypto.now_unix_sec()
+        let req = flesh.agents.NotifyUserReq {
+            title: mcp_str_arg(args, "title")
+            body: mcp_str_arg(args, "body")
+            level: mcp_str_arg(args, "level")
+            agent_id: mcp_str_arg(args, "agent_id")
+        }
+        let item = std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.orchestrator_notify_user(mut o, req, now_u)
+        })
+        return mcp_tool_text_result(id_json, std.json.encode(item), false)
+    }
+
+    if tool_name == "flesh_ui_inject" {
+        let comps_json = match flesh.a2ui.json_get_path(args, "/components") {
+            .Some(v) => flesh.a2ui.json_encode_val(v)
+            .None => ""
+        }
+        let spec = flesh.a2ui.UiInjectSpec {
+            surface_id: mcp_str_arg(args, "surface_id")
+            title: mcp_str_arg(args, "title")
+            position: mcp_str_arg(args, "position")
+            anchor_id: mcp_str_arg(args, "anchor_id")
+            components_json: comps_json
+        }
+        let res = std.sync.Shared.with_mutex(state, { mut o =>
+            let locked = flesh.agents.orchestrator_locked_keys(o)
+            let liked = flesh.agents.orchestrator_liked_keys(o)
+            let r = flesh.a2ui.store_inject_components(mut o.store, spec, locked, liked)
+            if r is .Ok(n) {
+                o.logs.push("✦ Injected $n live A2UI component(s)")
+            }
+            r
+        })
+        return match move res {
+            .Ok(n) => mcp_tool_text_result(id_json, "{\"ok\":true,\"injected\":$n}", false)
+            .Err(err) => mcp_tool_text_result(id_json, err, true)
+        }
+    }
+
+    mcp_json_rpc_err(id_json, -32602i64, "unknown tool: $tool_name")
+}

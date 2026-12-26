@@ -1,0 +1,86 @@
+namespace flesh.mesh
+
+test "zero-account pairing URI, single-use burn, fingerprint pin, HMAC auth, and 5-machine mesh" {
+    provide { std.sys.MemFs, Crypto.Stub("hostA", "j-nixos-d", 1700000000u64) } {
+        let host = mesh_init("/hostA", "http://192.168.0.10:8787", 8787u16)
+        let inv = mesh_create_invite(mut host)
+        assert inv.uri.starts_with("flesh-pair://v1/192.168.0.10:8787/")
+        let .Some(parsed) = parse_pair_uri(inv.uri) else { assert false }
+        assert parsed.fingerprint == host.local.fingerprint
+        assert parsed.token == inv.token
+
+        // Pair 4 distinct remote machines (5 machines total — no 3-machine limit!)
+        let resp1 = mesh_accept_pair(mut host, PairHandshakeReq {
+            token: parsed.token.clone()
+            machine_id: "peer-1"
+            hostname: "6600"
+            endpoint: "http://192.168.0.127:8787"
+            fingerprint: ""
+            pubkey_b64: "pub_peer_1"
+        })
+        assert resp1.ok
+        assert !resp1.shared_secret.is_empty()
+
+        // Replaying the same single-use token MUST fail
+        let replay = mesh_accept_pair(mut host, PairHandshakeReq {
+            token: parsed.token.clone()
+            machine_id: "evil-peer"
+            hostname: "evil"
+            endpoint: "http://10.0.0.99:8787"
+            fingerprint: ""
+            pubkey_b64: "pub_evil"
+        })
+        assert !replay.ok
+
+        // Verify HMAC-SHA256 authentication & replay window
+        let sig = mesh_sign_request(resp1.shared_secret, 1700000005u64, "POST", "/api/mesh/ping", "{}")
+        assert mesh_verify_request(host, SignedRequest { peer_id: "peer-1", ts: 1700000005u64, sig: sig.clone(), method: "POST", path: "/api/mesh/ping", body: "{}" })
+        assert !mesh_verify_request(host, SignedRequest { peer_id: "peer-1", ts: 1700000005u64, sig: "bad_sig", method: "POST", path: "/api/mesh/ping", body: "{}" })
+        assert !mesh_verify_request(host, SignedRequest { peer_id: "peer-1", ts: 1699999000u64, sig, method: "POST", path: "/api/mesh/ping", body: "{}" })
+
+        // Pair 3 more machines to verify unlimited mesh (>3 machines)
+        for k in 2..5u64 {
+            let inv_k = mesh_create_invite(mut host)
+            let r_k = mesh_accept_pair(mut host, PairHandshakeReq {
+                token: inv_k.token
+                machine_id: "peer-$k"
+                hostname: "node-$k"
+                endpoint: "http://100.64.0.$k:8787"
+                fingerprint: ""
+                pubkey_b64: "pub_peer_$k"
+            })
+            assert r_k.ok
+        }
+        let snap = mesh_snapshot(host)
+        assert snap.peers.len() == 5
+        assert snap.links.len() == 4
+
+        // Revoking removes peer & links cleanly
+        mesh_revoke_peer(mut host, "peer-1")
+        let snap2 = mesh_snapshot(host)
+        assert snap2.peers.len() == 4
+        assert snap2.links.len() == 3
+    }
+}
+
+test "join rejects mismatched pinned fingerprint (MITM protection)" {
+    provide { std.sys.MemFs, Crypto.Stub("peerB", "macbook", 1700000000u64) } {
+        let client = mesh_init("/peerB", "http://100.64.0.2:8787", 8787u16)
+        let uri = ParsedPairUri {
+            endpoint: "http://192.168.0.10:8787"
+            fingerprint: "deadbeef00000000"
+            token: "0123456789abcdef0123456789abcdef"
+        }
+        let bad_resp = PairHandshakeResp {
+            ok: true
+            host_id: "mitm-host"
+            host_hostname: "impostor"
+            host_endpoint: "http://192.168.0.10:8787"
+            host_fingerprint: "deadbeef00000000"
+            host_pubkey_b64: "wrong_pubkey_that_does_not_hash_to_deadbeef"
+            shared_secret: "abcdef"
+        }
+        let joined = mesh_complete_join(mut client, uri, bad_resp)
+        assert joined.is_err()
+    }
+}

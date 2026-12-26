@@ -1,0 +1,455 @@
+namespace flesh.a2ui
+
+fn decode_cursor_val(c: std.json.Cursor) -> JsonVal fails { std.json.Bad } {
+    let k = c.kind()?
+    match k {
+        std.json.Kind.Null => {
+            c.as_null()?
+            JsonVal.Null
+        }
+        std.json.Kind.Bool => JsonVal.Bool(c.as_bool()?)
+        std.json.Kind.Number => {
+            let raw = std.text.from_utf8_slice(c.raw()?) ?? "0"
+            if raw.contains(".") || raw.contains("e") || raw.contains("E") {
+                JsonVal.Float(c.as_f64()?)
+            } else {
+                let iv = c.as_i64() ?? 0i64
+                JsonVal.Int(iv)
+            }
+        }
+        std.json.Kind.Str => JsonVal.Str(c.as_str()?)
+        std.json.Kind.Array => {
+            let cur = c
+            let out: Vec<JsonVal> = []
+            while true {
+                let next = cur.next_elem()?
+                if next is .Some(elem) {
+                    out.push(decode_cursor_val(elem)?)
+                } else {
+                    break
+                }
+            }
+            JsonVal.Arr(move out)
+        }
+        std.json.Kind.Object => {
+            let cur = c
+            let fields: Vec<JsonField> = []
+            while true {
+                let next = cur.next_field()?
+                if next is .Some(f) {
+                    let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+                    let v = decode_cursor_val(f.value)?
+                    fields.push(JsonField { key, val: move v })
+                } else {
+                    break
+                }
+            }
+            JsonVal.Obj(move fields)
+        }
+    }
+}
+
+pub fn parse_json_val(src: str) -> JsonVal fails { ParseError } {
+    let c = std.json.Cursor.new(std.bytes.of_str(src))
+    try { decode_cursor_val(c)? } catch { e => fail ParseError { message: e.format() } }
+}
+
+fn decode_bound(c: std.json.Cursor, key: str) -> BoundStr fails { std.json.Bad } {
+    let opt = c.get_field(key)?
+    let .Some(v) = opt else { return BoundStr {} }
+    match v.kind()? {
+        std.json.Kind.Str => BoundStr { literal: v.as_str()?, path: "" }
+        std.json.Kind.Object => {
+            let lit = v.opt_str("literalString")? ?? (v.opt_str("literal")? ?? "")
+            let p = v.opt_str("path")? ?? ""
+            BoundStr { literal: lit, path: p }
+        }
+        _ => BoundStr {}
+    }
+}
+
+fn decode_str_array(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let opt = c.get_field(key)?
+    let .Some(arr) = opt else { return [] }
+    let out: Vec<str> = []
+    match arr.kind()? {
+        std.json.Kind.Array => {
+            let cur = arr
+            while true {
+                let next = cur.next_elem()?
+                if next is .Some(elem) {
+                    if elem.kind()? == std.json.Kind.Str {
+                        out.push(elem.as_str()?)
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+        std.json.Kind.Object => {
+            // Support A2UI v0.8 {"explicitList": [...]}
+            if arr.get_field("explicitList")? is .Some(list_c) {
+                let cur = list_c
+                while true {
+                    let next = cur.next_elem()?
+                    if next is .Some(elem) {
+                        if elem.kind()? == std.json.Kind.Str {
+                            out.push(elem.as_str()?)
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn decode_action(c: std.json.Cursor) -> Option<ActionSpec> fails { std.json.Bad } {
+    let opt = c.get_field("action")?
+    let .Some(a) = opt else { return .None }
+    match a.kind()? {
+        std.json.Kind.Str => .Some(ActionSpec { name: a.as_str()?, context: [] })
+        std.json.Kind.Object => {
+            let name = a.opt_str("name")? ?? ""
+            if name.is_empty() { return .None }
+            let ctx: Vec<ActionContextEntry> = []
+            if a.get_field("context")? is .Some(ctx_c) {
+                if ctx_c.kind()? == std.json.Kind.Array {
+                    let cur = ctx_c
+                    while true {
+                        let next = cur.next_elem()?
+                        if next is .Some(item) {
+                            let k = item.opt_str("key")? ?? ""
+                            let val = decode_bound(item, "value")?
+                            if !k.is_empty() {
+                                ctx.push(ActionContextEntry { key: k, value: move val })
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+            .Some(ActionSpec { name, context: move ctx })
+        }
+        _ => .None
+    }
+}
+
+fn decode_component_props(id: str, kind_name: str, props: std.json.Cursor) -> Component fails { std.json.Bad } {
+    let kind = parse_component_kind(kind_name)
+    let label = decode_bound(props, "label")?
+    let text = decode_bound(props, "text")?
+    let subtext = decode_bound(props, "subtext")?
+    let variant = props.str_or("variant", "")?
+    let action = decode_action(props)?
+    let bind_path = props.str_or("bindPath", props.str_or("path", "")?)?
+    let checked = props.bool_or("checked", false)?
+    let value_f64 = props.f64_or("value", 0.0)?
+    let columns = props.u64_or("columns", 2u64)?
+    let children = decode_str_array(props, "children")?
+    let items = decode_str_array(props, "items")?
+
+    Component {
+        id: id.clone()
+        kind
+        label: move label
+        text: move text
+        subtext: move subtext
+        variant
+        action: move action
+        bind_path
+        checked
+        value_f64
+        columns
+        children: move children
+        items: move items
+    }
+}
+
+fn decode_component(c: std.json.Cursor) -> Component fails { std.json.Bad } {
+    let id = c.str_or("id", "node")?
+    // Support both flat v0.9 {"id":"x","component":"Button","label":"Run"}
+    // and nested v0.8 {"id":"x","component":{"Button":{"label":...}}}
+    if c.get_field("component")? is .Some(comp_c) {
+        match comp_c.kind()? {
+            std.json.Kind.Str => {
+                let kind_name = comp_c.as_str()?
+                return decode_component_props(id, kind_name, c)?
+            }
+            std.json.Kind.Object => {
+                let iter = comp_c
+                if iter.next_field()? is .Some(first) {
+                    let kind_name = std.text.from_utf8_slice(first.key_raw) ?? "Text"
+                    return decode_component_props(id, kind_name, first.value)?
+                }
+            }
+            _ => {}
+        }
+    }
+    let kind_name = c.opt_str("type")? ?? "Text"
+    decode_component_props(id, kind_name, c)?
+}
+
+fn decode_components_array(c: std.json.Cursor) -> Vec<Component> fails { std.json.Bad } {
+    let out: Vec<Component> = []
+    let cur = c
+    while true {
+        let next = cur.next_elem()?
+        if next is .Some(item) {
+            out.push(decode_component(item)?)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+fn parse_jsonl_line_inner(line: str) -> Option<Message> fails { std.json.Bad } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") {
+        return .None
+    }
+    let root = std.json.Cursor.new(std.bytes.of_str(trimmed))
+
+    if root.get_field("createSurface")? is .Some(cs) {
+        let sid = cs.str_or("surfaceId", "main")?
+        let title = cs.str_or("title", sid)?
+        let rid = cs.str_or("root", "root")?
+        return .Some(Message.CreateSurface { surface_id: sid, title, root_id: rid })
+    }
+
+    if root.get_field("surfaceUpdate")? is .Some(su) {
+        let sid = su.str_or("surfaceId", "main")?
+        let comps: Vec<Component> = if su.get_field("components")? is .Some(arr) {
+            decode_components_array(arr)?
+        } else {
+            []
+        }
+        return .Some(Message.SurfaceUpdate { surface_id: sid, components: move comps })
+    }
+
+    if root.get_field("updateComponents")? is .Some(uc) {
+        let sid = uc.str_or("surfaceId", "main")?
+        let comps: Vec<Component> = if uc.get_field("components")? is .Some(arr) {
+            decode_components_array(arr)?
+        } else {
+            []
+        }
+        return .Some(Message.SurfaceUpdate { surface_id: sid, components: move comps })
+    }
+
+    if root.get_field("dataModelUpdate")? is .Some(dm) {
+        let sid = dm.str_or("surfaceId", "main")?
+        let path = dm.str_or("path", "/")?
+        let val = if dm.get_field("value")? is .Some(v) {
+            decode_cursor_val(v)?
+        } else if dm.get_field("contents")? is .Some(v) {
+            decode_cursor_val(v)?
+        } else {
+            json_empty_obj()
+        }
+        return .Some(Message.DataModelUpdate { surface_id: sid, path, value: move val })
+    }
+
+    if root.get_field("updateDataModel")? is .Some(ud) {
+        let sid = ud.str_or("surfaceId", "main")?
+        let path = ud.str_or("path", "/")?
+        let val = if ud.get_field("value")? is .Some(v) {
+            decode_cursor_val(v)?
+        } else {
+            json_empty_obj()
+        }
+        return .Some(Message.DataModelUpdate { surface_id: sid, path, value: move val })
+    }
+
+    if root.get_field("beginRendering")? is .Some(br) {
+        let sid = br.str_or("surfaceId", "main")?
+        let rid = br.str_or("root", "root")?
+        return .Some(Message.BeginRendering { surface_id: sid, root_id: rid })
+    }
+
+    if root.get_field("deleteSurface")? is .Some(ds) {
+        let sid = ds.str_or("surfaceId", "main")?
+        return .Some(Message.DeleteSurface { surface_id: sid })
+    }
+
+    .None
+}
+
+pub fn parse_jsonl_line(line: str) -> Option<Message> fails { ParseError } {
+    try { parse_jsonl_line_inner(line)? } catch { e => fail ParseError { message: e.format() } }
+}
+
+/// Extracts A2UI JSONL lines from raw agent output (supports plain JSONL lines,
+/// `<a2ui>...</a2ui>` blocks, and ```a2ui ... ``` fenced blocks).
+pub fn extract_a2ui_lines(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = raw.lines()
+    let in_block = false
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line == "<a2ui>" || line == "```a2ui" || line == "```jsonl" {
+            in_block = true
+            continue
+        }
+        if line == "</a2ui>" || (in_block && line == "```") {
+            in_block = false
+            continue
+        }
+        if line.starts_with("{") {
+            if in_block
+                || line.contains("\"createSurface\"")
+                || line.contains("\"surfaceUpdate\"")
+                || line.contains("\"updateComponents\"")
+                || line.contains("\"dataModelUpdate\"")
+                || line.contains("\"updateDataModel\"")
+                || line.contains("\"beginRendering\"")
+                || line.contains("\"deleteSurface\"")
+            {
+                out.push(line)
+            }
+        }
+    }
+    out
+}
+
+pub fn encode_user_action(a: UserAction) -> str {
+    let payload = json_empty_obj()
+    let inner = json_empty_obj()
+    let inner = json_obj_set(move inner, "surfaceId", json_str(a.surface_id))
+    let inner = json_obj_set(move inner, "sourceComponentId", json_str(a.component_id))
+    let inner = json_obj_set(move inner, "name", json_str(a.name))
+    let inner = json_obj_set(move inner, "context", a.payload.clone())
+    let payload = json_obj_set(move payload, "userAction", move inner)
+    json_encode_val(payload)
+}
+
+fn bound_to_json(b: BoundStr) -> JsonVal {
+    if !b.path.is_empty() {
+        let o = json_empty_obj()
+        let o = json_obj_set(move o, "path", json_str(b.path))
+        if !b.literal.is_empty() {
+            json_obj_set(move o, "literalString", json_str(b.literal))
+        } else {
+            o
+        }
+    } else {
+        json_str(b.literal)
+    }
+}
+
+fn component_to_json(c: Component) -> JsonVal {
+    let o = json_empty_obj()
+    let o = json_obj_set(move o, "id", json_str(c.id))
+    let o = json_obj_set(move o, "component", json_str(component_kind_name(c.kind)))
+    let o = if !c.label.literal.is_empty() || !c.label.path.is_empty() {
+        json_obj_set(move o, "label", bound_to_json(c.label))
+    } else {
+        o
+    }
+    let o = if !c.text.literal.is_empty() || !c.text.path.is_empty() {
+        json_obj_set(move o, "text", bound_to_json(c.text))
+    } else {
+        o
+    }
+    let o = if !c.subtext.literal.is_empty() || !c.subtext.path.is_empty() {
+        json_obj_set(move o, "subtext", bound_to_json(c.subtext))
+    } else {
+        o
+    }
+    let o = if !c.variant.is_empty() {
+        json_obj_set(move o, "variant", json_str(c.variant))
+    } else {
+        o
+    }
+    let o = if !c.bind_path.is_empty() {
+        json_obj_set(move o, "bindPath", json_str(c.bind_path))
+    } else {
+        o
+    }
+    let o = if c.checked {
+        json_obj_set(move o, "checked", json_bool(true))
+    } else {
+        o
+    }
+    let o = if c.value_f64 != 0.0 {
+        json_obj_set(move o, "value", json_float(c.value_f64))
+    } else {
+        o
+    }
+    let o = if c.kind == ComponentKind.Grid {
+        json_obj_set(move o, "columns", json_int(c.columns.to_i64()))
+    } else {
+        o
+    }
+    let o = if c.action is .Some(act) {
+        let ao = json_obj_set(json_empty_obj(), "name", json_str(act.name))
+        if !act.context.is_empty() {
+            let ctx_arr: Vec<JsonVal> = []
+            for i in 0..act.context.len() {
+                let entry = json_obj_set(json_empty_obj(), "key", json_str(act.context[i].key.clone()))
+                let entry = json_obj_set(move entry, "value", bound_to_json(act.context[i].value.clone()))
+                ctx_arr.push(move entry)
+            }
+            let ao = json_obj_set(move ao, "context", JsonVal.Arr(move ctx_arr))
+            json_obj_set(move o, "action", move ao)
+        } else {
+            json_obj_set(move o, "action", move ao)
+        }
+    } else {
+        o
+    }
+    let o = if !c.children.is_empty() {
+        let arr: Vec<JsonVal> = []
+        for i in 0..c.children.len() {
+            arr.push(json_str(c.children[i].clone()))
+        }
+        json_obj_set(move o, "children", JsonVal.Arr(move arr))
+    } else {
+        o
+    }
+    let o = if !c.items.is_empty() {
+        let arr: Vec<JsonVal> = []
+        for i in 0..c.items.len() {
+            arr.push(json_str(c.items[i].clone()))
+        }
+        json_obj_set(move o, "items", JsonVal.Arr(move arr))
+    } else {
+        o
+    }
+    o
+}
+
+pub fn encode_surface_jsonl(s: Surface) -> str {
+    let lines: Vec<str> = []
+
+    let cs = json_obj_set(json_empty_obj(), "surfaceId", json_str(s.id))
+    let cs = json_obj_set(move cs, "title", json_str(s.title))
+    let cs = json_obj_set(move cs, "root", json_str(s.root_id))
+    lines.push(json_encode_val(json_obj_set(json_empty_obj(), "createSurface", move cs)))
+
+    let comps: Vec<JsonVal> = []
+    for i in 0..s.components.len() {
+        comps.push(component_to_json(s.components[i].clone()))
+    }
+    let uc = json_obj_set(json_empty_obj(), "surfaceId", json_str(s.id))
+    let uc = json_obj_set(move uc, "components", JsonVal.Arr(move comps))
+    lines.push(json_encode_val(json_obj_set(json_empty_obj(), "updateComponents", move uc)))
+
+    let dm = json_obj_set(json_empty_obj(), "surfaceId", json_str(s.id))
+    let dm = json_obj_set(move dm, "path", json_str("/"))
+    let dm = json_obj_set(move dm, "value", s.data.clone())
+    lines.push(json_encode_val(json_obj_set(json_empty_obj(), "updateDataModel", move dm)))
+
+    if s.ready {
+        let br = json_obj_set(json_empty_obj(), "surfaceId", json_str(s.id))
+        let br = json_obj_set(move br, "root", json_str(s.root_id))
+        lines.push(json_encode_val(json_obj_set(json_empty_obj(), "beginRendering", move br)))
+    }
+
+    std.text.join(lines, "\n")
+}

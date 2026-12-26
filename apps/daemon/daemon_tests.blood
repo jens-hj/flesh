@@ -1,0 +1,213 @@
+namespace flesh.daemon
+
+test "daemon routes workspace, model switch, settings, skills, and cryptographic mesh pairing via loopback" {
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub,
+        flesh.mesh.Crypto.Stub("daemonA", "j-nixos-d", 1700000000u64),
+    } {
+        std.sys.Fs.make_dir_all("/proj/.agents/skills/blood")?
+        std.sys.write_text("/proj/workspace.blood", "Workspace { members: [] }")?
+        std.sys.write_text("/proj/flake.nix", "{}")?
+        std.sys.write_text("/proj/.agents/skills/blood/SKILL.md", "# Blood Skill")?
+
+        let orch = flesh.agents.orchestrator_new_with_home(["/proj"], "")
+        let shared = std.sync.Shared.new_mutex<flesh.agents.Orchestrator>(move orch)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let mesh_st = flesh.mesh.mesh_init("/mesh", "http://192.168.0.10:8787", 8787u16)
+        let shared_mesh = std.sync.Shared.new_mutex<flesh.mesh.State>(move mesh_st)
+        defer std.sync.Shared.release_mutex(move shared_mesh)
+
+        let cancel_gen = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move cancel_gen)
+
+        let wakeup_ch = std.sync.Channel.new<u64>(64u64)
+        defer std.sync.Channel.release(move wakeup_ch)
+        let wakeup_sink = wakeup_ch.sink()
+        defer std.sync.Sink.release(move wakeup_sink)
+
+        provide { DaemonApp(shared, shared_mesh, cancel_gen, wakeup_sink, "/web"), http.Call.Loopback } {
+            let h = http.Call.execute(http.ClientRequest.get("http://local/api/health"))?
+            assert h.status == 200u16
+            let health = h.json<flesh.agents.HealthResp>()?
+            assert health.ok
+
+            let w = http.Call.execute(http.ClientRequest.get("http://local/api/workspace"))?
+            assert w.status == 200u16
+            let snap = w.json<flesh.agents.WorkspaceSnapshot>()?
+            assert snap.project_name == "proj"
+            assert snap.active_model == "claude-opus-5-6"
+            assert snap.skills.len() == 1
+
+            // Switch model
+            let m_req = http.ClientRequest.post("http://local/api/model/select").with_json(flesh.agents.SelectModelReq {
+                agent: "claude"
+                model: "claude-fable-5-2"
+            })
+            let m = http.Call.execute(m_req)?
+            assert m.status == 200u16
+            let snap_m = m.json<flesh.agents.WorkspaceSnapshot>()?
+            assert snap_m.active_model == "claude-fable-5-2"
+
+            // Mesh: generate invite token & pair a remote peer
+            let inv_resp = http.Call.execute(http.ClientRequest.post("http://local/api/mesh/invite"))?
+            assert inv_resp.status == 200u16
+            let msnap1 = inv_resp.json<flesh.mesh.Snapshot>()?
+            assert msnap1.active_invite_uri.starts_with("flesh-pair://v1/")
+            let .Some(parsed) = flesh.mesh.parse_pair_uri(msnap1.active_invite_uri) else { assert false }
+
+            let pair_resp = http.Call.execute(http.ClientRequest.post("http://local/api/mesh/pair").with_json(flesh.mesh.PairHandshakeReq {
+                token: parsed.token.clone()
+                machine_id: "peer-6600"
+                hostname: "6600"
+                endpoint: "http://192.168.0.127:8787"
+                fingerprint: ""
+                pubkey_b64: "pub_6600"
+            }))?
+            assert pair_resp.status == 200u16
+            let paired = pair_resp.json<flesh.mesh.PairHandshakeResp>()?
+            assert paired.ok
+
+            // Signed HMAC ping must succeed; unsigned ping must return 401
+            let unsigned = http.Call.execute(http.ClientRequest.post("http://local/api/mesh/ping").with_text_body("{}"))?
+            assert unsigned.status == 401u16
+
+            let sig = flesh.mesh.mesh_sign_request(paired.shared_secret, 1700000005u64, "POST", "/api/mesh/ping", "{}")
+            let signed_req = http.ClientRequest.post("http://local/api/mesh/ping")
+                .with_text_body("{}")
+                .with_header("X-Flesh-Peer", "peer-6600")?
+                .with_header("X-Flesh-Ts", "1700000005")?
+                .with_header("X-Flesh-Sig", sig)?
+            let signed = http.Call.execute(signed_req)?
+            assert signed.status == 200u16
+
+            // Non-blocking prompt submission (steer default) + worker step -> emits A2UI surface
+            let p_req = http.ClientRequest.post("http://local/api/agent/prompt").with_json(flesh.agents.PromptReq {
+                prompt: "$$blood Create a verification surface"
+                agent: "claude"
+                mode: "steer"
+            })
+            let p = http.Call.execute(p_req)?
+            assert p.status == 200u16
+            let snap_queued = p.json<flesh.agents.WorkspaceSnapshot>()?
+            assert snap_queued.queue.len() == 1
+
+            assert run_one_worker_job(shared, cancel_gen)
+            let w2 = http.Call.execute(http.ClientRequest.get("http://local/api/workspace"))?
+            let snap2 = w2.json<flesh.agents.WorkspaceSnapshot>()?
+            assert snap2.surface_count == 3
+
+            // Simulate active run, then test Ctrl+Enter queue vs default Enter steer + promote/remove/cancel
+            std.sync.Shared.with_mutex(shared, { mut o =>
+                o.is_running = true
+                o.active_prompt = "long running task"
+            })
+            let gen_before = std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) })
+
+            let q_resp = http.Call.execute(http.ClientRequest.post("http://local/api/agent/prompt").with_json(flesh.agents.PromptReq {
+                prompt: "queued follow-up"
+                agent: "claude"
+                mode: "queue"
+            }))?
+            assert q_resp.status == 200u16
+            let snap_q = q_resp.json<flesh.agents.WorkspaceSnapshot>()?
+            assert snap_q.queue.len() == 1
+            assert snap_q.queue[0].mode == "queue"
+            // Queueing must NOT bump cancel_gen
+            assert std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) }) == gen_before
+
+            let s_resp = http.Call.execute(http.ClientRequest.post("http://local/api/agent/prompt").with_json(flesh.agents.PromptReq {
+                prompt: "urgent steer"
+                agent: "claude"
+                mode: "steer"
+            }))?
+            assert s_resp.status == 200u16
+            let snap_s = s_resp.json<flesh.agents.WorkspaceSnapshot>()?
+            assert snap_s.queue.len() == 2
+            assert snap_s.queue[0].prompt == "urgent steer"
+            assert snap_s.queue[1].prompt == "queued follow-up"
+            // Steering MUST bump cancel_gen to abort the active run
+            assert std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) }) == gen_before + 1u64
+
+            // Promote queued follow-up to front & remove urgent steer
+            let q_id = snap_s.queue[1].id
+            let s_id = snap_s.queue[0].id
+            let prom_resp = http.Call.execute(http.ClientRequest.post("http://local/api/agent/queue/promote").with_json(flesh.agents.QueueItemReq { id: q_id }))?
+            assert prom_resp.status == 200u16
+            let snap_p = prom_resp.json<flesh.agents.WorkspaceSnapshot>()?
+            assert snap_p.queue[0].id == q_id
+
+            let rem_resp = http.Call.execute(http.ClientRequest.post("http://local/api/agent/queue/remove").with_json(flesh.agents.QueueItemReq { id: s_id }))?
+            assert rem_resp.status == 200u16
+            let snap_r = rem_resp.json<flesh.agents.WorkspaceSnapshot>()?
+            assert snap_r.queue.len() == 1
+
+            let cancel_resp = http.Call.execute(http.ClientRequest.post("http://local/api/agent/cancel"))?
+            assert cancel_resp.status == 200u16
+            let snap_c = cancel_resp.json<flesh.agents.WorkspaceSnapshot>()?
+            assert snap_c.queue_paused
+
+            // Workspace curation routes: Lock, Like, immediate Remove, and starter Templates
+            let pref_lock = http.Call.execute(http.ClientRequest.post("http://local/api/ui/pref").with_json(flesh.agents.UiPrefReq {
+                surface_id: "workspace"
+                component_id: "hero_card"
+                status: "locked"
+            }))?
+            assert pref_lock.status == 200u16
+            let snap_l = pref_lock.json<flesh.agents.WorkspaceSnapshot>()?
+            assert snap_l.ui_prefs.len() == 1
+            assert snap_l.ui_prefs[0].status == "locked"
+
+            let pref_like = http.Call.execute(http.ClientRequest.post("http://local/api/ui/pref").with_json(flesh.agents.UiPrefReq {
+                surface_id: "workspace"
+                component_id: "metrics_grid"
+                status: "liked"
+            }))?
+            assert pref_like.status == 200u16
+            let snap_lk = pref_like.json<flesh.agents.WorkspaceSnapshot>()?
+            assert snap_lk.ui_prefs.len() == 2
+
+            let rem_ui = http.Call.execute(http.ClientRequest.post("http://local/api/ui/remove").with_json(flesh.agents.UiRemoveReq {
+                surface_id: "workspace"
+                component_id: "files_card"
+            }))?
+            assert rem_ui.status == 200u16
+            let snap_rm = rem_ui.json<flesh.agents.WorkspaceSnapshot>()?
+            assert snap_rm.removed_ui_ids.contains("workspace:files_card")
+            assert !snap_rm.a2ui_jsonl.contains("\"id\":\"files_card\"")
+
+            let tpl_resp = http.Call.execute(http.ClientRequest.post("http://local/api/ui/template").with_json(flesh.agents.ApplyTemplateReq {
+                template: "minimal"
+            }))?
+            assert tpl_resp.status == 200u16
+            let snap_tpl = tpl_resp.json<flesh.agents.WorkspaceSnapshot>()?
+            assert snap_tpl.active_template == "minimal"
+
+            // Inline attachment upload + prompt with attachment
+            let up_resp = http.Call.execute(http.ClientRequest.post("http://local/api/attachments/upload").with_json(flesh.agents.UploadAttachmentReq {
+                name: "notes.md"
+                mime: "text/markdown"
+                data_b64: "IyBIZWxsbyBGbGVzaAo="
+            }))?
+            assert up_resp.status == 200u16
+            let att = up_resp.json<flesh.agents.AttachmentRef>()?
+            assert att.name == "notes.md"
+            assert !att.is_image
+            assert att.text_preview.contains("# Hello Flesh")
+
+            let pa_resp = http.Call.execute(http.ClientRequest.post("http://local/api/agent/prompt").with_json(flesh.agents.PromptReq {
+                prompt: ""
+                agent: "claude"
+                mode: "steer"
+                attachments: [att]
+            }))?
+            assert pa_resp.status == 200u16
+            let snap_att = pa_resp.json<flesh.agents.WorkspaceSnapshot>()?
+            assert snap_att.queue.len() == 2
+            assert snap_att.queue[0].attachments.len() == 1
+            assert snap_att.queue[0].attachments[0].name == "notes.md"
+        }
+    }
+}

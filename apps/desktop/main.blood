@@ -1,0 +1,583 @@
+namespace flesh.desktop
+
+@derive(std.Json)
+struct DesktopConfig {
+    server_url: str = "http://127.0.0.1:8787"
+}
+
+enum SyncEvent {
+    WorkspaceJson(str)
+    MeshJson(str)
+    PeerSettingsJson(str)
+    SettingsPushJson(str)
+    Status(str)
+    Connected(bool)
+}
+
+struct DesktopApp {
+    client: flesh.ui.RemoteClientState
+    fluid: flesh.ui.BloodFluid
+    blood_slot: ui.ExternalSlot
+    fluid_uploaded: bool = false
+    last_frame_ns: u64 = 0u64
+    fluid_accum_ms: f32 = 0.0f32
+    pending_copy: Option<str> = .None
+    pending_haptic: bool = false
+    pending_file_pick: bool = false
+    last_cursor: ui.PointerCursor = ui.PointerCursor.Default
+    server_url: str = "http://127.0.0.1:8787"
+    connected: bool = false
+}
+
+fn desktop_config_path(home: str) -> str {
+    if home.is_empty() {
+        ".flesh-desktop.json"
+    } else {
+        "$home/.config/flesh/desktop.json"
+    }
+}
+
+fn load_desktop_config(home: str) -> DesktopConfig needs { std.sys.Fs } {
+    let p = desktop_config_path(home)
+    let raw = try { std.sys.Fs.read_text(p)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return DesktopConfig {}
+    }
+    try { std.json.decode<DesktopConfig>(raw)? } catch {
+        std.json.Bad { .. } => DesktopConfig {}
+    }
+}
+
+fn save_desktop_config(home: str, cfg: DesktopConfig) needs { std.sys.Fs } {
+    if home.is_empty() { return }
+    let _ = try { std.sys.Fs.make_dir_all("$home/.config/flesh")?; true } catch { std.sys.IoError { .. } => false }
+    let p = desktop_config_path(home)
+    let _ = try { std.sys.write_text(p, std.json.encode(cfg))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn trim_trailing_slash(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with("/") && t.len() > 1u64 {
+        t[0..(t.len() - 1u64)].clone()
+    } else {
+        t
+    }
+}
+
+fn is_local_endpoint(url: str) -> bool {
+    url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://localhost")
+        || url.starts_with("http://[::1]")
+}
+
+fn http_get_text(url: str, timeout_ms: u64) -> Option<str> needs { http.Client } {
+    try {
+        let req = http.ClientRequest.get(url)
+            .with_timeout(http.ClientTimeout { total_ms: timeout_ms })
+        let resp = http.Client.execute(req)?
+        if resp.status >= 200u16 && resp.status < 300u16 {
+            .Some(resp.text()?)
+        } else {
+            .None
+        }
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => .None
+    }
+}
+
+fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+fn http_post_json(url: str, body: str, timeout_ms: u64) -> Option<str> needs { http.Client } {
+    try {
+        let req = http.ClientRequest.post(url)
+            .with_text_body(body)
+            .with_header("Content-Type", "application/json")?
+            .with_timeout(http.ClientTimeout { total_ms: timeout_ms })
+        let resp = http.Client.execute(req)?
+        if resp.status >= 200u16 && resp.status < 300u16 {
+            .Some(resp.text()?)
+        } else {
+            .None
+        }
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => .None
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .None
+    }
+}
+
+fn ensure_local_daemon_running(base_url: str, home: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client } {
+    if !is_local_endpoint(base_url) {
+        return
+    }
+    if http_get_text("$base_url/api/health", 500u64).is_some() {
+        return
+    }
+
+    // Locate bundled or installed flesh-daemon binary
+    let env_bin = std.sys.Env.var("FLESH_DAEMON_BIN") ?? ""
+    let candidates: Vec<str> = []
+    if !env_bin.is_empty() {
+        candidates.push(env_bin)
+    }
+    candidates.push("/Applications/FLESH.app/Contents/MacOS/flesh-daemon")
+    if !home.is_empty() {
+        candidates.push("$home/Applications/FLESH.app/Contents/MacOS/flesh-daemon")
+        candidates.push("$home/.local/bin/flesh-daemon")
+        candidates.push("$home/.flesh/bin/flesh-daemon")
+    }
+    candidates.push("./flesh-daemon")
+
+    let chosen = ""
+    for i in 0..candidates.len() {
+        let c = candidates[i].clone()
+        if fs_exists(c) {
+            chosen = c
+            break
+        }
+    }
+    if chosen.is_empty() {
+        return
+    }
+
+    // Spawn daemon detached so closing the desktop window keeps background agents/mesh alive
+    let cmd = std.sys.command("sh")
+    cmd.args = [
+        "-c",
+        r#"mkdir -p "$HOME/.cache/flesh" && nohup "$1" --port 8787 >"$HOME/.cache/flesh/daemon.log" 2>&1 </dev/null &"#,
+        "flesh-autostart",
+        chosen,
+    ]
+    let _ = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false
+    }
+
+    // Wait briefly (up to 1.8s) for daemon HTTP socket to accept connections
+    for _i in 0..12u64 {
+        std.time.sleep(std.time.millis(150i64))
+        if http_get_text("$base_url/api/health", 400u64).is_some() {
+            return
+        }
+    }
+}
+
+fn dispatch_rpc_on_worker(
+    base_url: str,
+    rpc: flesh.ui.RemoteRpc,
+    ev_sink: std.sync.Sink<SyncEvent>,
+) needs { http.Client } {
+    let ep = rpc.endpoint.clone()
+    let url = "$base_url$ep"
+    let timeout_ms = if ep == "/api/mesh/join" || ep == "/api/mesh/check" || ep == "/api/mesh/settings/fetch" || ep == "/api/mesh/settings/push" {
+        10_000u64
+    } else if ep == "/api/models/refresh" || ep == "/api/usage/refresh" {
+        15_000u64
+    } else {
+        6_000u64
+    }
+
+    if http_post_json(url, rpc.body_json, timeout_ms) is .Some(resp_txt) {
+        let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.Connected(true))
+        if ep == "/api/mesh/settings/fetch" {
+            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.PeerSettingsJson(resp_txt))
+        } else if ep == "/api/mesh/settings/push" {
+            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.SettingsPushJson(resp_txt))
+        } else if ep.starts_with("/api/mesh/") {
+            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.MeshJson(resp_txt))
+        } else {
+            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.WorkspaceJson(resp_txt))
+        }
+    } else {
+        let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.Status("Daemon request failed: $ep"))
+    }
+}
+
+fn run_sync_worker(
+    base_url: str,
+    startup_rpcs: Vec<flesh.ui.RemoteRpc>,
+    rpc_ch: std.sync.Channel<flesh.ui.RemoteRpc>,
+    ev_sink: std.sync.Sink<SyncEvent>,
+) needs { http.Client } {
+    // Execute any startup actions (CLI project path / flesh-pair:// URI)
+    for i in 0..startup_rpcs.len() {
+        dispatch_rpc_on_worker(base_url, startup_rpcs[i].clone(), ev_sink)
+    }
+
+    let last_state_json = ""
+    let last_mesh_json = ""
+    let was_running = false
+    let poll_tick: u64 = 0u64
+
+    // Initial full sync
+    if http_get_text("$base_url/api/state", 3_000u64) is .Some(st_txt) {
+        was_running = st_txt.contains("\"is_running\":true")
+        last_state_json = st_txt.clone()
+        let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.Connected(true))
+        let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.WorkspaceJson(st_txt))
+    } else {
+        let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.Connected(false))
+        let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.Status("Waiting for flesh-daemon at $base_url..."))
+    }
+    if http_get_text("$base_url/api/mesh/status", 3_000u64) is .Some(m_txt) {
+        last_mesh_json = m_txt.clone()
+        let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.MeshJson(m_txt))
+    }
+
+    loop {
+        let wait_ns: u64 = if was_running { 450_000_000u64 } else { 1_600_000_000u64 }
+        match std.sync.Channel.recv_timeout(rpc_ch, wait_ns) {
+            .Ok(rpc) => {
+                dispatch_rpc_on_worker(base_url, rpc, ev_sink)
+                // Drain any additional queued RPCs back-to-back
+                let burst: Vec<flesh.ui.RemoteRpc> = []
+                let _ = std.sync.Channel.drain(rpc_ch, mut burst)
+                for bi in 0..burst.len() {
+                    dispatch_rpc_on_worker(base_url, burst[bi].clone(), ev_sink)
+                }
+                // Immediately refresh workspace state after mutations
+                if http_get_text("$base_url/api/state", 3_000u64) is .Some(st_txt) {
+                    was_running = st_txt.contains("\"is_running\":true")
+                    if st_txt != last_state_json {
+                        last_state_json = st_txt.clone()
+                        let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.WorkspaceJson(st_txt))
+                    }
+                }
+            }
+            .Err(err) => {
+                match err {
+                    std.sync.RecvTimeoutError.Closed => break
+                    std.sync.RecvTimeoutError.Timeout => {
+                        poll_tick += 1u64
+                        if http_get_text("$base_url/api/state", 2_500u64) is .Some(st_txt) {
+                            was_running = st_txt.contains("\"is_running\":true")
+                            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.Connected(true))
+                            if st_txt != last_state_json {
+                                last_state_json = st_txt.clone()
+                                let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.WorkspaceJson(st_txt))
+                            }
+                        } else {
+                            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.Connected(false))
+                        }
+                        if poll_tick % 4u64 == 0u64 {
+                            if http_get_text("$base_url/api/mesh/status", 2_500u64) is .Some(m_txt) {
+                                if m_txt != last_mesh_json {
+                                    last_mesh_json = m_txt.clone()
+                                    let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.MeshJson(m_txt))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn register_flesh_fonts(mut r: ui.app.Runner<ui.app.Main, flesh.ui.Msg>, home: str) needs { std.sys.Fs, ui.WindowHost } {
+    // Prefer bundled TTF/WOFF2 fonts when present, falling back to system-installed families
+    let font_dirs: Vec<str> = [
+        "/Applications/FLESH.app/Contents/Resources/fonts",
+        "$home/Applications/FLESH.app/Contents/Resources/fonts",
+        "$home/.local/share/flesh/fonts",
+        "./apps/web/fonts",
+    ]
+    let found_dir = ""
+    for i in 0..font_dirs.len() {
+        let d = font_dirs[i].clone()
+        if fs_exists("$d/ibm-plex-sans-400.ttf") || fs_exists("$d/IBM-Plex-Sans-Regular.ttf") {
+            found_dir = d
+            break
+        }
+    }
+    if !found_dir.is_empty() && fs_exists("$found_dir/ibm-plex-sans-400.ttf") {
+        r.font(0u8, "$found_dir/ibm-plex-sans-400.ttf", 0u8)
+        if fs_exists("$found_dir/space-grotesk-600.ttf") {
+            r.font(1u8, "$found_dir/space-grotesk-600.ttf", 0u8)
+        }
+        if fs_exists("$found_dir/jetbrains-mono-400.ttf") {
+            r.font(2u8, "$found_dir/jetbrains-mono-400.ttf", 0u8)
+        }
+    } else {
+        r.font(0u8, "IBM Plex Sans", 0u8)
+        r.font(1u8, "Space Grotesk", 0u8)
+        r.font(2u8, "JetBrains Mono", 0u8)
+    }
+}
+
+fn active_desktop_cursor(s: flesh.ui.FleshState) -> ui.PointerCursor {
+    let modal_open = s.ctx_menu_open
+        || s.sub_ctx_open
+        || s.show_model_picker
+        || s.show_add_project
+    if !modal_open && (s.sidebar_resizing || s.sidebar_resize_hover) {
+        ui.PointerCursor.ResizeEW
+    } else {
+        ui.PointerCursor.Default
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        ui.WindowHost,
+    } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let cfg = load_desktop_config(home)
+        let server_url = std.sys.Env.var("FLESH_SERVER_URL") ?? cfg.server_url
+        let save_server = false
+
+        let args = std.os.args()
+        let startup_rpcs: Vec<flesh.ui.RemoteRpc> = []
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--server" && i + 1u64 < args.len() {
+                server_url = args[i + 1u64].clone()
+                save_server = true
+                i += 2u64
+            } else if a == "--headless-render" || a == "--frames" {
+                i += 2u64
+            } else if a.starts_with("flesh-pair://") {
+                startup_rpcs.push(flesh.ui.RemoteRpc {
+                    endpoint: "/api/mesh/join"
+                    body_json: std.json.encode(flesh.mesh.JoinByUriReq { uri: a })
+                })
+                i += 1u64
+            } else if a.starts_with("--") {
+                i += 1u64
+            } else if !a.is_empty() {
+                startup_rpcs.push(flesh.ui.RemoteRpc {
+                    endpoint: "/api/projects/open"
+                    body_json: std.json.encode(flesh.agents.OpenProjectReq { path: a })
+                })
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        server_url = trim_trailing_slash(server_url)
+        if server_url.is_empty() {
+            server_url = "http://127.0.0.1:8787"
+        }
+        if save_server {
+            save_desktop_config(home, DesktopConfig { server_url: server_url.clone() })
+        }
+
+        let rpc_ch = std.sync.Channel.new<flesh.ui.RemoteRpc>(128u64)
+        defer std.sync.Channel.release(move rpc_ch)
+        let rpc_sink = std.sync.Channel.sink(rpc_ch)
+        defer std.sync.Sink.release(move rpc_sink)
+
+        let ev_ch = std.sync.Channel.new<SyncEvent>(128u64)
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = std.sync.Channel.sink(ev_ch)
+        defer std.sync.Sink.release(move ev_sink)
+
+        let .Some(slot) = ui.ExternalSlot.new(1u32) else {
+            return 1u8
+        }
+
+        ensure_local_daemon_running(server_url, home)
+
+        let worker_url = server_url.clone()
+        let worker_rpcs = startup_rpcs.clone()
+
+        scope {
+        let worker = fork {
+            let w_ev_sink = std.sync.Sink.share(ev_sink)
+            defer std.sync.Sink.release(move w_ev_sink)
+            run_sync_worker(worker_url, worker_rpcs, rpc_ch, w_ev_sink)
+        }
+
+        let init_state = flesh.ui.state_demo()
+        init_state.native_mode = true
+        init_state.desktop_endpoint = server_url.clone()
+        init_state.transport_label = "Native GPU (Blood) · $server_url"
+        init_state.status_banner = "Connecting to FLESH daemon at $server_url..."
+
+        let app = DesktopApp {
+            client: flesh.ui.RemoteClientState {
+                state: move init_state
+                outbound: []
+                dirty: true
+            }
+            fluid: flesh.ui.blood_fluid_new()
+            blood_slot: slot
+            server_url: server_url.clone()
+        }
+
+        let r = ui.app.Runner.open<ui.app.Main, flesh.ui.Msg>()
+        defer r.close()
+        register_flesh_fonts(mut r, home)
+
+        let running = true
+        while running {
+            let keep = r.next(
+                mut app,
+                { a, mut sh =>
+                    let sb_w = if a.client.state.sidebar_anim_w < 56.0f32 {
+                        56.0f32
+                    } else if a.client.state.sidebar_anim_w > 520.0f32 {
+                        520.0f32
+                    } else {
+                        a.client.state.sidebar_anim_w
+                    }
+                    let title = if a.connected {
+                        "FLESH"
+                    } else {
+                        "FLESH — Connecting..."
+                    }
+                    sh.window_with(
+                        ui.app.MAIN,
+                        title,
+                        ui.app.WindowSpec {
+                            kind: ui.app.WindowKind.Standard {
+                                initial_size: ui.app.Size.new(1340.0f32, 860.0f32)
+                                min: .Some(ui.app.Size.new(640.0f32, 480.0f32))
+                                toolbar: ui.app.Toolbar.Unified { sidebar_w: sb_w }
+                            }
+                            theme: ui.tokens.Theme.Dark
+                            motion: ui.MotionPref.Full
+                            capacity: 2048u64
+                        },
+                    )
+                    // 60Hz tick drives smooth UI springs, Oklab blood fluid, and non-blocking daemon sync drain
+                    sh.every("flesh_fx", std.time.millis(16i64), flesh.ui.Msg.EditNoop)
+                },
+                { _wid, a, mut v =>
+                    flesh.ui.draw(a.client.state, mut v)
+                },
+                { mut a, move msg, mut cmds =>
+                    match move msg {
+                        flesh.ui.Msg.EditNoop => {
+                            // 1. Drain all background daemon sync events
+                            let evs: Vec<SyncEvent> = []
+                            let _ = std.sync.Channel.drain(ev_ch, mut evs)
+                            for ei in 0..evs.len() {
+                                match evs[ei].clone() {
+                                    SyncEvent.WorkspaceJson(j) => {
+                                        let _ = flesh.ui.remote_apply_snapshot(mut a.client.state, j)
+                                        a.connected = true
+                                        a.client.dirty = true
+                                    }
+                                    SyncEvent.MeshJson(j) => {
+                                        let _ = flesh.ui.remote_apply_mesh_snapshot(mut a.client.state, j)
+                                        a.client.dirty = true
+                                    }
+                                    SyncEvent.PeerSettingsJson(j) => {
+                                        let _ = flesh.ui.remote_apply_peer_settings(mut a.client.state, j)
+                                        a.client.dirty = true
+                                    }
+                                    SyncEvent.SettingsPushJson(j) => {
+                                        let _ = flesh.ui.remote_apply_settings_push(mut a.client.state, j)
+                                        a.client.dirty = true
+                                    }
+                                    SyncEvent.Status(st_msg) => {
+                                        a.client.state.status_banner = st_msg
+                                        a.client.dirty = true
+                                    }
+                                    SyncEvent.Connected(ok) => {
+                                        if a.connected != ok {
+                                            a.connected = ok
+                                            a.client.dirty = true
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 2. Step 60fps UI spring & shimmer animations
+                            if flesh.ui.remote_tick_fx(mut a.client.state, 16.0f32) {
+                                a.client.dirty = true
+                            }
+
+                            // 3. Step pure-Blood Oklab viscous blood fluid (~30fps upload for buttery Metal glide)
+                            a.fluid.seep_speed_pct = a.client.state.orch.settings.blood_seep_speed_pct
+                            a.fluid.fade_reach_pct = a.client.state.orch.settings.blood_fade_reach_pct
+                            if a.client.state.blood_swell_pending {
+                                a.client.state.blood_swell_pending = false
+                                flesh.ui.blood_fluid_trigger_swell(
+                                    mut a.fluid,
+                                    a.client.state.blood_swell_dir_x,
+                                    a.client.state.blood_swell_strength,
+                                )
+                                a.fluid_accum_ms = 40.0f32
+                            }
+                            a.fluid_accum_ms = a.fluid_accum_ms + 16.0f32
+                            let fluid_active = a.fluid.seep_speed_pct > 0u64 || !a.fluid_uploaded || a.fluid_accum_ms >= 32.0f32
+                            if fluid_active && a.fluid_accum_ms >= 32.0f32 {
+                                let step_s = if a.fluid_accum_ms > 50.0f32 { 0.032f32 } else { a.fluid_accum_ms / 1000.0f32 }
+                                a.fluid_accum_ms = 0.0f32
+                                flesh.ui.blood_fluid_step(mut a.fluid, step_s)
+                                a.client.dirty = true
+                            }
+                        }
+                        other => {
+                            flesh.ui.remote_handle_msg(mut a.client, move other, mut cmds)
+                            // Forward outbound RPCs to background HTTP worker; handle native OS actions locally
+                            if !a.client.outbound.is_empty() {
+                                let pending = std.mem.take(mut a.client.outbound)
+                                for pi in 0..pending.len() {
+                                    let rpc = pending[pi].clone()
+                                    if rpc.endpoint == "__local__:copy_text" {
+                                        a.pending_copy = .Some(rpc.body_json)
+                                        a.pending_haptic = true
+                                    } else if rpc.endpoint == "__local__:open_file_picker" {
+                                        a.pending_file_pick = true
+                                    } else {
+                                        let _ = std.sync.Sink.try_send(rpc_sink, move rpc)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+
+            // Upload live Oklab blood fluid pixels directly to GPU external texture slot
+            let want_upload = !app.fluid_uploaded || app.client.dirty
+            let want_cursor = active_desktop_cursor(app.client.state)
+            let copy_opt = std.mem.take(mut app.pending_copy)
+            let do_haptic = app.pending_haptic
+            app.pending_haptic = false
+
+            if want_upload || copy_opt.is_some() || do_haptic || want_cursor != app.last_cursor {
+                let slot_copy = app.blood_slot
+                let px_ok = r.with_window(ui.app.MAIN, { mut win =>
+                    if want_upload {
+                        if win.upload_external(slot_copy, app.fluid.pixels.view_of(), flesh.ui.FLUID_W, flesh.ui.FLUID_H, ui.PixelOrder.Rgba8) {
+                            app.fluid_uploaded = true
+                            app.client.state.native_blood_tex = ui.ImageId.external(slot_copy)
+                        }
+                    }
+                    if copy_opt is .Some(txt) {
+                        let _ = win.clipboard_write(txt)
+                    }
+                    if do_haptic {
+                        let _ = win.haptic(0u32)
+                    }
+                    if want_cursor != app.last_cursor {
+                        let _ = win.set_cursor(want_cursor)
+                        app.last_cursor = want_cursor
+                    }
+                })
+                let _ = px_ok
+            }
+            if app.client.dirty {
+                app.client.dirty = false
+                r.invalidate(ui.app.MAIN)
+            }
+            running = keep
+        }
+
+        std.sync.Sink.close(rpc_sink)
+        std.tasks.Task.join_ok(move worker)
+        0u8
+        }
+    }
+}
