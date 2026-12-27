@@ -165,6 +165,14 @@ data:
             try_files /install.sh =404;
         }}
 
+        location = /install.ps1 {{
+            default_type text/plain;
+            charset utf-8;
+            add_header Cache-Control "no-store" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            try_files /install.ps1 =404;
+        }}
+
         location / {{
             autoindex off;
             try_files $uri $uri/ =404;
