@@ -1,0 +1,115 @@
+namespace flesh.discover
+
+fn editors(mut s: Scan, base: str) needs { std.sys.Fs } {
+    for name in ["Code", "Cursor", "Windsurf", "VSCodium", "Antigravity"] {
+        let id = if name == "Code" { "vscode" } else { name.lower() }
+        let root = "$base/$name/User"
+        let global = "$root/globalStorage"
+        if !is_dir(root) { continue }
+        if selected(s, id) {
+            available(mut s, id)
+            sqlite(mut s, id, "$global/state.vscdb")
+            for file in ["$global/storage.json", "$root/storage.json", "$base/$name/storage.json"] {
+                editor_json(mut s, id, read(file), 0)
+            }
+            for entry in files("$root/workspaceStorage") {
+                if !(entry.kind is .Dir) { continue }
+                let path = "$root/workspaceStorage/${entry.name}/workspace.json"
+                editor_json(mut s, id, read(path), modified(path))
+            }
+        }
+        for ext in ["saoudrizwan.claude-dev", "RooVeterinaryInc.roo-cline", "rooveterinaryinc.roo-cline"] {
+            let source = if ext.starts_with("saoud") { "cline" } else { "roo" }
+            if !selected(s, source) { continue }
+            let body = read("$global/$ext/state/taskHistory.json", 8388608)
+            let items = std.json.Cursor.new(body)
+            loop {
+                let .Some(e) = items.next_elem() ?? .None else { break }
+                let _ = record(mut s, source, field(e, "cwdOnTaskInitialization"), time_field(e, "ts"), field(e, "id"))
+            }
+        }
+    }
+    if selected(s, "jetbrains") {
+        for ide in files("$base/JetBrains") {
+            if !(ide.kind is .Dir) { continue }
+            for name in ["recentProjects", "recentSolutions"] {
+                let xml = read("$base/JetBrains/${ide.name}/options/$name.xml")
+                for tag in xml.split("<") {
+                    let attr = if tag.starts_with("entry ") { "key=\"" }
+                        else if tag.starts_with("option value=") { "value=\"" } else { continue }
+                    let fields = tag.split(attr)
+                    if fields.len() < 2 { continue }
+                    let raw = fields[1].split("\"")[0].replace("&amp;", "&").replace("&quot;", "\"").replace("&apos;", "'")
+                    let _ = record(mut s, "jetbrains", raw)
+                }
+            }
+        }
+    }
+}
+
+fn editor_json(mut s: Scan, id: str, body: str, time: u64) needs { std.sys.Fs } {
+    if body.is_empty() { return }
+    let root = std.json.Cursor.new(body)
+    editor_entry(mut s, id, root, time)
+    for key in ["history.recentlyOpenedPathsList", "profileAssociations", ""] {
+        let c = if key.is_empty() { root } else { root.field(key) ?? continue }
+        for path in keys(c, "workspaces") { editor_path(mut s, id, path, time) }
+        for list in ["entries", "openedPathsList", "recentlyOpenedPathsList", "workspaces", "folders"] {
+            let items = c.field(list) ?? continue
+            loop {
+                let .Some(e) = items.next_elem() ?? .None else { break }
+                editor_entry(mut s, id, e, time)
+            }
+        }
+    }
+}
+
+fn editor_entry(mut s: Scan, id: str, c: std.json.Cursor, time: u64) needs { std.sys.Fs } {
+    editor_path(mut s, id, c.as_str() ?? "", time)
+    for key in ["folder", "folderUri", "workspace", "configPath"] { editor_path(mut s, id, field(c, key), time) }
+    if (try c.field("workspace")) is .Ok(w) { editor_path(mut s, id, field(w, "configPath"), time) }
+}
+
+fn editor_path(mut s: Scan, id: str, raw: str, time: u64) needs { std.sys.Fs } {
+    if raw.is_empty() { return }
+    if !raw.ends_with(".code-workspace") {
+        let _ = record(mut s, id, raw, time)
+        return
+    }
+    let file = local_path(raw, s.home)
+    if file.is_empty() { return }
+    let base = std.path.parent(file) ?? return
+    let body = read(file)
+    let folders = std.json.Cursor.new(body).field("folders") ?? return
+    let owner: Option<u64> = .None
+    loop {
+        let .Some(f) = folders.next_elem() ?? .None else { break }
+        let path = field(f, "path")
+        if path.is_empty() || path.contains("://") { continue }
+        if !path.starts_with("/") { path = std.path.join(base, path) }
+        let dir = local_path(path, s.home)
+        if !is_dir(dir) { continue }
+        if owner is .Some(i) {
+            if dir != s.result.projects[i].path {
+                s.result.projects[i].extra_links.push(flesh.agents.ProjectLink {
+                    id: "", target: dir.clone(), label: flesh.agents.infer_link_label("dir", dir)
+                })
+            }
+        } else { owner = record(mut s, id, dir, time) }
+    }
+}
+
+fn warp(mut s: Scan, home: str, state: str) needs { std.sys.Fs } {
+    sqlite(mut s, "warp", "$state/warp-terminal/warp.sqlite")
+    sqlite(mut s, "warp", "$home/Library/Group Containers/2BBY89MBSN.dev.warp/Library/Application Support/dev.warp.Warp-Stable/warp.sqlite")
+    let root = "$home/.warp/launch_configurations"
+    for e in files(root) {
+        if sensitive(e.name) || !(e.name.ends_with(".yaml") || e.name.ends_with(".yml")) { continue }
+        for line in read("$root/${e.name}").lines() {
+            let text = line.trim()
+            if text.starts_with("cwd:") {
+                let _ = record(mut s, "warp", text[4..text.len()].trim().replace("\"", "").replace("'", ""))
+            }
+        }
+    }
+}

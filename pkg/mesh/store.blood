@@ -9,7 +9,8 @@ pub struct StoredPeer {
 @derive(std.Json, Eq)
 struct PersistedMesh {
     peers: Vec<StoredPeer>
-    links: Vec<Link>
+    links: Vec<Link> = []
+    directional: bool = false
     local_enabled: bool
 }
 
@@ -28,10 +29,10 @@ pub struct State {
 }
 
 fn short_fp(full_sha: str) -> str {
-    if full_sha.len() >= 16u64 {
+    if valid_hex(full_sha, 64u64) {
         full_sha[0..16u64].clone()
     } else {
-        full_sha.clone()
+        ""
     }
 }
 
@@ -95,9 +96,9 @@ printf 'http://127.0.0.1:%s' "$PORT""#,
 pub fn mesh_init(key_dir: str, endpoint_override: str, port: u16) -> State needs { std.sys.Fs, Crypto } {
     let pubkey = Crypto.ensure_ed25519_pubkey(key_dir)
     let digest = Crypto.sha256_hex(pubkey)
-    let fp = short_fp(digest)
+    let fp = if pubkey.is_empty() { "" } else { short_fp(digest) }
     let host = Crypto.hostname()
-    let endpoint = if !endpoint_override.is_empty() {
+    let endpoint = if valid_endpoint(endpoint_override) {
         endpoint_override.clone()
     } else {
         "http://127.0.0.1:$port"
@@ -119,14 +120,14 @@ pub fn mesh_init(key_dir: str, endpoint_override: str, port: u16) -> State needs
         invites: []
         persist_path: persist_path.clone()
     }
-    if !persist_path.is_empty() {
+    if !persist_path.is_empty() && !st.local.machine_id.is_empty() {
         mesh_load_persisted(mut st)
     }
     st
 }
 
 pub fn mesh_init_live(key_dir: str, endpoint_override: str, port: u16) -> State needs { std.sys.Fs, std.sys.Process, Crypto } {
-    let ep = if !endpoint_override.is_empty() {
+    let ep = if valid_endpoint(endpoint_override) {
         endpoint_override.clone()
     } else {
         detect_local_endpoint(port)
@@ -134,18 +135,44 @@ pub fn mesh_init_live(key_dir: str, endpoint_override: str, port: u16) -> State 
     mesh_init(key_dir, ep, port)
 }
 
-fn mesh_load_persisted(mut st: State) needs { std.sys.Fs } {
+fn mesh_load_persisted(mut st: State) needs { std.sys.Fs, Crypto } {
     if st.persist_path.is_empty() { return }
     let raw = try { std.sys.Fs.read_text(st.persist_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
     let parsed = try { std.json.decode<PersistedMesh>(raw)? } catch { std.json.Bad { .. } => return }
-    st.stored_peers = move parsed.peers
+    for sp in parsed.peers {
+        if valid_endpoint(sp.peer.endpoint) && valid_hex(sp.shared_secret, 64u64)
+            && valid_identity(st.local.machine_id, sp.peer.machine_id, sp.peer.fingerprint, sp.peer.pubkey_b64) {
+            st.stored_peers.push(sp.clone())
+        }
+    }
     st.links = move parsed.links
     st.local_enabled = parsed.local_enabled
+    // v0.1.1 wrote only outbound edges. Migrate once, at minimum privilege.
+    // A missing edge after this point is an intentional unlink.
+    if !parsed.directional {
+        let local = st.local.machine_id.clone()
+        for i in 0..st.stored_peers.len() {
+            let peer = st.stored_peers[i].peer.clone()
+            for inbound in [true, false] {
+                let src = if inbound { peer.machine_id.clone() } else { local.clone() }
+                let dst = if inbound { local.clone() } else { peer.machine_id.clone() }
+                let exists = false
+                for link in st.links {
+                    if link.from_id == src && link.to_id == dst { exists = true }
+                }
+                if !exists {
+                    st.links.push(Link { from_id: src, to_id: dst, transport: peer.transport.clone(), access: "Read-only" })
+                }
+            }
+        }
+        if st.stored_peers.len() == parsed.peers.len() { mesh_save(st) }
+    }
 }
 
 pub fn mesh_save(st: State) needs { std.sys.Fs } {
     if st.persist_path.is_empty() { return }
     let data = PersistedMesh {
+        directional: true
         peers: st.stored_peers.clone()
         links: st.links.clone()
         local_enabled: st.local_enabled
@@ -161,9 +188,10 @@ pub fn mesh_save(st: State) needs { std.sys.Fs } {
 }
 
 /// Mints a single-use, 256-bit CSPRNG, key-pinned pairing URI valid for 300s.
-pub fn mesh_create_invite(mut st: State) -> InviteToken needs { Crypto } {
+pub fn mesh_create_invite(mut st: State) -> Option<InviteToken> needs { Crypto } {
     let now = Crypto.now_unix_sec()
     let tok = Crypto.random_hex(32u64)
+    if !valid_hex(tok, 64u64) || !valid_hex(st.local.machine_id, 16u64) || !valid_endpoint(st.local.endpoint) { return .None }
     let uri = format_pair_uri(st.local.endpoint, st.local.fingerprint, tok)
     let inv = InviteToken {
         uri: move uri
@@ -181,7 +209,7 @@ pub fn mesh_create_invite(mut st: State) -> InviteToken needs { Crypto } {
     }
     live.push(inv.clone())
     st.invites = move live
-    inv
+    .Some(move inv)
 }
 
 fn upsert_peer(mut st: State, move sp: StoredPeer) {
@@ -195,24 +223,119 @@ fn upsert_peer(mut st: State, move sp: StoredPeer) {
     st.stored_peers.push(move sp)
 }
 
+pub fn valid_access(access: str) -> bool {
+    access.trim().lower() == "blocked" || mesh_access_rank(access) > 0
+}
+
+fn normalize_access(access: str) -> str {
+    match mesh_access_rank(access) {
+        5u64 => "Full access"
+        4u64 => "Auto"
+        3u64 => "Auto-accept edits"
+        2u64 => "Supervised"
+        1u64 => "Read-only"
+        _ => "Blocked"
+    }
+}
+
+pub fn mesh_access_rank(access: str) -> u64 {
+    match access.trim().lower() {
+        "full access" => 5u64
+        "auto" => 4u64
+        "auto-accept edits" | "auto-edits" | "auto_edits" => 3u64
+        "supervised" => 2u64
+        "read-only" | "read only" | "readonly" | "read" => 1u64
+        _ => 0u64
+    }
+}
+
+pub fn mesh_access_to_permission_mode(access: str) -> str {
+    match mesh_access_rank(access) {
+        5u64 => "full-access"
+        4u64 => "auto"
+        3u64 => "accept-edits"
+        _ => "plan"
+    }
+}
+
 pub fn mesh_add_link(mut st: State, from_id: str, to_id: str, transport: str) {
-    if from_id == to_id || from_id.is_empty() || to_id.is_empty() {
-        return
-    }
-    for i in 0..st.links.len() {
-        if st.links[i].from_id == from_id && st.links[i].to_id == to_id {
-            st.links[i].active = true
-            st.links[i].transport = transport.clone()
-            return
-        }
-    }
-    st.links.push(Link {
+    mesh_set_link_nosave(mut st, Link {
         from_id: from_id.clone()
         to_id: to_id.clone()
         transport: transport.clone()
         access: "Full access"
         active: true
     })
+}
+
+pub fn mesh_set_link_nosave(mut st: State, link: Link) {
+    if link.from_id == link.to_id || link.from_id.is_empty() || link.to_id.is_empty() {
+        return
+    }
+    let clean_access = normalize_access(link.access)
+    for i in 0..st.links.len() {
+        if st.links[i].from_id == link.from_id && st.links[i].to_id == link.to_id {
+            st.links[i].active = link.active
+            st.links[i].access = clean_access.clone()
+            if !link.transport.is_empty() {
+                st.links[i].transport = link.transport.clone()
+            }
+            return
+        }
+    }
+    st.links.push(Link {
+        from_id: link.from_id.clone()
+        to_id: link.to_id.clone()
+        transport: if link.transport.is_empty() { "Direct Peer" } else { link.transport.clone() }
+        access: clean_access
+        active: link.active
+    })
+}
+
+pub fn mesh_set_link(mut st: State, link: Link) needs { std.sys.Fs } {
+    mesh_set_link_nosave(mut st, link)
+    mesh_save(st)
+}
+
+pub fn mesh_remove_link(mut st: State, from_id: str, to_id: str) needs { std.sys.Fs } {
+    let next_links: Vec<Link> = []
+    for i in 0..st.links.len() {
+        if !(st.links[i].from_id == from_id && st.links[i].to_id == to_id) {
+            next_links.push(st.links[i].clone())
+        }
+    }
+    st.links = move next_links
+    mesh_save(st)
+}
+
+/// Returns `"Full access"`, `"Read-only"`, or `""` when no active link exists from `from_id` -> `to_id`.
+pub fn mesh_link_access(st: State, from_id: str, to_id: str) -> str {
+    if from_id == to_id { return "" }
+    for i in 0..st.links.len() {
+        if st.links[i].active && st.links[i].from_id == from_id && st.links[i].to_id == to_id {
+            return normalize_access(st.links[i].access.clone())
+        }
+    }
+    ""
+}
+
+/// Evaluates whether a remote peer `from_peer_id` is authorized to access this local machine.
+/// Returns `"Full access"`, `"Read-only"`, or `"Blocked"`.
+pub fn mesh_peer_access_to_local(st: State, from_peer_id: str) -> str {
+    if from_peer_id == st.local.machine_id || !st.local_enabled {
+        return "Blocked"
+    }
+    let acc = mesh_link_access(st, from_peer_id, st.local.machine_id)
+    if acc.is_empty() {
+        "Blocked"
+    } else {
+        acc
+    }
+}
+
+priv fn valid_identity(local_id: str, id: str, fp: str, key: str) -> bool needs { Crypto } {
+    valid_hex(local_id, 16u64) && valid_hex(id, 16u64) && id != local_id && id == fp
+        && !key.is_empty() && key.len() <= 256 && id == short_fp(Crypto.sha256_hex(key))
 }
 
 /// Redeems a one-time pairing token from a remote machine, burning the token
@@ -230,7 +353,7 @@ pub fn mesh_accept_pair_with_settings(
     let matched_idx: Option<u64> = .None
     for i in 0..st.invites.len() {
         let inv = st.invites[i].clone()
-        if !inv.used && inv.expires_at >= now && ct_eq_str(inv.token, req.token) {
+        if valid_hex(req.token, 64u64) && !inv.used && inv.expires_at >= now && ct_eq_str(inv.token, req.token) {
             matched_idx = .Some(i)
             break
         }
@@ -244,23 +367,17 @@ pub fn mesh_accept_pair_with_settings(
     // Burn token immediately (single-use)
     st.invites[idx].used = true
 
-    if req.machine_id.is_empty() || req.pubkey_b64.is_empty() {
-        return PairHandshakeResp {
-            ok: false
-            error: "Peer identity missing machine_id or Ed25519 public key"
-        }
+    if !valid_endpoint(req.endpoint) || !valid_identity(st.local.machine_id, req.machine_id, req.fingerprint, req.pubkey_b64)
+        || mesh_find_stored_peer(st, req.machine_id).is_some() {
+        return PairHandshakeResp { ok: false, error: "Invalid or already paired identity or endpoint" }
     }
-    let expected_fp = short_fp(Crypto.sha256_hex(req.pubkey_b64))
-    if !req.fingerprint.is_empty() && !ct_eq_str(expected_fp, req.fingerprint) {
-        return PairHandshakeResp {
-            ok: false
-            error: "Peer fingerprint mismatch"
-        }
-    }
+    let expected_fp = req.machine_id.clone()
 
     // Derive a unique 256-bit pairwise session secret via OS CSPRNG + HMAC
     let entropy = Crypto.random_hex(32u64)
+    if !valid_hex(entropy, 64u64) { return PairHandshakeResp { ok: false, error: "Entropy unavailable" } }
     let shared_secret = Crypto.hmac_sha256_hex(entropy, "${st.local.machine_id}:${req.machine_id}:$now")
+    if !valid_hex(shared_secret, 64u64) { return PairHandshakeResp { ok: false, error: "Signing unavailable" } }
     let transport = classify_transport(req.endpoint)
 
     let peer = Peer {
@@ -280,7 +397,9 @@ pub fn mesh_accept_pair_with_settings(
         settings_override: false
     }
     upsert_peer(mut st, StoredPeer { peer: move peer, shared_secret: shared_secret.clone() })
-    mesh_add_link(mut st, st.local.machine_id.clone(), req.machine_id, transport)
+    let local_id_copy = st.local.machine_id.clone()
+    mesh_add_link(mut st, local_id_copy, req.machine_id, transport)
+    mesh_add_link(mut st, req.machine_id, local_id_copy, transport)
     mesh_save(st)
 
     let known: Vec<Peer> = []
@@ -315,11 +434,17 @@ pub fn mesh_complete_join(
     if !resp.ok {
         return .Err(if resp.error.is_empty() { "Remote peer rejected pairing" } else { resp.error.clone() })
     }
-    let computed_fp = short_fp(Crypto.sha256_hex(resp.host_pubkey_b64))
+    if !valid_identity(st.local.machine_id, resp.host_id, resp.host_fingerprint, resp.host_pubkey_b64)
+        || !valid_hex(resp.shared_secret, 64u64) || !valid_endpoint(parsed_uri.endpoint)
+        || mesh_find_stored_peer(st, resp.host_id).is_some() {
+        return .Err("Invalid or already paired host identity or secret")
+    }
+    let computed_fp = resp.host_id.clone()
     if !ct_eq_str(computed_fp, parsed_uri.fingerprint) {
         return .Err("Pinned Ed25519 fingerprint mismatch — possible MITM, aborting link")
     }
     let ep = if resp.host_endpoint.is_empty() { parsed_uri.endpoint.clone() } else { resp.host_endpoint.clone() }
+    if !valid_endpoint(ep) { return .Err("Invalid host endpoint") }
     let transport = classify_transport(ep)
     let peer = Peer {
         machine_id: resp.host_id.clone()
@@ -338,13 +463,17 @@ pub fn mesh_complete_join(
         settings_override: false
     }
     upsert_peer(mut st, StoredPeer { peer: peer.clone(), shared_secret: resp.shared_secret.clone() })
-    mesh_add_link(mut st, st.local.machine_id.clone(), peer.machine_id, transport)
+    let local_id_copy = st.local.machine_id.clone()
+    mesh_add_link(mut st, local_id_copy, peer.machine_id, transport)
+    mesh_add_link(mut st, peer.machine_id, local_id_copy, transport)
     mesh_save(st)
     .Ok(move peer)
 }
 
 pub fn mesh_sign_request(secret_hex: str, ts: u64, method: str, path: str, body: str) -> str needs { Crypto } {
-    Crypto.hmac_sha256_hex(secret_hex, "$ts\n$method\n$path\n$body")
+    if !valid_hex(secret_hex, 64u64) { return "" }
+    let sig = Crypto.hmac_sha256_hex(secret_hex, "$ts\n$method\n$path\n$body")
+    if valid_hex(sig, 64u64) { sig } else { "" }
 }
 
 pub struct SignedRequest {
@@ -361,14 +490,17 @@ pub fn mesh_verify_request(
     req: SignedRequest,
 ) -> bool needs { Crypto } {
     let now = Crypto.now_unix_sec()
+    if !valid_hex(req.sig, 64u64) { return false }
     let delta = if now >= req.ts { now - req.ts } else { req.ts - now }
     if delta > 30u64 {
         return false
     }
     for i in 0..st.stored_peers.len() {
         if st.stored_peers[i].peer.machine_id == req.peer_id {
+            let peer = st.stored_peers[i].peer.clone()
+            if !valid_identity(st.local.machine_id, req.peer_id, peer.fingerprint, peer.pubkey_b64) { return false }
             let expected = mesh_sign_request(st.stored_peers[i].shared_secret, req.ts, req.method, req.path, req.body)
-            return ct_eq_str(expected, req.sig)
+            return valid_hex(expected, 64u64) && ct_eq_str(expected, req.sig)
         }
     }
     false
@@ -418,6 +550,11 @@ pub fn mesh_update_peer_meta(
 pub fn mesh_select_active(mut st: State, machine_id: str) {
     if machine_id == st.local.machine_id {
         st.active_machine_id = st.local.machine_id.clone()
+        for i in 0..st.stored_peers.len() {
+            if st.stored_peers[i].peer.status == "in_use" {
+                st.stored_peers[i].peer.status = "standby"
+            }
+        }
         return
     }
     for i in 0..st.stored_peers.len() {
@@ -496,6 +633,8 @@ pub fn mesh_snapshot(st: State) -> Snapshot needs { Crypto } {
         p.links_out = count_links_out(st.links, p.machine_id)
         if st.active_machine_id == p.machine_id && p.status != "offline" {
             p.status = "in_use"
+        } else if p.status == "in_use" {
+            p.status = "standby"
         }
         peers.push(move p)
     }
@@ -612,5 +751,61 @@ pub fn mesh_demo_snapshot() -> Snapshot {
         links: move links
         active_invite_uri: ""
         active_invite_expires_in_s: 0
+    }
+}
+
+test "directional access links enforce Full access, Read-only, Blocked, and single active machine" {
+    provide { std.sys.MemFs, Crypto.Stub("hostA", "nix-box", 1700000000u64) } {
+        let st = mesh_init("/tmp/flesh-mesh-test-links", "https://nix.ts.net:8787", 8787u16)
+        let peer_id = "peer-mac-001"
+        upsert_peer(mut st, StoredPeer {
+            peer: Peer {
+                machine_id: peer_id.clone()
+                hostname: "macbook"
+                endpoint: "http://127.0.0.1:8787"
+                fingerprint: peer_id.clone()
+                pubkey_b64: "pk"
+                transport: "Tailscale / WG"
+                status: "standby"
+            }
+            shared_secret: "secret123"
+        })
+        let lid = st.local.machine_id.clone()
+        // Before linking, remote peer is blocked
+        assert mesh_peer_access_to_local(st, peer_id) == "Blocked"
+        // Grant Full access peer -> local
+        mesh_set_link(mut st, Link { from_id: peer_id.clone(), to_id: lid.clone(), transport: "Tailscale / WG", access: "Full access", active: true })
+        assert mesh_peer_access_to_local(st, peer_id) == "Full access"
+        assert mesh_access_rank("Full access") == 5u64
+        // Switch through Auto, Auto-accept edits, Supervised, Read-only
+        mesh_set_link(mut st, Link { from_id: peer_id.clone(), to_id: lid.clone(), transport: "Tailscale / WG", access: "Auto", active: true })
+        assert mesh_peer_access_to_local(st, peer_id) == "Auto"
+        assert mesh_access_to_permission_mode("Auto") == "auto"
+        mesh_set_link(mut st, Link { from_id: peer_id.clone(), to_id: lid.clone(), transport: "Tailscale / WG", access: "Auto-accept edits", active: true })
+        assert mesh_peer_access_to_local(st, peer_id) == "Auto-accept edits"
+        assert mesh_access_to_permission_mode("Auto-accept edits") == "accept-edits"
+        mesh_set_link(mut st, Link { from_id: peer_id.clone(), to_id: lid.clone(), transport: "Tailscale / WG", access: "Supervised", active: true })
+        assert mesh_peer_access_to_local(st, peer_id) == "Supervised"
+        assert mesh_access_to_permission_mode("Supervised") == "plan"
+        mesh_set_link(mut st, Link { from_id: peer_id.clone(), to_id: lid.clone(), transport: "Tailscale / WG", access: "Read-only", active: true })
+        assert mesh_peer_access_to_local(st, peer_id) == "Read-only"
+        // Remove link -> Blocked
+        mesh_remove_link(mut st, peer_id, lid)
+        assert mesh_peer_access_to_local(st, peer_id) == "Blocked"
+        // Selecting peer then returning to local leaves strictly one in_use peer
+        mesh_select_active(mut st, peer_id)
+        let snap1 = mesh_snapshot(st)
+        let in_use_1: u64 = 0u64
+        for i in 0..snap1.peers.len() {
+            if snap1.peers[i].status == "in_use" { in_use_1 += 1u64 }
+        }
+        assert in_use_1 == 1u64
+        mesh_select_active(mut st, lid)
+        let snap2 = mesh_snapshot(st)
+        let in_use_2: u64 = 0u64
+        for i in 0..snap2.peers.len() {
+            if snap2.peers[i].status == "in_use" { in_use_2 += 1u64 }
+        }
+        assert in_use_2 == 1u64
     }
 }

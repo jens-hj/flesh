@@ -64,6 +64,15 @@ function renderInlineMarkdown(raw) {
         }
       }
     }
+    // Inline attachment reference: [Image #1: image.png] / [File #2: notes.txt]
+    if (raw[i] === '[') {
+      const attMatch = raw.slice(i).match(/^\[((?:Image|File) #[^\]\n]+: [^\]\n]+)\]/)
+      if (attMatch) {
+        out += `<span class="fmd-tok-rose"><span class="fmd-dim">[</span>${escapeHtml(attMatch[1])}<span class="fmd-dim">]</span></span>`
+        i += attMatch[0].length
+        continue
+      }
+    }
     // Markdown link: [label](url)
     if (raw[i] === '[') {
       const closeB = raw.indexOf(']', i + 1)
@@ -412,8 +421,40 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
     }
   }
 
-  const sync = frame => {
+  // Inserts queued attachment references at the caret (runs after prompt text is up to date)
+  const pullInlineInsertFromWasm = () => {
+    const br = typeof window !== 'undefined' ? window.__fleshWasm : null
+    if (!br || typeof br.exports?.flesh_take_inline_insert !== 'function') return
+    const cap = 8192
+    const ptr = br.exports.blood_alloc(cap, 16) >>> 0
+    if (!ptr) return
+    let tok = ''
+    try {
+      const len = br.exports.flesh_take_inline_insert(br.handle, ptr, cap) >>> 0
+      if (len > 0 && len <= cap) {
+        tok = decoder.decode(new Uint8Array(br.exports.memory.buffer, ptr, len))
+      }
+    } finally {
+      br.exports.blood_free(ptr, cap)
+    }
+    if (!tok.trim()) return
+    const start = ta.selectionStart ?? ta.value.length
+    const end = ta.selectionEnd ?? start
+    const lead = start > 0 && !/\s/.test(ta.value[start - 1]) ? ' ' : ''
+    const spaced = ta.value[end] === ' '
+    const chunk = lead + tok.trim() + (spaced ? '' : ' ')
+    if (visible) ta.focus({ preventScroll: true })
+    // execCommand edits whatever is focused, so only use it when the composer really has focus
+    if (document.activeElement === ta) replaceRangePreserveUndo(ta, start, end, chunk)
+    else ta.setRangeText(chunk, start, end, 'end')
+    const caret = start + chunk.length + (spaced ? 1 : 0)
+    ta.setSelectionRange(caret, caret)
+    pushToWasm()
+  }
+
+  const sync = (frame, uiScale = 1) => {
     pullProgrammaticFromWasm()
+    pullInlineInsertFromWasm()
     const ctrl = frame?.controls?.find(c => c.role === ROLE.textField && !(c.flags & CTRL_OVERLAY) && isPromptControl(c))
       ?? frame?.controls?.find(c => c.role === ROLE.textField && isPromptControl(c))
     if (!ctrl || frame.modal) {
@@ -423,8 +464,12 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
       }
       return null
     }
+    const s = Number.isFinite(uiScale) && uiScale > 0 ? uiScale : 1
     const [x, y, w, h] = ctrl.rect
-    wrap.style.transform = `translate3d(${x}px,${y}px,0)`
+    wrap.style.transformOrigin = '0 0'
+    wrap.style.transform = s === 1
+      ? `translate3d(${x}px,${y}px,0)`
+      : `translate3d(${x * s}px,${y * s}px,0) scale(${s})`
     wrap.style.width = `${w}px`
     wrap.style.height = `${h}px`
     if (!visible) {

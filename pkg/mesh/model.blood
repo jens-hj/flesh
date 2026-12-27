@@ -32,7 +32,7 @@ pub struct Link {
     pub from_id: str
     pub to_id: str
     pub transport: str
-    pub access: str = "Full access"
+    pub access: str
     pub active: bool = true
 }
 
@@ -98,6 +98,21 @@ pub struct PeerIdReq {
 pub struct PeerLinkReq {
     pub from_id: str
     pub to_id: str
+    pub access: str
+}
+
+@derive(std.Json, Eq)
+pub struct PeerUnlinkReq {
+    pub from_id: str
+    pub to_id: str
+}
+
+@derive(std.Json, Eq)
+pub struct PeerLinkSyncReq {
+    pub from_id: str
+    pub to_id: str
+    pub access: str
+    pub active: bool = true
 }
 
 @derive(std.Json, Copy, Eq)
@@ -161,6 +176,28 @@ pub struct SettingsPushResp {
     pub synced_peers: u64 = 0
     pub failed_peers: Vec<str> = []
     pub peer_view: Option<PeerSettingsView> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct ClusterSettingsResp {
+    pub ok: bool = true
+    pub peers: Vec<PeerSettingsView> = []
+}
+
+@derive(std.Json, Eq)
+pub struct SyncFieldReq {
+    pub field: str
+    pub settings_json: str
+}
+
+@derive(std.Json, Eq)
+pub struct SyncFieldResp {
+    pub ok: bool = true
+    pub error: str = ""
+    pub field: str = ""
+    pub synced_peers: u64 = 0
+    pub failed_peers: Vec<str> = []
+    pub peers: Vec<PeerSettingsView> = []
 }
 
 pub fn mesh_onboard_command(endpoint: str, invite_uri: str) -> str {
@@ -229,6 +266,52 @@ pub fn format_pair_uri(endpoint: str, fingerprint: str, token: str) -> str {
     "flesh-pair://v1/$host_port/$fingerprint/$token"
 }
 
+pub fn valid_hex(value: str, size: u64) -> bool {
+    if value.len() != size { return false }
+    for i in 0..size {
+        let c = value.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102 || c >= 65 && c <= 70) { return false }
+    }
+    true
+}
+
+fn decimal(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if s.byte(i) < 48 || s.byte(i) > 57 { return false }
+    }
+    true
+}
+
+// Mesh endpoints are origins, never URL prefixes. Permit ASCII DNS and canonical IPv4.
+pub fn valid_endpoint(endpoint: str) -> bool {
+    let start = if endpoint.starts_with("https://") { 8u64 } else if endpoint.starts_with("http://") { 7u64 } else { return false }
+    if endpoint.len() > 267u64 { return false }
+    let parts = endpoint[start..endpoint.len()].clone().split(":")
+    if parts.len() > 2 || parts.is_empty() { return false }
+    if parts.len() == 2 {
+        let port = std.num.parse_u64(parts[1]) ?? 0u64
+        if !decimal(parts[1]) || port == 0 || port > 65535 || parts[1].starts_with("0") { return false }
+    }
+    let host = parts[0].clone()
+    if host.is_empty() || host.len() > 253 { return false }
+    let labels = host.split(".")
+    for label in labels {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45) { return false }
+        }
+    }
+    if decimal(labels[labels.len() - 1]) {
+        if labels.len() != 4 { return false }
+        for label in labels {
+            if !decimal(label) || (label.len() > 1 && label.starts_with("0")) || (std.num.parse_u64(label) ?? 256u64) > 255 { return false }
+        }
+    }
+    true
+}
+
 pub fn parse_pair_uri(raw: str) -> Option<ParsedPairUri> {
     let t = raw.trim()
     if !t.starts_with("flesh-pair://v1/") {
@@ -242,7 +325,7 @@ pub fn parse_pair_uri(raw: str) -> Option<ParsedPairUri> {
     let hp = parts[0].clone()
     let fp = parts[1].clone()
     let tok = parts[2].clone()
-    if hp.is_empty() || fp.is_empty() || tok.len() < 16u64 {
+    if hp.is_empty() || !valid_hex(fp, 16u64) || !valid_hex(tok, 64u64) {
         return .None
     }
     let endpoint = if hp.starts_with("https+") {
@@ -250,6 +333,7 @@ pub fn parse_pair_uri(raw: str) -> Option<ParsedPairUri> {
     } else {
         "http://$hp"
     }
+    if !valid_endpoint(endpoint) { return .None }
     .Some(ParsedPairUri {
         endpoint
         fingerprint: fp

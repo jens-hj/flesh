@@ -5,9 +5,16 @@
 // Public reusable API (mounted on `window.__fleshBlood` by host.js):
 //   blood.swell(clientX, clientY, { strength, radius, dirX, dirY })
 //   blood.swellNorm(nx, ny, opts)
+//   blood.setTheme({ light, noGore })  // light: crimson wash on parchment; noGore: halt and hide
 //   blood.destroy()
 
 const BG_RGB = [11 / 255, 10 / 255, 11 / 255] // #0B0A0B
+
+// Initial theme as painted by the <head> bootstrap in index.html
+function themeFromDocument() {
+  const d = typeof document !== 'undefined' ? document.documentElement.dataset : {}
+  return { light: d.theme === 'light', noGore: d.style === 'business' }
+}
 
 const VERT_SRC = `#version 300 es
 precision highp float;
@@ -251,6 +258,7 @@ out vec4 outColor;
 uniform sampler2D uDye;
 uniform vec2 uTexel;
 uniform float uSpread;
+uniform int uLightMode;
 
 // 4x4 Bayer micro-dither removes 8-bit dark-crimson banding completely
 float bayer4(vec2 p) {
@@ -327,19 +335,31 @@ void main() {
 
   // Strictly monotonic Oklab lightness (L >= obsidian.L) & in-gamut crimson stops:
   // guarantees the outer bleed fades smoothly into #0B0A0B with zero dark-trench rim.
-  vec3 obsidianLab = linearToOklab(srgbToLinear(vec3(${BG_RGB[0].toFixed(5)}, ${BG_RGB[1].toFixed(5)}, ${BG_RGB[2].toFixed(5)})));
-  vec3 auraLab     = vec3(obsidianLab.x + 0.014, 0.028, 0.006); // velvety warm crimson outer mist
-  vec3 venousLab   = vec3(obsidianLab.x + 0.046, 0.058, 0.016); // deep clotted oxblood wisps
-  vec3 arterialLab = vec3(obsidianLab.x + 0.098, 0.086, 0.029); // rich swirling dark venous blood
-  vec3 freshLab    = vec3(obsidianLab.x + 0.168, 0.114, 0.043); // velvety arterial upwelling core
+  vec3 baseLab     = linearToOklab(srgbToLinear(vec3(${BG_RGB[0].toFixed(5)}, ${BG_RGB[1].toFixed(5)}, ${BG_RGB[2].toFixed(5)})));
+  vec3 auraLab     = vec3(baseLab.x + 0.014, 0.028, 0.006); // velvety warm crimson outer mist
+  vec3 venousLab   = vec3(baseLab.x + 0.046, 0.058, 0.016); // deep clotted oxblood wisps
+  vec3 arterialLab = vec3(baseLab.x + 0.098, 0.086, 0.029); // rich swirling dark venous blood
+  vec3 freshLab    = vec3(baseLab.x + 0.168, 0.114, 0.043); // velvety arterial upwelling core
+  vec3 ridgeLab    = vec3(0.024, 0.014, 0.005);             // subtle wet curl highlight
 
-  vec3 lab = obsidianLab;
+  // Flesh Light: pigment on parchment (#F5F0E8). Lightness strictly DEcreases through
+  // dilute crimson (#D47A82) and arterial (#AE1D33) to a clotted core (#780F20), so it reads
+  // as wet blood soaking into the paper. Same stops as blood_ramp(true) in pkg/ui/fluid.blood.
+  if (uLightMode == 1) {
+    baseLab     = vec3(0.9568, 0.0021, 0.0117);
+    auraLab     = vec3(0.8868, 0.0295, 0.0109);
+    venousLab   = vec3(0.6797, 0.1085, 0.0287);
+    arterialLab = vec3(0.4882, 0.1673, 0.0604);
+    freshLab    = vec3(0.3712, 0.1288, 0.0461);
+    ridgeLab    = vec3(-0.042, 0.022, 0.008);
+  }
+
+  vec3 lab = baseLab;
   lab = mix(lab, auraLab,     smoothstep(0.002, 0.22, halo));
   lab = mix(lab, venousLab,   smoothstep(0.050, 0.46, halo));
   lab = mix(lab, arterialLab, smoothstep(0.22,  0.76, d * 0.85 + v * 0.25));
   lab = mix(lab, freshLab,    smoothstep(0.58,  0.98, d) * 0.66);
-  // Subtle dark wet curl highlight in Oklab
-  lab += vec3(0.024, 0.014, 0.005) * ridge * 0.42;
+  lab += ridgeLab * ridge * 0.42;
 
   vec3 col = linearToSrgb(oklabToLinear(lab));
 
@@ -435,6 +455,10 @@ function createCanvas2dFallback(canvas) {
   let lastNow = 0
   let destroyed = false
   let seepGrad = null
+  let theme = themeFromDocument()
+  const pal = () => theme.light
+    ? { bg: '#f5f0e8', core: '120, 15, 32', mid: '174, 29, 51', edge: '245, 240, 232' }
+    : { bg: '#0b0a0b', core: '105, 11, 21', mid: '56, 6, 13', edge: '11, 10, 11' }
 
   function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
@@ -446,13 +470,13 @@ function createCanvas2dFallback(canvas) {
       seepGrad = null
     }
     if (!plumes.length && ctx) {
-      ctx.fillStyle = '#0b0a0b'
+      ctx.fillStyle = pal().bg
       ctx.fillRect(0, 0, canvas.width, canvas.height)
     }
   }
 
   function swell(x, y, opts = {}) {
-    if (destroyed) return
+    if (destroyed || theme.noGore) return
     const strength = Math.max(0.4, Math.min(2.0, opts.strength ?? 1.0))
     const dirX = opts.dirX ?? 0
     const dirY = opts.dirY ?? 0
@@ -479,13 +503,14 @@ function createCanvas2dFallback(canvas) {
 
   function loop(now) {
     raf = 0
-    if (destroyed || !ctx) return
+    if (destroyed || !ctx || theme.noGore) return
+    const c = pal()
     const dt = Math.min(0.05, Math.max(0.004, (now - lastNow) / 1000))
     lastNow = now
     resize()
     const dpr = canvas.width / Math.max(1, window.innerWidth)
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    ctx.fillStyle = '#0b0a0b'
+    ctx.fillStyle = c.bg
     ctx.fillRect(0, 0, window.innerWidth, window.innerHeight)
 
     for (let i = plumes.length - 1; i >= 0; i--) {
@@ -509,9 +534,9 @@ function createCanvas2dFallback(canvas) {
       const fade = Math.sin(Math.min(1, t * 4) * Math.PI * 0.5) * Math.pow(1 - t, 1.8)
       const a = Math.min(0.42, p.alpha * fade)
       const grad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.r)
-      grad.addColorStop(0, `rgba(105, 11, 21, ${a.toFixed(3)})`)
-      grad.addColorStop(0.48, `rgba(56, 6, 13, ${(a * 0.62).toFixed(3)})`)
-      grad.addColorStop(1, 'rgba(11, 10, 11, 0)')
+      grad.addColorStop(0, `rgba(${c.core}, ${a.toFixed(3)})`)
+      grad.addColorStop(0.48, `rgba(${c.mid}, ${(a * 0.62).toFixed(3)})`)
+      grad.addColorStop(1, `rgba(${c.edge}, 0)`)
       ctx.fillStyle = grad
       ctx.beginPath()
       ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2)
@@ -520,9 +545,9 @@ function createCanvas2dFallback(canvas) {
     // Soft radial dark-red seep right under the top-left FLESH logo (cached gradient)
     if (!seepGrad) {
       seepGrad = ctx.createRadialGradient(29, 29, 0, 29, 29, 210)
-      seepGrad.addColorStop(0, 'rgba(98, 10, 22, 0.30)')
-      seepGrad.addColorStop(0.5, 'rgba(56, 6, 13, 0.14)')
-      seepGrad.addColorStop(1, 'rgba(11, 10, 11, 0)')
+      seepGrad.addColorStop(0, `rgba(${theme.light ? c.core : '98, 10, 22'}, 0.30)`)
+      seepGrad.addColorStop(0.5, `rgba(${c.mid}, 0.14)`)
+      seepGrad.addColorStop(1, `rgba(${c.edge}, 0)`)
     }
     ctx.fillStyle = seepGrad
     ctx.beginPath()
@@ -531,24 +556,54 @@ function createCanvas2dFallback(canvas) {
     if (plumes.length > 0) raf = requestAnimationFrame(loop)
   }
 
+  let cursorPct = 55
+  function setConfig(cfg = {}) {
+    if (typeof cfg.cursorPct === 'number' && Number.isFinite(cfg.cursorPct)) {
+      cursorPct = Math.max(0, Math.min(100, cfg.cursorPct))
+    }
+  }
+
   function stir(x, y, dx, dy) {
-    if (destroyed || !plumes.length) return
+    if (destroyed || cursorPct <= 0 || !plumes.length) return
+    const gain = 1.75 * (cursorPct / 55)
+    const lim = 12 * gain
     for (const p of plumes) {
       const dist = Math.hypot(p.x - x, p.y - y)
       if (dist < p.r * 1.4) {
         const w = 1 - dist / (p.r * 1.4)
-        p.vx += Math.max(-12, Math.min(12, dx * 0.18)) * w
-        p.vy += Math.max(-12, Math.min(12, dy * 0.18)) * w
+        p.vx += Math.max(-lim, Math.min(lim, dx * 0.18 * gain)) * w
+        p.vy += Math.max(-lim, Math.min(lim, dy * 0.18 * gain)) * w
       }
     }
   }
 
+  function setTheme(next = {}) {
+    const light = !!next.light
+    const noGore = !!next.noGore
+    if (destroyed || (light === theme.light && noGore === theme.noGore)) return
+    theme = { light, noGore }
+    seepGrad = null
+    canvas.style.display = noGore ? 'none' : ''
+    if (raf) cancelAnimationFrame(raf)
+    raf = 0
+    if (noGore) {
+      plumes.length = 0
+    } else if (ctx) {
+      // Repaints once; keeps animating only while plumes are alive
+      loop(performance.now())
+    }
+  }
+
+  if (theme.noGore) canvas.style.display = 'none'
   resize()
   if (ctx) loop(performance.now())
   window.addEventListener('resize', resize)
   return {
     swell,
     stir,
+    setConfig,
+    setTheme,
+    setExtraEmitters() {},
     swellNorm(nx, ny, opts) { swell(nx * window.innerWidth, ny * window.innerHeight, opts) },
     destroy() {
       destroyed = true
@@ -642,18 +697,55 @@ export function createBloodFluid(canvas) {
   let spreadPct = 65
   const MAX_EMITTERS = 16
   const emitters = []
+  let theme = themeFromDocument()
+  let warmed = false
 
+  // The only place that (re)starts the frame loop. Business mode never animates.
+  function wake() {
+    if (raf || destroyed || contextLost || theme.noGore) return
+    lastNow = performance.now()
+    raf = requestAnimationFrame(loop)
+  }
+
+  function setTheme(next = {}) {
+    const light = !!next.light
+    const noGore = !!next.noGore
+    if (destroyed || (light === theme.light && noGore === theme.noGore)) return
+    theme = { light, noGore }
+    canvas.style.display = noGore ? 'none' : ''
+    if (noGore) {
+      if (raf) cancelAnimationFrame(raf)
+      raf = 0
+      emitters.length = 0
+      extraEmitters = []
+      activeUntil = 0
+      return
+    }
+    if (contextLost) return
+    warmStart()
+    renderDisplay()
+    wake()
+  }
+
+  // ~60 slow steps so a subtle radial crimson halo is already seeping beneath the logo
+  function warmStart() {
+    if (warmed) return
+    warmed = true
+    for (let i = 0; i < 60; i++) stepSim(0.06)
+  }
+
+  let cursorPct = 55
   function setConfig(cfg = {}) {
+    if (typeof cfg.cursorPct === 'number' && Number.isFinite(cfg.cursorPct)) {
+      cursorPct = Math.max(0, Math.min(100, cfg.cursorPct))
+    }
     if (typeof cfg.seepPct === 'number' && Number.isFinite(cfg.seepPct)) {
       seepPct = Math.max(0, Math.min(100, cfg.seepPct))
     }
     if (typeof cfg.spreadPct === 'number' && Number.isFinite(cfg.spreadPct)) {
       spreadPct = Math.max(0, Math.min(100, cfg.spreadPct))
     }
-    if (!destroyed && !contextLost && !raf) {
-      lastNow = performance.now()
-      raf = requestAnimationFrame(loop)
-    }
+    wake()
   }
 
   function bindTex(unit, tex) {
@@ -676,13 +768,21 @@ export function createBloodFluid(canvas) {
   function resize() {
     viewW = Math.max(1, window.innerWidth)
     viewH = Math.max(1, window.innerHeight)
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
-    const w = Math.max(1, Math.round(viewW * dpr))
-    const h = Math.max(1, Math.round(viewH * dpr))
+    // Fluid dye grid is soft organic liquid (192x108); capping display backing store at <= 960px
+    // wide cuts ultrawide/Retina WebGL2 fillrate by up to 16x with zero visible softness loss.
+    const maxW = 960
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.0)
+    let w = Math.max(1, Math.round(viewW * dpr))
+    let h = Math.max(1, Math.round(viewH * dpr))
+    if (w > maxW) {
+      const ratio = maxW / w
+      w = maxW
+      h = Math.max(1, Math.round(h * ratio))
+    }
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w
       canvas.height = h
-      if (!contextLost) renderDisplay()
+      if (!contextLost && !theme.noGore) renderDisplay()
     }
   }
 
@@ -692,6 +792,7 @@ export function createBloodFluid(canvas) {
     bindTex(0, dye.read.tex)
     gl.uniform1i(p.uniforms.uDye, 0)
     gl.uniform2f(p.uniforms.uTexel, 1 / dye.w, 1 / dye.h)
+    gl.uniform1i(p.uniforms.uLightMode, theme.light ? 1 : 0)
     gl.uniform1f(p.uniforms.uSpread, 0.55 + (spreadPct / 100) * 1.25)
     blit(null)
   }
@@ -741,6 +842,11 @@ export function createBloodFluid(canvas) {
     dye.swap()
   }
 
+  let extraEmitters = []
+  function setExtraEmitters(list) {
+    extraEmitters = Array.isArray(list) && !theme.noGore ? list : []
+  }
+
   function stepSim(dt) {
     simTime += dt
 
@@ -758,6 +864,20 @@ export function createBloodFluid(canvas) {
       const rad = 0.0052 + 0.0054 * spNorm
       const expand = 0.072 * speedMult * dt
       applySplat(lu, lv, 0.0, 0.0, swirl, amt, rad, wobble * 0.35, expand)
+    }
+
+    // 0b. Real viscous Navier-Stokes background blood seeping gently behind over-pace Usage bars
+    for (let i = 0; i < extraEmitters.length; i++) {
+      const e = extraEmitters[i]
+      const s = Math.max(0.2, Math.min(1.0, e.intensity ?? 0.55))
+      const wobble = simTime * 0.44 + i * 2.13
+      const eu = Math.max(0.02, Math.min(0.98, e.u + Math.sin(wobble) * (e.spanU || 0.015) * 0.38))
+      const ev = Math.max(0.02, Math.min(0.98, e.v + Math.cos(wobble * 0.79) * 0.004))
+      const swirl = 0.024 * s * Math.sin(wobble * 1.15) * dt
+      const amt = (0.18 + 0.24 * s) * dt
+      const rad = 0.0026 + 0.0022 * s
+      const expand = (0.028 + 0.026 * s) * dt
+      applySplat(eu, ev, 0.0, -0.007 * s * dt, swirl, amt, rad, wobble * 0.5, expand)
     }
 
     // 1. Continuous thick liquid upwelling emitters (billows organically from click point!)
@@ -885,7 +1005,7 @@ export function createBloodFluid(canvas) {
   let lastAmbientStepMs = 0
   function loop(now) {
     raf = 0
-    if (destroyed || contextLost) return
+    if (destroyed || contextLost || theme.noGore) return
     if (document.hidden) {
       lastNow = now
       return
@@ -905,10 +1025,7 @@ export function createBloodFluid(canvas) {
   }
 
   function onVisChange() {
-    if (!destroyed && !contextLost && !document.hidden && !raf) {
-      lastNow = performance.now()
-      raf = requestAnimationFrame(loop)
-    }
+    if (!document.hidden) wake()
   }
 
   function onContextLost(e) {
@@ -922,27 +1039,27 @@ export function createBloodFluid(canvas) {
 
   // Subtle viscous mouse wake: gently stirs existing blood without adding any new dye
   function stir(clientX, clientY, dx, dy) {
-    if (destroyed || contextLost || document.hidden) return
+    if (destroyed || contextLost || cursorPct <= 0 || theme.noGore || document.hidden) return
     const speed = Math.hypot(dx, dy)
     if (speed < 0.8) return
     const u = Math.max(0.01, Math.min(0.99, clientX / viewW))
     const v = Math.max(0.01, Math.min(0.99, 1 - clientY / viewH))
     // Clamp velocity impulse so fast cursor flicks stir gently like thick liquid, never splashing wildly
     const cap = Math.min(28, speed) / speed
-    const fx = (dx * cap / viewW) * 1.45
-    const fy = (-dy * cap / viewH) * 1.45
-    const swirl = ((dx - dy) * cap / Math.max(viewW, viewH)) * 0.45
-    applyVelOnly(u, v, fx, fy, swirl, 0.0028)
+    // Default 55% => 1.75x force and 1.4x radius over the original subtle wake; 100% => ~3.2x and ~2x
+    const level = cursorPct / 55
+    const gain = 1.75 * level
+    const fx = (dx * cap / viewW) * 1.45 * gain
+    const fy = (-dy * cap / viewH) * 1.45 * gain
+    const swirl = ((dx - dy) * cap / Math.max(viewW, viewH)) * 0.45 * gain
+    applyVelOnly(u, v, fx, fy, swirl, 0.0028 * (0.6 + 0.8 * level))
     const now = performance.now()
     activeUntil = Math.max(activeUntil, now + 1800)
-    if (!raf) {
-      lastNow = now
-      raf = requestAnimationFrame(loop)
-    }
+    wake()
   }
 
   function swell(clientX, clientY, opts = {}) {
-    if (destroyed || contextLost) return
+    if (destroyed || contextLost || theme.noGore) return
     const u = Math.max(0.02, Math.min(0.98, clientX / viewW))
     const v = Math.max(0.02, Math.min(0.98, 1 - clientY / viewH))
     const strength = Math.max(0.35, Math.min(2.2, opts.strength ?? 1.0))
@@ -982,28 +1099,27 @@ export function createBloodFluid(canvas) {
 
     const now = performance.now()
     activeUntil = Math.max(activeUntil, now + 13500)
-    if (!raf) {
-      lastNow = now
-      raf = requestAnimationFrame(loop)
-    }
+    wake()
   }
 
   resize()
-  // Warm-start ~60 slow steps so a subtle radial crimson halo is already seeping beneath the logo
-  for (let i = 0; i < 60; i++) {
-    stepSim(0.06)
+  if (theme.noGore) {
+    canvas.style.display = 'none'
+  } else {
+    warmStart()
+    renderDisplay()
   }
-  renderDisplay()
   window.addEventListener('resize', resize)
   document.addEventListener('visibilitychange', onVisChange)
   canvas.addEventListener('webglcontextlost', onContextLost)
-  lastNow = performance.now()
-  raf = requestAnimationFrame(loop)
+  wake()
 
   return {
     swell,
     stir,
     setConfig,
+    setTheme,
+    setExtraEmitters,
     swellNorm(nx, ny, opts) { swell(nx * viewW, ny * viewH, opts) },
     destroy() {
       destroyed = true

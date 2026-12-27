@@ -99,6 +99,12 @@ function drawRadialIcon(ctx, icon, cx, cy, size, color) {
       ctx.beginPath(); ctx.arc(r * 0.28, 0, r * 0.17, 0, Math.PI * 2); ctx.fill()
       ctx.beginPath(); ctx.arc(-r * 0.12, r * 0.42, r * 0.17, 0, Math.PI * 2); ctx.fill()
       break
+    case 'import':
+      ctx.moveTo(0, -r * 0.8); ctx.lineTo(0, r * 0.24)
+      ctx.moveTo(-r * 0.42, -r * 0.18); ctx.lineTo(0, r * 0.24); ctx.lineTo(r * 0.42, -r * 0.18)
+      ctx.moveTo(-r * 0.76, r * 0.24); ctx.lineTo(-r * 0.76, r * 0.74); ctx.lineTo(r * 0.76, r * 0.74); ctx.lineTo(r * 0.76, r * 0.24)
+      ctx.stroke()
+      break
     case 'archive':
       ctx.rect(-r * 0.8, -r * 0.66, r * 1.6, r * 0.4)
       ctx.rect(-r * 0.68, -r * 0.26, r * 1.36, r * 0.94)
@@ -365,7 +371,130 @@ function hitTestRadial(slices, cx, cy, px, py, scale, openParent) {
   return { slice: -1, sub: -1, inCenter: false, outside: true }
 }
 
-export function createRadialOverlay(surface) {
+// One palette per theme + style combination. Keyed off <html data-theme data-style>, which
+// index.html keeps in sync with the live settings. Gradient pairs are [inner, outer].
+const RADIAL_PALETTES = {
+  'dark-flesh': {
+    scrim: 'rgba(8, 6, 8, 0.34)',
+    glow: ['rgba(6, 4, 6, 0.58)', 'rgba(6, 4, 6, 0.34)', 'rgba(6, 4, 6, 0)'],
+    idle: ['rgba(24, 19, 22, 0.90)', 'rgba(15, 11, 14, 0.95)'],
+    hot: ['rgba(78, 20, 34, 0.94)', 'rgba(130, 26, 48, 0.96)'],
+    danger: ['rgba(98, 17, 33, 0.95)', 'rgba(176, 33, 58, 0.98)'],
+    hub: ['rgba(26, 20, 24, 0.96)', 'rgba(13, 10, 12, 0.98)'],
+    edge: 'rgba(239, 232, 223, 0.14)',
+    edgeHot: 'rgba(239, 232, 223, 0.38)',
+    edgeSub: 'rgba(196, 118, 130, 0.34)',
+    edgeSubHot: 'rgba(239, 232, 223, 0.48)',
+    edgeDanger: 'rgba(208, 60, 82, 0.45)',
+    edgeDangerHot: 'rgba(232, 56, 84, 0.85)',
+    rim: '#EFE8DF',
+    rimDanger: '#E83854',
+    rimParent: 'rgba(196, 118, 130, 0.55)',
+    text: '#EFE8DF',
+    textHot: '#FAF4EC',
+    textDanger: '#F6A8B5',
+    textDangerHot: '#F6A8B5',
+    textMuted: '#9A8F8D',
+    hubRim: 'rgba(208, 60, 82, 0.78)',
+    hubRimIdle: 'rgba(162, 150, 146, 0.55)',
+    tether: '#D42641',
+    tetherTip: '#EFE8DF',
+    tetherIdle: 'rgba(145, 135, 133, 0.45)',
+    tetherTipIdle: '#918785',
+  },
+  'light-flesh': {
+    scrim: 'rgba(23, 19, 20, 0.16)',
+    glow: ['rgba(60, 40, 36, 0.20)', 'rgba(60, 40, 36, 0.11)', 'rgba(60, 40, 36, 0)'],
+    idle: ['rgba(252, 249, 244, 0.95)', 'rgba(250, 247, 242, 0.94)'],
+    hot: ['rgba(246, 230, 231, 0.97)', 'rgba(237, 211, 214, 0.97)'],
+    danger: ['rgba(155, 27, 48, 0.96)', 'rgba(184, 35, 60, 0.98)'],
+    hub: ['rgba(255, 253, 250, 0.98)', 'rgba(244, 237, 228, 0.98)'],
+    edge: 'rgba(23, 19, 20, 0.16)',
+    edgeHot: 'rgba(155, 27, 48, 0.45)',
+    edgeSub: 'rgba(143, 36, 54, 0.30)',
+    edgeSubHot: 'rgba(155, 27, 48, 0.55)',
+    edgeDanger: 'rgba(155, 27, 48, 0.40)',
+    edgeDangerHot: 'rgba(117, 18, 35, 0.85)',
+    rim: '#9B1B30',
+    rimDanger: '#751223',
+    rimParent: 'rgba(143, 36, 54, 0.55)',
+    text: '#171314',
+    textHot: '#0C090A',
+    textDanger: '#8F2436',
+    textDangerHot: '#FFF5F2',
+    textMuted: '#5C5351',
+    hubRim: 'rgba(155, 27, 48, 0.75)',
+    hubRimIdle: 'rgba(92, 83, 81, 0.50)',
+    tether: '#9B1B30',
+    tetherTip: '#171314',
+    tetherIdle: 'rgba(92, 83, 81, 0.45)',
+    tetherTipIdle: '#5C5351',
+  },
+  'dark-business': {
+    scrim: 'rgba(5, 8, 12, 0.40)',
+    glow: ['rgba(2, 4, 8, 0.52)', 'rgba(2, 4, 8, 0.30)', 'rgba(2, 4, 8, 0)'],
+    idle: ['rgba(27, 34, 44, 0.94)', 'rgba(22, 27, 34, 0.94)'],
+    hot: ['rgba(27, 48, 88, 0.97)', 'rgba(30, 58, 118, 0.97)'],
+    danger: ['rgba(127, 29, 29, 0.96)', 'rgba(185, 28, 28, 0.98)'],
+    hub: ['rgba(30, 37, 47, 0.98)', 'rgba(17, 21, 27, 0.98)'],
+    edge: 'rgba(148, 163, 184, 0.22)',
+    edgeHot: 'rgba(96, 165, 250, 0.55)',
+    edgeSub: 'rgba(148, 163, 184, 0.28)',
+    edgeSubHot: 'rgba(96, 165, 250, 0.65)',
+    edgeDanger: 'rgba(248, 113, 113, 0.42)',
+    edgeDangerHot: 'rgba(248, 113, 113, 0.85)',
+    rim: '#3B82F6',
+    rimDanger: '#EF4444',
+    rimParent: 'rgba(96, 165, 250, 0.55)',
+    text: '#F0F4F8',
+    textHot: '#FFFFFF',
+    textDanger: '#FCA5A5',
+    textDangerHot: '#FFFFFF',
+    textMuted: '#8B97A8',
+    hubRim: 'rgba(59, 130, 246, 0.80)',
+    hubRimIdle: 'rgba(148, 163, 184, 0.45)',
+    tether: '#3B82F6',
+    tetherTip: '#F0F4F8',
+    tetherIdle: 'rgba(139, 151, 168, 0.45)',
+    tetherTipIdle: '#8B97A8',
+  },
+  'light-business': {
+    scrim: 'rgba(15, 23, 42, 0.14)',
+    glow: ['rgba(15, 23, 42, 0.18)', 'rgba(15, 23, 42, 0.09)', 'rgba(15, 23, 42, 0)'],
+    idle: ['rgba(255, 255, 255, 0.97)', 'rgba(255, 255, 255, 0.95)'],
+    hot: ['rgba(235, 242, 254, 0.98)', 'rgba(215, 229, 253, 0.98)'],
+    danger: ['rgba(185, 28, 28, 0.97)', 'rgba(220, 38, 38, 0.98)'],
+    hub: ['rgba(255, 255, 255, 0.99)', 'rgba(243, 245, 248, 0.99)'],
+    edge: 'rgba(17, 24, 39, 0.14)',
+    edgeHot: 'rgba(37, 99, 235, 0.45)',
+    edgeSub: 'rgba(17, 24, 39, 0.16)',
+    edgeSubHot: 'rgba(37, 99, 235, 0.55)',
+    edgeDanger: 'rgba(220, 38, 38, 0.38)',
+    edgeDangerHot: 'rgba(153, 27, 27, 0.85)',
+    rim: '#2563EB',
+    rimDanger: '#991B1B',
+    rimParent: 'rgba(37, 99, 235, 0.50)',
+    text: '#111827',
+    textHot: '#030712',
+    textDanger: '#B91C1C',
+    textDangerHot: '#FFFFFF',
+    textMuted: '#4B5563',
+    hubRim: 'rgba(37, 99, 235, 0.75)',
+    hubRimIdle: 'rgba(75, 85, 99, 0.45)',
+    tether: '#2563EB',
+    tetherTip: '#111827',
+    tetherIdle: 'rgba(75, 85, 99, 0.40)',
+    tetherTipIdle: '#4B5563',
+  },
+}
+
+function currentRadialPalette() {
+  const d = document.documentElement.dataset
+  const key = `${d.theme === 'light' ? 'light' : 'dark'}-${d.style === 'business' ? 'business' : 'flesh'}`
+  return RADIAL_PALETTES[key]
+}
+
+export function createRadialOverlay(surface, getUiScale = () => 1) {
   if (typeof document === 'undefined' || !surface) return null
 
   const root = document.createElement('div')
@@ -386,7 +515,7 @@ export function createRadialOverlay(surface) {
     position: 'absolute',
     inset: '0',
     pointerEvents: 'none',
-    background: 'rgba(8, 6, 8, 0.34)',
+    background: currentRadialPalette().scrim,
     backdropFilter: 'blur(5px)',
     webkitBackdropFilter: 'blur(5px)',
     opacity: '0',
@@ -408,10 +537,12 @@ export function createRadialOverlay(surface) {
   document.body.appendChild(root)
 
   const ctx = canvas.getContext('2d')
+  let pal = currentRadialPalette() // refreshed every time a menu opens
   const decoder = new TextDecoder()
 
   let open = false
   let menuSpec = null
+  let uiScale = 1
   let vw = window.innerWidth || 1280
   let vh = window.innerHeight || 860
   let dpr = Math.min(window.devicePixelRatio || 1, 3)
@@ -438,9 +569,12 @@ export function createRadialOverlay(surface) {
   let needsPaint = false
 
   function resizeCanvas() {
-    vw = window.innerWidth || 1280
-    vh = window.innerHeight || 860
-    dpr = Math.min(window.devicePixelRatio || 1, 3)
+    // Keep layout, edge padding and hit tests in WASM units. The canvas
+    // transform applies interface scale independently of the narrow-screen fit.
+    uiScale = getUiScale()
+    vw = (window.innerWidth || 1280) / uiScale
+    vh = (window.innerHeight || 860) / uiScale
+    dpr = Math.min(window.devicePixelRatio || 1, 3) * uiScale
     const cw = Math.max(1, Math.round(vw * dpr))
     const ch = Math.max(1, Math.round(vh * dpr))
     if (canvas.width !== cw || canvas.height !== ch) {
@@ -495,9 +629,9 @@ export function createRadialOverlay(surface) {
     // Soft radial shadow glow behind wheel (cheap single radial gradient, zero filter lag!)
     const glowR = (activeSlice >= 0 && slices[activeSlice]?.subs?.length > 0 ? rSubOut : rMid) + 46 * s
     const glow = ctx.createRadialGradient(cx, cy, rIn * 0.5, cx, cy, glowR)
-    glow.addColorStop(0, 'rgba(6, 4, 6, 0.58)')
-    glow.addColorStop(0.68, 'rgba(6, 4, 6, 0.34)')
-    glow.addColorStop(1, 'rgba(6, 4, 6, 0)')
+    glow.addColorStop(0, pal.glow[0])
+    glow.addColorStop(0.68, pal.glow[1])
+    glow.addColorStop(1, pal.glow[2])
     ctx.fillStyle = glow
     ctx.beginPath()
     ctx.arc(cx, cy, glowR, 0, Math.PI * 2)
@@ -510,10 +644,10 @@ export function createRadialOverlay(surface) {
       g.addColorStop(1, c1)
       return g
     }
-    const gIdle = mkGrad(rIn, rSubOut, 'rgba(24, 19, 22, 0.90)', 'rgba(15, 11, 14, 0.95)')
-    const gHot = mkGrad(rIn, rSubOut, 'rgba(78, 20, 34, 0.94)', 'rgba(130, 26, 48, 0.96)')
-    const gDng = mkGrad(rIn, rSubOut, 'rgba(98, 17, 33, 0.95)', 'rgba(176, 33, 58, 0.98)')
-    const gHub = mkGrad(0, Math.max(8, rIn), 'rgba(26, 20, 24, 0.96)', 'rgba(13, 10, 12, 0.98)')
+    const gIdle = mkGrad(rIn, rSubOut, ...pal.idle)
+    const gHot = mkGrad(rIn, rSubOut, ...pal.hot)
+    const gDng = mkGrad(rIn, rSubOut, ...pal.danger)
+    const gHub = mkGrad(0, Math.max(8, rIn), ...pal.hub)
 
     // 1. Primary 4 circular annular wedges with EXACT equal-width parallel gaps
     for (let si = 0; si < slices.length; si++) {
@@ -529,10 +663,10 @@ export function createRadialOverlay(surface) {
         ctx.fill()
         ctx.lineWidth = isHot ? 1.2 : 1.0
         ctx.strokeStyle = isDng
-          ? (isHot ? 'rgba(232, 56, 84, 0.85)' : 'rgba(208, 60, 82, 0.45)')
+          ? (isHot ? pal.edgeDangerHot : pal.edgeDanger)
           : isHot
-            ? 'rgba(239, 232, 223, 0.38)'
-            : 'rgba(239, 232, 223, 0.14)'
+            ? pal.edgeHot
+            : pal.edge
         ctx.stroke()
       }
 
@@ -543,7 +677,7 @@ export function createRadialOverlay(surface) {
         ctx.arc(cx, cy, rMid, a0 + dOut, a1 - dOut, false)
         ctx.lineCap = 'round'
         ctx.lineWidth = 2.4 * s
-        ctx.strokeStyle = isDng ? '#E83854' : '#EFE8DF'
+        ctx.strokeStyle = isDng ? pal.rimDanger : pal.rim
         ctx.stroke()
       }
 
@@ -556,7 +690,7 @@ export function createRadialOverlay(surface) {
           ctx.arc(cx, cy, rMid + 0.5 * s, a0 + dRim, a1 - dRim, false)
           ctx.lineCap = 'round'
           ctx.lineWidth = 1.6 * s
-          ctx.strokeStyle = 'rgba(196, 118, 130, 0.55)'
+          ctx.strokeStyle = pal.rimParent
           ctx.stroke()
         }
       }
@@ -567,7 +701,7 @@ export function createRadialOverlay(surface) {
         const lx = cx + lblR * Math.cos(cAng)
         const ly = cy + lblR * Math.sin(cAng)
         const hasSubs = subs.length > 0
-        const fg = isDng ? '#F6A8B5' : isHot ? '#FAF4EC' : '#EFE8DF'
+        const fg = isDng ? (isHot ? pal.textDangerHot : pal.textDanger) : isHot ? pal.textHot : pal.text
         const hasIcon = !!sl.icon
 
         if (hasIcon) {
@@ -607,10 +741,10 @@ export function createRadialOverlay(surface) {
             ctx.fill()
             ctx.lineWidth = isSubHot ? 1.3 : 1.0
             ctx.strokeStyle = isSubDng
-              ? (isSubHot ? '#E83854' : 'rgba(208, 60, 82, 0.55)')
+              ? (isSubHot ? pal.rimDanger : pal.edgeDanger)
               : isSubHot
-                ? 'rgba(239, 232, 223, 0.48)'
-                : 'rgba(196, 118, 130, 0.34)'
+                ? pal.edgeSubHot
+                : pal.edgeSub
             ctx.stroke()
           }
 
@@ -620,7 +754,7 @@ export function createRadialOverlay(surface) {
             ctx.arc(cx, cy, rSubOut, sa0 + dOut, sa1 - dOut, false)
             ctx.lineCap = 'round'
             ctx.lineWidth = 2.4 * s
-            ctx.strokeStyle = isSubDng ? '#E83854' : '#EFE8DF'
+            ctx.strokeStyle = isSubDng ? pal.rimDanger : pal.rim
             ctx.stroke()
           }
 
@@ -629,7 +763,7 @@ export function createRadialOverlay(surface) {
             const subR = (rSubIn + rSubOut) * 0.5
             const sx = cx + subR * Math.cos(midA)
             const sy = cy + subR * Math.sin(midA)
-            const sfg = isSubDng ? '#F7A8B5' : isSubHot ? '#FAF4EC' : '#EFE8DF'
+            const sfg = isSubDng ? (isSubHot ? pal.textDangerHot : pal.textDanger) : isSubHot ? pal.textHot : pal.text
             const hasSubIcon = !!sb.icon
             if (hasSubIcon) {
               const sIco = (sb.icon === 'plus' ? 16 : 13) * s
@@ -653,10 +787,10 @@ export function createRadialOverlay(surface) {
     ctx.fillStyle = gHub
     ctx.fill()
     ctx.lineWidth = 1.35
-    ctx.strokeStyle = isCancel ? 'rgba(162, 150, 146, 0.55)' : 'rgba(208, 60, 82, 0.78)'
+    ctx.strokeStyle = isCancel ? pal.hubRimIdle : pal.hubRim
     ctx.stroke()
 
-    // 4. Arterial crimson directional tether needle from hub rim toward cursor
+    // 4. Accent-colored directional tether needle from hub rim toward cursor
     const dx = px - cx
     const dy = py - cy
     const dist = Math.hypot(dx, dy)
@@ -671,12 +805,12 @@ export function createRadialOverlay(surface) {
         ctx.lineTo(cx + nx * tipD, cy + ny * tipD)
         ctx.lineCap = 'round'
         ctx.lineWidth = 2.0 * s
-        ctx.strokeStyle = isCancel ? 'rgba(145, 135, 133, 0.45)' : '#D42641'
+        ctx.strokeStyle = isCancel ? pal.tetherIdle : pal.tether
         ctx.stroke()
 
         ctx.beginPath()
         ctx.arc(cx + nx * tipD, cy + ny * tipD, 3.0 * s, 0, Math.PI * 2)
-        ctx.fillStyle = isCancel ? '#918785' : '#EFE8DF'
+        ctx.fillStyle = isCancel ? pal.tetherTipIdle : pal.tetherTip
         ctx.fill()
       }
     }
@@ -689,7 +823,7 @@ export function createRadialOverlay(surface) {
       ctx.textAlign = 'center'
       ctx.textBaseline = 'middle'
       ctx.font = `600 ${((inCenter || outside ? 10.2 : 14) * s).toFixed(1)}px ${fontBody}`
-      ctx.fillStyle = isCancel ? '#9A8F8D' : '#EFE8DF'
+      ctx.fillStyle = isCancel ? pal.textMuted : pal.text
       ctx.fillText(hubText, cx, cy)
     }
   }
@@ -762,6 +896,8 @@ export function createRadialOverlay(surface) {
 
   function openWithSpec(st) {
     resizeCanvas()
+    pal = currentRadialPalette()
+    scrim.style.background = pal.scrim
     fontBody = getComputedStyle(document.documentElement).getPropertyValue('--flesh-font-body').trim() || '"IBM Plex Sans", system-ui, sans-serif'
     const minDim = Math.min(vw, vh)
     scale = Math.min(1, Math.max(0.62, (minDim - 2 * EDGE_PAD) / (2 * R_SUB_OUT)))
@@ -802,6 +938,7 @@ export function createRadialOverlay(surface) {
     // Fast-path: if already open and WASM still says open, JS owns the 120fps drag loop!
     if (open && typeof br.exports.flesh_is_radial_open === 'function') {
       if ((br.exports.flesh_is_radial_open(br.handle) >>> 0) === 1) {
+        if (getUiScale() !== uiScale) onResize()
         return
       }
       hide()
@@ -835,12 +972,16 @@ export function createRadialOverlay(surface) {
     }
   }
 
+  function updatePointer(clientX, clientY) {
+    const rect = surface.getBoundingClientRect()
+    px = (clientX - rect.left) / uiScale
+    py = (clientY - rect.top) / uiScale
+    updateHitState()
+  }
+
   function onMove(clientX, clientY) {
     if (!open) return false
-    const rect = surface.getBoundingClientRect()
-    px = clientX - rect.left
-    py = clientY - rect.top
-    updateHitState()
+    updatePointer(clientX, clientY)
     schedule()
     return true
   }
@@ -867,10 +1008,7 @@ export function createRadialOverlay(surface) {
   function commit(clientX, clientY) {
     if (!open) return ''
     if (Number.isFinite(clientX) && Number.isFinite(clientY)) {
-      const rect = surface.getBoundingClientRect()
-      px = clientX - rect.left
-      py = clientY - rect.top
-      updateHitState()
+      updatePointer(clientX, clientY)
     }
     const it = resolveItem()
     if (!it || !it.action) {
@@ -927,14 +1065,21 @@ export function createRadialOverlay(surface) {
 
   function onResize() {
     if (!open || !menuSpec) return
+    const previousScale = uiScale
     resizeCanvas()
+    px *= previousScale / uiScale
+    py *= previousScale / uiScale
     const minDim = Math.min(vw, vh)
     scale = Math.min(1, Math.max(0.62, (minDim - 2 * EDGE_PAD) / (2 * R_SUB_OUT)))
     const base = clampBaseCenter(menuSpec.cx, menuSpec.cy, vw, vh, scale)
     baseCx = base.cx
     baseCy = base.cy
+    const shift = computeEdgeShift(baseCx, baseCy, vw, vh, scale, activeSlice, menuSpec.slices || [])
+    curShiftX = targetShiftX = shift.dx
+    curShiftY = targetShiftY = shift.dy
     updateHitState()
     paint()
+    schedule()
   }
   window.addEventListener('resize', onResize)
 

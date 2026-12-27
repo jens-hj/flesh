@@ -1,0 +1,187 @@
+namespace flesh.discover
+
+fn project_map(mut s: Scan, id: str, file: str) needs { std.sys.Fs } {
+    let body = read(file, 8388608)
+    if body.is_empty() { return }
+    available(mut s, id)
+    for path in keys(std.json.Cursor.new(body), "projects") { let _ = record(mut s, id, path) }
+}
+
+fn history(mut s: Scan, id: str, path: str, key: str) needs { std.sys.Fs } {
+    for line in lines(path, true) {
+        let c = std.json.Cursor.new(line)
+        let _ = record(mut s, id, field(c, key), time_field(c, "timestamp"), field(c, "sessionId"))
+    }
+}
+
+fn claude(mut s: Scan, home: str) needs { std.sys.Fs } {
+    let root = "$home/.claude"
+    if is_dir(root) { available(mut s, "claude") }
+    history(mut s, "claude", "$root/history.jsonl", "project")
+    project_map(mut s, "claude", "$home/.claude.json")
+    let budget: u64 = 512
+    for entry in files("$root/projects") {
+        if !(entry.kind is .Dir) { continue }
+        let dir = "$root/projects/${entry.name}"
+        let body = read("$dir/sessions-index.json")
+        let c = std.json.Cursor.new(body)
+        let original = field(c, "originalPath")
+        let _ = record(mut s, "claude", original)
+        if (try c.field("entries")) is .Ok(entries) {
+            let items = entries
+            loop {
+                let .Some(e) = items.next_elem() ?? .None else { break }
+                let path = field(e, "projectPath")
+                let _ = record(mut s, "claude", if path.is_empty() { original } else { path }, time_field(e, "modified"), field(e, "sessionId"))
+            }
+        }
+        if !original.is_empty() { continue }
+        for f in files(dir) {
+            if budget == 0 { break }
+            if !(f.kind is .File) || !f.name.ends_with(".jsonl") || sensitive(f.name) { continue }
+            budget -= 1
+            let path = "$dir/${f.name}"
+            for line in lines(path) {
+                let item = std.json.Cursor.new(line)
+                let cwd = field(item, "cwd")
+                if !cwd.is_empty() {
+                    let sid = field(item, "sessionId")
+                    let _ = record(mut s, "claude", cwd, modified(path), if sid.is_empty() { f.name[0..f.name.len()-6].clone() } else { sid })
+                    break
+                }
+            }
+        }
+    }
+}
+
+fn sensitive(name: str) -> bool {
+    let lower = name.lower()
+    for prefix in ["auth", "credentials", "oauth", "cookies", ".env", "token", "secret"] {
+        if lower.starts_with(prefix) { return true }
+    }
+    false
+}
+
+fn codex(mut s: Scan, root: str) needs { std.sys.Fs } {
+    if !is_dir(root) { return }
+    available(mut s, "codex")
+    sqlite(mut s, "codex", "$root/state_5.sqlite")
+    for line in read("$root/config.toml").lines() {
+        let l = line.trim()
+        if !l.starts_with("[projects.") { continue }
+        let end = l.find("]") ?? continue
+        let key = l[10..end].trim()
+        let path = if key.starts_with("'") && key.ends_with("'") && key.len() >= 2 {
+            key[1..key.len()-1].clone()
+        } else { std.json.decode<str>(key) ?? "" }
+        let _ = record(mut s, "codex", path)
+    }
+    let budget: u64 = 256
+    rollouts(mut s, "$root/sessions", 3, mut budget)
+}
+
+fn rollouts(mut s: Scan, root: str, depth: u64, mut budget: u64) needs { std.sys.Fs } {
+    let entries = files(root)
+    for i in 0..entries.len() {
+        if budget == 0 { break }
+        let entry = entries[entries.len()-1-i]
+        let path = "$root/${entry.name}"
+        if entry.kind is .Dir && depth > 0 {
+            rollouts(mut s, path, depth - 1, mut budget)
+        } else if entry.kind is .File && entry.name.starts_with("rollout-") && entry.name.ends_with(".jsonl") {
+            budget -= 1
+            for line in lines(path) {
+                let c = std.json.Cursor.new(line)
+                if field(c, "type") != "session_meta" { continue }
+                let payload = c.field("payload") ?? continue
+                let _ = record(mut s, "codex", field(payload, "cwd"), time_field(payload, "timestamp"), field(payload, "id"))
+                break
+            }
+        }
+    }
+}
+
+fn t3(mut s: Scan, root: str) needs { std.sys.Fs } {
+    for file in ["statev2.sqlite", "state.sqlite"] { sqlite(mut s, "t3-code", "$root/userdata/$file") }
+    for entry in files("$root/projects") {
+        if entry.kind is .Dir || entry.kind is .Symlink {
+            let _ = record(mut s, "t3-code", "$root/projects/${entry.name}")
+        }
+    }
+}
+
+fn opencode(mut s: Scan, root: str) needs { std.sys.Fs } {
+    sqlite(mut s, "opencode", "$root/opencode.db")
+    for f in files("$root/storage/project") {
+        if f.kind is .File && f.name.ends_with(".json") && !sensitive(f.name) {
+            let body = read("$root/storage/project/${f.name}")
+            let c = std.json.Cursor.new(body)
+            let t = c.field("time") ?? c
+            let _ = record(mut s, "opencode", field(c, "worktree"), time_field(t, "updated"))
+        }
+    }
+}
+
+fn workspace_metadata(mut s: Scan, id: str, file: str) needs { std.sys.Fs } {
+    let body = read(file)
+    if body.is_empty() { return }
+    let c = std.json.Cursor.new(body)
+    for key in ["cwd", "projectPath", "workspace", "workspaceUri", "workspaceRoot", "rootPath", "path"] {
+        let _ = record(mut s, id, field(c, key), modified(file))
+    }
+    for key in ["workspaceUris", "workspace_uris", "workspaces"] {
+        let arr = c.field(key) ?? continue
+        loop {
+            let .Some(e) = arr.next_elem() ?? .None else { break }
+            let _ = record(mut s, id, e.as_str() ?? field(e, "uri"), modified(file))
+        }
+    }
+}
+
+fn gemini(mut s: Scan, root: str) needs { std.sys.Fs } {
+    if selected(s, "gemini") {
+        project_map(mut s, "gemini", "$root/projects.json")
+        for hash in files("$root/tmp") {
+            if !(hash.kind is .Dir) { continue }
+            let dir = "$root/tmp/${hash.name}"
+            let _ = record(mut s, "gemini", read("$dir/.project_root", 4096).trim())
+            for f in files("$dir/chats") {
+                if f.name.starts_with("session-") && f.name.ends_with(".json") { workspace_metadata(mut s, "gemini", "$dir/chats/${f.name}") }
+            }
+        }
+    }
+    if !selected(s, "antigravity") { return }
+    for name in ["antigravity", "antigravity-cli"] {
+        let dir = "$root/$name"
+        if !is_dir(dir) { continue }
+        available(mut s, "antigravity")
+        history(mut s, "antigravity", "$dir/history.jsonl", "workspace")
+        project_map(mut s, "antigravity", "$dir/projects.json")
+        sqlite(mut s, "antigravity", "$dir/conversation_summaries.db")
+        for sub in ["brain", "conversations", "projects"] {
+            for e in files("$dir/$sub") {
+                let path = "$dir/$sub/${e.name}"
+                if e.kind is .Dir {
+                    for file in ["metadata.json", "workspace.json", "project.json", "conversation.json"] {
+                        workspace_metadata(mut s, "antigravity", "$path/$file")
+                    }
+                    if sub == "projects" && present("$path/.git") { let _ = record(mut s, "antigravity", path) }
+                } else if e.name.ends_with(".json") && !sensitive(e.name) {
+                    workspace_metadata(mut s, "antigravity", path)
+                }
+            }
+        }
+    }
+}
+
+fn goose(mut s: Scan, root: str) needs { std.sys.Fs } {
+    sqlite(mut s, "goose", "$root/sessions.db")
+    for e in files(root) {
+        if e.name.ends_with(".jsonl") && !sensitive(e.name) {
+            for line in lines("$root/${e.name}") {
+                let c = std.json.Cursor.new(line)
+                let _ = record(mut s, "goose", field(c, "working_dir"), time_field(c, "updated_at"), field(c, "id"))
+            }
+        }
+    }
+}

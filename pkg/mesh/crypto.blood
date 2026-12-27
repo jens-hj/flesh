@@ -2,7 +2,7 @@ namespace flesh.mesh
 
 /// Pluggable cryptographic service for Flesh's zero-account peer mesh.
 /// `Crypto.Live` delegates CSPRNG, Ed25519 keygen, SHA-256 fingerprinting,
-/// and HMAC-SHA256 signing to audited system OpenSSL rather than unaudited
+/// and HMAC-SHA256 signing to system crypto libraries rather than unaudited
 /// pre-alpha std.crypto primitives.
 pub service Crypto {
     fn random_hex(num_bytes: u64) -> str
@@ -23,6 +23,38 @@ fn run_sh_stdout(script: str, arg1: str, arg2: str) -> str needs { std.sys.Proce
     s.trim()
 }
 
+// A single stdin frame: one line of hex key (empty for SHA256), then raw bytes.
+// Python uses OpenSSL for hmac.digest. Stock macOS also ships Digest::SHA.
+fn digest_stdin(key: str, data: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", r#"if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/perl ]; then
+  exec /usr/bin/perl -MDigest::SHA=sha256_hex,hmac_sha256_hex -e 'chomp(my $k=<STDIN>); local $/; my $b=<STDIN> // ""; print length($k) ? hmac_sha256_hex($b,pack("H*",$k)) : sha256_hex($b)'
+elif command -v python3 >/dev/null 2>&1; then
+  exec python3 -I -S -c 'import sys, hashlib, hmac
+f=sys.stdin.buffer
+k=bytes.fromhex(f.readline().decode("ascii"))
+b=f.read()
+print(hmac.digest(k,b,"sha256").hex() if k else hashlib.sha256(b).hexdigest())'
+fi
+exec node -e 'const b=require("node:fs").readFileSync(0), c=require("node:crypto"), i=b.indexOf(10);
+const h=i ? c.createHmac("sha256", Buffer.from(b.subarray(0,i).toString(),"hex")) : c.createHash("sha256");
+console.log(h.update(b.subarray(i+1)).digest("hex"))' "#]
+    cmd.timeout_ns = 5_000_000_000u64
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { std.sys.IoError { .. } => return "" }
+    try {
+        child.write_all("$key\n")?
+        child.write_all(data)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.PipeChild.abort(move child)
+            return ""
+        }
+    }
+    let out = try { std.sys.PipeChild.close(move child)? } catch { std.sys.IoError { .. } => return "" }
+    let hex = out.stdout.trim()
+    if (out.status == std.sys.Exit.Code { code: 0u8 }) && valid_hex(hex, 64u64) { hex } else { "" }
+}
+
 pub layer Crypto.Live: Crypto needs { std.sys.Process, std.sys.Clock } {
     fn random_hex(num_bytes: u64) -> str {
         let n = if num_bytes == 0u64 { 32u64 } else { num_bytes }
@@ -30,25 +62,12 @@ pub layer Crypto.Live: Crypto needs { std.sys.Process, std.sys.Clock } {
     }
 
     fn sha256_hex(data: str) -> str {
-        run_sh_stdout(r#"printf '%s' "$1" | openssl dgst -sha256 -r | awk '{print $1}'"#, data, "")
+        digest_stdin("", data)
     }
 
     fn hmac_sha256_hex(secret_hex: str, message: str) -> str {
-        run_sh_stdout(
-            r#"OSSL=""
-for c in /opt/homebrew/opt/openssl@3/bin/openssl /opt/homebrew/bin/openssl /usr/local/opt/openssl@3/bin/openssl /usr/local/bin/openssl; do
-  if [ -x "$c" ]; then OSSL="$c"; break; fi
-done
-[ -n "$OSSL" ] || OSSL="openssl"
-out=$(printf '%s' "$2" | "$OSSL" dgst -sha256 -mac HMAC -macopt "hexkey:$1" -r 2>/dev/null | awk '{print $1}')
-if [ -n "$out" ]; then
-  printf '%s' "$out"
-elif command -v python3 >/dev/null 2>&1; then
-  python3 -c 'import hmac,hashlib,sys; print(hmac.new(bytes.fromhex(sys.argv[1]), sys.argv[2].encode(), hashlib.sha256).hexdigest())' "$1" "$2"
-fi"#,
-            secret_hex,
-            message,
-        )
+        if !valid_hex(secret_hex, 64u64) { return "" }
+        digest_stdin(secret_hex, message)
     }
 
     fn ensure_ed25519_pubkey(key_dir: str) -> str {

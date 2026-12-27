@@ -6,6 +6,7 @@ import {
 const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
 
 const DISPLAY_STACK = '"Space Grotesk","IBM Plex Sans",Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif'
+const WORDMARK_STACK = '"Syne","Space Grotesk","IBM Plex Sans",Inter,-apple-system,system-ui,sans-serif'
 
 export const BODY_FONT_STACKS = {
   'ibm-plex-sans': '"IBM Plex Sans",Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,system-ui,sans-serif',
@@ -43,6 +44,7 @@ const FACES = {
   23: `700 {s}px ${BODY_FONT_STACKS['ibm-plex-sans']}`,
   24: `400 {s}px ${MONO_FONT_STACKS['jetbrains-mono']}`,
   25: `600 {s}px ${MONO_FONT_STACKS['jetbrains-mono']}`,
+  26: `800 {s}px ${WORDMARK_STACK}`,
 }
 
 export function getFaceFont(face, size) {
@@ -70,7 +72,9 @@ export function setFontStacks(bodyKey = 'ibm-plex-sans', monoKey = 'jetbrains-mo
   FACES[23] = `700 {s}px ${b}`
   FACES[24] = `400 {s}px ${m}`
   FACES[25] = `600 {s}px ${m}`
+  FACES[26] = `800 {s}px ${WORDMARK_STACK}`
   capHeightCache.clear()
+  textWidthCache.clear()
   return { display: DISPLAY_STACK, body: b, mono: m }
 }
 
@@ -452,7 +456,7 @@ export function hasOverlayQuads(frame) {
 
 // Rounded rectangles, rounded clips, and linear gradients for browsers without WebGPU, sharing
 // the quad-rendering body with the pre-bucketed interleaved Canvas 2D pass.
-function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, scale) {
+function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus) {
   const half = p => decodeHalf(data.getUint16(p, true))
   // Canvas expects straight sRGB; the GPU records contain premultiplied linear color.
   const color = p => decodePremulColor(data, p)
@@ -464,7 +468,7 @@ function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, s
     const h = data.getFloat32(p + QUAD.rect + 12, true)
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) || !(w > 0 && h > 0)) return
     const kind = data.getUint32(p + QUAD.kind, true)
-    const radii = [
+    const radii = isHalf4Zero(data, p + QUAD.radii) ? null : [
       finiteNonNeg(half(p + QUAD.radii)),
       finiteNonNeg(half(p + QUAD.radii + 2)),
       finiteNonNeg(half(p + QUAD.radii + 4)),
@@ -485,8 +489,6 @@ function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, s
           data.getFloat32(p + QUAD.clip + 12, true),
         ])
       }
-      let hasShadow = false
-      let blur = 0, dy = 0, sa = 0
       let strokeStyle = null
       if (kind === QUAD_KIND.gradient) {
         const vertical = half(p + QUAD.shadow) > 0.5
@@ -499,44 +501,39 @@ function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, s
         const rimAlpha = Math.min(1, finiteNonNeg(half(p + QUAD.shadow + 2)))
         if (border > 0 && rimAlpha > 0.001) strokeStyle = `rgba(255,255,255,${rimAlpha})`
       } else {
-        ctx.fillStyle = color(p + QUAD.fill)
         if (kind === QUAD_KIND.rect) {
-          blur = finiteNonNeg(half(p + QUAD.shadow))
-          const rawDy = half(p + QUAD.shadow + 2)
-          dy = Number.isFinite(rawDy) ? rawDy : 0
-          sa = Math.min(1, finiteNonNeg(half(p + QUAD.shadow + 6)))
-          hasShadow = blur > 0.01 && sa > 0.001
+          const alpha = Math.min(1, finiteNonNeg(half(p + QUAD.shadow + 6)))
+          const blur = finiteNonNeg(half(p + QUAD.shadow))
+          if (alpha > 0.001 && blur > 0.01) {
+            // Approximate the penumbra with two translucent silhouettes. WebKit's
+            // shadowBlur allocates a filtered surface even for a clear-fill card.
+            const rawDy = half(p + QUAD.shadow + 2)
+            const sy = y + (Number.isFinite(rawDy) ? rawDy : 0)
+            const spread = Math.min(blur * 0.3, 8)
+            ctx.fillStyle = `rgba(0,0,0,${alpha * 0.2})`
+            ctx.beginPath()
+            ctx.roundRect(x - spread, sy - spread, w + 2 * spread, h + 2 * spread,
+              radii ? radii.map(r => r + spread) : spread)
+            ctx.fill()
+            ctx.fillStyle = `rgba(0,0,0,${alpha * 0.45})`
+            ctx.beginPath()
+            ctx.roundRect(x, sy, w, h, radii ?? 0)
+            ctx.fill()
+          }
         }
+        ctx.fillStyle = color(p + QUAD.fill)
         if (border > 0 && kind !== QUAD_KIND.glow && kind !== QUAD_KIND.vibrancy) {
           strokeStyle = color(p + QUAD.secondInk)
         }
       }
-      // Canvas multiplies shadow alpha by fill alpha, so cast clear-fill shadows from an offscreen opaque path.
-      const clearShadow = hasShadow && finiteNonNeg(half(p + QUAD.fill + 6)) === 0
-      const shadowShift = clearShadow ? Math.ceil(Math.max(0, x) + w + blur * 4 + 64) + 4096 : 0
-      const skipShadowFill = clearShadow && (x - shadowShift + w >= 0 || !Number.isFinite(shadowShift * scale))
-      ctx.beginPath()
-      ctx.roundRect(skipShadowFill ? x : x - shadowShift, y, w, h, radii)
-      if (hasShadow && !skipShadowFill) {
-        ctx.save()
-        try {
-          if (clearShadow) ctx.fillStyle = '#000'
-          ctx.shadowColor = `rgba(0,0,0,${sa})`
-          ctx.shadowBlur = blur * scale
-          ctx.shadowOffsetX = shadowShift * scale
-          ctx.shadowOffsetY = dy * scale
-          ctx.fill()
-        } finally {
-          ctx.restore()
-        }
-        reset2dPaintState(ctx)
-        if (clearShadow && strokeStyle) {
-          ctx.beginPath()
-          ctx.roundRect(x, y, w, h, radii)
-        }
-      } else if (!hasShadow) {
-        ctx.fill()
+      if (!radii && !strokeStyle) {
+        ctx.fillRect(x, y, w, h)
+        return
       }
+      ctx.beginPath()
+      if (radii) ctx.roundRect(x, y, w, h, radii)
+      else ctx.rect(x, y, w, h)
+      ctx.fill()
       if (strokeStyle) {
         ctx.clip()
         ctx.lineWidth = 2 * border
@@ -564,7 +561,7 @@ export function drawQuads2d(ctx, frame, width, height, scale, layer = 'all', cle
   const fbClipCount = validCount(frame.clips, frame.clipCount, STRIDE.clip)
   const data = new DataView(frame.quads.buffer, frame.quads.byteOffset, count * STRIDE.quad)
   const [field, pointerFocus] = suppressionTargets(frame)
-  const drawOne = createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, scale)
+  const drawOne = createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus)
   const passes = layer === 'base' ? [false] : layer === 'overlay' ? [true] : [false, true]
   if (wantBand >= 0) {
     for (const wantOverlay of passes) {
@@ -711,9 +708,7 @@ function fillSector(ctx, x, y, r, a0, a1, ccw) {
 //   semicircles separately, which can leave a sub-pixel AA seam on translucent ink or overlap on
 //   degenerate, tight-curvature (e.g. hw > r), or self-overlapping curves.
 function createStrokePainter(ctx, frame, data, fbClipCount) {
-  return function drawOne(p) {
-    const clipIx = data.getUint32(p + STROKE.meta, true)
-    if (!strokeClipOk(clipIx, fbClipCount)) return
+  function drawOne(p) {
     const kind = data.getUint32(p + STROKE.meta + 12, true)
     if (kind !== STROKE_KIND.line && kind !== STROKE_KIND.bezier && kind !== STROKE_KIND.arc) return
     const x0 = data.getFloat32(p + STROKE.ctrl, true)
@@ -754,7 +749,7 @@ function createStrokePainter(ctx, frame, data, fbClipCount) {
       return Number.isFinite(raw) && raw - Math.floor(raw) <= duty
     }
 
-    // Resolve geometry and drop empty strokes before ctx.save().
+    // Resolve geometry and drop empty strokes before painting.
     let disc = null
     let sector = null
     let bez = null
@@ -799,13 +794,9 @@ function createStrokePainter(ctx, frame, data, fbClipCount) {
     const cap1 = wantEndCaps && dashOn(hi)
     if (!disc && !sector && !drawBody && !cap0 && !cap1) return
 
-    ctx.save()
+    // Only dashed paths need to isolate their dash pattern and phase.
+    if (activeDash) ctx.save()
     try {
-      reset2dPaintState(ctx)
-      if (clipIx !== NO_CLIP) {
-        const c = readClipSlot(frame.clips, fbClipCount, clipIx)
-        clip(ctx, c.rect, c.radii)
-      }
       if (disc) {
         ctx.fillStyle = col
         fillDisc(ctx, disc[0], disc[1], hw)
@@ -864,7 +855,34 @@ function createStrokePainter(ctx, frame, data, fbClipCount) {
         }
       }
     } finally {
-      ctx.restore()
+      if (activeDash) ctx.restore()
+    }
+  }
+
+  // Icons and dither strips often share a clip for hundreds of strokes.
+  // Keep their individual draw order and alpha blending, but clip once per span.
+  return function emitStrokes(order, start, n) {
+    let currentClip = -1
+    let empty = false
+    try {
+      for (let k = 0; k < n; k++) {
+        const p = order ? order[start + k] : (start + k) * STRIDE.stroke
+        const clipIx = data.getUint32(p + STROKE.meta, true)
+        if (clipIx !== currentClip) {
+          if (currentClip !== -1) ctx.restore()
+          ctx.save()
+          currentClip = clipIx
+          reset2dPaintState(ctx)
+          empty = false
+          if (clipIx !== NO_CLIP) {
+            const c = readClipSlot(frame.clips, fbClipCount, clipIx)
+            empty = clip(ctx, c.rect, c.radii) === 'empty'
+          }
+        }
+        if (!empty) drawOne(p)
+      }
+    } finally {
+      if (currentClip !== -1) ctx.restore()
     }
   }
 }
@@ -1138,6 +1156,7 @@ export async function renderer(back, fail, overlay = null) {
     ovCtx = ovCanvas.getContext('2d')
   }
   let overlayDirty = false
+  let overlayInkDirty = false
   let baseDirty = false
   const draw = (frame, w, h, scale, targets = null) => {
     const baseInk = targets?.baseInk ?? null
@@ -1181,17 +1200,12 @@ export async function renderer(back, fail, overlay = null) {
       if (!qTotal && !sTotal && !hasRuns) return
       const qBase = wantOverlay ? part.baseCount : 0
       const sBase = wantOverlay ? strokePart.baseCount : 0
-      const drawQuad = qTotal ? createQuadPainter(target, frame, data, fbClipCount, field, pointerFocus, scale) : null
-      const drawStroke = sTotal ? createStrokePainter(target, frame, strokeData, fbClipCount) : null
+      const drawQuad = qTotal ? createQuadPainter(target, frame, data, fbClipCount, field, pointerFocus) : null
+      const emitStrokes = sTotal ? createStrokePainter(target, frame, strokeData, fbClipCount) : null
       const emitQuads = (qOrder, start, n) => {
         for (let k = 0; k < n; k++) {
           const p = qOrder ? qOrder[start + k] : (start + k) * STRIDE.quad
           drawQuad(p, data.getUint32(p + QUAD.flags, true))
-        }
-      }
-      const emitStrokes = (sOrder, start, n) => {
-        for (let k = 0; k < n; k++) {
-          drawStroke(sOrder ? sOrder[start + k] : (start + k) * STRIDE.stroke)
         }
       }
       if (!sTotal && !hasRuns) {
@@ -1261,6 +1275,7 @@ export async function renderer(back, fail, overlay = null) {
         overlayInk.clearRect(0, 0, w, h)
         const ovRunBuckets = bucketRunsByBand(frame.runs, true, ovRuns)
         composite2dLayer(overlayInk, true, ovRuns, ovRunBuckets)
+        overlayInkDirty = true
       } else {
         const hasOv = ovShapeCount > 0
         if (hasOv || overlayDirty) {
@@ -1268,8 +1283,14 @@ export async function renderer(back, fail, overlay = null) {
           overlayDirty = hasOv
         }
         if (overlayInk) {
-          labels(overlayInk, frame.runs, w, h, scale, 'overlay', true)
-          paintImages(overlayInk, frame, scale, 'overlay')
+          // Images and labels can outlive the last overlay shape. Clear their
+          // canvas once when they disappear, then leave its backing store alone.
+          const hasInk = ovRuns.count > 0 || hasImageInBand(frame, 'overlay', -1)
+          if (hasInk || overlayInkDirty) {
+            labels(overlayInk, frame.runs, w, h, scale, 'overlay', true)
+            paintImages(overlayInk, frame, scale, 'overlay')
+            overlayInkDirty = hasInk
+          }
         }
       }
       return baseInterleave || ovInterleave
@@ -1344,7 +1365,7 @@ function hasImageInBand(frame, layer, band) {
     const isOv = !!(flags & 4)
     if (layer === 'base' && isOv) continue
     if (layer === 'overlay' && !isOv) continue
-    if (((flags >>> 8) & 0xff) === band) return true
+    if (band < 0 || ((flags >>> 8) & 0xff) === band) return true
   }
   return false
 }
@@ -1397,6 +1418,16 @@ function paintImages(ink, frame, scale, layer = 'all', wantBand = -1) {
 }
 
 const capHeightCache = new Map()
+const textWidthCache = new Map()
+function measureTextCached(ink, fontStr, text) {
+  const key = `${fontStr}\0${text}`
+  let w = textWidthCache.get(key)
+  if (w !== undefined) return w
+  w = ink.measureText(text).width
+  if (textWidthCache.size > 4096) textWidthCache.clear()
+  textWidthCache.set(key, w)
+  return w
+}
 function measureCapHeight(ink, fontStr, size) {
   let cap = capHeightCache.get(fontStr)
   if (cap !== undefined) return cap
@@ -1423,8 +1454,9 @@ function paintRun(ink, r, scale) {
     const tpl = FACES[face] ?? FACES[0]
     let drawSize = size
     let drawText = text
-    ink.font = tpl.replace('{s}', String(drawSize))
-    let measured = ink.measureText(drawText).width
+    let fontStr = tpl.replace('{s}', String(drawSize))
+    ink.font = fontStr
+    let measured = measureTextCached(ink, fontStr, drawText)
     // Headless OutlineText metrics in Wasm can be noticeably narrower than Linux/browser
     // system fonts (especially for all-caps strings like "AGY" or short labels). Measure
     // against the larger of the run width and the remaining clip-box width so short labels
@@ -1437,19 +1469,20 @@ function paintRun(ink, r, scale) {
       const ratio = avail / measured
       if (ratio >= 0.72) {
         drawSize = Math.max(8, Math.floor(size * ratio * 100) / 100)
-        ink.font = tpl.replace('{s}', String(drawSize))
-        measured = ink.measureText(drawText).width
+        fontStr = tpl.replace('{s}', String(drawSize))
+        ink.font = fontStr
+        measured = measureTextCached(ink, fontStr, drawText)
       } else {
         const ell = '…'
-        const ellW = ink.measureText(ell).width
+        const ellW = measureTextCached(ink, fontStr, ell)
         let lo = 0, hi = drawText.length
         while (lo < hi) {
           const mid = (lo + hi + 1) >> 1
-          if (ink.measureText(drawText.slice(0, mid)).width + ellW <= avail) lo = mid
+          if (measureTextCached(ink, fontStr, drawText.slice(0, mid)) + ellW <= avail) lo = mid
           else hi = mid - 1
         }
         drawText = lo > 0 ? drawText.slice(0, lo) + ell : ell
-        measured = ink.measureText(drawText).width
+        measured = measureTextCached(ink, fontStr, drawText)
       }
     }
     const clipW = Math.max(w, measured + 1)

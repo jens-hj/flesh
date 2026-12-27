@@ -137,28 +137,56 @@ function classifyTransport(endpoint) {
   return 'Direct Peer';
 }
 
+function validEndpoint(value) {
+  if (typeof value !== 'string' || /[\s\x00-\x1f\x7f]/.test(value)) return false;
+  const match = /^https?:\/\/([a-z0-9.-]{1,253})(?::([1-9]\d{0,4}))?$/i.exec(value);
+  if (!match || Number(match[2]) > 65535) return false;
+  if (!match[1].split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))) return false;
+  try { return new URL(value).hostname === match[1].toLowerCase(); } catch { return false; }
+}
+
+function validPeer(sp) {
+  const p = sp?.peer;
+  return !!p && validEndpoint(p.endpoint) && typeof p.pubkey_b64 === 'string' &&
+    p.pubkey_b64.length > 0 && p.pubkey_b64.length <= 256 && p.machine_id !== identity.machine_id &&
+    p.machine_id === p.fingerprint && p.fingerprint === crypto.createHash('sha256').update(p.pubkey_b64).digest('hex').slice(0, 16) &&
+    typeof sp.shared_secret === 'string' && /^[a-f0-9]{64}$/i.test(sp.shared_secret);
+}
+
 function parsePairUri(raw) {
   const t = (raw || '').trim();
   if (!t.startsWith('flesh-pair://v1/')) return null;
   const parts = t.slice(16).split('/');
   if (parts.length !== 3) return null;
   const [hp, fingerprint, token] = parts;
-  if (!hp || !fingerprint || token.length < 16) return null;
+  if (!hp || !/^[a-f0-9]{16}$/i.test(fingerprint) || !/^[a-f0-9]{64}$/i.test(token)) return null;
   const endpoint = hp.startsWith('https+') ? `https://${hp.slice(6)}` : `http://${hp}`;
-  return { endpoint, fingerprint, token };
+  return validEndpoint(endpoint) ? { endpoint, fingerprint, token } : null;
 }
 
 function loadMesh() {
   try {
     const raw = fs.readFileSync(PEERS_PATH, 'utf8');
     const parsed = JSON.parse(raw);
-    return {
-      peers: Array.isArray(parsed.peers) ? parsed.peers : [],
+    const mesh = {
+      ...parsed,
+      peers: Array.isArray(parsed.peers) ? parsed.peers.filter(validPeer) : [],
       links: Array.isArray(parsed.links) ? parsed.links : [],
       local_enabled: parsed.local_enabled !== false,
     };
+    if (!mesh.directional) {
+      for (const { peer } of mesh.peers) {
+        for (const [from_id, to_id] of [[peer.machine_id, identity.machine_id], [identity.machine_id, peer.machine_id]]) {
+          if (!mesh.links.some(l => l.from_id === from_id && l.to_id === to_id)) {
+            mesh.links.push({ from_id, to_id, transport: peer.transport, access: 'Read-only', active: true });
+          }
+        }
+      }
+      mesh.directional = true;
+    }
+    return mesh;
   } catch {
-    return { peers: [], links: [], local_enabled: true };
+    return { peers: [], links: [], local_enabled: true, directional: true };
   }
 }
 
@@ -282,7 +310,7 @@ async function doPair(identity, rawUri) {
     available_agents: agents,
   };
   const resp = await fetch(`${parsed.endpoint}/api/mesh/pair`, {
-    method: 'POST',
+    method: 'POST', redirect: 'error',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(10000),
@@ -296,8 +324,14 @@ async function doPair(identity, rawUri) {
     throw new Error('Pinned Ed25519 fingerprint mismatch — aborting link');
   }
   const ep = data.host_endpoint || parsed.endpoint;
+  if (!validEndpoint(ep) || !data.host_pubkey_b64 || data.host_pubkey_b64.length > 256 ||
+      data.host_id !== computedFp || data.host_fingerprint !== computedFp || data.host_id === identity.machine_id ||
+      typeof data.shared_secret !== 'string' || !/^[a-f0-9]{64}$/i.test(data.shared_secret)) {
+    throw new Error('Invalid mesh host identity, secret or endpoint');
+  }
   const transport = classifyTransport(ep);
   const mesh = loadMesh();
+  if (mesh.peers.some(sp => sp.peer.machine_id === data.host_id)) throw new Error('Host already paired');
   upsertPeer(mesh, {
     peer: {
       machine_id: data.host_id,
@@ -318,6 +352,7 @@ async function doPair(identity, rawUri) {
     shared_secret: data.shared_secret,
   });
   addLink(mesh, identity.machine_id, data.host_id, transport);
+  addLink(mesh, data.host_id, identity.machine_id, transport);
   saveMesh(mesh);
 
   // Immediately adopt cluster settings from host handshake (preserving local projects_base_dir)
@@ -342,7 +377,7 @@ async function doLeave(identity) {
     try {
       const sig = signRequest(sp.shared_secret, ts, 'POST', '/api/mesh/revoke-notify', body);
       await fetch(`${sp.peer.endpoint}/api/mesh/revoke-notify`, {
-        method: 'POST',
+        method: 'POST', redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
           'X-Flesh-Peer': identity.machine_id,
@@ -366,10 +401,15 @@ function verifyHmac(req, reqPath, rawBody) {
   const sig = req.headers['x-flesh-sig'] || '';
   const ts = Number(tsStr);
   const now = Math.floor(Date.now() / 1000);
-  if (!peerId || !sig || !Number.isFinite(ts) || Math.abs(now - ts) > 30) return null;
+  if (!peerId || !/^[a-f0-9]{64}$/i.test(sig) || !Number.isSafeInteger(ts) || Math.abs(now - ts) > 30) return null;
   const mesh = loadMesh();
   const sp = mesh.peers.find((p) => p.peer.machine_id === peerId);
   if (!sp) return null;
+  if (reqPath !== '/api/mesh/revoke-notify') {
+    const link = mesh.links.find(l => l.from_id === peerId && l.to_id === identity.machine_id && l.active === true);
+    if (!mesh.local_enabled || !link || !['Read-only', 'Supervised', 'Auto-accept edits', 'Auto', 'Full access'].includes(link.access)) return null;
+    if (reqPath.startsWith('/api/mesh/settings/') && link.access !== 'Full access') return null;
+  }
   const expected = signRequest(sp.shared_secret, ts, req.method, reqPath, rawBody);
   return ctEq(expected, sig) ? sp : null;
 }
@@ -397,15 +437,13 @@ function sendJson(res, status, obj) {
   res.writeHead(status, {
     'Content-Type': 'application/json',
     'Cache-Control': 'no-store',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Flesh-Peer, X-Flesh-Ts, X-Flesh-Sig',
   });
   res.end(body);
 }
 
 const args = parseArgs(process.argv.slice(2));
 const autoNet = args.endpoint ? { endpoint: args.endpoint, bind: args.bind } : detectEndpoint(args.port);
+if (!validEndpoint(autoNet.endpoint)) throw new Error('Invalid local endpoint');
 const identity = ensureIdentity(autoNet.endpoint);
 
 if (args.status) {
@@ -434,27 +472,20 @@ if (args.pair) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || '/', 'http://127.0.0.1');
-  const p = url.pathname;
+  const host = req.headers.host;
+  const origin = ['http://127.0.0.1:' + args.port, 'http://localhost:' + args.port, identity.endpoint]
+    .find(ep => new URL(ep).host === host);
+  if (!origin || (req.headers.origin !== undefined && req.headers.origin !== origin)) {
+    return sendJson(res, 403, { code: 'forbidden' });
+  }
+  const p = req.url;
   if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, X-Flesh-Peer, X-Flesh-Ts, X-Flesh-Sig',
-    });
+    res.writeHead(204);
     res.end();
     return;
   }
   if (req.method === 'GET' && p === '/api/health') {
-    sendJson(res, 200, {
-      ok: true,
-      version: '0.9-node',
-      machine_id: identity.machine_id,
-      hostname: identity.hostname,
-      os_arch: osArch(),
-      agents: detectAgents(),
-    });
-    return;
+    return sendJson(res, 200, { ok: true });
   }
   if (req.method === 'POST' && p === '/api/mesh/ping') {
     const raw = await readBody(req);
@@ -560,7 +591,7 @@ const server = http.createServer(async (req, res) => {
       res.end();
       return;
     }
-    sendJson(res, 200, { ok: true, node: identity.hostname, os_arch: osArch(), agents: detectAgents() });
+    sendJson(res, 200, { ok: true });
     return;
   }
   sendJson(res, 404, { code: 'not_found', message: 'route not found' });

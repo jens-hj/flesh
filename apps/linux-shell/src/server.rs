@@ -63,7 +63,6 @@ fn start_daemon(home: &Path, port: u16) -> Result<()> {
         .chain([
             install.join("bin/flesh-daemon"),
             home.join(".local/bin/flesh-daemon"),
-            PathBuf::from("./flesh-daemon"),
             bin,
         ])
         .find(|p| {
@@ -78,16 +77,14 @@ fn start_daemon(home: &Path, port: u16) -> Result<()> {
         .chain([
             install.join("web"),
             home.join(".local/share/flesh/web"),
-            PathBuf::from("apps/web"),
             daemon.with_file_name("../web"),
         ])
-        .find(|p| p.join("index.html").is_file());
+        .find(|p| p.join("index.html").is_file())
+        .ok_or("Cannot find the installed FLESH web assets. Set FLESH_WEB_ROOT.")?;
 
     let mut cmd = Command::new(daemon);
     cmd.arg("--port").arg(port.to_string());
-    if let Some(web) = web {
-        cmd.arg("--web-root").arg(web);
-    }
+    cmd.arg("--web-root").arg(web);
 
     fs::create_dir_all(home.join(".cache/flesh"))?;
     let log = fs::OpenOptions::new()
@@ -124,6 +121,23 @@ fn action(arg: &str) -> Result<(&'static str, Value)> {
     ))
 }
 
+// Bind the credential to the exact origin. A remote --server must never
+// receive the local daemon's owner token, even on a redirect.
+pub fn owner_token(home: &Path, url: &Url) -> Option<String> {
+    let path = if is_local(url) && url.scheme() == "http" && url.port() == Some(8787) {
+        home.join(".config/flesh/mesh/owner.header")
+    } else if url.scheme() == "https" || (is_local(url) && url.scheme() == "http") {
+        let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
+        home.join(".config/flesh/owners")
+            .join(format!("{authority}.header"))
+    } else {
+        return None;
+    };
+    let raw = fs::read_to_string(path).ok()?;
+    let token = raw.trim().strip_prefix("Authorization: Bearer ")?;
+    (token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())).then(|| token.to_owned())
+}
+
 pub fn connect(home: &Path, url: &Url, actions: Vec<String>) -> Result<()> {
     let api = format!("{}/api", url.as_str().trim_end_matches('/'));
     let session = Session::builder().timeout(1).build();
@@ -158,6 +172,10 @@ pub fn connect(home: &Path, url: &Url, actions: Vec<String>) -> Result<()> {
         let req = Message::new("POST", &format!("{api}/{endpoint}"))?;
         // Never forward a pairing invite or project path to a redirect target.
         req.set_flags(MessageFlags::NO_REDIRECT);
+        let token = owner_token(home, url).ok_or("Missing owner credential for this server")?;
+        req.request_headers()
+            .ok_or("Missing request headers")?
+            .replace("Authorization", &format!("Bearer {token}"));
         req.set_request_body_from_bytes(
             Some("application/json"),
             Some(&Bytes::from_owned(serde_json::to_vec(&body)?)),
@@ -217,6 +235,31 @@ mod tests {
         );
         assert!(configure(&home, Some("file:///tmp".into()), None).is_err());
         assert_eq!(configure(&home, None, None).unwrap().as_str(), cli);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn owner_token_is_scoped_to_the_daemon_origin() {
+        let home = env::temp_dir().join(format!("flesh-token-test-{}", std::process::id()));
+        let dir = home.join(".config/flesh/mesh");
+        fs::create_dir_all(&dir).unwrap();
+        let token = "ab".repeat(32);
+        fs::write(
+            dir.join("owner.header"),
+            format!("Authorization: Bearer {token}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            owner_token(&home, &Url::parse(DEFAULT_SERVER).unwrap()),
+            Some(token)
+        );
+        for url in [
+            "http://localhost:9000",
+            "http://127.0.0.1.evil:8787",
+            "https://box.ts.net:8787",
+        ] {
+            assert!(owner_token(&home, &Url::parse(url).unwrap()).is_none());
+        }
         fs::remove_dir_all(home).unwrap();
     }
 

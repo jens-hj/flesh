@@ -103,39 +103,63 @@ fn has_entry(entries: Vec<std.sys.DirEntry>, name: str) -> bool {
     false
 }
 
-fn commands_for(kind: Kind, has_nix: bool) -> Vec<QuickCommand> {
+fn quick_command(id: str, label: str, command: str) -> QuickCommand {
+    QuickCommand { id: id.clone(), label: label.clone(), command: command.clone(), variant: "secondary" }
+}
+
+/// Only offers package.json scripts that exist; long-running ones (dev/start) are left out
+/// because they would occupy the daemon's shell worker.
+fn node_commands(manifest: str, runner: str, has_tsconfig: bool) -> Vec<QuickCommand> {
+    let cmds: Vec<QuickCommand> = []
+    let scripts: Vec<str> = ["typecheck", "test", "lint", "build"]
+    for i in 0..scripts.len() {
+        let name = scripts[i].clone()
+        if manifest.contains("\"$name\":") {
+            cmds.push(quick_command("cmd_$name", "$runner run $name", "$runner run $name"))
+        }
+    }
+    if cmds.is_empty() && has_tsconfig {
+        cmds.push(quick_command("cmd_typecheck", "tsc --noEmit", "npx tsc --noEmit"))
+    }
+    cmds
+}
+
+/// Blood projects whose flake exposes an `fhs` shell need it to run the toolchain.
+fn blood_command(id: str, command: str, use_fhs: bool) -> QuickCommand {
+    let full = if use_fhs {
+        "nix run --override-input nixpkgs nixpkgs .#fhs -- -c '$command'"
+    } else {
+        command.clone()
+    }
+    quick_command(id, command, full)
+}
+
+fn commands_for(kind: Kind, node_cmds: Vec<QuickCommand>, has_git: bool, has_flake: bool, use_fhs: bool) -> Vec<QuickCommand> {
     let cmds: Vec<QuickCommand> = match kind {
         Kind.Blood => [
-            QuickCommand { id: "cmd_check", label: "blood check", command: "blood check", variant: "primary" }
-            QuickCommand { id: "cmd_test", label: "blood test", command: "blood test", variant: "secondary" }
-            QuickCommand { id: "cmd_lint", label: "blood lint", command: "blood lint", variant: "ghost" }
+            blood_command("cmd_check", "blood check", use_fhs)
+            blood_command("cmd_test", "blood test", use_fhs)
+            blood_command("cmd_lint", "blood lint", use_fhs)
         ]
         Kind.Rust => [
-            QuickCommand { id: "cmd_check", label: "cargo check", command: "cargo check", variant: "primary" }
-            QuickCommand { id: "cmd_test", label: "cargo test", command: "cargo test", variant: "secondary" }
-            QuickCommand { id: "cmd_clippy", label: "cargo clippy", command: "cargo clippy", variant: "ghost" }
+            quick_command("cmd_check", "cargo check", "cargo check")
+            quick_command("cmd_test", "cargo test", "cargo test")
+            quick_command("cmd_clippy", "cargo clippy", "cargo clippy")
         ]
-        Kind.TypeScript => [
-            QuickCommand { id: "cmd_dev", label: "npm run dev", command: "npm run dev", variant: "primary" }
-            QuickCommand { id: "cmd_test", label: "npm test", command: "npm test", variant: "secondary" }
-            QuickCommand { id: "cmd_build", label: "npm run build", command: "npm run build", variant: "ghost" }
-        ]
+        Kind.TypeScript => node_cmds
         Kind.Python => [
-            QuickCommand { id: "cmd_test", label: "pytest", command: "pytest", variant: "primary" }
-            QuickCommand { id: "cmd_lint", label: "ruff check", command: "ruff check .", variant: "secondary" }
-            QuickCommand { id: "cmd_type", label: "mypy", command: "mypy .", variant: "ghost" }
+            quick_command("cmd_test", "pytest", "pytest")
+            quick_command("cmd_lint", "ruff check", "ruff check .")
         ]
-        Kind.Nix => [
-            QuickCommand { id: "cmd_flake", label: "nix flake check", command: "nix flake check", variant: "primary" }
-            QuickCommand { id: "cmd_status", label: "git status", command: "git status -sb", variant: "secondary" }
-        ]
-        Kind.Generic => [
-            QuickCommand { id: "cmd_status", label: "git status", command: "git status -sb", variant: "primary" }
-            QuickCommand { id: "cmd_ls", label: "list files", command: "ls -la", variant: "secondary" }
-        ]
+        Kind.Nix => if has_flake { [quick_command("cmd_flake", "nix flake check", "nix flake check")] } else { [] }
+        Kind.Generic => []
     }
-    if has_nix && kind != Kind.Nix {
-        cmds.push(QuickCommand { id: "cmd_nix", label: "nix flake check", command: "nix flake check", variant: "ghost" })
+    if has_git {
+        cmds.push(quick_command("cmd_git_status", "git status", "git status -sb"))
+        cmds.push(quick_command("cmd_git_diff", "git diff --stat", "git diff --stat"))
+    }
+    if !cmds.is_empty() {
+        cmds[0].variant = "primary"
     }
     cmds
 }
@@ -287,7 +311,29 @@ pub fn detect_project(path: str) -> Profile needs { std.sys.Fs } {
         }
     }
 
-    let cmds = commands_for(kind, has_nix)
+    let has_flake = has_entry(entries, "flake.nix")
+    let use_fhs = if kind == Kind.Blood && has_flake {
+        let flake = read_optional_manifest(std.path.join(path, "flake.nix")) ?? ""
+        flake.contains("fhs = ")
+    } else {
+        false
+    }
+    let node_cmds: Vec<QuickCommand> = if kind == Kind.TypeScript {
+        let manifest = read_optional_manifest(std.path.join(path, "package.json")) ?? ""
+        let runner = if has_entry(entries, "pnpm-lock.yaml") {
+            "pnpm"
+        } else if has_entry(entries, "yarn.lock") {
+            "yarn"
+        } else if has_entry(entries, "bun.lock") || has_entry(entries, "bun.lockb") {
+            "bun"
+        } else {
+            "npm"
+        }
+        node_commands(manifest, runner, has_entry(entries, "tsconfig.json"))
+    } else {
+        []
+    }
+    let cmds = commands_for(kind, node_cmds, has_git, has_flake, use_fhs)
     let summary = "${project_kind_label(kind)} workspace at $path (${entries.len()} top-level entries)"
 
     Profile {
@@ -309,7 +355,8 @@ pub fn detect_project(path: str) -> Profile needs { std.sys.Fs } {
 pub fn sample_profile(name: str, path: str, kind: Kind) -> Profile {
     let id = sanitize_id(name)
     let tags: Vec<str> = [project_kind_label(kind), "Git", "A2UI Adaptive"]
-    let cmds = commands_for(kind, kind == Kind.Blood || kind == Kind.Nix)
+    let node_cmds = node_commands("\"test\": \"build\":", "npm", true)
+    let cmds = commands_for(kind, node_cmds, true, kind == Kind.Blood || kind == Kind.Nix, false)
     let key_files: Vec<str> = match kind {
         Kind.Blood => ["workspace.blood", "flake.nix", "pkg/", "apps/", "README.md"]
         Kind.Rust => ["Cargo.toml", "src/main.rs", "src/lib.rs", "tests/"]

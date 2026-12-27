@@ -28,10 +28,19 @@ if [ -z "$NODE_BIN" ]; then
   exit 1
 fi
 
+# Validate the bare origin before fetching any executable from the invite.
+"$NODE_BIN" -e '
+  const ep = process.argv[1];
+  const m = /^https?:\/\/([a-z0-9.-]{1,253})(?::([1-9]\d{0,4}))?$/i.exec(ep);
+  if (!m || /[\s\x00-\x1f\x7f]/.test(ep) || Number(m[2]) > 65535 ||
+      !m[1].split(".").every(l => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(l)) ||
+      new URL(ep).hostname !== m[1].toLowerCase()) process.exit(1);
+' "$HOST_URL" || { echo "Invalid FLESH host" >&2; exit 2; }
+
 echo "==> Installing FLESH mesh node into $NODE_DIR..."
 mkdir -p "$NODE_DIR"
-curl -fsSL "$HOST_URL/node/flesh-node.mjs" -o "$NODE_DIR/flesh-node.mjs"
-curl -fsSL "$HOST_URL/leave.sh" -o "$NODE_DIR/leave.sh"
+curl -q -fsS --max-redirs 0 "$HOST_URL/node/flesh-node.mjs" -o "$NODE_DIR/flesh-node.mjs"
+curl -q -fsS --max-redirs 0 "$HOST_URL/leave.sh" -o "$NODE_DIR/leave.sh"
 chmod +x "$NODE_DIR/flesh-node.mjs" "$NODE_DIR/leave.sh"
 
 # Detect best reachable endpoint (Tailscale HTTPS serve > Tailscale IPv4 > LAN IPv4)

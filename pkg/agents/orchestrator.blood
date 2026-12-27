@@ -76,6 +76,13 @@ pub struct UpdateProjectConfigReq {
 }
 
 @derive(std.Json, Eq)
+pub struct UpdateProjectSettingsReq {
+    pub project_id: str
+    /// `.Some(settings)` sets/updates the project override; `.None` clears it back to global defaults.
+    pub settings: Option<HarnessSettings> = .None
+}
+
+@derive(std.Json, Eq)
 pub struct AddProjectLinkReq {
     pub project_id: str
     pub label: str = ""
@@ -1080,6 +1087,18 @@ pub fn orchestrator_resolve_question(
     (.Some(item), wake)
 }
 
+/// Returns the effective `HarnessSettings` for `project_id` (project override if present, else global).
+pub fn orchestrator_effective_settings(o: Orchestrator, project_id: str) -> HarnessSettings {
+    if !project_id.is_empty() && project_id != "all" {
+        if find_project_config_idx(o.project_configs, project_id) is .Some(cidx) {
+            if o.project_configs[cidx].settings_override.clone() is .Some(ov) {
+                return ov
+            }
+        }
+    }
+    o.settings.clone()
+}
+
 /// Returns the effective agent turn timeout in milliseconds.
 /// Defaults to `0` (unlimited), and is ALWAYS `0` (ignored) whenever a persistent goal is active.
 pub fn orchestrator_effective_timeout_ms(o: Orchestrator) -> u64 {
@@ -1088,7 +1107,8 @@ pub fn orchestrator_effective_timeout_ms(o: Orchestrator) -> u64 {
             return 0u64
         }
     }
-    o.settings.agent_timeout_sec * 1000u64
+    let eff = orchestrator_effective_settings(o, orchestrator_active_profile(o).id)
+    eff.agent_timeout_sec * 1000u64
 }
 
 pub fn orchestrator_clear_goal(mut o: Orchestrator) needs { std.sys.Fs } {
@@ -1334,17 +1354,17 @@ fn load_saved_projects(home_dir: str) -> Vec<str> needs { std.sys.Fs } {
     try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => [] }
 }
 
-fn save_projects_disk(home_dir: str, projects: Vec<flesh.project.Profile>) needs { std.sys.Fs } {
+fn save_projects_disk(home_dir: str, projects: Vec<flesh.project.Profile>) -> bool needs { std.sys.Fs } {
     let p = projects_disk_path(home_dir)
-    if p.is_empty() { return }
+    if p.is_empty() { return true }
     let dir = std.path.join(home_dir, ".config/flesh")
-    if !try_make_dir_all(dir) { return }
+    if !try_make_dir_all(dir) { return false }
     let paths: Vec<str> = []
     for i in 0..projects.len() {
         paths.push(projects[i].path.clone())
     }
     let body = std.json.encode(paths)
-    let _ = try_write_text(p, body)
+    try_write_text(p, body)
 }
 
 fn expand_user_path(raw: str, home_dir: str) -> str {
@@ -1369,13 +1389,13 @@ fn load_archived_projects(home_dir: str) -> Vec<str> needs { std.sys.Fs } {
     try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => [] }
 }
 
-fn save_archived_projects_disk(home_dir: str, archived: Vec<str>) needs { std.sys.Fs } {
+fn save_archived_projects_disk(home_dir: str, archived: Vec<str>) -> bool needs { std.sys.Fs } {
     let p = archived_disk_path(home_dir)
-    if p.is_empty() { return }
+    if p.is_empty() { return true }
     let dir = std.path.join(home_dir, ".config/flesh")
-    if !try_make_dir_all(dir) { return }
+    if !try_make_dir_all(dir) { return false }
     let body = std.json.encode(archived)
-    let _ = try_write_text(p, body)
+    try_write_text(p, body)
 }
 
 fn project_configs_disk_path(home_dir: str) -> str {
@@ -1389,13 +1409,13 @@ fn load_project_configs(home_dir: str) -> Vec<ProjectConfig> needs { std.sys.Fs 
     try { std.json.decode<Vec<ProjectConfig>>(raw)? } catch { std.json.Bad { .. } => [] }
 }
 
-fn save_project_configs_disk(home_dir: str, cfgs: Vec<ProjectConfig>) needs { std.sys.Fs } {
+fn save_project_configs_disk(home_dir: str, cfgs: Vec<ProjectConfig>) -> bool needs { std.sys.Fs } {
     let p = project_configs_disk_path(home_dir)
-    if p.is_empty() { return }
+    if p.is_empty() { return true }
     let dir = std.path.join(home_dir, ".config/flesh")
-    if !try_make_dir_all(dir) { return }
+    if !try_make_dir_all(dir) { return false }
     let body = std.json.encode(cfgs)
-    let _ = try_write_text(p, body)
+    try_write_text(p, body)
 }
 
 pub fn slugify_project_name(raw: str) -> str {
@@ -1608,7 +1628,7 @@ pub fn orchestrator_add_project_link(mut o: Orchestrator, req: AddProjectLinkReq
             links: [move new_link]
         })
     }
-    save_project_configs_disk(o.home_dir, o.project_configs)
+    let _ = save_project_configs_disk(o.home_dir, o.project_configs)
     o.logs.push("+ Linked [$kind] $label -> $final_target")
     sync_console_logs(mut o, "Linked $label to ${prof.name}")
     true
@@ -1631,7 +1651,7 @@ pub fn orchestrator_remove_project_link(mut o: Orchestrator, req: RemoveProjectL
         return false
     }
     o.project_configs[cidx].links = move next
-    save_project_configs_disk(o.home_dir, o.project_configs)
+    let _ = save_project_configs_disk(o.home_dir, o.project_configs)
     o.logs.push("- Unlinked ${req.link_id}")
     true
 }
@@ -1662,8 +1682,37 @@ pub fn orchestrator_update_project_config(mut o: Orchestrator, req: UpdateProjec
             links: []
         })
     }
-    save_project_configs_disk(o.home_dir, o.project_configs)
-    save_projects_disk(o.home_dir, o.projects)
+    let _ = save_project_configs_disk(o.home_dir, o.project_configs)
+    let _ = save_projects_disk(o.home_dir, o.projects)
+    true
+}
+
+pub fn orchestrator_set_project_settings(
+    mut o: Orchestrator,
+    project_id: str,
+    move next: Option<HarnessSettings>,
+) -> bool needs { std.sys.Fs } {
+    let pidx_opt: Option<u64> = .None
+    for i in 0..o.projects.len() {
+        if o.projects[i].id == project_id || o.projects[i].path == project_id {
+            pidx_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(pidx) = pidx_opt else { return false }
+    let prof = o.projects[pidx].clone()
+    if find_project_config_idx(o.project_configs, prof.id) is .Some(cidx) {
+        o.project_configs[cidx].settings_override = move next
+    } else {
+        o.project_configs.push(ProjectConfig {
+            project_id: prof.id.clone()
+            name: prof.name.clone()
+            root_override: ""
+            links: []
+            settings_override: move next
+        })
+    }
+    let _ = save_project_configs_disk(o.home_dir, o.project_configs)
     true
 }
 
@@ -1716,8 +1765,19 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orc
         }
     }
     if migrated_projects && !projects.is_empty() {
-        save_projects_disk(home_dir, projects)
+        let _ = save_projects_disk(home_dir, projects)
     }
+    let project_configs = load_project_configs(home_dir)
+    let identified: Vec<flesh.project.Profile> = []
+    for project in projects {
+        let p = project.clone()
+        p.id = unique_project_id(identified, project_configs, p)
+        if find_project_config_idx(project_configs, p.id) is .Some(idx) {
+            if !project_configs[idx].name.is_empty() { p.name = project_configs[idx].name.clone() }
+        }
+        identified.push(move p)
+    }
+    projects = move identified
     let avail = probe_agents()
     let active_agent = if avail.contains("claude") {
         AgentKind.Claude
@@ -1804,7 +1864,6 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orc
         ".flesh-attachments"
     }
     let archived_paths = load_archived_projects(home_dir)
-    let project_configs = load_project_configs(home_dir)
     let next_link_seq: u64 = 1u64
     for ci in 0..project_configs.len() {
         next_link_seq += project_configs[ci].links.len()
@@ -2061,6 +2120,7 @@ pub fn orchestrator_open_project(mut o: Orchestrator, raw_input: str) needs { st
         p.name = project_name.clone()
         p
     }
+    prof.id = unique_project_id(o.projects, o.project_configs, prof)
     let pid = prof.id.clone()
     let pname = prof.name.clone()
 
@@ -2087,19 +2147,23 @@ pub fn orchestrator_open_project(mut o: Orchestrator, raw_input: str) needs { st
             notes: "Linked external source"
         })
     }
-    o.project_configs.push(ProjectConfig {
-        project_id: pid
-        name: pname.clone()
-        root_override: ""
-        links: move init_links
-    })
+    if find_project_config_idx(o.project_configs, pid) is .Some(idx) {
+        prof.name = o.project_configs[idx].name.clone()
+    } else {
+        o.project_configs.push(ProjectConfig {
+            project_id: pid
+            name: pname.clone()
+            root_override: ""
+            links: move init_links
+        })
+    }
 
     o.skills = discover_skills(prof.path, o.home_dir)
     o.logs.push("Created project: ${prof.name}")
     o.projects.push(move prof)
     o.active_idx = o.projects.len() - 1
-    save_projects_disk(o.home_dir, o.projects)
-    save_project_configs_disk(o.home_dir, o.project_configs)
+    let _ = save_projects_disk(o.home_dir, o.projects)
+    let _ = save_project_configs_disk(o.home_dir, o.project_configs)
     restore_or_init_workspace_with_disk(mut o, "Ready")
 }
 
@@ -2139,8 +2203,8 @@ pub fn orchestrator_remove_project(mut o: Orchestrator, path: str) -> bool needs
         }
     }
     o.active_idx = next_active
-    save_projects_disk(o.home_dir, o.projects)
-    save_archived_projects_disk(o.home_dir, o.archived_paths)
+    let _ = save_projects_disk(o.home_dir, o.projects)
+    let _ = save_archived_projects_disk(o.home_dir, o.archived_paths)
     if o.projects.is_empty() {
         o.skills = discover_skills("", o.home_dir)
         o.store = flesh.a2ui.store_new()
@@ -2168,7 +2232,7 @@ pub fn orchestrator_set_project_archived(mut o: Orchestrator, path: str, archive
         next_arch.push(resolved.clone())
     }
     o.archived_paths = move next_arch
-    save_archived_projects_disk(o.home_dir, o.archived_paths)
+    let _ = save_archived_projects_disk(o.home_dir, o.archived_paths)
     if archived && orchestrator_active_profile(o).path == resolved {
         for i in 0..o.projects.len() {
             if !o.archived_paths.contains(o.projects[i].path.clone()) {
@@ -2597,6 +2661,26 @@ fn format_citations_log_prefix(citations: Vec<CitationRef>) -> str {
 }
 
 pub fn orchestrator_submit_message(mut o: Orchestrator, req: PromptReq) -> SubmitOutcome needs { std.sys.Fs, AgentRunner } {
+    orchestrator_submit_capped(mut o, req, "full-access")
+}
+
+// A restricted prompt cannot redirect into an existing agent, switch settings,
+// issue a raw harness command, or run a harness without a permission flag.
+pub fn restricted_prompt_allowed(o: Orchestrator, req: PromptReq) -> bool {
+    let kind = if req.agent.is_empty() { o.active_agent } else { parse_agent_kind(req.agent) }
+    if kind == AgentKind.Shell || kind == AgentKind.OpenCode { return false }
+    let text = req.prompt.trim()
+    if text.starts_with("@") && !text.starts_with("@ui[") { return false }
+    if text.starts_with("-") || req.model.starts_with("-") { return false }
+    match parse_prompt_directive(text) {
+        PromptDirective.Plain { .. } | PromptDirective.Adapt | PromptDirective.InvokeSkill { .. } => true
+        _ => false
+    }
+}
+
+pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: str) -> SubmitOutcome needs { std.sys.Fs, AgentRunner } {
+    let restricted = ceiling != "full-access"
+    if restricted && !restricted_prompt_allowed(o, req) { return SubmitOutcome { handled_sync: true } }
     let trimmed = req.prompt.trim()
     if trimmed.is_empty() && req.attachments.is_empty() && req.citations.is_empty() {
         return SubmitOutcome { handled_sync: true }
@@ -2611,10 +2695,10 @@ pub fn orchestrator_submit_message(mut o: Orchestrator, req: PromptReq) -> Submi
         trimmed.clone()
     }
     let kind = if req.agent.is_empty() { o.active_agent } else { parse_agent_kind(req.agent) }
-    if !req.model.is_empty() {
+    if !restricted && !req.model.is_empty() {
         settings_set_model(mut o.settings, kind, req.model.clone())
     }
-    let model = settings_model_for(o.settings, kind)
+    let model = if restricted && !req.model.is_empty() { req.model.clone() } else { settings_model_for(o.settings, kind) }
 
     // Direct `@handle <message>` routing to any subagent across any project (auto-unarchives if archived)
     if effective_text.starts_with("@") && !effective_text.starts_with("@ui[") {
@@ -2670,6 +2754,7 @@ pub fn orchestrator_submit_message(mut o: Orchestrator, req: PromptReq) -> Submi
     }
 
     let item = QueuedMessage {
+        permission_ceiling: ceiling.clone()
         id: qid
         prompt: effective_text.clone()
         agent: agent_slug(kind)
@@ -2878,7 +2963,9 @@ pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: 
     let all_cits: Vec<CitationRef> = []
     let base = picked[0].clone()
     let same_author = true
+    let ceiling = "full-access"
     for pi in 0..picked.len() {
+        ceiling = clamp_permission_mode(ceiling, picked[pi].permission_ceiling)
         let m = picked[pi].clone()
         if m.from_handle != base.from_handle {
             same_author = false
@@ -2889,7 +2976,9 @@ pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: 
     }
     let merged_id = o.next_queue_id
     o.next_queue_id += 1u64
+    if ceiling != "full-access" && (parse_agent_kind(base.agent) == AgentKind.Shell || parse_agent_kind(base.agent) == AgentKind.OpenCode) { return .None }
     let merged = QueuedMessage {
+        permission_ceiling: ceiling
         id: merged_id
         prompt: std.text.join(parts, sep)
         agent: base.agent
@@ -2981,7 +3070,7 @@ fn build_orch_tools_prompt(kind: AgentKind, allow_usage: bool) -> str {
     } else {
         ""
     }
-    "FLESH Multi-Agent & Human-in-the-Loop Tools (MCP endpoint http://127.0.0.1:8787/mcp & REST http://127.0.0.1:8787/api/agents/*):\n- flesh_spawn_agent(task, name?, project?, harness?, model?, effort?, isolation?): spawn a child subagent\n- flesh_message_agent(target, message, mode?): message any agent by @handle/id (or `@workspace`) across any project (auto-unarchives); `mode`: `\"steer\"` (default: interrupts active turn & jumps to front) or `\"queue\"` (FIFO follow-up without interrupting)\n- flesh_get_agent_queue(target): inspect queued messages for a subagent or `@workspace`\n- flesh_merge_agent_queue(target, ids, separator?) / flesh_cancel_agent_queue(target, ids) / flesh_force_send_agent_queue(target, ids) / flesh_reorder_agent_queue(target, ids): manage queued messages (force-sending 2+ atomically merges them into one single steered message)\n- flesh_list_agents() / flesh_read_agent(target): inspect active & archived agents and results\n- flesh_unarchive_agent(target, message?) / flesh_cancel_agent(target): lifecycle control\n- flesh_request_secret(title, reason, ttl_hours?): ask the user securely for a password, token, PIN, or sudo password (saved to a private 0600 file, never put in chat; for sudo use `sudo -S -p '' <cmd> < \"$$path\"`)\n- flesh_request_approval(title, command, reason?, risk?): gate destructive or privileged actions (e.g. rm -rf, git push --force, deploys, nixos-rebuild) with Approve once / Always allow for project / Deny\n- flesh_ask_user(title?, questions): blocking multiple-choice/free-text questionnaire (like Plan Mode)\n- flesh_ask_user_async(title?, questions) / flesh_check_question(prompt_id?): non-blocking async question the user can answer anytime without pausing your work\n- flesh_schedule_task(prompt, title?, delay_seconds?, run_at_unix?, interval_seconds?, cron?, target_agent?, max_runs?) / flesh_list_schedules() / flesh_cancel_schedule(id): schedule one-shot timers, intervals, or 5-field UTC cron jobs inside the FLESH daemon\n- flesh_notify_user(title, body?, level?): send a non-blocking toast + browser/mobile push notification (info | success | warning | error)\n- flesh_ui_inject(components, position?, surface_id?, title?, anchor_id?): surgically inject or update live A2UI workspace components (`below` | `above` | `replace` | `new_tab`) without rewriting the whole UI tree or touching FLESH source code$usage_tool_line"
+    "Local REST and MCP requests require curl -H @$$HOME/.config/flesh/mesh/owner.header (loopback only, no redirects). Never display or copy the credential or send X-Flesh-Proxy.\nFLESH Multi-Agent & Human-in-the-Loop Tools (MCP endpoint http://127.0.0.1:8787/mcp & REST http://127.0.0.1:8787/api/agents/*):\n- flesh_spawn_agent(task, name?, project?, harness?, model?, effort?, isolation?): spawn a child subagent\n- flesh_message_agent(target, message, mode?): message any agent by @handle/id (or `@workspace`) across any project (auto-unarchives); `mode`: `\"steer\"` (default: interrupts active turn & jumps to front) or `\"queue\"` (FIFO follow-up without interrupting)\n- flesh_get_agent_queue(target): inspect queued messages for a subagent or `@workspace`\n- flesh_merge_agent_queue(target, ids, separator?) / flesh_cancel_agent_queue(target, ids) / flesh_force_send_agent_queue(target, ids) / flesh_reorder_agent_queue(target, ids): manage queued messages (force-sending 2+ atomically merges them into one single steered message)\n- flesh_list_agents() / flesh_read_agent(target): inspect active & archived agents and results\n- flesh_unarchive_agent(target, message?) / flesh_cancel_agent(target): lifecycle control\n- flesh_request_secret(title, reason, ttl_hours?): ask the user securely for a password, token, PIN, or sudo password (saved to a private 0600 file, never put in chat; for sudo use `sudo -S -p '' <cmd> < \"$$path\"`)\n- flesh_request_approval(title, command, reason?, risk?): gate destructive or privileged actions (e.g. rm -rf, git push --force, deploys, nixos-rebuild) with Approve once / Always allow for project / Deny\n- flesh_ask_user(title?, questions): blocking multiple-choice/free-text questionnaire (like Plan Mode)\n- flesh_ask_user_async(title?, questions) / flesh_check_question(prompt_id?): non-blocking async question the user can answer anytime without pausing your work\n- flesh_schedule_task(prompt, title?, delay_seconds?, run_at_unix?, interval_seconds?, cron?, target_agent?, max_runs?) / flesh_list_schedules() / flesh_cancel_schedule(id): schedule one-shot timers, intervals, or 5-field UTC cron jobs inside the FLESH daemon\n- flesh_notify_user(title, body?, level?): send a non-blocking toast + browser/mobile push notification (info | success | warning | error)\n- flesh_ui_inject(components, position?, surface_id?, title?, anchor_id?): surgically inject or update live A2UI workspace components (`below` | `above` | `replace` | `new_tab`) without rewriting the whole UI tree or touching FLESH source code$usage_tool_line"
 }
 
 pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> needs { std.sys.Fs } {
@@ -3001,12 +3090,17 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     let kind = if job.agent.is_empty() { o.active_agent } else { parse_agent_kind(job.agent) }
     o.active_agent = kind
     let prof = orchestrator_active_profile(o)
-    let model = if job.model.is_empty() { settings_model_for(o.settings, kind) } else { job.model.clone() }
+    let eff_s = orchestrator_effective_settings(o, prof.id)
+    // The subagent helper interprets an empty request as inheritance. Empty or
+    // unknown host settings must retain the CLI runner's safe plan default.
+    if permission_rank(eff_s.permission_mode) == 0 { eff_s.permission_mode = "plan" }
+    eff_s.permission_mode = clamp_permission_mode(eff_s.permission_mode, job.permission_ceiling)
+    let model = if job.model.is_empty() { settings_model_for(eff_s, kind) } else { job.model.clone() }
     let directive = parse_prompt_directive(job.prompt)
 
     let eff_prompt = job.prompt.clone()
     let sys_prompt = ""
-    let pipe_slash = o.settings.pipe_slash_commands
+    let pipe_slash = eff_s.pipe_slash_commands
     let is_raw_slash = false
     let tag = ""
 
@@ -3014,13 +3108,13 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
         PromptDirective.Adapt => {
             let files = std.text.join(prof.key_files, ", ")
             eff_prompt = "Project '${prof.name}' (${flesh.project.project_kind_label(prof.kind)}, files: $files). Inspect the Current Workspace UI above and make ONLY targeted, relevant incremental improvements (preserving existing structure plus all LOCKED and LIKED elements) via an ```a2ui block."
-            sys_prompt = if kind == AgentKind.Shell || !o.settings.inject_a2ui_prompt { "" } else { flesh.project.a2ui_system_prompt_with_state(prof, o.store, o.ui_prefs, o.removed_ui_ids) }
+            sys_prompt = if kind == AgentKind.Shell || !eff_s.inject_a2ui_prompt { "" } else { flesh.project.a2ui_system_prompt_with_state(prof, o.store, o.ui_prefs, o.removed_ui_ids) }
             tag = "adapt"
         }
         PromptDirective.InvokeSkill { name, rest: skill_rest } => {
             let (skill_ctx, loaded) = build_skill_context(o.skills, [name.clone()])
-            let base_sys = if kind == AgentKind.Shell || !o.settings.inject_a2ui_prompt { "" } else { flesh.project.a2ui_system_prompt_with_state(prof, o.store, o.ui_prefs, o.removed_ui_ids) }
-            let orch_tools_sys = build_orch_tools_prompt(kind, o.settings.allow_agent_usage_access)
+            let base_sys = if kind == AgentKind.Shell || !eff_s.inject_a2ui_prompt { "" } else { flesh.project.a2ui_system_prompt_with_state(prof, o.store, o.ui_prefs, o.removed_ui_ids) }
+            let orch_tools_sys = if job.permission_ceiling == "full-access" { build_orch_tools_prompt(kind, eff_s.allow_agent_usage_access) } else { "" }
             sys_prompt = join_prompt_blocks(join_prompt_blocks(base_sys, orch_tools_sys), skill_ctx)
             eff_prompt = if skill_rest.is_empty() { "Apply skill '$name' to this workspace." } else { expand_bare_ui_ref_prompt(skill_rest) }
             pipe_slash = false
@@ -3040,8 +3134,8 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
             } else {
                 build_skill_context(o.skills, referenced_skills)
             }
-            let base_sys = if kind == AgentKind.Shell || !o.settings.inject_a2ui_prompt { "" } else { flesh.project.a2ui_system_prompt_with_state(prof, o.store, o.ui_prefs, o.removed_ui_ids) }
-            let orch_tools_sys = build_orch_tools_prompt(kind, o.settings.allow_agent_usage_access)
+            let base_sys = if kind == AgentKind.Shell || !eff_s.inject_a2ui_prompt { "" } else { flesh.project.a2ui_system_prompt_with_state(prof, o.store, o.ui_prefs, o.removed_ui_ids) }
+            let orch_tools_sys = if job.permission_ceiling == "full-access" { build_orch_tools_prompt(kind, eff_s.allow_agent_usage_access) } else { "" }
             sys_prompt = join_prompt_blocks(join_prompt_blocks(base_sys, orch_tools_sys), skill_ctx)
             eff_prompt = expand_bare_ui_ref_prompt(text)
             tag = if loaded.is_empty() { "" } else { "+skills:${std.text.join(loaded, ",")}" }
@@ -3119,7 +3213,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     if kind != AgentKind.Shell && !is_raw_slash {
         let hslug = agent_slug(kind)
         if find_harness_session(o.harness_sessions, prof.id, hslug) is .Some(hs) {
-            resume_sid = hs.session_id.clone()
+            if job.permission_ceiling == "full-access" { resume_sid = hs.session_id.clone() }
             let delta_ctx = format_chat_history_block(o.chat_history, prof.id, hs.synced_turn_count, true)
             if !delta_ctx.is_empty() {
                 eff_prompt = "$delta_ctx\n\n$eff_prompt"
@@ -3148,8 +3242,8 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
         prompt: eff_prompt
         system_prompt: sys_prompt
         model
-        effort_level: o.settings.effort_level.clone()
-        permission_mode: o.settings.permission_mode.clone()
+        effort_level: eff_s.effort_level.clone()
+        permission_mode: eff_s.permission_mode.clone()
         pipe_slash_commands: pipe_slash
         timeout_ms: orchestrator_effective_timeout_ms(o)
         attachments: job.attachments.clone()
@@ -3311,6 +3405,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
                         let qid = o.next_queue_id
                         o.next_queue_id += 1u64
                         o.message_queue.push(QueuedMessage {
+                            permission_ceiling: job.permission_ceiling.clone()
                             id: qid
                             prompt: "[Goal Mode · Round #$next_iter] Do not settle yet — continue pursuing the active goal until it is 100% complete and verified:\n${g.text}\n\nAudit what remains, test/verify thoroughly, fix any remaining issues, and keep driving forward. Only call `flesh_complete_goal(summary)` or emit `<goal_achieved>summary</goal_achieved>` once fully reached."
                             agent: agent_slug(kind)
@@ -3398,4 +3493,278 @@ pub fn orchestrator_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
             u
         }
     }
+}
+
+@derive(std.Json, Eq)
+pub struct DiscoverProjectsReq {
+    pub sources: Vec<str> = []
+    pub scan_dirs: Vec<str> = []
+    pub scan_roots: Vec<str> = []
+    pub include_missing: bool = false
+    pub scan_filesystem: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct SourceHit {
+    pub id: str
+    pub label: str
+    pub session_count: u64 = 0
+    pub last_active_unix: u64 = 0
+    pub latest_session_id: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct SourceCount {
+    pub id: str
+    pub label: str
+    pub count: u64 = 0
+    pub available: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct DiscoveredProject {
+    pub path: str
+    pub name: str
+    pub stack: str = ""
+    pub stack_tags: Vec<str> = []
+    pub exists: bool = true
+    pub already_in_flesh: bool = false
+    pub already_open: bool = false
+    pub is_archived: bool = false
+    pub git_branch: str = ""
+    pub git_remote: str = ""
+    pub worktrees: Vec<str> = []
+    pub extra_links: Vec<ProjectLink> = []
+    pub instruction_files: Vec<str> = []
+    pub skill_count: u64 = 0
+    pub mcp_servers: Vec<str> = []
+    pub last_active_unix: u64 = 0
+    pub sources: Vec<str> = []
+    pub source_hits: Vec<SourceHit> = []
+}
+
+@derive(std.Json, Eq)
+pub struct DiscoverProjectsResp {
+    pub scanned_at_unix: u64 = 0
+    pub duration_ms: u64 = 0
+    pub source_counts: Vec<SourceCount> = []
+    pub projects: Vec<DiscoveredProject> = []
+    pub warnings: Vec<str> = []
+}
+
+@derive(std.Json, Eq)
+pub struct ImportProjectItem {
+    pub path: str
+    pub name_override: str = ""
+    pub extra_links: Vec<ProjectLink> = []
+    pub worktrees: Vec<str> = []
+    pub unarchive: bool = true
+    pub resume_harness: str = ""
+    pub resume_session_id: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct ImportProjectsReq {
+    pub items: Vec<ImportProjectItem>
+    pub activate_first: bool = true
+}
+
+@derive(std.Json, Eq)
+pub struct ImportProjectsResp {
+    pub imported_count: u64
+    pub unarchived_count: u64
+    pub skipped_count: u64
+    pub warnings: Vec<str>
+    pub snapshot: WorkspaceSnapshot
+}
+
+
+// Preserve IDs associated with primary directory links even if an earlier
+// same-named project has been removed or the manifest name has changed.
+fn unique_project_id(projects: Vec<flesh.project.Profile>, cfgs: Vec<ProjectConfig>, p: flesh.project.Profile) -> str {
+    let used: Set<str> = Set.new()
+    for other in projects { let _ = used.insert(sanitize_workspace_id(other.id)) }
+    for cfg in cfgs {
+        if cfg.links.len() > 0 && cfg.links[0].kind == "dir" && cfg.links[0].target == p.path
+            && !used.contains(sanitize_workspace_id(cfg.project_id)) {
+            return cfg.project_id.clone()
+        }
+    }
+    for cfg in cfgs {
+        if !cfg.links.is_empty() && cfg.links[0].kind == "dir" {
+            let _ = used.insert(sanitize_workspace_id(cfg.project_id))
+        }
+    }
+    if !used.contains(sanitize_workspace_id(p.id)) { return p.id.clone() }
+    let parent = std.path.parent(p.path) ?? ""
+    let candidate = "${p.id}-${slugify_project_name(infer_link_label("dir", parent))}"
+    let n: u64 = 2
+    while used.contains(sanitize_workspace_id(candidate)) {
+        candidate = "${p.id}-$n"
+        n += 1
+    }
+    candidate
+}
+
+fn import_dir(path: str, home: str) -> str needs { std.sys.Fs } {
+    let raw = expand_user_path(path, home)
+    if !raw.starts_with("/") { return "" }
+    let resolved = std.sys.Fs.resolve(raw) ?? ""
+    if resolved.is_empty() || resolved == "/" || resolved == "/tmp" || resolved == home { return "" }
+    let st = std.sys.Fs.stat(resolved) ?? return ""
+    if st.kind is .Dir { resolved } else { "" }
+}
+
+pub fn orchestrator_project_paths(o: Orchestrator) -> (Vec<str>, Vec<str>) {
+    let paths: Vec<str> = []
+    let archived: Vec<str> = []
+    for p in o.projects {
+        let hidden = o.archived_paths.contains(p.path)
+        paths.push(p.path.clone())
+        if hidden { archived.push(p.path.clone()) }
+        if find_project_config_idx(o.project_configs, p.id) is .Some(i) {
+            for link in o.project_configs[i].links {
+                if link.kind == "dir" {
+                    let target = expand_user_path(link.target, o.home_dir)
+                    if hidden { archived.push(target.clone()) }
+                    paths.push(move target)
+                }
+            }
+        }
+    }
+    (move paths, move archived)
+}
+
+fn import_link(mut o: Orchestrator, mut config: ProjectConfig, move link: ProjectLink) needs { std.sys.Fs } {
+    if link.kind == "dir" {
+        link.target = import_dir(link.target, o.home_dir)
+    } else if link.kind != "url" && link.kind != "repo" && link.kind != "ref" {
+        return
+    }
+    if link.target.is_empty() { return }
+    for existing in config.links {
+        if existing.target == link.target { return }
+    }
+    link.id = "lnk-${o.next_link_seq}"
+    o.next_link_seq += 1
+    if link.label.is_empty() { link.label = infer_link_label(link.kind, link.target) }
+    config.links.push(move link)
+}
+
+pub fn orchestrator_import_projects(mut o: Orchestrator, items: Vec<ImportProjectItem>) -> ImportProjectsResp needs { std.sys.Fs } {
+    orchestrator_import_batch(mut o, items, true)
+}
+
+pub fn orchestrator_import_batch(mut o: Orchestrator, items: Vec<ImportProjectItem>, activate_first: bool) -> ImportProjectsResp needs { std.sys.Fs } {
+    let initial = o.projects.len()
+    let first: Option<u64> = .None
+    let restored: u64 = 0
+    let warnings: Vec<str> = []
+    let base = default_projects_base_dir(o.settings, o.home_dir)
+    let owners: Map<str, u64> = Map.new()
+    for i in 0..initial {
+        let p = o.projects[i]
+        if find_project_config_idx(o.project_configs, p.id) is .Some(c) {
+            for link in o.project_configs[c].links {
+                if link.kind == "dir" {
+                    let target = expand_user_path(link.target, o.home_dir)
+                    owners.insert(std.sys.Fs.resolve(target) ?? target, i)
+                }
+            }
+        }
+    }
+    for i in 0..initial {
+        owners.insert(std.sys.Fs.resolve(o.projects[i].path) ?? o.projects[i].path.clone(), i)
+    }
+    let roots: Set<str> = Set.new()
+    for other in o.projects { let _ = roots.insert(orchestrator_managed_root_for(o, other)) }
+    let resumed = false
+    for item in items {
+        let path = import_dir(item.path, o.home_dir)
+        if path.is_empty() || path == base || path.starts_with("$base/") {
+            warnings.push("Skipped an invalid, missing or managed directory")
+            continue
+        }
+        if owners.lookup(path) is .Some(i) {
+            let owner = o.projects[i].path.clone()
+            if item.unarchive && o.archived_paths.contains(owner) {
+                o.archived_paths = o.archived_paths.filter { x => x != owner }
+                restored += 1
+                if first.is_none() { first = .Some(i) }
+            }
+            continue
+        }
+        let p = flesh.project.detect_project(path)
+        p.id = unique_project_id(o.projects, o.project_configs, p)
+        let old = find_project_config_idx(o.project_configs, p.id)
+        let cfg = orchestrator_project_config_for(o, p)
+        if !item.name_override.trim().is_empty() { cfg.name = item.name_override.trim() }
+        p.name = cfg.name.clone()
+        let root = std.path.join(base, slugify_project_name(p.name))
+        if !cfg.root_override.is_empty() {
+            root = expand_user_path(cfg.root_override, o.home_dir)
+        } else if roots.contains(root) {
+            let stem = std.path.join(base, sanitize_workspace_id(p.id))
+            root = stem.clone()
+            let n: u64 = 2
+            while roots.contains(root) {
+                root = "$stem-$n"
+                n += 1
+            }
+            cfg.root_override = root.clone()
+        }
+        if !o.home_dir.is_empty() && !try_make_dir_all(std.path.join(root, "worktrees")) {
+            warnings.push("Could not create a managed project directory")
+            continue
+        }
+        let _ = roots.insert(move root)
+        import_link(mut o, mut cfg, ProjectLink { id: "", label: p.name.clone(), target: path.clone() })
+        for link in item.extra_links { import_link(mut o, mut cfg, link.clone()) }
+        for wt in item.worktrees {
+            import_link(mut o, mut cfg, ProjectLink { id: "", label: "", target: wt.clone() })
+        }
+        let idx = o.projects.len()
+        if first.is_none() { first = .Some(idx) }
+        for link in cfg.links {
+            if link.kind == "dir" && !owners.contains(link.target) { owners.insert(link.target.clone(), idx) }
+        }
+        if old is .Some(c) { o.project_configs[c] = move cfg } else { o.project_configs.push(move cfg) }
+        if (item.resume_harness == "claude" || item.resume_harness == "codex") && valid_resume_id(item.resume_session_id) {
+            upsert_harness_session(mut o.harness_sessions, p.id, item.resume_harness, item.resume_session_id, 0)
+            resumed = true
+        }
+        o.projects.push(move p)
+    }
+    let added = o.projects.len() - initial
+    if added > 0 {
+        if !save_projects_disk(o.home_dir, o.projects) { warnings.push("Could not save the project list to disk") }
+        if !save_project_configs_disk(o.home_dir, o.project_configs) { warnings.push("Could not save project names and links to disk") }
+    }
+    if restored > 0 && !save_archived_projects_disk(o.home_dir, o.archived_paths) {
+        warnings.push("Could not save the updated archive to disk")
+    }
+    if resumed { save_chat_state_disk(o.home_dir, o.chat_history, o.harness_sessions) }
+    if first is .Some(idx) {
+        if initial == 0 || (activate_first && idx != o.active_idx) {
+            if initial > 0 { orchestrator_persist_active_workspace(mut o) }
+            o.active_idx = idx
+            o.skills = discover_skills(o.projects[idx].path, o.home_dir)
+            restore_or_init_workspace_with_disk(mut o, "Ready")
+        }
+    }
+    ImportProjectsResp {
+        imported_count: added
+        unarchived_count: restored
+        skipped_count: items.len() - added - restored
+        warnings: move warnings
+        snapshot: orchestrator_snapshot(o)
+    }
+}
+
+pub fn valid_resume_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 || id.starts_with("-") { return false }
+    for b in std.bytes.of_str(id) {
+        if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45 || b == 95) { return false }
+    }
+    true
 }

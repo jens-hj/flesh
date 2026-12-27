@@ -1,0 +1,172 @@
+namespace flesh.discover
+
+struct Scan {
+    home: str
+    req: flesh.agents.DiscoverProjectsReq
+    result: flesh.agents.DiscoverProjectsResp = flesh.agents.DiscoverProjectsResp {}
+    by_path: Map<str, u64> = Map.new()
+    seen_sessions: Set<str> = Set.new()
+    roots: Map<str, str> = Map.new()
+}
+
+fn label(id: str) -> str {
+    match id {
+        "claude" => "Claude Code"
+        "codex" => "Codex"
+        "t3-code" => "T3 Code"
+        "opencode" => "OpenCode"
+        "antigravity" => "Antigravity"
+        "gemini" => "Gemini CLI"
+        "vscode" => "VS Code"
+        "vscodium" => "VSCodium"
+        "cursor" => "Cursor"
+        "windsurf" => "Windsurf"
+        "zed" => "Zed"
+        "jetbrains" => "JetBrains"
+        "cline" => "Cline"
+        "roo" => "Roo Code"
+        "goose" => "Goose"
+        "warp" => "Warp"
+        "aider" => "Aider"
+        _ => "Folders"
+    }
+}
+
+fn selected(s: Scan, id: str) -> bool {
+    s.req.sources.is_empty() || s.req.sources.contains(id) || (id == "t3-code" && s.req.sources.contains("t3code"))
+}
+
+fn available(mut s: Scan, id: str) {
+    for c in mut s.result.source_counts {
+        if c.id == id { c.available = true }
+    }
+}
+
+fn record(mut s: Scan, id: str, raw: str, time: u64 = 0, session: str = "", count: u64 = 0) -> Option<u64> needs { std.sys.Fs } {
+    if raw.is_empty() || raw.len() > 4096 { return .None }
+    let path = s.roots.lookup(raw) ?? local_path(raw, s.home)
+    if path.is_empty() || path == "/" || path == s.home || path == "/tmp" ||
+        path.starts_with("${s.home}/.flesh/projects/") || path == "${s.home}/.flesh/projects" { return .None }
+    let main = s.roots.lookup(path) ?? main_root(path)
+    s.roots.insert(path.clone(), main.clone())
+    let idx = s.by_path.lookup(main) ?? s.result.projects.len()
+    if idx == s.result.projects.len() {
+        if idx >= 2048 { return .None }
+        let exists = is_dir(main)
+        if !exists && (!s.req.include_missing || present(main)) { return .None }
+        s.result.projects.push(flesh.agents.DiscoveredProject {
+            path: main.clone(), name: flesh.agents.infer_link_label("dir", main), exists
+        })
+        s.by_path.insert(main.clone(), idx)
+    }
+    let p = s.result.projects[idx].clone()
+    if path != main && !p.worktrees.contains(path) { p.worktrees.push(path.clone()) }
+    if !p.sources.contains(id) {
+        p.sources.push(id.clone())
+        p.source_hits.push(flesh.agents.SourceHit { id: id.clone(), label: label(id) })
+        for c in mut s.result.source_counts {
+            if c.id == id {
+                c.count += 1
+                c.available = true
+            }
+        }
+    }
+    if time > p.last_active_unix { p.last_active_unix = time }
+    for hit in mut p.source_hits {
+        if hit.id != id { continue }
+        if !session.is_empty() {
+            if s.seen_sessions.insert("$idx:$id:$session") { hit.session_count += 1 }
+            if (id == "codex" || id == "claude") && flesh.agents.valid_resume_id(session)
+                && (time >= hit.last_active_unix || hit.latest_session_id.is_empty()) {
+                hit.latest_session_id = session.clone()
+            }
+        } else {
+            hit.session_count += count
+        }
+        if time > hit.last_active_unix { hit.last_active_unix = time }
+    }
+    s.result.projects[idx] = move p
+    .Some(idx)
+}
+
+pub fn mark_existing(mut resp: flesh.agents.DiscoverProjectsResp, paths: Vec<str>, archived: Vec<str>) needs { std.sys.Fs } {
+    let open: Set<str> = Set.new()
+    let hidden: Set<str> = Set.new()
+    for path in paths { let _ = open.insert(std.sys.Fs.resolve(path) ?? std.path.normalize(path)) }
+    for path in archived { let _ = hidden.insert(std.sys.Fs.resolve(path) ?? std.path.normalize(path)) }
+    for p in mut resp.projects {
+        p.already_in_flesh = open.contains(p.path)
+        p.already_open = p.already_in_flesh
+        p.is_archived = hidden.contains(p.path)
+    }
+}
+
+fn env_dir(home: str, key: str, fallback: str) -> str needs { std.sys.Env } {
+    if home == (std.sys.Env.var("HOME") ?? "") {
+        let v = std.sys.Env.var(key) ?? ""
+        if v.starts_with("/") { return v }
+    }
+    fallback.clone()
+}
+
+pub fn discover_all(home: str, req: flesh.agents.DiscoverProjectsReq) -> flesh.agents.DiscoverProjectsResp needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let s = Scan { home: home.clone(), req: req.clone() }
+    s.result.scanned_at_unix = seconds(std.sys.Clock.wall())
+    let scan_dirs = req.scan_filesystem || !req.scan_roots.is_empty() || !req.scan_dirs.is_empty()
+    for id in ["claude", "codex", "t3-code", "opencode", "antigravity", "gemini", "vscode", "vscodium", "cursor",
+               "windsurf", "zed", "jetbrains", "cline", "roo", "goose", "warp", "aider", "filesystem"] {
+        if id == "filesystem" && !scan_dirs { continue }
+        if selected(s, id) || id == "filesystem" {
+            s.result.source_counts.push(flesh.agents.SourceCount { id: id.clone(), label: label(id) })
+        }
+    }
+    if home.starts_with("/") {
+        let data = env_dir(home, "XDG_DATA_HOME", "$home/.local/share")
+        let config = env_dir(home, "XDG_CONFIG_HOME", "$home/.config")
+        let state = env_dir(home, "XDG_STATE_HOME", "$home/.local/state")
+        let apple = "$home/Library/Application Support"
+        if selected(s, "claude") { claude(mut s, home) }
+        if selected(s, "codex") { codex(mut s, env_dir(home, "CODEX_HOME", "$home/.codex")) }
+        if selected(s, "t3-code") { t3(mut s, "$home/.t3") }
+        if selected(s, "opencode") { opencode(mut s, env_dir(home, "OPENCODE_DATA", "$data/opencode")) }
+        if selected(s, "gemini") || selected(s, "antigravity") { gemini(mut s, "$home/.gemini") }
+        for base in [config, apple.clone()] { editors(mut s, base) }
+        if selected(s, "zed") {
+            for path in ["$data/zed", "$home/.var/app/dev.zed.Zed/data/zed", "$apple/Zed"] {
+                sqlite(mut s, "zed", "$path/db/0-stable/db.sqlite")
+            }
+        }
+        if selected(s, "goose") { goose(mut s, "$data/goose/sessions") }
+        if selected(s, "warp") { warp(mut s, home, state) }
+    }
+    if scan_dirs {
+        let roots = req.scan_roots.clone()
+        for dir in req.scan_dirs { roots.push(dir.clone()) }
+        if roots.is_empty() { roots = ["~/repos", "~/projects", "~/src", "~/code", "~/dev", "~/work"] }
+        let budget: u64 = 4096
+        for root in roots {
+            let path = local_path(root, home)
+            if path.len() > 1 && path != home && is_dir(path) {
+                available(mut s, "filesystem")
+                walk(mut s, path, 3, mut budget)
+            }
+        }
+    }
+    let aider = selected(s, "aider")
+    for i in 0..s.result.projects.len() {
+        let path = s.result.projects[i].path.clone()
+        if !s.result.projects[i].exists { continue }
+        if aider && present("$path/.aider.chat.history.md") {
+            let _ = record(mut s, "aider", path, modified("$path/.aider.chat.history.md"))
+        }
+        enrich(mut s.result.projects[i])
+    }
+    s.result.projects.sort_by { a, b =>
+        if a.last_active_unix > b.last_active_unix { .Less }
+        else if a.last_active_unix < b.last_active_unix { .Greater }
+        else { a.path.cmp(b.path) }
+    }
+    s.result.duration_ms = (std.sys.Clock.now() - start) / 1000000
+    s.result
+}

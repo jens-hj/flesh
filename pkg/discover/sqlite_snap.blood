@@ -1,0 +1,132 @@
+namespace flesh.discover
+
+fn cell(rows: bsqlite.RowSet, i: u64, col: u64) -> str {
+    let .Some(v) = rows.cell(i, col) else { return "" }
+    match v {
+        .Text(b) => std.text.from_utf8_slice(b) ?? ""
+        .Blob(b) => std.text.from_utf8_slice(b) ?? ""
+        .Int(n) => "$n"
+        _ => ""
+    }
+}
+
+fn cleanup(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(path)? } catch { std.sys.IoError { .. } => return }
+}
+
+// bsqlite may lock sidecars even for a pinned reader. Only give it private
+// copies. Never retry by opening the original if a WAL changes during copy.
+fn sqlite(mut s: Scan, id: str, source: str) needs { std.sys.Fs } {
+    if !present(source) { return }
+    available(mut s, id)
+    let st = std.sys.Fs.stat(source) ?? return
+    if st.len > 134217728 {
+        s.result.warnings.push("${label(id)} database exceeds the 128 MiB snapshot limit. Using other available indexes.")
+        return
+    }
+    if !snapshot(mut s, id, source) {
+        s.result.warnings.push("${label(id)} database unavailable, too large or changed during scan")
+    }
+}
+
+fn snapshot(mut s: Scan, id: str, source: str) -> bool needs { std.sys.Fs } {
+    let base = "${s.home}/.cache/flesh/import-tmp"
+    let (pid, nonce) = std.sys.Fs.temp_seed(source)
+    let dir = "$base/$pid-$nonce"
+    try {
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+    } catch { std.sys.IoError { .. } => return false }
+    defer cleanup(dir)
+    let dest = "$dir/db"
+    let before = std.sys.Fs.stat(source) ?? return false
+    for ext in ["", "-wal", "-shm"] {
+        let path = "$source$ext"
+        if !ext.is_empty() && !present(path) { continue }
+        let st = std.sys.Fs.stat(path) ?? return false
+        if !(st.kind is .File) || st.len > 134217728 { return false }
+        let size = std.sys.Fs.copy_file(path, "$dest$ext") ?? return false
+        if size != st.len { return false }
+    }
+    let after = std.sys.Fs.stat(source) ?? return false
+    if before != after { return false }
+    let db = bsqlite.Database.open(dest) ?? return false
+    defer db.close()
+    let catalog = db.query("SELECT name FROM sqlite_master WHERE type='table'") ?? return false
+    let tables: Vec<str> = []
+    for i in 0..catalog.len() { tables.push(cell(catalog, i, 0)) }
+    if id == "t3-code" {
+        for prefix in ["projection_", ""] {
+            if !tables.contains("${prefix}projects") { continue }
+            let projects = "${prefix}projects"
+            let threads = "${prefix}threads"
+            for key in ["workspace_root", "path", "root_path"] {
+                for pk in ["project_id", "id"] {
+                    if tables.contains(threads) {
+                        for filter in ["AND t.deleted_at IS NULL WHERE p.deleted_at IS NULL", "WHERE p.deleted_at IS NULL", ""] {
+                            let q = "SELECT p.$key, MAX(t.updated_at), '', COUNT(t.project_id) FROM $projects p LEFT JOIN $threads t ON t.project_id=p.$pk $filter GROUP BY p.$pk"
+                            if query(mut db, mut s, id, q) { return true }
+                        }
+                        if query(mut db, mut s, id, "SELECT p.$key, 0, '', COUNT(t.project_id) FROM $projects p LEFT JOIN $threads t ON t.project_id=p.$pk GROUP BY p.$pk") { return true }
+                    }
+                }
+                if query(mut db, mut s, id, "SELECT $key FROM $projects WHERE deleted_at IS NULL") ||
+                    query(mut db, mut s, id, "SELECT $key FROM $projects") { return true }
+            }
+        }
+    } else if id == "opencode" {
+        let ok = false
+        if tables.contains("project") {
+            ok = query(mut db, mut s, id, "SELECT worktree, time_updated FROM project") ||
+                 query(mut db, mut s, id, "SELECT worktree FROM project")
+        }
+        if tables.contains("session") {
+            ok = query(mut db, mut s, id, "SELECT directory, time_updated, id FROM session ORDER BY time_updated DESC") ||
+                 query(mut db, mut s, id, "SELECT directory FROM session") || ok
+        }
+        return ok
+    } else if id == "codex" && tables.contains("threads") {
+        return query(mut db, mut s, id, "SELECT cwd, updated_at, id FROM threads ORDER BY updated_at DESC") ||
+               query(mut db, mut s, id, "SELECT cwd FROM threads")
+    } else if id == "antigravity" && tables.contains("conversation_summaries") {
+        return query(mut db, mut s, id, "SELECT workspace_uris, last_modified_time, conversation_id FROM conversation_summaries")
+    } else if id == "zed" && tables.contains("workspaces") {
+        for key in ["local_paths", "paths"] {
+            if query(mut db, mut s, id, "SELECT $key, timestamp FROM workspaces") ||
+                query(mut db, mut s, id, "SELECT $key FROM workspaces") { return true }
+        }
+    } else if id == "goose" && tables.contains("sessions") {
+        return query(mut db, mut s, id, "SELECT working_dir, updated_at, id FROM sessions") ||
+               query(mut db, mut s, id, "SELECT working_dir FROM sessions")
+    } else if id == "warp" {
+        for table in ["panes", "tabs", "terminal_panes", "sessions"] {
+            if tables.contains(table) {
+                for key in ["working_directory", "cwd", "working_dir", "last_working_directory"] {
+                    if query(mut db, mut s, id, "SELECT $key FROM $table") { return true }
+                }
+            }
+        }
+    } else if tables.contains("ItemTable") {
+        let rows = db.query("SELECT value FROM ItemTable WHERE key='history.recentlyOpenedPathsList' LIMIT 1") ?? return false
+        if !rows.is_empty() { editor_json(mut s, id, cell(rows, 0, 0), 0) }
+        return true
+    }
+    false
+}
+
+fn query(mut db: bsqlite.Database, mut s: Scan, id: str, sql: str) -> bool needs { std.sys.Fs } {
+    let rows = db.query("$sql LIMIT 4096") ?? return false
+    for i in 0..rows.len() {
+        let raw = cell(rows, i, 0)
+        let time = timestamp(cell(rows, i, 1).replace(" ", "T"))
+        let session = cell(rows, i, 2)
+        let count = std.num.parse_u64(cell(rows, i, 3)) ?? 0
+        if raw.starts_with("[") {
+            let paths = std.json.decode<Vec<str>>(raw) ?? []
+            for p in paths { let _ = record(mut s, id, p, time, session, count) }
+        } else {
+            let _ = record(mut s, id, raw, time, session, count)
+        }
+    }
+    true
+}

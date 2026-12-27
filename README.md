@@ -43,12 +43,20 @@ curl -fsSL https://flesh.sh/install.sh | sh
 | Platform | Delivered artifact | Runtime |
 |---|---|---|
 | **macOS (Apple Silicon)** | `/Applications/FLESH.app` + `flesh` CLI + `LaunchAgent` | Native Blood Metal GPU app + local daemon + mobile/web surface |
-| **Linux (`x86_64`)** | `flesh-desktop` + `flesh-daemon` + `surface.wasm` + `flesh` CLI + `systemd --user` | Wayland/X11 window with GTK 3 and WebKitGTK 4.1 |
-| **Phone / Tablet / Browser** | Served directly from your daemon (LAN or Tailscale HTTPS) | Responsive zero-import WASM PWA (`manifest.webmanifest` + icons) |
+| **Linux (`x86_64`)** | `flesh-desktop` + `flesh-daemon` + `surface.wasm` + `flesh` CLI + `systemd --user` | Wayland/X11 window with GTK 4 and WebKitGTK 6.0 |
+| **Phone / Tablet / Browser** | Served directly from your daemon (loopback or Tailscale HTTPS) | Responsive zero-import WASM PWA (`manifest.webmanifest` + icons) |
 
 <p align="center">
   <img src="assets/readme-divider.svg" alt="" width="100%" />
 </p>
+
+## Owner access and upgrades
+
+The daemon creates a private, mode 0600 header file at `~/.config/flesh/mesh/owner.header` on first start. The local desktop and CLI read it automatically on port 8787. For a browser or phone, open `http://127.0.0.1:8787` locally or the daemon’s exact Tailscale HTTPS address and paste the file contents into **Connect to FLESH**. Only select **Remember on this device** on trusted devices. This stores the credential in that origin’s local storage. Never share it as a pairing invite. To rotate it, remove the file while the daemon is stopped, then start the daemon again.
+
+For a remote native desktop, place that server’s header file in `~/.config/flesh/owners/<hostname>:8787.header` with mode 0600 and use the exact HTTPS URL. Local REST and MCP clients can pass `curl -q -H "@$HOME/.config/flesh/mesh/owner.header"` to the loopback daemon. Only UI requests with `X-Flesh-Proxy: 1` follow the selected machine.
+
+The upgrade preserves existing links and creates missing v0.1.1 directions as **Read-only**. Grant higher access in **Environments** on the machine being accessed. Settings, shell, OpenCode, subagent management, and scheduling require **Full access**. Use trusted HTTPS for remote pairing. Fingerprint checks do not encrypt a plain HTTP handshake.
 
 ## Features
 
@@ -142,12 +150,12 @@ blood build flesh.web --emit cdylib --target wasm32-unknown-unknown -o apps/web/
 
 # macOS Apple Silicon native Metal GPU app
 blood build flesh.desktop.main -o ./flesh-desktop
-./scripts/package-macos-app.sh ./flesh-desktop ./flesh-daemon ./apps/web ./dist 0.1.1
+./scripts/package-macos-app.sh ./flesh-desktop ./flesh-daemon ./apps/web ./dist 0.1.2
 ```
 
 ### Linux desktop
 
-Linux releases try the Blood desktop first. While Blood v0.0.23 rejects inline assembly in `ui_linux.h`, CI builds [the Rust shell](apps/linux-shell) with Tao and Wry. It displays the daemon's WASM UI in a native window. Ubuntu 24.04 needs `libwebkit2gtk-4.1-0`, `libgtk-3-0t64` and `xdg-utils` at runtime.
+Linux releases try the Blood desktop first. While Blood v0.0.23 rejects inline assembly in `ui_linux.h`, CI builds [the Rust shell](apps/linux-shell) with GTK 4 and WebKitGTK 6.0. It displays the daemon's WASM UI in a native window. Ubuntu 24.04 needs `libwebkitgtk-6.0-4`, `libgtk-4-1` and `xdg-utils` at runtime.
 
 From the repository root, outside the Blood FHS shell, build and run against an existing daemon with
 

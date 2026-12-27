@@ -476,6 +476,8 @@ function createCanvas2dFallback(canvas, initialOpts = {}) {
         swirl: (Math.random() - 0.5) * 1.6,
       })
     }
+    // Press-and-hold feeds swells continuously; drop the oldest plumes to keep drawing cheap
+    if (plumes.length > 160) plumes.splice(0, plumes.length - 160)
     if (!raf) {
       lastNow = performance.now()
       raf = requestAnimationFrame(loop)

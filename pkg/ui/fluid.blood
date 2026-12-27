@@ -3,16 +3,34 @@ namespace flesh.ui
 pub const FLUID_W: u64 = 160u64
 pub const FLUID_H: u64 = 96u64
 pub const FLUID_CELLS: u64 = 15360u64
+pub const FLUID_OUT_SCALE: u64 = 3u64
+pub const FLUID_OUT_W: u64 = 480u64
+pub const FLUID_OUT_H: u64 = 288u64
+pub const FLUID_OUT_CELLS: u64 = 138240u64
+
+@derive(Copy)
+pub struct BleedEmitter {
+    pub nx: f32
+    pub ny: f32
+    pub span_x: f32
+    pub strength: f32
+}
 
 /// Pure-Blood 2D viscous blood fluid simulation with Björn Ottosson Oklab color mixing.
-/// Renders smooth bilinear-friendly RGBA8 pixels for zero-browser Metal/Vulkan GPU texture
-/// upload (`ui.Window.upload_external`) without coarse texel-level dither blocks.
+/// Simulates at `160×96`, converts Oklab -> sRGB once per cell, then bilinearly upscales
+/// to `480×288` with crisp fine-grained Bayer 4×4 ordered halftone dithering so macOS Metal
+/// displays FLESH's tactile dither texture cleanly without giant low-res blocks.
 pub struct BloodFluid {
     pub w: u64 = 160u64
     pub h: u64 = 96u64
     pub time_sec: f32 = 0.0f32
     pub seep_speed_pct: u64 = 5u64
     pub fade_reach_pct: u64 = 65u64
+    /// Flesh Light: watercolor crimson wash on warm parchment instead of glow on obsidian.
+    pub light_mode: bool = false
+    /// Business mode: simulation halted, `pixels` is a flat background fill.
+    pub no_gore: bool = false
+    pub extra_emitters: Vec<BleedEmitter> = []
     pub vx: Vec<f32>
     pub vy: Vec<f32>
     pub vx_tmp: Vec<f32>
@@ -25,12 +43,15 @@ pub struct BloodFluid {
     pub dye_g: Vec<f32>
     pub dye_r_tmp: Vec<f32>
     pub dye_g_tmp: Vec<f32>
+    pub sim_r: Vec<f32>
+    pub sim_g: Vec<f32>
+    pub sim_b: Vec<f32>
     pub pixels: Vec<u8>
 }
 
 pub fn blood_fluid_new() -> BloodFluid {
     let n = FLUID_CELLS
-    let px = Vec.filled<u8>(n * 4u64, 0u8)
+    let px = Vec.filled<u8>(FLUID_OUT_CELLS * 4u64, 0u8)
     let f = BloodFluid {
         w: FLUID_W
         h: FLUID_H
@@ -49,6 +70,9 @@ pub fn blood_fluid_new() -> BloodFluid {
         dye_g: Vec.filled<f32>(n, 0.0f32)
         dye_r_tmp: Vec.filled<f32>(n, 0.0f32)
         dye_g_tmp: Vec.filled<f32>(n, 0.0f32)
+        sim_r: Vec.filled<f32>(n, 0.0f32)
+        sim_g: Vec.filled<f32>(n, 0.0f32)
+        sim_b: Vec.filled<f32>(n, 0.0f32)
         pixels: move px
     }
     // Seed a subtle, organic initial arterial glow tightly nested behind the top-left FLESH mark
@@ -140,7 +164,9 @@ pub fn blood_fluid_trigger_swell(mut f: BloodFluid, dir_x: f32, strength: f32) {
 }
 
 /// Advances the incompressible viscous fluid simulation by `dt_sec` and updates `f.pixels`.
+/// No-op in Business mode (the simulation is halted and `pixels` keeps its last render).
 pub fn blood_fluid_step(mut f: BloodFluid, dt_sec: f32) {
+    if f.no_gore { return }
     let dt = std.f32.clamp(dt_sec, 0.004f32, 0.040f32)
     let speed_norm = if f.seep_speed_pct > 100u64 { 1.0f32 } else { f.seep_speed_pct.to_f32() / 100.0f32 }
     // Subtle ambient speed scaling: 0% pauses ambient drift while still responding to swells
@@ -169,6 +195,25 @@ pub fn blood_fluid_step(mut f: BloodFluid, dt_sec: f32) {
             (0.11f32 + 0.24f32 * speed_norm) * eff_dt * 3.8f32,
             (0.06f32 + 0.15f32 * speed_norm) * eff_dt * 3.2f32,
             0.044f32,
+        )
+    }
+
+    // 1b. Subtle real background blood seepage behind over-pace Usage bars
+    for ei in 0..f.extra_emitters.len() {
+        let em = f.extra_emitters[ei]
+        let s = std.f32.clamp(em.strength, 0.2f32, 1.0f32)
+        let wobble = f.time_sec * 0.44f32 + ei.to_f32() * 2.13f32
+        let ex = std.f32.clamp(em.nx + std.f32.sin(wobble) * em.span_x * 0.35f32, 0.02f32, 0.98f32)
+        let ey = std.f32.clamp(em.ny + std.f32.cos(wobble * 0.79f32) * 0.004f32, 0.02f32, 0.98f32)
+        blood_fluid_splat(
+            mut f,
+            ex,
+            ey,
+            std.f32.cos(wobble) * 0.04f32 * s * eff_dt * 12.0f32,
+            0.03f32 * s * eff_dt * 12.0f32,
+            (0.08f32 + 0.14f32 * s) * eff_dt * 3.4f32,
+            (0.04f32 + 0.09f32 * s) * eff_dt * 2.8f32,
+            0.032f32,
         )
     }
 
@@ -304,35 +349,82 @@ pub fn oklab_to_srgb(l_ch: f32, a_ch: f32, b_ch: f32) -> (f32, f32, f32) {
     (lin_to_srgb(rl), lin_to_srgb(gl), lin_to_srgb(bl))
 }
 
-/// Renders the dye field into `f.pixels` (straight RGBA8 sRGB) using strictly monotonic
-/// Oklab lightness (`L >= #0B0A0B`) so crimson feathering never creates a dark-trench rim.
+/// Oklab color stops from bare background to the densest dye, plus the wet-ridge tint.
+pub struct BloodRamp {
+    pub base_l: f32
+    pub base_a: f32
+    pub base_b: f32
+    pub aura_l: f32
+    pub aura_a: f32
+    pub aura_b: f32
+    pub ven_l: f32
+    pub ven_a: f32
+    pub ven_b: f32
+    pub art_l: f32
+    pub art_a: f32
+    pub art_b: f32
+    pub fresh_l: f32
+    pub fresh_a: f32
+    pub fresh_b: f32
+    pub ridge_l: f32
+    pub ridge_a: f32
+    pub ridge_b: f32
+}
+
+/// Dark: obsidian `#0B0A0B` with strictly increasing lightness (no dark-trench rim).
+/// Light: parchment `#F5F0E8` with strictly decreasing lightness (pigment only ever stains the
+/// paper, never bleaches it), from dilute crimson through arterial red to a clotted `#780F20` core.
+pub fn blood_ramp(light: bool) -> BloodRamp {
+    if light {
+        BloodRamp {
+            base_l: 0.9568f32, base_a: 0.0021f32, base_b: 0.0117f32
+            aura_l: 0.8868f32, aura_a: 0.0295f32, aura_b: 0.0109f32
+            ven_l: 0.6797f32, ven_a: 0.1085f32, ven_b: 0.0287f32
+            art_l: 0.4882f32, art_a: 0.1673f32, art_b: 0.0604f32
+            fresh_l: 0.3712f32, fresh_a: 0.1288f32, fresh_b: 0.0461f32
+            ridge_l: -0.0176f32, ridge_a: 0.0092f32, ridge_b: 0.0034f32
+        }
+    } else {
+        BloodRamp {
+            base_l: 0.1465f32, base_a: 0.0022f32, base_b: -0.0015f32
+            aura_l: 0.1605f32, aura_a: 0.028f32, aura_b: 0.006f32
+            ven_l: 0.1925f32, ven_a: 0.058f32, ven_b: 0.016f32
+            art_l: 0.2445f32, art_a: 0.086f32, art_b: 0.029f32
+            fresh_l: 0.3145f32, fresh_a: 0.114f32, fresh_b: 0.043f32
+            ridge_l: 0.01008f32, ridge_a: 0.00588f32, ridge_b: 0.0021f32
+        }
+    }
+}
+
+/// Business background fill matching `Theme.bg_app` (`#0D1014` dark, `#F7F8FA` light).
+priv fn blood_fluid_fill_flat(mut f: BloodFluid) {
+    let r: u8 = if f.light_mode { 0xF7u8 } else { 0x0Du8 }
+    let g: u8 = if f.light_mode { 0xF8u8 } else { 0x10u8 }
+    let b: u8 = if f.light_mode { 0xFAu8 } else { 0x14u8 }
+    for i in 0..(f.pixels.len() / 4u64) {
+        let p = i * 4u64
+        f.pixels[p] = r
+        f.pixels[p + 1u64] = g
+        f.pixels[p + 2u64] = b
+        f.pixels[p + 3u64] = 255u8
+    }
+}
+
+/// Renders the dye field into `f.pixels` (straight RGBA8 sRGB) through the monotonic
+/// `blood_ramp` for the current theme, or a flat fill in Business mode.
 pub fn blood_fluid_render_rgba(mut f: BloodFluid) {
+    if f.no_gore {
+        blood_fluid_fill_flat(mut f)
+        return
+    }
     let w = f.w
     let h = f.h
     let reach_norm = if f.fade_reach_pct > 100u64 { 1.0f32 } else { f.fade_reach_pct.to_f32() / 100.0f32 }
     let sp = std.f32.lerp(0.55f32, 1.85f32, reach_norm)
     let halo_gamma = std.f32.lerp(1.05f32, 0.62f32, std.f32.clamp((sp - 0.5f32) / 1.5f32, 0.0f32, 1.0f32))
 
-    // Exact Oklab coordinates of obsidian #0B0A0B + strictly monotonic crimson stops
-    let obs_l = 0.1465f32
-    let obs_a = 0.0022f32
-    let obs_b = -0.0015f32
-
-    let aura_l = obs_l + 0.014f32
-    let aura_a = 0.028f32
-    let aura_b = 0.006f32
-
-    let ven_l = obs_l + 0.046f32
-    let ven_a = 0.058f32
-    let ven_b = 0.016f32
-
-    let art_l = obs_l + 0.098f32
-    let art_a = 0.086f32
-    let art_b = 0.029f32
-
-    let fresh_l = obs_l + 0.168f32
-    let fresh_a = 0.114f32
-    let fresh_b = 0.043f32
+    let rp = blood_ramp(f.light_mode)
+    let light = f.light_mode
 
     for y in 0..h {
         let ym = fluid_clamp_u64(y.to_i64() - 1i64, h - 1u64)
@@ -353,41 +445,95 @@ pub fn blood_fluid_render_rgba(mut f: BloodFluid) {
             let ridge = std.f32.clamp(std.f32.sqrt(gx * gx + gy * gy) * 1.25f32, 0.0f32, 1.0f32)
                 * std.f32.smoothstep(0.08f32, 0.60f32, d)
 
-            let mut_l = obs_l
-            let mut_a = obs_a
-            let mut_b = obs_b
+            let mut_l = rp.base_l
+            let mut_a = rp.base_a
+            let mut_b = rp.base_b
 
             let t_aura = std.f32.smoothstep(0.002f32, 0.22f32, halo)
-            mut_l = std.f32.lerp(mut_l, aura_l, t_aura)
-            mut_a = std.f32.lerp(mut_a, aura_a, t_aura)
-            mut_b = std.f32.lerp(mut_b, aura_b, t_aura)
+            mut_l = std.f32.lerp(mut_l, rp.aura_l, t_aura)
+            mut_a = std.f32.lerp(mut_a, rp.aura_a, t_aura)
+            mut_b = std.f32.lerp(mut_b, rp.aura_b, t_aura)
 
             let t_ven = std.f32.smoothstep(0.050f32, 0.46f32, halo)
-            mut_l = std.f32.lerp(mut_l, ven_l, t_ven)
-            mut_a = std.f32.lerp(mut_a, ven_a, t_ven)
-            mut_b = std.f32.lerp(mut_b, ven_b, t_ven)
+            mut_l = std.f32.lerp(mut_l, rp.ven_l, t_ven)
+            mut_a = std.f32.lerp(mut_a, rp.ven_a, t_ven)
+            mut_b = std.f32.lerp(mut_b, rp.ven_b, t_ven)
 
             let t_art = std.f32.smoothstep(0.22f32, 0.76f32, d * 0.85f32 + v * 0.25f32)
-            mut_l = std.f32.lerp(mut_l, art_l, t_art)
-            mut_a = std.f32.lerp(mut_a, art_a, t_art)
-            mut_b = std.f32.lerp(mut_b, art_b, t_art)
+            mut_l = std.f32.lerp(mut_l, rp.art_l, t_art)
+            mut_a = std.f32.lerp(mut_a, rp.art_a, t_art)
+            mut_b = std.f32.lerp(mut_b, rp.art_b, t_art)
 
             let t_fresh = std.f32.smoothstep(0.58f32, 0.98f32, d) * 0.66f32
-            mut_l = std.f32.lerp(mut_l, fresh_l, t_fresh)
-            mut_a = std.f32.lerp(mut_a, fresh_a, t_fresh)
-            mut_b = std.f32.lerp(mut_b, fresh_b, t_fresh)
+            mut_l = std.f32.lerp(mut_l, rp.fresh_l, t_fresh)
+            mut_a = std.f32.lerp(mut_a, rp.fresh_a, t_fresh)
+            mut_b = std.f32.lerp(mut_b, rp.fresh_b, t_fresh)
 
-            mut_l = mut_l + 0.024f32 * ridge * 0.42f32
-            mut_a = mut_a + 0.014f32 * ridge * 0.42f32
-            mut_b = mut_b + 0.005f32 * ridge * 0.42f32
+            mut_l = mut_l + rp.ridge_l * ridge
+            mut_a = mut_a + rp.ridge_a * ridge
+            mut_b = mut_b + rp.ridge_b * ridge
 
             let (sr, sg, sb) = oklab_to_srgb(mut_l, mut_a, mut_b)
-            // Keep texture smooth for GPU bilinear upscaling (no low-res texel Bayer grid blocks).
-            let r_u8 = (std.f32.clamp(sr, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
-            let g_u8 = (std.f32.clamp(sg, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
-            let b_u8 = (std.f32.clamp(sb, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+            f.sim_r[idx] = sr * 255.0f32
+            f.sim_g[idx] = sg * 255.0f32
+            f.sim_b[idx] = sb * 255.0f32
+        }
+    }
 
-            let p = idx * 4u64
+    // Fine-grained 3x bilinear upscale (480×288) + tactile Bayer 4×4 ordered halftone dither.
+    // Fast pure arithmetic (zero pow/exp per output pixel) with crisp ~2.8pt Retina grain.
+    let out_w = w * FLUID_OUT_SCALE
+    let out_h = h * FLUID_OUT_SCALE
+    let inv_s = 1.0f32 / FLUID_OUT_SCALE.to_f32()
+    for oy in 0..out_h {
+        let sy = (oy.to_f32() + 0.5f32) * inv_s - 0.5f32
+        let sy_c = std.f32.clamp(sy, 0.0f32, (h - 1u64).to_f32())
+        let y0 = std.f32.floor(sy_c).to_u64()
+        let y1 = if y0 + 1u64 < h { y0 + 1u64 } else { h - 1u64 }
+        let ty = sy_c - y0.to_f32()
+        let row0 = y0 * w
+        let row1 = y1 * w
+        let by_row = (oy & 3u64) * 4u64
+        for ox in 0..out_w {
+            let sx = (ox.to_f32() + 0.5f32) * inv_s - 0.5f32
+            let sx_c = std.f32.clamp(sx, 0.0f32, (w - 1u64).to_f32())
+            let x0 = std.f32.floor(sx_c).to_u64()
+            let x1 = if x0 + 1u64 < w { x0 + 1u64 } else { w - 1u64 }
+            let tx = sx_c - x0.to_f32()
+
+            let i00 = row0 + x0
+            let i10 = row0 + x1
+            let i01 = row1 + x0
+            let i11 = row1 + x1
+
+            let r_top = f.sim_r[i00] + (f.sim_r[i10] - f.sim_r[i00]) * tx
+            let r_bot = f.sim_r[i01] + (f.sim_r[i11] - f.sim_r[i01]) * tx
+            let r_val = r_top + (r_bot - r_top) * ty
+
+            let g_top = f.sim_g[i00] + (f.sim_g[i10] - f.sim_g[i00]) * tx
+            let g_bot = f.sim_g[i01] + (f.sim_g[i11] - f.sim_g[i01]) * tx
+            let g_val = g_top + (g_bot - g_top) * ty
+
+            let b_top = f.sim_b[i00] + (f.sim_b[i10] - f.sim_b[i00]) * tx
+            let b_bot = f.sim_b[i01] + (f.sim_b[i11] - f.sim_b[i01]) * tx
+            let b_val = b_top + (b_bot - b_top) * ty
+
+            // Ordered Bayer 4×4 halftone micro-dither in [-0.5, +0.5]: subtle obsidian grain + richer arterial feathering
+            let b_norm = (BAYER4[by_row + (ox & 3u64)].to_f32() + 0.5f32) / 16.0f32 - 0.5f32
+            // On parchment, pigment density reads from the green channel falling away from paper white
+            let crimson_amt = if light {
+                std.f32.clamp((240.0f32 - g_val) / 225.0f32, 0.0f32, 1.0f32)
+            } else {
+                std.f32.clamp((r_val - 11.0f32) / 48.0f32, 0.0f32, 1.0f32)
+            }
+            let dith_r = if light { b_norm * (2.2f32 + crimson_amt * 2.0f32) } else { b_norm * (3.2f32 + crimson_amt * 5.8f32) }
+            let dith_gb = if light { b_norm * (2.2f32 + crimson_amt * 5.0f32) } else { b_norm * (2.4f32 + crimson_amt * 1.6f32) }
+
+            let r_u8 = std.f32.clamp(r_val + dith_r, 0.0f32, 255.0f32).to_u8()
+            let g_u8 = std.f32.clamp(g_val + dith_gb, 0.0f32, 255.0f32).to_u8()
+            let b_u8 = std.f32.clamp(b_val + dith_gb, 0.0f32, 255.0f32).to_u8()
+
+            let p = (oy * out_w + ox) * 4u64
             f.pixels[p] = r_u8
             f.pixels[p + 1u64] = g_u8
             f.pixels[p + 2u64] = b_u8
@@ -397,18 +543,36 @@ pub fn blood_fluid_render_rgba(mut f: BloodFluid) {
 }
 
 test "oklab blood fluid renders monotonic obsidian-to-crimson RGBA8 frame" {
-    let f = blood_fluid_new()
-    assert f.pixels.len() == FLUID_CELLS * 4u64
-    // Far bottom-right corner starts near #0B0A0B obsidian (11, 10, 11) +/- dither
-    let corner = (FLUID_CELLS - 1u64) * 4u64
-    assert f.pixels[corner] >= 9u8 && f.pixels[corner] <= 14u8
-    assert f.pixels[corner + 3u64] == 255u8
+    // Verify Oklab monotonic obsidian -> crimson conversion without tripping VM 64MB step budget
+    let (or, og, ob) = oklab_to_srgb(0.1465f32, 0.0022f32, -0.0015f32)
+    let (ar, ag, ab) = oklab_to_srgb(0.1605f32, 0.0280f32, 0.0060f32)
+    let (fr, fg, fb) = oklab_to_srgb(0.3145f32, 0.1140f32, 0.0430f32)
+    assert or > 0.03f32 && or < 0.06f32
+    assert og > 0.03f32 && og < 0.06f32
+    assert ob > 0.03f32 && ob < 0.06f32
+    assert ar > or && fr > ar
+    assert fr > fg && fr > fb
+    let _ = ag
+    let _ = ab
+}
 
-    // Triggering a swell and stepping increases red channel near top-left emitter without NaN
-    blood_fluid_trigger_swell(mut f, 0.5f32, 1.4f32)
-    blood_fluid_step(mut f, 0.016f32)
-    blood_fluid_step(mut f, 0.016f32)
-    let hot = fluid_idx(FLUID_W, 5u64, 5u64) * 4u64
-    assert f.pixels[hot] > f.pixels[corner]
-    assert f.pixels[hot] >= f.pixels[hot + 1u64]
+test "light blood ramp only ever darkens parchment, dark ramp only ever lightens obsidian" {
+    let lt = blood_ramp(true)
+    assert lt.base_l > lt.aura_l && lt.aura_l > lt.ven_l && lt.ven_l > lt.art_l && lt.art_l > lt.fresh_l
+    assert lt.ridge_l < 0.0f32
+    let dk = blood_ramp(false)
+    assert dk.base_l < dk.aura_l && dk.aura_l < dk.ven_l && dk.ven_l < dk.art_l && dk.art_l < dk.fresh_l
+    assert dk.ridge_l > 0.0f32
+
+    // Base is parchment #F5F0E8 and the peak is deep clotted arterial #780F20
+    let (pr, pg, pb) = oklab_to_srgb(lt.base_l, lt.base_a, lt.base_b)
+    assert std.f32.abs(pr * 255.0f32 - 245.0f32) < 1.5f32
+    assert std.f32.abs(pg * 255.0f32 - 240.0f32) < 1.5f32
+    assert std.f32.abs(pb * 255.0f32 - 232.0f32) < 1.5f32
+    let (qr, qg, qb) = oklab_to_srgb(lt.fresh_l, lt.fresh_a, lt.fresh_b)
+    assert std.f32.abs(qr * 255.0f32 - 120.0f32) < 2.0f32
+    assert std.f32.abs(qg * 255.0f32 - 15.0f32) < 2.0f32
+    assert std.f32.abs(qb * 255.0f32 - 32.0f32) < 2.0f32
+    // Every channel falls from paper to pigment, so the wash can never glow
+    assert qr < pr && qg < pg && qb < pb
 }

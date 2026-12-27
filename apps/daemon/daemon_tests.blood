@@ -1,8 +1,13 @@
 namespace flesh.daemon
 
+fn test_auth() -> OwnerAuth {
+    OwnerAuth { port: 8787u16, endpoint: "https://box.ts.net:8787", token: "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef" }
+}
+
 test "daemon routes workspace, model switch, settings, skills, and cryptographic mesh pairing via loopback" {
     provide {
         std.sys.MemFs,
+        std.sys.Clock.Fixed, std.sys.Env.Empty,
         http.Client.Stub(.empty()),
         flesh.agents.AgentRunner.Stub,
         flesh.mesh.Crypto.Stub("daemonA", "j-nixos-d", 1700000000u64),
@@ -28,13 +33,13 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
         let wakeup_sink = wakeup_ch.sink()
         defer std.sync.Sink.release(move wakeup_sink)
 
-        provide { DaemonApp(shared, shared_mesh, cancel_gen, wakeup_sink, "/web"), http.Call.Loopback } {
-            let h = http.Call.execute(http.ClientRequest.get("http://local/api/health"))?
+        provide { DaemonApp(shared, shared_mesh, cancel_gen, wakeup_sink, "/web", test_auth()), http.Call.Loopback } {
+            let h = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8787/api/health"))?
             assert h.status == 200u16
             let health = h.json<flesh.agents.HealthResp>()?
             assert health.ok
 
-            let w = http.Call.execute(http.ClientRequest.get("http://local/api/workspace"))?
+            let w = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8787/api/workspace").with_header("Authorization", "Bearer ${test_auth().token}")?)?
             assert w.status == 200u16
             let snap = w.json<flesh.agents.WorkspaceSnapshot>()?
             assert snap.project_name == "proj"
@@ -42,7 +47,7 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
             assert snap.skills.len() == 1
 
             // Switch model
-            let m_req = http.ClientRequest.post("http://local/api/model/select").with_json(flesh.agents.SelectModelReq {
+            let m_req = http.ClientRequest.post("http://127.0.0.1:8787/api/model/select").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.SelectModelReq {
                 agent: "claude"
                 model: "claude-fable-5-2"
             })
@@ -52,18 +57,19 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
             assert snap_m.active_model == "claude-fable-5-2"
 
             // Mesh: generate invite token & pair a remote peer
-            let inv_resp = http.Call.execute(http.ClientRequest.post("http://local/api/mesh/invite"))?
+            let inv_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/mesh/invite").with_header("Authorization", "Bearer ${test_auth().token}")?)?
             assert inv_resp.status == 200u16
             let msnap1 = inv_resp.json<flesh.mesh.Snapshot>()?
             assert msnap1.active_invite_uri.starts_with("flesh-pair://v1/")
             let .Some(parsed) = flesh.mesh.parse_pair_uri(msnap1.active_invite_uri) else { assert false }
 
-            let pair_resp = http.Call.execute(http.ClientRequest.post("http://local/api/mesh/pair").with_json(flesh.mesh.PairHandshakeReq {
+            let peer = flesh.mesh.Crypto.sha256_hex("pub_6600")[0..16u64].clone()
+            let pair_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/mesh/pair").with_json(flesh.mesh.PairHandshakeReq {
                 token: parsed.token.clone()
-                machine_id: "peer-6600"
+                machine_id: peer.clone()
                 hostname: "6600"
                 endpoint: "http://192.168.0.127:8787"
-                fingerprint: ""
+                fingerprint: peer.clone()
                 pubkey_b64: "pub_6600"
             }))?
             assert pair_resp.status == 200u16
@@ -71,20 +77,20 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
             assert paired.ok
 
             // Signed HMAC ping must succeed; unsigned ping must return 401
-            let unsigned = http.Call.execute(http.ClientRequest.post("http://local/api/mesh/ping").with_text_body("{}"))?
+            let unsigned = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/mesh/ping").with_text_body("{}"))?
             assert unsigned.status == 401u16
 
             let sig = flesh.mesh.mesh_sign_request(paired.shared_secret, 1700000005u64, "POST", "/api/mesh/ping", "{}")
-            let signed_req = http.ClientRequest.post("http://local/api/mesh/ping")
+            let signed_req = http.ClientRequest.post("http://127.0.0.1:8787/api/mesh/ping")
                 .with_text_body("{}")
-                .with_header("X-Flesh-Peer", "peer-6600")?
+                .with_header("X-Flesh-Peer", peer)?
                 .with_header("X-Flesh-Ts", "1700000005")?
                 .with_header("X-Flesh-Sig", sig)?
             let signed = http.Call.execute(signed_req)?
             assert signed.status == 200u16
 
             // Non-blocking prompt submission (steer default) + worker step -> emits A2UI surface
-            let p_req = http.ClientRequest.post("http://local/api/agent/prompt").with_json(flesh.agents.PromptReq {
+            let p_req = http.ClientRequest.post("http://127.0.0.1:8787/api/agent/prompt").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.PromptReq {
                 prompt: "$$blood Create a verification surface"
                 agent: "claude"
                 mode: "steer"
@@ -95,7 +101,7 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
             assert snap_queued.queue.len() == 1
 
             assert run_one_worker_job(shared, cancel_gen)
-            let w2 = http.Call.execute(http.ClientRequest.get("http://local/api/workspace"))?
+            let w2 = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8787/api/workspace").with_header("Authorization", "Bearer ${test_auth().token}")?)?
             let snap2 = w2.json<flesh.agents.WorkspaceSnapshot>()?
             assert snap2.surface_count == 3
 
@@ -106,7 +112,7 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
             })
             let gen_before = std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) })
 
-            let q_resp = http.Call.execute(http.ClientRequest.post("http://local/api/agent/prompt").with_json(flesh.agents.PromptReq {
+            let q_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/agent/prompt").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.PromptReq {
                 prompt: "queued follow-up"
                 agent: "claude"
                 mode: "queue"
@@ -118,7 +124,7 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
             // Queueing must NOT bump cancel_gen
             assert std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) }) == gen_before
 
-            let s_resp = http.Call.execute(http.ClientRequest.post("http://local/api/agent/prompt").with_json(flesh.agents.PromptReq {
+            let s_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/agent/prompt").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.PromptReq {
                 prompt: "urgent steer"
                 agent: "claude"
                 mode: "steer"
@@ -134,23 +140,23 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
             // Promote queued follow-up to front & remove urgent steer
             let q_id = snap_s.queue[1].id
             let s_id = snap_s.queue[0].id
-            let prom_resp = http.Call.execute(http.ClientRequest.post("http://local/api/agent/queue/promote").with_json(flesh.agents.QueueItemReq { id: q_id }))?
+            let prom_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/agent/queue/promote").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.QueueItemReq { id: q_id }))?
             assert prom_resp.status == 200u16
             let snap_p = prom_resp.json<flesh.agents.WorkspaceSnapshot>()?
             assert snap_p.queue[0].id == q_id
 
-            let rem_resp = http.Call.execute(http.ClientRequest.post("http://local/api/agent/queue/remove").with_json(flesh.agents.QueueItemReq { id: s_id }))?
+            let rem_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/agent/queue/remove").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.QueueItemReq { id: s_id }))?
             assert rem_resp.status == 200u16
             let snap_r = rem_resp.json<flesh.agents.WorkspaceSnapshot>()?
             assert snap_r.queue.len() == 1
 
-            let cancel_resp = http.Call.execute(http.ClientRequest.post("http://local/api/agent/cancel"))?
+            let cancel_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/agent/cancel").with_header("Authorization", "Bearer ${test_auth().token}")?)?
             assert cancel_resp.status == 200u16
             let snap_c = cancel_resp.json<flesh.agents.WorkspaceSnapshot>()?
             assert snap_c.queue_paused
 
             // Workspace curation routes: Lock, Like, immediate Remove, and starter Templates
-            let pref_lock = http.Call.execute(http.ClientRequest.post("http://local/api/ui/pref").with_json(flesh.agents.UiPrefReq {
+            let pref_lock = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/ui/pref").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.UiPrefReq {
                 surface_id: "workspace"
                 component_id: "hero_card"
                 status: "locked"
@@ -160,25 +166,25 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
             assert snap_l.ui_prefs.len() == 1
             assert snap_l.ui_prefs[0].status == "locked"
 
-            let pref_like = http.Call.execute(http.ClientRequest.post("http://local/api/ui/pref").with_json(flesh.agents.UiPrefReq {
+            let pref_like = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/ui/pref").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.UiPrefReq {
                 surface_id: "workspace"
-                component_id: "metrics_grid"
+                component_id: "flow_fix"
                 status: "liked"
             }))?
             assert pref_like.status == 200u16
             let snap_lk = pref_like.json<flesh.agents.WorkspaceSnapshot>()?
             assert snap_lk.ui_prefs.len() == 2
 
-            let rem_ui = http.Call.execute(http.ClientRequest.post("http://local/api/ui/remove").with_json(flesh.agents.UiRemoveReq {
+            let rem_ui = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/ui/remove").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.UiRemoveReq {
                 surface_id: "workspace"
-                component_id: "files_card"
+                component_id: "actions_card"
             }))?
             assert rem_ui.status == 200u16
             let snap_rm = rem_ui.json<flesh.agents.WorkspaceSnapshot>()?
-            assert snap_rm.removed_ui_ids.contains("workspace:files_card")
-            assert !snap_rm.a2ui_jsonl.contains("\"id\":\"files_card\"")
+            assert snap_rm.removed_ui_ids.contains("workspace:actions_card")
+            assert !snap_rm.a2ui_jsonl.contains("\"id\":\"actions_card\"")
 
-            let tpl_resp = http.Call.execute(http.ClientRequest.post("http://local/api/ui/template").with_json(flesh.agents.ApplyTemplateReq {
+            let tpl_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/ui/template").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.ApplyTemplateReq {
                 template: "minimal"
             }))?
             assert tpl_resp.status == 200u16
@@ -186,7 +192,7 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
             assert snap_tpl.active_template == "minimal"
 
             // Inline attachment upload + prompt with attachment
-            let up_resp = http.Call.execute(http.ClientRequest.post("http://local/api/attachments/upload").with_json(flesh.agents.UploadAttachmentReq {
+            let up_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/attachments/upload").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.UploadAttachmentReq {
                 name: "notes.md"
                 mime: "text/markdown"
                 data_b64: "IyBIZWxsbyBGbGVzaAo="
@@ -197,7 +203,7 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
             assert !att.is_image
             assert att.text_preview.contains("# Hello Flesh")
 
-            let pa_resp = http.Call.execute(http.ClientRequest.post("http://local/api/agent/prompt").with_json(flesh.agents.PromptReq {
+            let pa_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/agent/prompt").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.PromptReq {
                 prompt: ""
                 agent: "claude"
                 mode: "steer"
@@ -215,6 +221,7 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
 test "daemon persists dynamic A2UI workspaces across project switches and daemon restart" {
     provide {
         std.sys.MemFs,
+        std.sys.Clock.Fixed, std.sys.Env.Empty,
         http.Client.Stub(.empty()),
         flesh.agents.AgentRunner.Stub,
         flesh.mesh.Crypto.Stub("daemonP", "j-nixos-p", 1700000000u64),
@@ -243,9 +250,9 @@ test "daemon persists dynamic A2UI workspaces across project switches and daemon
             let wakeup_sink = wakeup_ch.sink()
             defer std.sync.Sink.release(move wakeup_sink)
 
-            provide { DaemonApp(shared, shared_mesh, cancel_gen, wakeup_sink, "/web"), http.Call.Loopback } {
+            provide { DaemonApp(shared, shared_mesh, cancel_gen, wakeup_sink, "/web", test_auth()), http.Call.Loopback } {
                 // 1. Agent prompt + worker run adds `agent-proposal` surface
-                let p_resp = http.Call.execute(http.ClientRequest.post("http://local/api/agent/prompt").with_json(flesh.agents.PromptReq {
+                let p_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/agent/prompt").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.PromptReq {
                     prompt: "Adapt workspace for proj-one"
                     agent: "claude"
                     mode: "steer"
@@ -255,11 +262,11 @@ test "daemon persists dynamic A2UI workspaces across project switches and daemon
 
                 // 2. MCP flesh_ui_inject injects a custom card into `workspace`
                 let mcp_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"flesh_ui_inject","arguments":{"surface_id":"workspace","position":"below","components":[{"id":"mcp_custom_panel","component":"Card","label":{"literalString":"MCP Live Panel"}}]}}}"#
-                let mcp_resp = http.Call.execute(http.ClientRequest.post("http://local/mcp").with_text_body(mcp_body))?
+                let mcp_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/mcp").with_header("Authorization", "Bearer ${test_auth().token}")?.with_text_body(mcp_body))?
                 assert mcp_resp.status == 200u16
 
                 // 3. Switch to proj-two, then switch back to proj-one -> dynamic workspace persists!
-                let sw_b = http.Call.execute(http.ClientRequest.post("http://local/api/projects/open").with_json(flesh.agents.OpenProjectReq {
+                let sw_b = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/projects/open").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.OpenProjectReq {
                     path: "/proj-two"
                 }))?
                 assert sw_b.status == 200u16
@@ -267,7 +274,7 @@ test "daemon persists dynamic A2UI workspaces across project switches and daemon
                 assert snap_b.project_id == "proj-two"
                 assert !snap_b.a2ui_jsonl.contains("mcp_custom_panel")
 
-                let sw_a = http.Call.execute(http.ClientRequest.post("http://local/api/projects/open").with_json(flesh.agents.OpenProjectReq {
+                let sw_a = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/projects/open").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.OpenProjectReq {
                     path: "/proj-one"
                 }))?
                 assert sw_a.status == 200u16
@@ -296,8 +303,8 @@ test "daemon persists dynamic A2UI workspaces across project switches and daemon
             let wakeup_sink2 = wakeup_ch2.sink()
             defer std.sync.Sink.release(move wakeup_sink2)
 
-            provide { DaemonApp(shared2, shared_mesh2, cancel_gen2, wakeup_sink2, "/web"), http.Call.Loopback } {
-                let w = http.Call.execute(http.ClientRequest.get("http://local/api/workspace"))?
+            provide { DaemonApp(shared2, shared_mesh2, cancel_gen2, wakeup_sink2, "/web", test_auth()), http.Call.Loopback } {
+                let w = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8787/api/workspace").with_header("Authorization", "Bearer ${test_auth().token}")?)?
                 assert w.status == 200u16
                 let snap = w.json<flesh.agents.WorkspaceSnapshot>()?
                 assert snap.project_id == "proj-one"
@@ -305,7 +312,7 @@ test "daemon persists dynamic A2UI workspaces across project switches and daemon
                 assert snap.a2ui_jsonl.contains("mcp_custom_panel")
 
                 // Explicit reset replaces and persists on disk
-                let rst = http.Call.execute(http.ClientRequest.post("http://local/api/workspace/reset"))?
+                let rst = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/workspace/reset").with_header("Authorization", "Bearer ${test_auth().token}")?)?
                 assert rst.status == 200u16
                 let snap_rst = rst.json<flesh.agents.WorkspaceSnapshot>()?
                 assert !snap_rst.a2ui_jsonl.contains("agent-proposal")
@@ -318,5 +325,465 @@ test "daemon persists dynamic A2UI workspaces across project switches and daemon
         let snap3 = flesh.agents.orchestrator_snapshot(orch3)
         assert !snap3.a2ui_jsonl.contains("agent-proposal")
         assert !snap3.a2ui_jsonl.contains("mcp_custom_panel")
+    }
+}
+
+test "single setting field sync and per-project settings override" {
+    // 1. apply_single_setting_field patches ONLY the requested field
+    let dst = flesh.agents.settings_default()
+    dst.ui_scale_pct = 100u64
+    dst.body_font = "ibm-plex-sans"
+    dst.permission_mode = "plan"
+
+    let src = flesh.agents.settings_default()
+    src.ui_scale_pct = 125u64
+    src.body_font = "geist"
+    src.permission_mode = "auto"
+
+    assert apply_single_setting_field(mut dst, src, "ui_scale_pct")
+    assert dst.ui_scale_pct == 125u64
+    assert dst.body_font == "ibm-plex-sans"
+    assert dst.permission_mode == "plan"
+    assert !apply_single_setting_field(mut dst, src, "nonexistent_field")
+
+    // 2. Per-project settings override + /api/mesh/settings/all + /api/mesh/settings/sync-field
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed, std.sys.Env.Empty,
+        http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub,
+        flesh.mesh.Crypto.Stub("daemonOv", "j-nixos-ov", 1700000000u64),
+    } {
+        try {
+            std.sys.Fs.make_dir_all("/p-ov/src")?
+            std.sys.write_text("/p-ov/package.blood", "Package { name: \"pov\" }\n")?
+            let home = "/home-ov"
+            std.sys.Fs.make_dir_all(home)?
+
+            let orch = flesh.agents.orchestrator_new_with_home(["/p-ov"], home)
+            let shared = std.sync.Shared.new_mutex<flesh.agents.Orchestrator>(move orch)
+            defer std.sync.Shared.release_mutex(move shared)
+
+            let mesh_st = flesh.mesh.mesh_init("/mesh-ov", "http://127.0.0.1:8787", 8787u16)
+            let shared_mesh = std.sync.Shared.new_mutex<flesh.mesh.State>(move mesh_st)
+            defer std.sync.Shared.release_mutex(move shared_mesh)
+
+            let cancel_gen = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic(move cancel_gen)
+
+            let wakeup_ch = std.sync.Channel.new<u64>(64u64)
+            defer std.sync.Channel.release(move wakeup_ch)
+            let wakeup_sink = wakeup_ch.sink()
+            defer std.sync.Sink.release(move wakeup_sink)
+
+            provide { DaemonApp(shared, shared_mesh, cancel_gen, wakeup_sink, "/web", test_auth()), http.Call.Loopback } {
+                let ov = flesh.agents.settings_default()
+                ov.permission_mode = "auto"
+                ov.agent_timeout_sec = 600u64
+                let r1 = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/projects/settings-override").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.UpdateProjectSettingsReq {
+                    project_id: "p-ov"
+                    settings: .Some(ov)
+                }))?
+                assert r1.status == 200u16
+                let snap1 = r1.json<flesh.agents.WorkspaceSnapshot>()?
+                assert snap1.settings.permission_mode == "plan"
+                let found_ov = false
+                for ci in 0..snap1.project_configs.len() {
+                    if snap1.project_configs[ci].project_id == "p-ov" {
+                        if snap1.project_configs[ci].settings_override is .Some(ps) {
+                            assert ps.permission_mode == "auto"
+                            assert ps.agent_timeout_sec == 600u64
+                            found_ov = true
+                        }
+                    }
+                }
+                assert found_ov
+
+                let all_r = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/mesh/settings/all").with_header("Authorization", "Bearer ${test_auth().token}")?.with_text_body("{}"))?
+                assert all_r.status == 200u16
+                let all_c = all_r.json<flesh.mesh.ClusterSettingsResp>()?
+                assert all_c.ok && all_c.peers.len() == 1u64
+
+                let patch_src = flesh.agents.settings_default()
+                patch_src.body_font = "inter"
+                patch_src.ui_scale_pct = 135u64
+                let sf_r = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/mesh/settings/sync-field").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.mesh.SyncFieldReq {
+                    field: "body_font"
+                    settings_json: std.json.encode(patch_src)
+                }))?
+                assert sf_r.status == 200u16
+                let sf = sf_r.json<flesh.mesh.SyncFieldResp>()?
+                assert sf.ok && sf.field == "body_font"
+
+                let ws_r = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8787/api/workspace").with_header("Authorization", "Bearer ${test_auth().token}")?)?
+                let snap2 = ws_r.json<flesh.agents.WorkspaceSnapshot>()?
+                assert snap2.settings.body_font == "inter"
+                assert snap2.settings.ui_scale_pct == 100u64
+            }
+        } catch {
+            _ => assert false
+        }
+    }
+}
+
+test "loopback project discovery, bulk import, duplicate links, archive restore and restart" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed, std.sys.Env.Empty,
+        http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub,
+        flesh.mesh.Crypto.Stub("daemonImport", "test", 1700000000u64),
+    } {
+        let home = "/home/test"
+        for path in ["/work/api", "/personal/api", "/feature", "/docs"] {
+            std.sys.Fs.make_dir_all(path)?
+        }
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.write_text("$home/.claude.json", r#"{"projects":{"/work/api":{},"/personal/api":{},"/feature":{}}}"#)?
+        let orch = flesh.agents.orchestrator_new_with_home([], home)
+        let shared = std.sync.Shared.new_mutex<flesh.agents.Orchestrator>(move orch)
+        defer std.sync.Shared.release_mutex(move shared)
+        let mesh_st = flesh.mesh.mesh_init("/mesh-import", "http://127.0.0.1:8787", 8787u16)
+        let mesh = std.sync.Shared.new_mutex<flesh.mesh.State>(move mesh_st)
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(64u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        provide { DaemonApp(shared, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
+            let discover = "http://127.0.0.1:8787/api/projects/discover"
+            let bulk = "http://127.0.0.1:8787/api/projects/import"
+            let scan = http.Call.execute(http.ClientRequest.post(discover).with_header("Authorization", "Bearer ${test_auth().token}")?.with_text_body("{}"))?
+            assert scan.status == 200u16
+            let before = scan.json<flesh.agents.DiscoverProjectsResp>()?
+            assert before.projects.len() == 3 && !before.projects[0].already_in_flesh
+            let body = r#"{"items":[{"path":"/work/api","name_override":"Work","worktrees":["/feature"],"extra_links":[{"id":"","target":"/docs","label":"Docs"}]},{"path":"/personal/api"},{"path":"/feature"},{"path":"/work/api/"},{"path":"/absent"}]}"#
+            let imported = http.Call.execute(http.ClientRequest.post(bulk).with_header("Authorization", "Bearer ${test_auth().token}")?.with_text_body(body))?
+            assert imported.status == 200u16
+            let r = imported.json<flesh.agents.ImportProjectsResp>()?
+            assert r.imported_count == 2 && r.skipped_count == 3 && r.warnings.len() == 1
+            assert r.snapshot.projects.len() == 2 && r.snapshot.project_name == "Work"
+            assert r.snapshot.projects[0].links.len() == 3 && r.snapshot.projects[0].id != r.snapshot.projects[1].id
+            let _ = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/projects/archive").with_header("Authorization", "Bearer ${test_auth().token}")?.with_text_body(r#"{"path":"/personal/api","archived":true}"#))?
+            let again = http.Call.execute(http.ClientRequest.post(discover).with_header("Authorization", "Bearer ${test_auth().token}")?.with_text_body("{}"))?
+            let after = again.json<flesh.agents.DiscoverProjectsResp>()?
+            for p in after.projects {
+                assert p.already_open && p.already_in_flesh
+                assert p.is_archived == (p.path == "/personal/api")
+            }
+            let restore = http.Call.execute(http.ClientRequest.post(bulk).with_header("Authorization", "Bearer ${test_auth().token}")?.with_text_body(r#"{"items":[{"path":"/personal/api"}],"activate_first":false}"#))?
+            let restored = restore.json<flesh.agents.ImportProjectsResp>()?
+            assert restored.unarchived_count == 1 && restored.imported_count == 0 && restored.snapshot.project_name == "Work"
+            let bad = http.Call.execute(http.ClientRequest.post(bulk).with_header("Authorization", "Bearer ${test_auth().token}")?.with_text_body("{"))?
+            assert bad.status == 400u16
+        }
+        let fresh = flesh.agents.orchestrator_new_with_home([], home)
+        let snap = flesh.agents.orchestrator_snapshot(fresh)
+        assert snap.projects.len() == 2 && snap.project_name == "Work" && snap.archived_paths.is_empty()
+        assert snap.projects[0].links.len() == 3 && snap.projects[1].links.len() == 1
+        assert snap.projects[1].id == "api-personal"
+    }
+}
+
+fn signed_call(peer: flesh.mesh.StoredPeer, path: str, body: str) -> http.ClientRequest needs { flesh.mesh.Crypto } fails { http.InvalidHeader } {
+    let ts = flesh.mesh.Crypto.now_unix_sec()
+    let method = if body.is_empty() { "GET" } else { "POST" }
+    let url = "http://127.0.0.1:8787$path"
+    let req = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_text_body(body) }
+    req.with_header("X-Flesh-Peer", peer.peer.machine_id)?
+        .with_header("X-Flesh-Ts", "$ts")?
+        .with_header("X-Flesh-Sig", flesh.mesh.mesh_sign_request(peer.shared_secret, ts, method, path, body))?
+}
+
+test "C1 C2 origin owner and large signed bodies" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a", "box", 1700000000u64),
+    } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let state = std.sync.Shared.new_mutex(flesh.agents.orchestrator_new_with_home(["/proj"], ""))
+        defer std.sync.Shared.release_mutex(move state)
+        let st = flesh.mesh.mesh_init("", test_auth().endpoint, 8787u16)
+        let local = st.local.machine_id.clone()
+        let id = flesh.mesh.Crypto.sha256_hex("key-b")[0..16u64].clone()
+        let .Some(inv) = flesh.mesh.mesh_create_invite(mut st) else { assert false }
+        assert flesh.mesh.mesh_accept_pair(mut st, flesh.mesh.PairHandshakeReq {
+            token: inv.token, machine_id: id.clone(), hostname: "b", endpoint: "https://b.ts.net:8787"
+            fingerprint: id.clone(), pubkey_b64: "key-b"
+        }).ok
+        let peer = st.stored_peers[0].clone()
+        let mesh = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(4u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        provide { DaemonApp(state, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
+            let url = "http://127.0.0.1:8787"
+            let auth = "Bearer ${test_auth().token}"
+            let preflight = http.ClientRequest { method: http.Method.Options, url: "$url/api/agent/prompt" }
+            let denied = http.Call.execute(preflight.with_header("Origin", "https://example.org")?)?
+            assert denied.status == 403 && !denied.headers.contains("Access-Control-Allow-Origin")
+            let foreign = http.Call.execute(http.ClientRequest.get("http://box.ts.net.evil:8787/api/workspace").with_header("Authorization", auth)?)?
+            assert foreign.status == 403
+            let cross = http.Call.execute(http.ClientRequest.post("$url/api/agent/prompt").with_header("Authorization", auth)?.with_header("Origin", "null")?)?
+            assert cross.status == 403
+            for base in [url.clone(), test_auth().endpoint] {
+                assert http.Call.execute(http.ClientRequest.get("$base/api/mesh/status"))?.status == 401
+                assert http.Call.execute(http.ClientRequest.get("$base/api/workspace"))?.status == 401
+                assert http.Call.execute(http.ClientRequest.post("$base/mcp"))?.status == 401
+                assert http.Call.execute(http.ClientRequest.post("$base/api/agent/prompt"))?.status == 401
+                let owner = http.Call.execute(http.ClientRequest.get("$base/api/workspace").with_header("Origin", base)?.with_header("Authorization", auth)?)?
+                assert owner.status == 200 && !owner.headers.contains("Access-Control-Allow-Origin")
+            }
+            assert http.Call.execute(http.ClientRequest.get("$url/api/workspace").with_header("Authorization", "Bearer wrong")?)?.status == 401
+            let buf = std.bytes.Bytes.with_capacity(140002u64)
+            for _ in 0..14000u64 { buf.push_str("          ") }
+            buf.push_str("{}")
+            let body = buf.to_str() ?? ""
+            let ping = "/api/mesh/ping"
+            let unsigned = http.ClientRequest.post("$url$ping").with_header("X-Flesh-Peer", id)?.with_header("X-Flesh-Ts", "1700000000")?.with_text_body(body)
+            assert http.Call.execute(unsigned)?.status == 401
+            assert http.Call.execute(signed_call(peer, ping, body)?)?.status == 200
+            assert http.Call.execute(signed_call(peer, "/api/mesh/status", "")?)?.status == 403
+            assert local != id
+        }
+    }
+}
+
+test "C3 M1 M3 signed links only decrease and never disclose invites" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a", "box", 1700000000u64),
+    } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let state = std.sync.Shared.new_mutex(flesh.agents.orchestrator_new_with_home(["/proj"], ""))
+        defer std.sync.Shared.release_mutex(move state)
+        let st = flesh.mesh.mesh_init("", test_auth().endpoint, 8787u16)
+        let local = st.local.machine_id.clone()
+        let id = flesh.mesh.Crypto.sha256_hex("key-b")[0..16u64].clone()
+        let .Some(inv) = flesh.mesh.mesh_create_invite(mut st) else { assert false }
+        assert flesh.mesh.mesh_accept_pair(mut st, flesh.mesh.PairHandshakeReq {
+            token: inv.token, machine_id: id.clone(), hostname: "b", endpoint: "https://b.ts.net:8787"
+            fingerprint: id.clone(), pubkey_b64: "key-b"
+        }).ok
+        let peer = st.stored_peers[0].clone()
+        let mesh = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(4u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        provide { DaemonApp(state, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
+            let .Some(active) = std.sync.Shared.with_mutex(mesh, { mut m => flesh.mesh.mesh_create_invite(mut m) }) else { assert false }
+            let path = "/api/mesh/link-sync"
+            let update = flesh.mesh.PeerLinkSyncReq { from_id: id.clone(), to_id: local.clone(), access: "Auto" }
+            let lower = http.Call.execute(signed_call(peer, path, std.json.encode(update))?)?
+            assert lower.status == 200 && lower.text()? == r#"{"ok":true}"#
+            assert !lower.text()?.contains(active.token)
+            for level in ["Auto", "Full access", "typo"] {
+                update.access = level.clone()
+                assert http.Call.execute(signed_call(peer, path, std.json.encode(update))?)?.status == 403
+            }
+            update.access = "Read-only"
+            update.to_id = "someone-else"
+            assert http.Call.execute(signed_call(peer, path, std.json.encode(update))?)?.status == 403
+            update.from_id = local.clone()
+            update.to_id = id.clone()
+            assert http.Call.execute(signed_call(peer, path, std.json.encode(update))?)?.status == 403
+            update.from_id = id.clone()
+            update.to_id = local.clone()
+            update.active = false
+            assert http.Call.execute(signed_call(peer, path, std.json.encode(update))?)?.status == 200
+            update.active = true
+            update.access = "Full access"
+            assert http.Call.execute(signed_call(peer, path, std.json.encode(update))?)?.status == 403
+            assert std.sync.Shared.with_mutex(mesh, { m => flesh.mesh.mesh_peer_access_to_local(m, id) }) == "Blocked"
+            let revoked = http.Call.execute(signed_call(peer, "/api/mesh/revoke-notify", "{}")?)?
+            assert revoked.status == 200 && revoked.text()? == r#"{"ok":true}"#
+            assert !revoked.text()?.contains(active.token)
+            assert http.Call.execute(signed_call(peer, path, std.json.encode(update))?)?.status == 401
+        }
+    }
+}
+
+test "H1 H2 H3 directional route matrix and queued ceilings" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a", "box", 1700000000u64),
+    } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let state = std.sync.Shared.new_mutex(flesh.agents.orchestrator_new_with_home(["/proj"], ""))
+        defer std.sync.Shared.release_mutex(move state)
+        let st = flesh.mesh.mesh_init("", test_auth().endpoint, 8787u16)
+        let local = st.local.machine_id.clone()
+        let id = flesh.mesh.Crypto.sha256_hex("key-b")[0..16u64].clone()
+        let .Some(inv) = flesh.mesh.mesh_create_invite(mut st) else { assert false }
+        assert flesh.mesh.mesh_accept_pair(mut st, flesh.mesh.PairHandshakeReq {
+            token: inv.token, machine_id: id.clone(), hostname: "b", endpoint: "https://b.ts.net:8787"
+            fingerprint: id.clone(), pubkey_b64: "key-b"
+        }).ok
+        let peer = st.stored_peers[0].clone()
+        let mesh = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(4u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        provide { DaemonApp(state, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
+            let prompt = "/api/agent/prompt"
+            let plain = r#"{"prompt":"review","agent":"claude","mode":"queue"}"#
+            let settings = std.json.encode(flesh.agents.settings_default())
+            for level in ["Blocked", "Read-only", "Supervised", "Auto-accept edits", "Auto", "Full access"] {
+                let rank = flesh.mesh.mesh_access_rank(level)
+                std.sync.Shared.with_mutex(mesh, { mut m =>
+                    flesh.mesh.mesh_set_link(mut m, flesh.mesh.Link { from_id: id.clone(), to_id: local.clone(), access: level.clone(), transport: "Direct Peer" })
+                })
+                let ws = http.Call.execute(signed_call(peer, "/api/workspace", "")?)?
+                assert ws.status == (if rank > 0 { 200u16 } else { 403u16 })
+                let queued = http.Call.execute(signed_call(peer, prompt, plain)?)?
+                assert queued.status == (if rank >= 2 { 200u16 } else { 403u16 })
+                if rank >= 2 {
+                    let snap = queued.json<flesh.agents.WorkspaceSnapshot>()?
+                    assert snap.settings.permission_mode == "plan"
+                    assert snap.queue[0].permission_ceiling == flesh.mesh.mesh_access_to_permission_mode(level)
+                    let mode = std.sync.Shared.with_mutex(state, { mut o =>
+                        let job = flesh.agents.orchestrator_begin_next_job(mut o)
+                        o.is_running = false
+                        match move job { .Some(j) => j.req.permission_mode, .None => "" }
+                    })
+                    assert mode == "plan"
+                }
+                let allowed = if rank == 5 { 200u16 } else { 403u16 }
+                for shell in ["shell", "Shell Task"] {
+                    let req = std.json.encode(flesh.agents.PromptReq { agent: shell.clone(), prompt: "pwd" })
+                    assert http.Call.execute(signed_call(peer, prompt, req)?)?.status == allowed
+                }
+                let run = r#"{"surface_id":"s","component_id":"c","action":"run_command"}"#
+                assert http.Call.execute(signed_call(peer, "/api/a2ui/action", run)?)?.status == allowed
+                assert http.Call.execute(signed_call(peer, "/api/settings", settings)?)?.status == allowed
+                assert http.Call.execute(signed_call(peer, "/api/projects/settings-override", r#"{"project_id":"proj"}"#)?)?.status == allowed
+                let approve = http.Call.execute(signed_call(peer, "/api/prompts/approve", r#"{"prompt_id":"none","decision":"approved"}"#)?)?
+                assert approve.status == (if rank == 5 { 404u16 } else { 403u16 })
+                assert http.Call.execute(signed_call(peer, "/api/agents/spawn", r#"{"task":"review","harness":"claude"}"#)?)?.status == allowed
+                if rank < 5 {
+                    for path in ["/api/prompts/secret", "/api/goal/set", "/api/agents/message", "/api/schedules/create", "/api/a2ui/mutate", "/api/mesh/settings/get", "/api/mesh/settings/sync"] {
+                        assert http.Call.execute(signed_call(peer, path, "{}")?)?.status == 403
+                    }
+                    for text in ["/agent shell", "/goal run", "@child task", "--dangerously-skip-permissions"] {
+                        let req = std.json.encode(flesh.agents.PromptReq { agent: "claude", prompt: text.clone() })
+                        assert http.Call.execute(signed_call(peer, prompt, req)?)?.status == 403
+                    }
+                }
+                assert http.Call.execute(signed_call(peer, "/api/mesh/settings/push", "{}")?)?.status == 403
+                assert std.sync.Shared.with_mutex(mesh, { m => m.settings_rev }) == 0
+            }
+            let owner = http.ClientRequest.post("http://127.0.0.1:8787/api/settings").with_header("Authorization", "Bearer ${test_auth().token}")?.with_text_body(settings)
+            assert http.Call.execute(owner)?.status == 200
+            assert std.sync.Shared.with_mutex(mesh, { m => m.settings_rev }) == 1
+        }
+    }
+}
+
+test "H2 H4 project override clamp and local agent callbacks" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a", "box", 1700000000u64),
+    } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let state = std.sync.Shared.new_mutex(flesh.agents.orchestrator_new_with_home(["/proj"], ""))
+        defer std.sync.Shared.release_mutex(move state)
+        let st = flesh.mesh.mesh_init("", test_auth().endpoint, 8787u16)
+        let local = st.local.machine_id.clone()
+        let id = flesh.mesh.Crypto.sha256_hex("key-b")[0..16u64].clone()
+        let .Some(inv) = flesh.mesh.mesh_create_invite(mut st) else { assert false }
+        assert flesh.mesh.mesh_accept_pair(mut st, flesh.mesh.PairHandshakeReq {
+            token: inv.token, machine_id: id.clone(), hostname: "b", endpoint: "https://b.ts.net:8787"
+            fingerprint: id.clone(), pubkey_b64: "key-b"
+        }).ok
+        let peer = st.stored_peers[0].clone()
+        let mesh = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(4u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        provide { DaemonApp(state, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
+            std.sync.Shared.with_mutex(mesh, { mut m =>
+                flesh.mesh.mesh_set_link(mut m, flesh.mesh.Link { from_id: id.clone(), to_id: local.clone(), access: "Auto-accept edits", transport: "Direct Peer" })
+                flesh.mesh.mesh_select_active(mut m, id)
+            })
+            std.sync.Shared.with_mutex(state, { mut o =>
+                o.settings.permission_mode = "auto"
+                o.active_agent = flesh.agents.AgentKind.Shell
+            })
+            let prompt = "/api/agent/prompt"
+            assert http.Call.execute(signed_call(peer, prompt, r#"{"prompt":"pwd"}"#)?)?.status == 403
+            let body = r#"{"prompt":"review","agent":"claude","mode":"queue","permission_ceiling":"full-access"}"#
+            assert http.Call.execute(signed_call(peer, prompt, body)?)?.status == 200
+            let (mode, global) = std.sync.Shared.with_mutex(state, { mut o =>
+                let settings = flesh.agents.settings_default()
+                settings.permission_mode = "full-access"
+                let _ = flesh.agents.orchestrator_set_project_settings(mut o, "proj", .Some(settings))
+                let job = flesh.agents.orchestrator_begin_next_job(mut o)
+                let actual = match move job { .Some(j) => j.req.permission_mode, .None => "" }
+                (actual, o.settings.permission_mode.clone())
+            })
+            assert mode == "accept-edits" && global == "auto"
+            let url = "http://127.0.0.1:8787/api/agents"
+            let auth = "Bearer ${test_auth().token}"
+            let spawn = http.ClientRequest.post("$url/spawn").with_header("Authorization", auth)?.with_text_body(r#"{"task":"review","harness":"claude"}"#)
+            assert http.Call.execute(spawn)?.status == 200
+            let agent = std.sync.Shared.with_mutex(state, { o => o.subagents[0].id.clone() })
+            let ret = std.json.encode(flesh.agents.ReturnResultReq { agent_id: agent, summary: "local only" })
+            assert http.Call.execute(http.ClientRequest.post("$url/return").with_header("Authorization", auth)?.with_text_body(ret))?.status == 200
+            assert std.sync.Shared.with_mutex(state, { o => o.subagents[0].result_summary.clone() }) == "local only"
+            let proxy = http.ClientRequest.get(url).with_header("Authorization", auth)?.with_header("X-Flesh-Proxy", "1")?
+            assert http.Call.execute(proxy)?.status == 502
+            std.sync.Shared.with_mutex(mesh, { mut m => m.stored_peers = [] })
+            let missing = http.ClientRequest.get(url).with_header("Authorization", auth)?.with_header("X-Flesh-Proxy", "1")?
+            assert http.Call.execute(missing)?.status == 409
+        }
+    }
+}
+
+test "C1 private owner header is reusable and malformed credentials fail closed" {
+    provide { std.sys.MemFs, flesh.mesh.Crypto.Stub("a", "host", 100u64) } {
+        std.sys.Fs.make_dir_all("/mesh")?
+        let token = load_owner_token("/mesh")
+        assert flesh.mesh.valid_hex(token, 64u64)
+        assert std.sys.Fs.read_text("/mesh/owner.header")? == "Authorization: Bearer $token\n"
+        assert load_owner_token("/mesh") == token
+        std.sys.write_text("/mesh/owner.header", "Authorization: Bearer \n")?
+        assert load_owner_token("/mesh").is_empty()
+    }
+}
+
+test "H2 merged jobs retain the lowest effective permission" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/p")?
+        let o = flesh.agents.orchestrator_new_with_home(["/p"], "")
+        o.settings.permission_mode = "full-access"
+        let body = flesh.agents.PromptReq { agent: "claude", mode: "queue", prompt: "review" }
+        let owner = flesh.agents.orchestrator_submit_message(mut o, body)
+        let peer = flesh.agents.orchestrator_submit_capped(mut o, body, "plan")
+        let .Some(merged) = flesh.agents.orchestrator_merge_queued(mut o, [owner.job_id, peer.job_id], "") else { assert false }
+        assert merged.permission_ceiling == "plan"
+        let .Some(prepared) = flesh.agents.orchestrator_begin_next_job(mut o) else { assert false }
+        assert prepared.req.permission_mode == "plan" && o.settings.permission_mode == "full-access"
+        o.settings.permission_mode = ""
+        let _ = flesh.agents.orchestrator_submit_capped(mut o, body, "auto")
+        let .Some(safe) = flesh.agents.orchestrator_begin_next_job(mut o) else { assert false }
+        assert safe.req.permission_mode == "plan" && o.settings.permission_mode.is_empty()
     }
 }

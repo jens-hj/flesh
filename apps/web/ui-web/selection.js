@@ -2,6 +2,7 @@
 // Character-exact selection across any text runs in agent responses or user messages,
 // with arterial crimson highlights, Ctrl+C copy, double-click word select, and ❞ Cite.
 
+import { ROLE } from './abi.js'
 import { getFaceFont } from './render.js'
 
 const encoder = new TextEncoder()
@@ -196,13 +197,14 @@ function isPointOnInteractiveControl(frame, x, y) {
   if (!frame || !frame.controls) return false
   for (let i = 0; i < frame.controls.length; i++) {
     const c = frame.controls[i]
+    if (c.role !== ROLE.button && c.role !== ROLE.switch && c.role !== ROLE.textField) continue
     const [cx, cy, cw, ch] = c.rect
     if (x >= cx && x <= cx + cw && y >= cy && y <= cy + ch) return true
   }
   return false
 }
 
-export function createTextSelectionOverlay(surface, afterNode, getFrame, onCiteAdded) {
+export function createTextSelectionOverlay(surface, afterNode, getFrame, onCiteAdded, getScale = () => 1) {
   const hlLayer = document.createElement('div')
   hlLayer.className = 'flesh-sel-layer'
   hlLayer.setAttribute('aria-hidden', 'true')
@@ -228,11 +230,19 @@ export function createTextSelectionOverlay(surface, afterNode, getFrame, onCiteA
   let items = []
   let dragging = false
   let pending = null
+  let holdTimer = null
+  let lastTap = null
+  const stopHold = () => {
+    clearTimeout(holdTimer)
+    holdTimer = null
+  }
   let anchor = null
   let focus = null
   let activeSel = null
 
   const clear = () => {
+    stopHold()
+    lastTap = null
     dragging = false
     pending = null
     anchor = null
@@ -249,13 +259,14 @@ export function createTextSelectionOverlay(surface, afterNode, getFrame, onCiteA
       pill.style.display = 'none'
       return
     }
+    const s = (typeof getScale === 'function' ? getScale() : 1) || 1
     const frag = document.createDocumentFragment()
     for (const r of activeSel.rects) {
       const box = document.createElement('div')
       box.className = 'flesh-sel-rect'
-      box.style.transform = `translate3d(${r.x}px,${r.y}px,0)`
-      box.style.width = `${r.w}px`
-      box.style.height = `${r.h}px`
+      box.style.transform = `translate3d(${r.x * s}px,${r.y * s}px,0)`
+      box.style.width = `${r.w * s}px`
+      box.style.height = `${r.h * s}px`
       frag.appendChild(box)
     }
     hlLayer.appendChild(frag)
@@ -265,9 +276,9 @@ export function createTextSelectionOverlay(surface, afterNode, getFrame, onCiteA
       const ar = activeSel.anchorRect
       const pillW = 74
       const pillH = 30
-      let px = ar.x + ar.w - pillW * 0.5
-      let py = ar.y - pillH - 8
-      if (py < 8) py = ar.y + ar.h + 8
+      let px = (ar.x + ar.w) * s - pillW * 0.5
+      let py = ar.y * s - pillH - 8
+      if (py < 8) py = (ar.y + ar.h) * s + 8
       px = Math.max(8, Math.min(sw - pillW - 8, px))
       pill.style.transform = `translate3d(${Math.round(px)}px,${Math.round(py)}px,0)`
       pill.style.display = 'inline-flex'
@@ -314,13 +325,14 @@ export function createTextSelectionOverlay(surface, afterNode, getFrame, onCiteA
   const getLocalPt = e => {
     const box = surface.getBoundingClientRect()
     if (!box.width || !box.height) return null
-    return [e.clientX - box.left, e.clientY - box.top]
+    const s = (typeof getScale === 'function' ? getScale() : 1) || 1
+    return [(e.clientX - box.left) / s, (e.clientY - box.top) / s]
   }
 
   const canSelectInFrame = (frame, x, y) => {
     if (!frame || frame.modal) return false
     // Skip Edit Workspace Mode (hovering/clicking cards to lock/like/remove)
-    if (frame.runs?.some(r => r.text === 'EDIT WORKSPACE')) return false
+    if (frame.runs?.some(r => r.text === 'EDIT WORKSPACE' || r.text === 'EDIT MODE')) return false
     // Skip sidebar (x < 255 on desktop) and composer region at bottom
     const sw = surface.clientWidth || 1280
     const sh = surface.clientHeight || 820
@@ -337,7 +349,7 @@ export function createTextSelectionOverlay(surface, afterNode, getFrame, onCiteA
     if (!pt) return false
     const frame = getFrame()
     if (!canSelectInFrame(frame, pt[0], pt[1])) {
-      if (activeSel) clear()
+      clear()
       return false
     }
     const sw = surface.clientWidth || 1280
@@ -345,16 +357,32 @@ export function createTextSelectionOverlay(surface, afterNode, getFrame, onCiteA
     const candItems = buildSelectableRuns(frame, measureCtx, sw >= 780 ? 250 : 0, sh - 100)
     const hit = hitTestSelectable(candItems, pt[0], pt[1], measureCtx, true)
     if (!hit) {
-      if (activeSel) clear()
+      clear()
       return false
     }
     if (activeSel) clear()
     items = candItems
     pending = { x: pt[0], y: pt[1], hit, pointerId: e.pointerId }
+    if (e.pointerType === 'touch') {
+      pending.touch = true
+      pending.clientX = e.clientX
+      pending.clientY = e.clientY
+      holdTimer = setTimeout(() => {
+        holdTimer = null
+        pending.selected = selectWord(items, hit)
+      }, 450)
+    }
     return false
   }
 
   const onPointerMove = e => {
+    if (pending && pending.pointerId !== e.pointerId) return false
+    if (pending?.touch) {
+      // Measure slop in CSS pixels, just like the host's scroll threshold.
+      if (pending.selected) return true
+      if (Math.hypot(e.clientX - pending.clientX, e.clientY - pending.clientY) > 8) clear()
+      return false
+    }
     if (!pending && !dragging) return false
     const pt = getLocalPt(e)
     if (!pt) return false
@@ -377,7 +405,23 @@ export function createTextSelectionOverlay(surface, afterNode, getFrame, onCiteA
 
   const onPointerUp = e => {
     if (pending) {
+      if (pending.pointerId !== e.pointerId) return false
+      stopHold()
+      const tap = pending
       pending = null
+      if (!tap.touch) return false
+      if (tap.selected) {
+        lastTap = null
+        return true
+      }
+      // Touch pointerdown is prevented by the host, so don't depend on a
+      // synthesized dblclick. Only two completed taps count, never two downs.
+      if (lastTap && e.timeStamp - lastTap.time < 320 &&
+          Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 20) {
+        lastTap = null
+        return selectWord(items, tap.hit)
+      }
+      lastTap = { x: e.clientX, y: e.clientY, time: e.timeStamp }
       return false
     }
     if (!dragging) return false
@@ -392,6 +436,8 @@ export function createTextSelectionOverlay(surface, afterNode, getFrame, onCiteA
   }
 
   const onDblClick = e => {
+    // Some mobile browsers synthesize this even after a completed hold.
+    if (e.sourceCapabilities?.firesTouchEvents || e.pointerType === 'touch') return
     if (e.target === pill || pill.contains(e.target)) return
     const pt = getLocalPt(e)
     if (!pt) return
@@ -402,15 +448,20 @@ export function createTextSelectionOverlay(surface, afterNode, getFrame, onCiteA
     const candItems = buildSelectableRuns(frame, measureCtx, sw >= 780 ? 250 : 0, sh - 100)
     const hit = hitTestSelectable(candItems, pt[0], pt[1], measureCtx, true)
     if (!hit) return
+    selectWord(candItems, hit)
+  }
+
+  function selectWord(candItems, hit) {
     const txt = candItems[hit.itemIdx].text
     let lo = hit.offset, hi = hit.offset
     while (lo > 0 && /\S/.test(txt[lo - 1])) lo--
     while (hi < txt.length && /\S/.test(txt[hi])) hi++
-    if (hi <= lo) return
+    if (hi <= lo) return false
     items = candItems
     anchor = { itemIdx: hit.itemIdx, offset: lo }
     focus = { itemIdx: hit.itemIdx, offset: hi }
     paintSelection(true)
+    return true
   }
 
   const onKeyDown = e => {

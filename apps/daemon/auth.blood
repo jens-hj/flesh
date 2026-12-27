@@ -1,0 +1,88 @@
+namespace flesh.daemon
+
+pub struct OwnerAuth {
+    pub token: str
+    pub port: u16
+    pub endpoint: str
+}
+
+// The file doubles as a curl header file. Never put its contents into argv,
+// a URL, a mesh snapshot, or the HTML served to an unauthenticated browser.
+fn load_owner_token(dir: str) -> str needs { std.sys.Fs, flesh.mesh.Crypto } {
+    let path = std.path.join(dir, "owner.header")
+    let prefix = "Authorization: Bearer "
+    if !(std.sys.Fs.exists(path) ?? true) {
+        let token = flesh.mesh.Crypto.random_hex(32u64)
+        if !flesh.mesh.valid_hex(token, 64u64) { return "" }
+        let fd = try {
+            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreateNew, 384u32)?
+        } catch { std.sys.IoError { .. } => return "" }
+        defer std.sys.Fs.close_quiet(move fd)
+        try { std.sys.Fs.write_all(fd, "$prefix$token\n")? } catch { std.sys.IoError { .. } => return "" }
+        return token
+    }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    if !raw.starts_with(prefix) { return "" }
+    let token = raw[prefix.len()..raw.len()].clone().trim()
+    if flesh.mesh.valid_hex(token, 64u64) { token } else { "" }
+}
+
+fn trusted_origin(req: http.Request, auth: OwnerAuth) -> bool {
+    // Reject absolute-form targets (the HTTP library otherwise substitutes the
+    // authority for Host), malformed header text and ambiguous security headers.
+    if req.head.authority.len != 0 { return false }
+    let off = req.head.headers.off.to_u64()
+    let raw = try { http.text(req.rx.view_of(), off, off + req.head.headers.len.to_u64())? } catch { std.Malformed { .. } => return false }
+    let seen: Set<str> = Set.new()
+    for line in raw.lines() {
+        let colon = line.find(":") ?? line.len()
+        let key = line[0..colon].clone().lower()
+        if key == "host" || key == "origin" || key == "authorization" || key.starts_with("x-flesh-") {
+            if !seen.insert(key) { return false }
+        }
+    }
+    let .Some(host) = req.header("Host") else { return false }
+    let local = host == "127.0.0.1:${auth.port}" || host == "localhost:${auth.port}" || host == "[::1]:${auth.port}"
+    let endpoint = if local { "http://$host" } else { auth.endpoint.clone() }
+    if endpoint != "http://$host" && endpoint != "https://$host" { return false }
+    if req.header("Origin") is .Some(origin) { return origin == endpoint }
+    true
+}
+
+fn public_route(rid: u32) -> bool {
+    rid == ROUTE_HEALTH || rid == ROUTE_MESH_PAIR || rid == ROUTE_INDEX || rid == ROUTE_STATIC
+        || rid == ROUTE_STATIC_UIWEB || rid == ROUTE_STATIC_FONTS || rid == ROUTE_STATIC_LOGOS
+        || rid == ROUTE_STATIC_ICONS || rid == ROUTE_STATIC_NODE
+}
+
+fn signed_only(rid: u32) -> bool {
+    rid == ROUTE_MESH_PING || rid == ROUTE_MESH_LINK_SYNC || rid == ROUTE_MESH_REVOKE_NOTIFY
+        || rid == ROUTE_MESH_SETTINGS_GET || rid == ROUTE_MESH_SETTINGS_SYNC || rid == ROUTE_MESH_SETTINGS_SYNC_FIELD_PEER
+}
+
+// Rank 6 means owner only. Unlisted workspace mutations require Full access,
+// including spawn, schedules, queue manipulation, settings, approvals and A2UI.
+fn required_rank(rid: u32) -> u64 {
+    if rid == ROUTE_MESH_REVOKE_NOTIFY || rid == ROUTE_MESH_LINK_SYNC { return 0u64 }
+    if is_read_only_workspace_route(rid) || rid == ROUTE_MESH_PING { return 1u64 }
+    if rid == ROUTE_PROMPT { return 2u64 }
+    if signed_only(rid) || is_proxyable_workspace_route(rid) { return 5u64 }
+    6u64
+}
+
+fn apply_peer_link(mut m: flesh.mesh.State, peer: str, link: flesh.mesh.PeerLinkSyncReq) -> bool needs { std.sys.Fs } {
+    if link.from_id != peer || link.to_id != m.local.machine_id || !flesh.mesh.valid_access(link.access) { return false }
+    if link.active {
+        let current = flesh.mesh.mesh_peer_access_to_local(m, peer)
+        if flesh.mesh.mesh_access_rank(link.access) >= flesh.mesh.mesh_access_rank(current) { return false }
+        flesh.mesh.mesh_set_link(mut m, flesh.mesh.Link {
+            from_id: link.from_id.clone()
+            to_id: link.to_id.clone()
+            transport: "Direct Peer"
+            access: link.access.clone()
+        })
+    } else {
+        flesh.mesh.mesh_remove_link(mut m, link.from_id, link.to_id)
+    }
+    true
+}

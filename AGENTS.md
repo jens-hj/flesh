@@ -57,6 +57,8 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   `./scripts/flesh-ctl.sh deploy`
 - **Service inspection:**
   `./scripts/flesh-ctl.sh status` | `./scripts/flesh-ctl.sh logs` | `./scripts/flesh-ctl.sh restart`
+- **Batch before building:** Before starting slow `nix` / `blood` builds, tests, or `./scripts/flesh-ctl.sh` deploys, check for any newly delivered or follow-up user messages in context and fold all relevant edits into a single build/deploy cycle.
+- **Delegated ship workflow (`review + checks + tests + fixes -> deploy`):** To hand off a batch of unverified edits for end-to-end verification and live deployment, either delegate with skill [`.agents/skills/ship-batch/SKILL.md`](.agents/skills/ship-batch/SKILL.md) (works on any subagent/provider) or run [`.agents/workflows/ship-batch.py`](.agents/workflows/ship-batch.py) via `run_workflow`.
 
 ### Daemon & Tailscale rules
 - **Always use `./scripts/flesh-ctl.sh` (`systemd --user` unit `flesh-daemon.service`)** to start/restart the daemon. Never launch with `nohup ./flesh-daemon &` from an agent shell (it gets terminated when the command's process group exits).
@@ -68,6 +70,8 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
 ## 5. Product & UX invariants (preserve when modifying UI or agents)
 
 - **Visual theme:** Subtle warm obsidian (`#0B0A0B`) + **Boney White** (`#EFE8DF`) primary accents + surgical arterial crimson + Bayer 4×4 dithering. Never use `ui.kit.field` (use `flesh_field` / `flesh_plain_field`). Use single 1px `style_hairline` separators to avoid double borders.
+- **Concentric corner radii (strict invariant):** ALWAYS maintain mathematically concentric rounding for every nested container, card, row, pill, and icon button (`outer_radius = inner_radius + padding`). Never place a sharp/small-radius button or panel inside a large-radius container (or vice versa) with mismatched padding; when nesting full-capsule segmented controls (`r = h/2`) or circular icon buttons (`*_round`, `r = size/2`), size the outer row's `radius = inner_r + pad` (with matching outer edge padding).
+- **Icon-forward controls & segmented controls:** Prefer crisp GPU vector icon buttons (`flesh_icon_button`, opaque strokes, `v.describe` a11y labels — no text labels) for universal actions (`remove`/trash, `close`, `refresh`, `pen`, `attach`, `plus`, `settings`, `environments`) instead of text-labelled buttons. Use `flesh_sliding_pill` (horizontal) and `flesh_vertical_sliding_pill` (vertical) **segmented controls** for mutually exclusive mode/access switches rather than standalone toggle buttons.
 - **Sidebar & Composer:**
   - Left rail shows **Projects** + an icon-only bottom dock (**Environments** + **Settings**, no text labels). Do **not** add an agent list back to the sidebar.
   - Agent & Model selectors live in the composer toolbar beneath the input.

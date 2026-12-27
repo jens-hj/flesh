@@ -1,4 +1,4 @@
-import { createBloodFluid } from './blood_fluid.js?v=3'
+import { createBloodFluid } from './blood_fluid.js?v=4'
 
 const BAYER4 = [
    0,  8,  2, 10,
@@ -77,16 +77,126 @@ function triggerSwell(x, y, opts = {}) {
   blood.swell(x, y, opts)
 }
 
-// Gentle swell on ambient clicks outside inputs/sliders so the canvas feels alive
-document.addEventListener('pointerdown', (e) => {
-  if (!blood || prefersReducedMotion || e.button !== 0) return
-  const target = e.target
-  if (target && target.closest && target.closest('input[type="range"]')) return
-  const isButton = !!(target && target.closest && target.closest('button, a'))
-  if (!isButton) {
-    triggerSwell(e.clientX, e.clientY, { strength: 0.72, radius: 0.88 })
+// Press-and-hold: blood keeps welling up at the live pointer for as long as the button is down
+const HOLD_CONTROL_DELAY_MS = 180
+let holdRaf = 0
+let holdPointerId = null
+let holdX = 0
+let holdY = 0
+let holdFromX = 0
+let holdFromY = 0
+let holdStart = 0
+let holdNextAt = 0
+
+const clampUnit = (n) => Math.max(-1, Math.min(1, n))
+
+function holdLoop(now) {
+  holdRaf = 0
+  if (holdPointerId === null) return
+  if (now >= holdNextAt) {
+    // Ease from a light trickle to a thick pool over ~2.2s of holding
+    const ramp = Math.min(1, Math.max(0, now - holdStart) / 2200)
+    const ease = ramp * (2 - ramp)
+    triggerSwell(holdX, holdY, {
+      strength: 0.4 + 0.34 * ease + Math.random() * 0.08,
+      radius: 0.62 + 0.46 * ease + Math.random() * 0.1,
+      dirX: clampUnit((holdX - holdFromX) / 48) * 0.85,
+      dirY: clampUnit((holdY - holdFromY) / 48) * 0.85,
+    })
+    holdFromX = holdX
+    holdFromY = holdY
+    holdNextAt = now + 65 + Math.random() * 20
   }
+  holdRaf = requestAnimationFrame(holdLoop)
+}
+
+function startHold(e, onControl) {
+  if (!blood || prefersReducedMotion) return
+  stopHold()
+  holdPointerId = e.pointerId
+  holdX = holdFromX = e.clientX
+  holdY = holdFromY = e.clientY
+  holdStart = performance.now()
+  // Buttons and links swell on click already, so only a deliberate hold feeds them
+  holdNextAt = holdStart + (onControl ? HOLD_CONTROL_DELAY_MS : 75)
+  if (!onControl) triggerSwell(holdX, holdY, { strength: 0.72, radius: 0.88 })
+  holdRaf = requestAnimationFrame(holdLoop)
+}
+
+function stopHold() {
+  holdPointerId = null
+  if (holdRaf) cancelAnimationFrame(holdRaf)
+  holdRaf = 0
+}
+
+// Anything not inside one of these is empty space (page, column gaps, hero, footer wrapper, dividers)
+const CONTENT_SELECTOR = [
+  'h1, h2, h3, h4, h5, h6, p, pre, code, span, li, a, button, strong, em',
+  'input, textarea, select, label, svg',
+  '.card, .code-box, .inline-cmd, .pill-selector, .badge, .footer-note, .seep-control',
+].join(', ')
+
+let draggingFromEmpty = false
+
+function isEmptySpace(target) {
+  return target instanceof Element && !target.closest(CONTENT_SELECTOR)
+}
+
+function isOnScrollbar(e) {
+  const root = document.documentElement
+  return e.clientX >= root.clientWidth || e.clientY >= root.clientHeight
+}
+
+function endPress() {
+  stopHold()
+  draggingFromEmpty = false
+  document.body.classList.remove('is-blood-dragging')
+}
+
+document.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || !e.isPrimary || isOnScrollbar(e)) return
+  const target = e.target instanceof Element ? e.target : null
+  if (isEmptySpace(target)) {
+    e.preventDefault()
+    draggingFromEmpty = true
+    document.body.classList.add('is-blood-dragging')
+    // preventDefault also skips the usual click-away deselect and blur, so do both here
+    window.getSelection()?.removeAllRanges()
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+  }
+  if (target?.closest('input, textarea, select, label')) return
+  startHold(e, !!target?.closest('button, a'))
+}, { passive: false })
+
+// Native text selection starts from mousedown, not pointerdown
+document.addEventListener('mousedown', (e) => {
+  if (e.button === 0 && !isOnScrollbar(e) && isEmptySpace(e.target)) e.preventDefault()
+}, { passive: false })
+
+document.addEventListener('selectstart', (e) => {
+  if (draggingFromEmpty) e.preventDefault()
+})
+
+window.addEventListener('pointermove', (e) => {
+  if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+    if (holdPointerId !== null || draggingFromEmpty) endPress()
+    return
+  }
+  if (e.pointerId !== holdPointerId) return
+  holdX = e.clientX
+  holdY = e.clientY
 }, { passive: true })
+
+for (const type of ['pointerup', 'pointercancel']) {
+  window.addEventListener(type, (e) => {
+    if (e.isPrimary) endPress()
+  }, { passive: true })
+}
+window.addEventListener('blur', endPress)
+window.addEventListener('contextmenu', endPress)
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) endPress()
+})
 
 if (logoAnchor) {
   logoAnchor.addEventListener('click', () => {
@@ -104,9 +214,16 @@ if (document.fonts && document.fonts.ready) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Exact 2-Row 4px-Aligned Bayer 4x4 Dither Dividers (matches pkg/ui/theme.blood)
+// 2. Optically Balanced 2-Row 4px-Aligned Dither Dividers (unique across span)
 // ---------------------------------------------------------------------------
-function drawBayerDivider(canvas) {
+function dividerHash(seed, r, c) {
+  // Deterministic 32-bit avalanche hash -> [0, 1); non-periodic and non-mirrored
+  let h = (Math.imul(c + 1, 374761393) ^ Math.imul(r + 1, 668265263) ^ Math.imul(seed + 1, 2147483647)) >>> 0
+  h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296
+}
+
+function drawBayerDivider(canvas, seed = 0) {
   const rect = canvas.getBoundingClientRect()
   const w = Math.max(1, Math.floor(rect.width))
   const h = 8
@@ -124,20 +241,36 @@ function drawBayerDivider(canvas) {
 
   const step = 4
   const maxCols = Math.max(2, Math.floor(w / step))
+  // Asymmetric phase per divider so every divider is unique while staying center-weighted
+  const ph1 = 1.31 + seed * 2.17
+  const ph2 = 0.67 + seed * 1.63
   for (let r = 0; r < 2; r++) {
     for (let c = 0; c < maxCols; c++) {
-      const b = BAYER4[(r & 3) * 4 + (c & 3)]
-      const frac = 1 - c / (maxCols - 1)
-      const threshold = Math.floor(frac * 10.5 + 1.5)
-      if (b < threshold) {
+      const u = c / (maxCols - 1)
+      // Smooth center-balanced density envelope (densest across middle, feathering at both ends)
+      const dist = Math.abs(u - 0.5) * 2
+      const baseEnv = Math.pow(Math.max(0, 1 - dist * dist), 0.78)
+      // Gentle non-mirrored organic wave modulation damped toward the edges (preserves L/R balance)
+      const drift = (Math.sin(u * 13.4 + ph1) * 0.085 + Math.sin(u * 27.1 + ph2) * 0.05) * (0.25 + 0.75 * baseEnv)
+      const density = Math.max(0.06, Math.min(1, baseEnv + drift))
+
+      // Combine Bayer 4x4 tactile cadence with non-repeating per-cell hash so nothing repeats or mirrors
+      const bayer = (BAYER4[((r + seed) & 3) * 4 + ((c + seed * 3) & 3)] + 0.5) / 16
+      const jitter = dividerHash(seed, r, c)
+      const thresh = bayer * 0.55 + jitter * 0.45
+      const cutoff = 0.08 + density * 0.64
+
+      if (thresh < cutoff) {
         const x = c * step + 1.0
         const y = r * step + 1.5
-        const isBoneFleck = ((c + r) & 3) === 0 && frac > 0.25
+        const fleckRoll = dividerHash(seed + 97, r + 11, c + 31)
+        const isBoneFleck = fleckRoll < (0.14 + 0.16 * density) && density > 0.24
+        const alphaJitter = 0.84 + dividerHash(seed + 41, r + 5, c + 17) * 0.32
         if (isBoneFleck) {
-          const a = (0.22 * frac + 0.08).toFixed(3)
+          const a = Math.min(0.42, (0.24 * density + 0.08) * alphaJitter).toFixed(3)
           ctx.fillStyle = `rgba(239, 232, 223, ${a})`
         } else {
-          const a = (0.34 * frac + 0.09).toFixed(3)
+          const a = Math.min(0.52, (0.35 * density + 0.09) * alphaJitter).toFixed(3)
           ctx.fillStyle = `rgba(196, 118, 130, ${a})`
         }
         ctx.fillRect(x, y - 0.8, 1.6, 1.6)
@@ -148,7 +281,7 @@ function drawBayerDivider(canvas) {
 
 const bayerDividers = Array.from(document.querySelectorAll('canvas.bayer-divider'))
 function redrawAllDividers() {
-  for (const c of bayerDividers) drawBayerDivider(c)
+  for (let i = 0; i < bayerDividers.length; i++) drawBayerDivider(bayerDividers[i], i)
 }
 
 // ---------------------------------------------------------------------------

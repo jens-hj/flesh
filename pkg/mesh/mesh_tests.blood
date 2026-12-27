@@ -3,19 +3,20 @@ namespace flesh.mesh
 test "zero-account pairing URI, single-use burn, fingerprint pin, HMAC auth, and 5-machine mesh" {
     provide { std.sys.MemFs, Crypto.Stub("hostA", "j-nixos-d", 1700000000u64) } {
         let host = mesh_init("/hostA", "http://192.168.0.10:8787", 8787u16)
-        let inv = mesh_create_invite(mut host)
+        let .Some(inv) = mesh_create_invite(mut host) else { assert false }
         assert inv.uri.starts_with("flesh-pair://v1/192.168.0.10:8787/")
         let .Some(parsed) = parse_pair_uri(inv.uri) else { assert false }
         assert parsed.fingerprint == host.local.fingerprint
         assert parsed.token == inv.token
 
         // Pair 4 distinct remote machines (5 machines total — no 3-machine limit!)
+        let first = short_fp(Crypto.sha256_hex("pub_peer_1"))
         let resp1 = mesh_accept_pair(mut host, PairHandshakeReq {
             token: parsed.token.clone()
-            machine_id: "peer-1"
+            machine_id: first.clone()
             hostname: "6600"
             endpoint: "http://192.168.0.127:8787"
-            fingerprint: ""
+            fingerprint: first.clone()
             pubkey_b64: "pub_peer_1"
         })
         assert resp1.ok
@@ -34,32 +35,33 @@ test "zero-account pairing URI, single-use burn, fingerprint pin, HMAC auth, and
 
         // Verify HMAC-SHA256 authentication & replay window
         let sig = mesh_sign_request(resp1.shared_secret, 1700000005u64, "POST", "/api/mesh/ping", "{}")
-        assert mesh_verify_request(host, SignedRequest { peer_id: "peer-1", ts: 1700000005u64, sig: sig.clone(), method: "POST", path: "/api/mesh/ping", body: "{}" })
-        assert !mesh_verify_request(host, SignedRequest { peer_id: "peer-1", ts: 1700000005u64, sig: "bad_sig", method: "POST", path: "/api/mesh/ping", body: "{}" })
-        assert !mesh_verify_request(host, SignedRequest { peer_id: "peer-1", ts: 1699999000u64, sig, method: "POST", path: "/api/mesh/ping", body: "{}" })
+        assert mesh_verify_request(host, SignedRequest { peer_id: first.clone(), ts: 1700000005u64, sig: sig.clone(), method: "POST", path: "/api/mesh/ping", body: "{}" })
+        assert !mesh_verify_request(host, SignedRequest { peer_id: first.clone(), ts: 1700000005u64, sig: "bad_sig", method: "POST", path: "/api/mesh/ping", body: "{}" })
+        assert !mesh_verify_request(host, SignedRequest { peer_id: first.clone(), ts: 1699999000u64, sig, method: "POST", path: "/api/mesh/ping", body: "{}" })
 
         // Pair 3 more machines to verify unlimited mesh (>3 machines)
         for k in 2..5u64 {
-            let inv_k = mesh_create_invite(mut host)
+            let .Some(inv_k) = mesh_create_invite(mut host) else { assert false }
             let r_k = mesh_accept_pair(mut host, PairHandshakeReq {
                 token: inv_k.token
-                machine_id: "peer-$k"
+                machine_id: short_fp(Crypto.sha256_hex("pub_peer_$k"))
                 hostname: "node-$k"
                 endpoint: "http://100.64.0.$k:8787"
-                fingerprint: ""
+                fingerprint: short_fp(Crypto.sha256_hex("pub_peer_$k"))
                 pubkey_b64: "pub_peer_$k"
             })
             assert r_k.ok
         }
         let snap = mesh_snapshot(host)
         assert snap.peers.len() == 5
-        assert snap.links.len() == 4
+        // Each paired peer establishes mutual directional links (local <-> peer = 8 total)
+        assert snap.links.len() == 8
 
-        // Revoking removes peer & links cleanly
-        mesh_revoke_peer(mut host, "peer-1")
+        // Revoking removes peer & both directional links cleanly
+        mesh_revoke_peer(mut host, first)
         let snap2 = mesh_snapshot(host)
         assert snap2.peers.len() == 4
-        assert snap2.links.len() == 3
+        assert snap2.links.len() == 6
     }
 }
 
@@ -82,5 +84,171 @@ test "join rejects mismatched pinned fingerprint (MITM protection)" {
         }
         let joined = mesh_complete_join(mut client, uri, bad_resp)
         assert joined.is_err()
+    }
+}
+
+test "M1 unknown and omitted access fail closed" {
+    assert mesh_access_rank("Blocked") == 0
+    assert mesh_access_rank("") == 0
+    assert mesh_access_rank("fulll access") == 0
+    assert !valid_access("full-access")
+    assert !valid_access("")
+    assert normalize_access("mistyped") == "Blocked"
+    assert (try std.json.decode<PeerLinkReq>(r#"{"from_id":"a","to_id":"b"}"#)).is_err()
+    assert (try std.json.decode<PeerLinkSyncReq>(r#"{"from_id":"a","to_id":"b"}"#)).is_err()
+}
+
+test "M11 mesh origins have no URL suffix credentials or malformed hosts" {
+    for ep in ["http://localhost", "https://box.ts.net:8787", "http://127.0.0.1:80"] {
+        assert valid_endpoint(ep)
+    }
+    for ep in ["", "-http://a", "file://a", "http://", "http://-h", "http://a.", "http://a..b",
+        "http://a:0", "http://a:65536", "http://a:abc", "http://a:1:2", "http://999.1.1.1",
+        "http://a b", "https://a\nb", "http://user@a", "http://a?x", "http://a#x",
+        "http://127.0.0.1:9000/x?y=", "http://a%2fb", "http://127.1"] {
+        assert !valid_endpoint(ep)
+    }
+    assert parse_pair_uri("flesh-pair://v1/evil?x/0123456789abcdef/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").is_none()
+}
+
+test "M2 M11 pair and join bind identities and endpoints before storage" {
+    provide { std.sys.MemFs, Crypto.Stub("host", "a", 1700000000u64) } {
+        let host = mesh_init("", "https://a.ts.net:8787", 8787u16)
+        let id = short_fp(Crypto.sha256_hex("key-b"))
+        let .Some(inv) = mesh_create_invite(mut host) else { assert false }
+        let req = PairHandshakeReq {
+            machine_id: host.local.machine_id.clone(), hostname: "b", fingerprint: id.clone()
+            pubkey_b64: "key-b", token: inv.token.clone(), endpoint: "https://b.ts.net:8787"
+        }
+        assert !mesh_accept_pair(mut host, req).ok
+        assert mesh_peer_access_to_local(host, host.local.machine_id) == "Blocked"
+        let _ = mesh_create_invite(mut host)
+        req.machine_id = "0000000000000000"
+        assert !mesh_accept_pair(mut host, req).ok
+        let _ = mesh_create_invite(mut host)
+        req.machine_id = id.clone()
+        req.endpoint = "https://b.ts.net/path"
+        assert !mesh_accept_pair(mut host, req).ok
+        assert host.stored_peers.is_empty()
+        let _ = mesh_create_invite(mut host)
+        req.endpoint = "https://b.ts.net:8787"
+        let resp = mesh_accept_pair(mut host, req)
+        assert resp.ok
+        let _ = mesh_create_invite(mut host)
+        assert !mesh_accept_pair(mut host, req).ok
+        let client = mesh_init("", req.endpoint, 8787u16)
+        client.local.machine_id = id.clone()
+        client.local.fingerprint = id.clone()
+        client.local.pubkey_b64 = "key-b"
+        let .Some(uri) = parse_pair_uri(inv.uri) else { assert false }
+        let bad = resp.clone()
+        bad.host_id = id.clone()
+        assert mesh_complete_join(mut client, uri, bad).is_err()
+        bad = resp.clone()
+        bad.host_endpoint = "https://a?x"
+        assert mesh_complete_join(mut client, uri, bad).is_err()
+        bad = resp.clone()
+        bad.shared_secret = ""
+        assert mesh_complete_join(mut client, uri, bad).is_err()
+        assert client.stored_peers.is_empty()
+        assert mesh_complete_join(mut client, uri, resp).is_ok()
+        let request = SignedRequest {
+            peer_id: id, ts: 1700000000u64, method: "POST", path: "/p", body: "{}"
+            sig: mesh_sign_request(resp.shared_secret, 1700000000u64, "POST", "/p", "{}")
+        }
+        assert mesh_verify_request(host, request)
+        host.stored_peers[0].peer.pubkey_b64 = "different"
+        assert !mesh_verify_request(host, request)
+    }
+}
+
+test "M8 legacy pairs migrate once and unlink survives restart" {
+    provide { std.sys.MemFs, Crypto.Stub("host", "a", 1700000000u64) } {
+        std.sys.Fs.make_dir_all("/legacy")?
+        let host = mesh_init("/legacy", "", 8787u16)
+        let id = short_fp(Crypto.sha256_hex("key-b"))
+        let .Some(inv) = mesh_create_invite(mut host) else { assert false }
+        assert mesh_accept_pair(mut host, PairHandshakeReq {
+            token: inv.token, machine_id: id.clone(), hostname: "b", fingerprint: id.clone()
+            pubkey_b64: "key-b", endpoint: "https://b.ts.net:8787"
+        }).ok
+        let local = host.local.machine_id.clone()
+        for outbound in [false, true] {
+            let links: Vec<Link> = []
+            if outbound { links.push(host.links[0].clone()) }
+            let peers = std.json.encode(host.stored_peers)
+            let edges = std.json.encode(links)
+            std.sys.write_text(host.persist_path, "{\"peers\":$peers,\"links\":$edges,\"local_enabled\":true}")?
+            let loaded = mesh_init("/legacy", "", 8787u16)
+            assert mesh_peer_access_to_local(loaded, id) == "Read-only"
+            assert mesh_link_access(loaded, local, id) == (if outbound { "Full access" } else { "Read-only" })
+            mesh_remove_link(mut loaded, id, local)
+            let again = mesh_init("/legacy", "", 8787u16)
+            assert mesh_peer_access_to_local(again, id) == "Blocked"
+        }
+    }
+}
+
+test "C2 M4 live HMAC streams 140000 bytes and rejects malformed signatures" {
+    provide { std.sys.Host, Crypto.Live } {
+        let key = "abababababababababababababababababababababababababababababababab"
+        let buf = std.bytes.Bytes.with_capacity(140000u64)
+        for _ in 0..14000u64 { buf.push_str("aaaaaaaaaa") }
+        let body = buf.to_str() ?? ""
+        assert mesh_sign_request(key, 1700000000u64, "POST", "/api/mesh/ping", body) == "cc4005c2d40a90b29a6df2ca71b5a43c0033a425b035be8a21eb9535e778941f"
+        assert mesh_sign_request("", 1700000000u64, "POST", "/api/mesh/ping", body).is_empty()
+        let id = short_fp(Crypto.sha256_hex("public-b"))
+        let st = State {
+            local: LocalIdentity { machine_id: "abcdabcdabcdabcd", hostname: "a", endpoint: "http://a", fingerprint: "abcdabcdabcdabcd", pubkey_b64: "a" }
+            active_machine_id: "abcdabcdabcdabcd"
+            stored_peers: [StoredPeer {
+                shared_secret: key.clone()
+                peer: Peer { machine_id: id.clone(), hostname: "b", fingerprint: id.clone(), pubkey_b64: "public-b", endpoint: "http://b", transport: "", status: "" }
+            }]
+        }
+        let ts = Crypto.now_unix_sec()
+        let signed = SignedRequest { peer_id: id, ts, sig: "", method: "POST", path: "/api/mesh/ping", body: body.clone() }
+        assert !mesh_verify_request(st, signed)
+        signed.sig = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        assert !mesh_verify_request(st, signed)
+        signed.sig = mesh_sign_request(key, ts, "POST", signed.path, body)
+        assert mesh_verify_request(st, signed)
+        signed.body.push("x")
+        assert !mesh_verify_request(st, signed)
+    }
+}
+
+layer FailedCrypto: Crypto {
+    fn random_hex(_n: u64) -> str { "" }
+    fn sha256_hex(_data: str) -> str { "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }
+    fn hmac_sha256_hex(_key: str, _message: str) -> str { "" }
+    fn ensure_ed25519_pubkey(_dir: str) -> str { "test-key" }
+    fn hostname() -> str { "host" }
+    fn now_unix_sec() -> u64 { 100u64 }
+}
+
+test "C2 provider failure cannot mint pair sign or verify" {
+    provide { std.sys.MemFs, FailedCrypto } {
+        let st = mesh_init("", "", 8787u16)
+        st.local.machine_id = "aaaaaaaaaaaaaaaa"
+        assert mesh_create_invite(mut st).is_none()
+        assert st.invites.is_empty()
+        let id = "0123456789abcdef"
+        let key = "abababababababababababababababababababababababababababababababab"
+        st.invites.push(InviteToken { uri: "", token: key.clone(), created_at: 99u64, expires_at: 200u64 })
+        let req = PairHandshakeReq {
+            token: key.clone(), machine_id: id.clone(), hostname: "b", endpoint: "https://b"
+            fingerprint: id.clone(), pubkey_b64: "key-b"
+        }
+        assert !mesh_accept_pair(mut st, req).ok
+        assert st.stored_peers.is_empty()
+        st.stored_peers.push(StoredPeer {
+            shared_secret: key.clone()
+            peer: Peer { machine_id: id.clone(), hostname: "b", fingerprint: id.clone(), pubkey_b64: "key-b", endpoint: "http://b", transport: "", status: "" }
+        })
+        assert mesh_sign_request(key, 100u64, "POST", "/test", "{}").is_empty()
+        for sig in ["", key.clone()] {
+            assert !mesh_verify_request(st, SignedRequest { peer_id: id.clone(), ts: 100u64, method: "POST", path: "/test", body: "{}", sig: sig.clone() })
+        }
     }
 }

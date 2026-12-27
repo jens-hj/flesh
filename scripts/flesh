@@ -5,7 +5,21 @@ set -eu
 FLESH_HOME="${FLESH_HOME:-$HOME/.flesh}"
 FLESH_PORT="${FLESH_PORT:-8787}"
 FLESH_URL="${FLESH_SERVER_URL:-http://127.0.0.1:${FLESH_PORT}}"
+FLESH_REPO="${FLESH_REPO:-jens-hj/flesh}"
+FLESH_INSTALL_URL="${FLESH_INSTALL_URL:-https://flesh.sh/install.sh}"
 OS_NAME="$(uname -s)"
+
+owner_curl() {
+  case "$FLESH_URL" in
+    http://127.0.0.1:8787|http://localhost:8787) header="$HOME/.config/flesh/mesh/owner.header" ;;
+    https://*)
+      authority=${FLESH_URL#https://}
+      case "$authority" in *[!A-Za-z0-9.:-]*|'') return 1 ;; esac
+      header="$HOME/.config/flesh/owners/$authority.header" ;;
+    *) echo "No owner credential for that origin" >&2; return 1 ;;
+  esac
+  curl -q -H "@$header" "$@"
+}
 
 find_daemon_bin() {
   for p in \
@@ -13,8 +27,7 @@ find_daemon_bin() {
     "/Applications/FLESH.app/Contents/MacOS/flesh-daemon" \
     "$HOME/Applications/FLESH.app/Contents/MacOS/flesh-daemon" \
     "$FLESH_HOME/bin/flesh-daemon" \
-    "$HOME/.local/bin/flesh-daemon" \
-    "./flesh-daemon"; do
+    "$HOME/.local/bin/flesh-daemon"; do
     if [ -n "$p" ] && [ -x "$p" ]; then
       printf '%s\n' "$p"
       return 0
@@ -29,8 +42,7 @@ find_web_root() {
     "/Applications/FLESH.app/Contents/Resources/web" \
     "$HOME/Applications/FLESH.app/Contents/Resources/web" \
     "$FLESH_HOME/web" \
-    "$HOME/.local/share/flesh/web" \
-    "./apps/web"; do
+    "$HOME/.local/share/flesh/web"; do
     if [ -n "$p" ] && [ -d "$p" ]; then
       printf '%s\n' "$p"
       return 0
@@ -45,8 +57,7 @@ find_desktop_bin() {
     "/Applications/FLESH.app/Contents/MacOS/flesh-desktop" \
     "$HOME/Applications/FLESH.app/Contents/MacOS/flesh-desktop" \
     "$FLESH_HOME/bin/flesh-desktop" \
-    "$HOME/.local/bin/flesh-desktop" \
-    "./flesh-desktop"; do
+    "$HOME/.local/bin/flesh-desktop"; do
     if [ -n "$p" ] && [ -x "$p" ]; then
       printf '%s\n' "$p"
       return 0
@@ -76,7 +87,8 @@ daemon_start() {
     if [ -n "$WROOT" ]; then
       nohup "$DBIN" --port "$FLESH_PORT" --web-root "$WROOT" >"$HOME/.cache/flesh/daemon.log" 2>&1 </dev/null &
     else
-      nohup "$DBIN" --port "$FLESH_PORT" >"$HOME/.cache/flesh/daemon.log" 2>&1 </dev/null &
+      echo "Missing installed web assets. Set FLESH_WEB_ROOT." >&2
+      return 1
     fi
   fi
   i=0
@@ -104,7 +116,7 @@ daemon_stop() {
 daemon_status() {
   if curl -sf "${FLESH_URL}/api/health" >/dev/null 2>&1; then
     echo "Status: ONLINE (${FLESH_URL})"
-    curl -sf "${FLESH_URL}/api/mesh/status" | sed 's/^/Mesh:   /' || true
+    owner_curl -sf "${FLESH_URL}/api/mesh/status" | sed 's/^/Mesh:   /' || true
     echo ""
   else
     echo "Status: OFFLINE (${FLESH_URL})"
@@ -123,8 +135,132 @@ Usage:
   flesh invite                         Mint a single-use Ed25519 flesh-pair:// URI
   flesh join <flesh-pair://v1/...>     Link this machine to an existing FLESH cluster
   flesh status                         Show daemon & Ed25519 mesh status
+  flesh update [--check|--force|--version <v>]
+                                       Self-update FLESH to the latest (or pinned) release
+  flesh version                        Show installed FLESH version
   flesh uninstall                      Remove FLESH binaries, app bundle, and services
 EOF
+}
+
+installed_version() {
+  if [ -f "$FLESH_HOME/.version" ]; then
+    v="$(tr -d ' \r\n' < "$FLESH_HOME/.version" 2>/dev/null || true)"
+    v="${v#v}"
+    if [ -n "$v" ]; then
+      printf '%s\n' "$v"
+      return 0
+    fi
+  fi
+  if [ "$OS_NAME" = "Darwin" ]; then
+    for plist in "/Applications/FLESH.app/Contents/Info.plist" "$HOME/Applications/FLESH.app/Contents/Info.plist"; do
+      if [ -f "$plist" ]; then
+        v="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist" 2>/dev/null || true)"
+        v="${v#v}"
+        if [ -n "$v" ]; then
+          printf '%s\n' "$v"
+          return 0
+        fi
+      fi
+    done
+  fi
+  return 1
+}
+
+cmd_version() {
+  cur="$(installed_version || true)"
+  if [ -n "$cur" ]; then
+    echo "flesh v${cur}"
+  else
+    echo "flesh (dev / unknown version)"
+  fi
+}
+
+cmd_update() {
+  check_only=0
+  force_update=0
+  target_ver=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --check)
+        check_only=1
+        shift
+        ;;
+      -f|--force|--reinstall)
+        force_update=1
+        shift
+        ;;
+      --version)
+        if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+          echo "error: --version requires a release version (e.g. 0.1.2)" >&2
+          exit 2
+        fi
+        target_ver="${2#v}"
+        shift 2
+        ;;
+      -h|--help)
+        echo "Usage: flesh update [--check] [--force] [--version <ver>]"
+        exit 0
+        ;;
+      v[0-9]*|[0-9]*)
+        target_ver="${1#v}"
+        shift
+        ;;
+      *)
+        echo "Unknown update option: $1" >&2
+        echo "Usage: flesh update [--check] [--force] [--version <ver>]" >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  cur="$(installed_version || true)"
+  if [ -z "$target_ver" ]; then
+    tag="$(curl -fsSL "https://api.github.com/repos/${FLESH_REPO}/releases/latest" \
+      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+      | head -n 1 || true)"
+    if [ -z "$tag" ]; then
+      echo "error: could not resolve latest FLESH release from github.com/${FLESH_REPO}" >&2
+      exit 1
+    fi
+    target_ver="${tag#v}"
+  fi
+
+  if [ -n "$cur" ] && [ "$cur" = "$target_ver" ] && [ "$force_update" = "0" ]; then
+    if [ "$check_only" = "1" ]; then
+      echo "FLESH v${cur} is up to date."
+    else
+      echo "FLESH v${cur} is already up to date. (Run 'flesh update --force' to reinstall.)"
+    fi
+    exit 0
+  fi
+
+  if [ "$check_only" = "1" ]; then
+    if [ -n "$cur" ]; then
+      echo "Update available: FLESH v${cur} -> v${target_ver} (run 'flesh update')"
+    else
+      echo "Latest release: FLESH v${target_ver} (run 'flesh update' to install)"
+    fi
+    exit 0
+  fi
+
+  if [ -n "$cur" ]; then
+    echo "Updating FLESH v${cur} -> v${target_ver}..."
+  else
+    echo "Installing FLESH v${target_ver}..."
+  fi
+
+  tmp_script="$(mktemp "${TMPDIR:-/tmp}/flesh-update.XXXXXX")"
+  trap 'rm -f "$tmp_script"' EXIT INT TERM
+  if ! curl -fsSL "$FLESH_INSTALL_URL" -o "$tmp_script" || [ ! -s "$tmp_script" ]; then
+    echo "error: failed to download installer from ${FLESH_INSTALL_URL}" >&2
+    exit 1
+  fi
+
+  action_flag="--update"
+  if [ "$force_update" = "1" ] && [ "$cur" = "$target_ver" ]; then
+    action_flag="--reinstall"
+  fi
+  sh "$tmp_script" "$action_flag" --version "$target_ver"
 }
 
 cmd_uninstall() {
@@ -166,7 +302,7 @@ case "${1:-}" in
     ;;
   invite)
     daemon_start >/dev/null
-    curl -sfX POST "${FLESH_URL}/api/mesh/invite"
+    owner_curl -sfX POST "${FLESH_URL}/api/mesh/invite"
     echo ""
     exit 0
     ;;
@@ -177,10 +313,19 @@ case "${1:-}" in
       exit 2
     fi
     daemon_start >/dev/null
-    curl -sfX POST "${FLESH_URL}/api/mesh/join" \
+    owner_curl -sfX POST "${FLESH_URL}/api/mesh/join" \
       -H 'Content-Type: application/json' \
       -d "{\"uri\":\"${URI}\"}"
     echo ""
+    exit 0
+    ;;
+  version|-v|--version)
+    cmd_version
+    exit 0
+    ;;
+  update|upgrade)
+    shift
+    cmd_update "$@"
     exit 0
     ;;
   uninstall)
@@ -213,14 +358,14 @@ daemon_start >/dev/null 2>&1 || daemon_start
 if [ "${1:-}" != "" ]; then
   case "$1" in
     flesh-pair://*)
-      curl -sfX POST "${FLESH_URL}/api/mesh/join" \
+      owner_curl -sfX POST "${FLESH_URL}/api/mesh/join" \
         -H 'Content-Type: application/json' \
         -d "{\"uri\":\"$1\"}" >/dev/null 2>&1 || true
       ;;
     --*) ;;
     *)
       ABS_P="$(cd "$1" 2>/dev/null && pwd || printf '%s' "$1")"
-      curl -sfX POST "${FLESH_URL}/api/projects/open" \
+      owner_curl -sfX POST "${FLESH_URL}/api/projects/open" \
         -H 'Content-Type: application/json' \
         -d "{\"path\":\"${ABS_P}\"}" >/dev/null 2>&1 || true
       ;;

@@ -1,0 +1,599 @@
+namespace flesh.ui
+
+/// Rows drawn before "Show more"; keeps huge filesystem scans cheap to lay out on phones.
+const IMPORT_PAGE: u64 = 60u64
+const IMPORT_NOTICE_MS: f32 = 6000.0f32
+pub const IMPORT_TIP: str = "Import workspaces from Claude Code, T3 Code, Codex, VS Code..."
+
+/// Archived projects are also "open" on the daemon, but selecting one restores it.
+fn import_can_select(p: flesh.agents.DiscoveredProject) -> bool {
+    p.exists && (p.is_archived || !(p.already_open || p.already_in_flesh))
+}
+
+fn import_is_new(p: flesh.agents.DiscoveredProject) -> bool {
+    p.exists && !p.is_archived && !p.already_open && !p.already_in_flesh
+}
+
+fn import_has_source(p: flesh.agents.DiscoveredProject, id: str) -> bool {
+    for i in 0..p.source_hits.len() {
+        if p.source_hits[i].id == id { return true }
+    }
+    p.sources.contains(id)
+}
+
+/// Indices of discovered projects matching the source chip and the search text.
+pub fn import_visible(s: FleshState) -> Vec<u64> {
+    let q = s.import_search_field.value.trim().lower()
+    let out: Vec<u64> = []
+    for i in 0..s.import_resp.projects.len() {
+        let p = s.import_resp.projects[i].clone()
+        if s.import_source != "all" && !import_has_source(p, s.import_source) { continue }
+        if !q.is_empty()
+            && !p.name.lower().contains(q)
+            && !p.path.lower().contains(q)
+            && !p.stack.lower().contains(q)
+            && !p.git_branch.lower().contains(q)
+        {
+            continue
+        }
+        out.push(i)
+    }
+    out
+}
+
+/// Body for `POST /api/projects/discover`.
+pub fn import_discover_body(s: FleshState) -> str {
+    std.json.encode(flesh.agents.DiscoverProjectsReq {
+        include_missing: false
+        scan_filesystem: s.import_scan_fs
+    })
+}
+
+/// Body for `POST /api/projects/import`, in the order the list shows the projects.
+pub fn import_request_body(s: FleshState) -> str {
+    let items: Vec<flesh.agents.ImportProjectItem> = []
+    for i in 0..s.import_resp.projects.len() {
+        let p = s.import_resp.projects[i].clone()
+        if s.import_selected.contains(p.path) && import_can_select(p) {
+            items.push(flesh.agents.ImportProjectItem {
+                path: p.path.clone()
+                extra_links: p.extra_links.clone()
+                unarchive: true
+            })
+        }
+    }
+    std.json.encode(flesh.agents.ImportProjectsReq { items: move items, activate_first: true })
+}
+
+fn import_start_scan(mut s: FleshState) {
+    s.import_loading = true
+    s.import_error = ""
+}
+
+/// Local half of every import message. Frontends send the RPC when `import_loading` or
+/// `import_submitting` flips to true, so repeated clicks never send a request twice.
+fn import_handle_msg(mut s: FleshState, move msg: Msg) {
+    match move msg {
+        Msg.OpenImportProjects => {
+            s.show_import = true
+            s.import_t = 0.0f32
+            s.import_limit = IMPORT_PAGE
+            s.import_notice = ""
+            s.tip_text = ""
+            s.show_model_picker = false
+            s.show_add_project = false
+            if !s.import_loading { import_start_scan(mut s) }
+        }
+        Msg.CloseImportProjects => {
+            s.show_import = false
+            s.import_t = 0.0f32
+            s.tip_text = ""
+        }
+        Msg.ImportRescan => if !s.import_loading { import_start_scan(mut s) }
+        Msg.ImportToggleScanFs => {
+            // One scan at a time: a late reply must not overwrite the results of a newer one
+            if !s.import_loading {
+                s.import_scan_fs = !s.import_scan_fs
+                import_start_scan(mut s)
+            }
+        }
+        Msg.ImportSetSource(id) => {
+            s.import_source = id
+            s.import_limit = IMPORT_PAGE
+        }
+        Msg.ImportSearchInput(ch) => {
+            let _ = s.import_search_field.apply_change(ch)
+            s.import_limit = IMPORT_PAGE
+        }
+        Msg.ImportToggleProject(path) => {
+            if s.import_selected.contains(path) {
+                s.import_selected = s.import_selected.filter { x => x != path }
+            } else {
+                s.import_selected.push(path)
+            }
+        }
+        Msg.ImportSelectAllNew => {
+            let vis = import_visible(s)
+            for i in 0..vis.len() {
+                let p = s.import_resp.projects[vis[i]].clone()
+                if import_is_new(p) && !s.import_selected.contains(p.path) {
+                    s.import_selected.push(p.path)
+                }
+            }
+        }
+        Msg.ImportClearSelection => s.import_selected = []
+        Msg.ImportShowMore => s.import_limit += IMPORT_PAGE
+        Msg.ImportSubmit => {
+            if !s.import_submitting && !s.import_selected.is_empty() {
+                s.import_submitting = true
+                s.import_error = ""
+            }
+        }
+        Msg.ImportDismissNotice => s.import_notice = ""
+        _ => ()
+    }
+}
+
+/// Stores a discovery reply and drops selections that no longer exist.
+pub fn import_apply_discovered(mut s: FleshState, move resp: flesh.agents.DiscoverProjectsResp) {
+    s.import_loading = false
+    s.import_loaded = true
+    s.import_error = ""
+    s.import_resp = move resp
+    let kept: Vec<str> = []
+    for i in 0..s.import_resp.projects.len() {
+        let p = s.import_resp.projects[i].clone()
+        if s.import_selected.contains(p.path) && import_can_select(p) { kept.push(p.path) }
+    }
+    s.import_selected = move kept
+    if s.import_source != "all" {
+        let found = false
+        for i in 0..s.import_resp.source_counts.len() {
+            let c = s.import_resp.source_counts[i].clone()
+            if c.id == s.import_source && c.count > 0u64 { found = true }
+        }
+        if !found { s.import_source = "all" }
+    }
+}
+
+/// Closes the modal on the freshly activated workspace, or keeps it open when nothing was imported.
+pub fn import_apply_result(mut s: FleshState, resp: flesh.agents.ImportProjectsResp) {
+    s.import_submitting = false
+    let done = resp.imported_count + resp.unarchived_count
+    if done == 0u64 {
+        s.import_error = if resp.warnings.is_empty() {
+            "Nothing was imported. The selected projects may already be in FLESH."
+        } else {
+            resp.warnings[0].clone()
+        }
+        return
+    }
+    let msg = ""
+    if resp.imported_count > 0u64 {
+        msg = "Imported ${resp.imported_count} project${if resp.imported_count == 1u64 { "" } else { "s" }}"
+    }
+    if resp.unarchived_count > 0u64 {
+        msg = if msg.is_empty() { "Restored ${resp.unarchived_count}" } else { "$msg · restored ${resp.unarchived_count}" }
+    }
+    if resp.skipped_count > 0u64 { msg = "$msg · skipped ${resp.skipped_count}" }
+    s.import_selected = []
+    s.show_import = false
+    s.import_t = 0.0f32
+    s.show_usage = false
+    s.show_settings = false
+    s.show_project_settings = false
+    s.show_add_project = false
+    s.show_mobile_drawer = false
+    s.raw_chat_mode = false
+    s.active_subagent_id = ""
+    s.active_surface_tab = 0u64
+    s.tip_text = ""
+    s.status_banner = msg.clone()
+    s.import_notice = msg
+    s.import_notice_ms = IMPORT_NOTICE_MS
+}
+
+/// Clears whichever request was in flight and shows why it failed.
+pub fn import_apply_error(mut s: FleshState, why: str) {
+    s.import_loading = false
+    s.import_submitting = false
+    s.import_error = why.clone()
+}
+
+/// Steps the modal fade-in and the notice countdown. Returns `(still animating, needs redraw)`.
+pub fn import_tick(mut s: FleshState, dt: f32) -> (bool, bool) {
+    let active = false
+    let changed = false
+    if s.show_import && s.import_t < 1.0f32 {
+        active = true
+        if dt > 0.0f32 {
+            let n = s.import_t + dt / 150.0f32
+            s.import_t = if n > 1.0f32 { 1.0f32 } else { n }
+            changed = true
+        }
+    }
+    if !s.import_notice.is_empty() {
+        active = true
+        s.import_notice_ms = s.import_notice_ms - dt
+        if s.import_notice_ms <= 0.0f32 {
+            s.import_notice = ""
+            changed = true
+        }
+    }
+    (active, changed)
+}
+
+/// Shortens a path to `max` characters, keeping the end (the part that tells projects apart).
+pub fn import_short_path(path: str, max: u64) -> str {
+    let out = path.clone()
+    for root in ["/home/", "/Users/"] {
+        if path.starts_with(root) {
+            let slash = path.find_from("/", root.len()) ?? path.len()
+            out = "~${path[slash..path.len()]}"
+        }
+    }
+    if out.len() <= max || max < 8u64 { return out }
+    let cut = out.floor_char_boundary(out.len() - max + 1u64)
+    let slash = out.find_from("/", cut) ?? cut
+    "…${out[slash..out.len()]}"
+}
+
+fn import_source_short(id: str, label: str) -> str {
+    match id {
+        "claude" => "Claude"
+        "t3-code" => "T3"
+        "gemini" => "Gemini"
+        "jetbrains" => "JetBrains"
+        "filesystem" => "Folder"
+        _ => label.clone()
+    }
+}
+
+fn import_chip(mut v: ui.View<Msg>, th: Theme, key: str, label: str, active: bool, h: f32, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { th.fg_primary } else { th.bg_track })
+        hover_bg: .Some(if active { th.fg_primary_hover } else { th.bg_elevated })
+        pressed_bg: .Some(if active { th.fg_primary_pressed } else { th.bg_selected })
+        border: .Some(if active { th.fg_primary } else { th.border })
+        border_w: 1.0
+        radius: h * 0.5f32
+        pad: ui.Insets.xy(11.0, 0.0)
+        color: .Some(if active { th.fg_on_primary } else { th.fg_muted })
+        font: import_chip_font()
+        text_align: .Some(.Center)
+        text_trim: .Cap
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: h }, st, move msg)
+}
+
+fn import_chip_font() -> ui.Font { ui.Font.sized(12.0, FACE_BODY_MED) }
+
+/// Source filter chips wrapped onto as many lines as the width needs (rows never overflow).
+fn draw_import_chips(s: FleshState, mut v: ui.View<Msg>, th: Theme, avail_w: f32, chip_h: f32) {
+    let ids: Vec<str> = ["all"]
+    let labels: Vec<str> = ["All ${s.import_resp.projects.len()}"]
+    for i in 0..s.import_resp.source_counts.len() {
+        let c = s.import_resp.source_counts[i].clone()
+        if c.count == 0u64 { continue }
+        labels.push("${c.label} ${c.count}")
+        ids.push(c.id)
+    }
+    let gap = 6.0f32
+    let lines: Vec<Vec<u64>> = []
+    let cur: Vec<u64> = []
+    let used = 0.0f32
+    for i in 0..labels.len() {
+        let w = v.measure_text(labels[i].clone(), import_chip_font()) + 26.0f32
+        if !cur.is_empty() && used + gap + w > avail_w {
+            lines.push(std.mem.take(mut cur))
+            used = 0.0f32
+        }
+        used += if cur.is_empty() { w } else { w + gap }
+        cur.push(i)
+    }
+    lines.push(move cur)
+    v.col("imp_chips", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        for li in 0..lines.len() {
+            v.row_ix(li, ui.Box { w: .Fill, align: .Center, gap }) { mut v =>
+                for ci in 0..lines[li].len() {
+                    let i = lines[li][ci]
+                    import_chip(mut v, th, "chip_${ids[i]}", labels[i], s.import_source == ids[i], chip_h, Msg.ImportSetSource(ids[i].clone()))
+                }
+            }
+        }
+    }
+}
+
+fn draw_import_controls(s: FleshState, mut v: ui.View<Msg>, th: Theme, new_shown: u64, avail_w: f32, is_mobile: bool) {
+    let muted_st = style_muted(mut v, th)
+    let btn_h = if is_mobile { 36.0f32 } else { 29.0f32 }
+    draw_import_chips(s, mut v, th, avail_w, if is_mobile { 34.0f32 } else { 26.0f32 })
+    flesh_switch(mut v, th, "imp_scan_fs", "Also scan ~/repos & code folders", s.import_scan_fs, Msg.ImportToggleScanFs)
+    v.row("imp_bulk", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+        v.text_box("imp_sel_n", if s.import_selected.is_empty() { "Pick the projects to import" } else { "${s.import_selected.len()} selected" }, .Fill, .Hug, muted_st)
+        v.row("imp_bulk_r", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            if !s.import_selected.is_empty() {
+                flesh_button_tall(mut v, th, "imp_clear", "Clear", "ghost", btn_h, Msg.ImportClearSelection)
+            }
+            if new_shown > 0u64 {
+                flesh_button_tall(mut v, th, "imp_all_new", "Select all new ($new_shown)", "secondary", btn_h, Msg.ImportSelectAllNew)
+            }
+        }
+    }
+}
+
+fn draw_import_row(s: FleshState, mut v: ui.View<Msg>, th: Theme, ix: u64, p: flesh.agents.DiscoveredProject, inner_w: f32) {
+    let can = import_can_select(p)
+    let sel = can && s.import_selected.contains(p.path)
+    // Concentric: checkbox radius 6 + padding 8 = row radius 14
+    let row_st = v.style(ui.Style {
+        bg: .Some(if sel { th.bg_selected } else { th.bg_panel })
+        hover_bg: if can { .Some(th.bg_elevated) } else { .Some(th.bg_panel) }
+        border: .Some(if sel { th.border_primary } else { th.border_soft })
+        border_w: 1.0
+        radius: 14.0
+        pad: ui.Insets.all(8.0)
+    })
+    let box_st = v.style(ui.Style {
+        bg: .Some(if sel { th.fg_primary } else { th.bg_track })
+        border: .Some(if sel { th.fg_primary } else if can { th.border_strong } else { th.border_soft })
+        border_w: 1.0
+        radius: 6.0
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(if can { th.fg_primary } else { th.fg_muted })
+        font: ui.Font.sized(13.5, FACE_BODY_SEMI)
+    })
+    let path_st = v.style(ui.Style {
+        color: .Some(th.fg_muted)
+        font: ui.Font.sized(11.5, FACE_MONO_REG)
+    })
+    let muted_st = style_muted(mut v, th)
+    let text_w = inner_w - 18.0f32 - 10.0f32 - 18.0f32
+
+    v.row_ix(ix, ui.Box { w: .Fill, align: .Start, gap: 10.0, style: row_st }) { mut v =>
+        if can { v.on_click(Msg.ImportToggleProject(p.path.clone())) }
+        v.describe(0u8, if sel { "${p.name}, selected" } else if can { "${p.name}, not selected" } else { "${p.name}, already in FLESH" })
+        v.row("cb", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: box_st }) { mut v =>
+            if sel {
+                v.canvas_static("ck", ui.Size { w: 12.0f32, h: 12.0f32 }, { mut ctx =>
+                    let st = ui.canvas.StrokeStyle { width: 1.8f32, ink: th.fg_on_primary, caps: 1u32 }
+                    ctx.line(ui.canvas.Pt.new(2.2f32, 6.2f32), ui.canvas.Pt.new(4.9f32, 9.0f32), st)
+                    ctx.line(ui.canvas.Pt.new(4.9f32, 9.0f32), ui.canvas.Pt.new(9.8f32, 3.2f32), st)
+                })
+            }
+        }
+        v.col("body", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                v.text_box("nm", settings_truncate_label(p.name, (text_w * 0.55f32 / 7.4f32).to_u64()), .Fill, .Hug, name_st)
+                v.row("st", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                    if p.is_archived {
+                        flesh_badge(mut v, th, "arch", "Archived", "warn")
+                    } else if !can {
+                        flesh_badge(mut v, th, "open", "Already in FLESH", "ok")
+                    } else if !p.stack.is_empty() && p.stack != "Generic" {
+                        flesh_badge(mut v, th, "stk", if p.stack == "TypeScript / Node" { "TypeScript" } else { p.stack.clone() }, "muted")
+                    }
+                }
+            }
+            v.text_box("pth", import_short_path(p.path, (text_w / 7.1f32).to_u64()), .Fill, .Hug, path_st)
+            let meta = p.git_branch.clone()
+            if !p.stack.is_empty() && p.stack != "Generic" && !import_is_new(p) {
+                meta = if meta.is_empty() { p.stack.clone() } else { "${p.stack} · $meta" }
+            }
+            if p.skill_count > 0u64 {
+                let sk = "${p.skill_count} skill${if p.skill_count == 1u64 { "" } else { "s" }}"
+                meta = if meta.is_empty() { sk } else { "$meta · $sk" }
+            }
+            if !p.worktrees.is_empty() {
+                let wt = "${p.worktrees.len()} worktree${if p.worktrees.len() == 1u64 { "" } else { "s" }}"
+                meta = if meta.is_empty() { wt } else { "$meta · $wt" }
+            }
+            // Whole badges only: whatever does not fit collapses into "+N"
+            let hits = p.source_hits.len()
+            let shown: u64 = 0u64
+            let used = 0.0f32
+            for hi in 0..hits {
+                let w = import_source_short(p.source_hits[hi].id, p.source_hits[hi].label).len().to_f32() * 6.6f32 + 23.0f32
+                if used + w > text_w - 40.0f32 { break }
+                used += w
+                shown += 1u64
+            }
+            if hits > 0u64 {
+                v.row("src", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                    for hi in 0..shown {
+                        let h = p.source_hits[hi].clone()
+                        flesh_badge(mut v, th, "s_${h.id}", import_source_short(h.id, h.label), "muted")
+                    }
+                    if hits > shown { flesh_badge(mut v, th, "s_more", "+${hits - shown}", "muted") }
+                }
+            }
+            if !meta.is_empty() {
+                v.text_box("meta", settings_truncate_label(meta, (text_w / 6.4f32).to_u64()), .Fill, .Hug, muted_st)
+            }
+        }
+    }
+}
+
+fn draw_import_list(s: FleshState, mut v: ui.View<Msg>, th: Theme, vis: Vec<u64>, inner_w: f32) {
+    let body_st = style_body(mut v, th)
+    if vis.is_empty() {
+        let (head, sub) = if s.import_loading {
+            ("Scanning your local tools...", "Reading project lists from coding agents and editors on this machine.")
+        } else if !s.import_loaded {
+            ("Nothing scanned yet", "Use the refresh button to scan again.")
+        } else if s.import_resp.projects.is_empty() {
+            ("No projects found", "Turn on the folder scan above, or add a project by path.")
+        } else {
+            ("No matches", "Try another search or source.")
+        }
+        v.col("imp_none", ui.Box { w: .Fill, align: .Center, gap: 4.0, pad: ui.Insets.xy(12.0, 28.0) }) { mut v =>
+            v.text("h", head, body_st)
+            flesh_wrapped_text(mut v, "p", sub, inner_w - 24.0f32, ui.Font.sized(12.0, FACE_BODY_REG), th.fg_muted, .Center)
+        }
+        return
+    }
+    let lim = if vis.len() < s.import_limit { vis.len() } else { s.import_limit }
+    v.col("imp_rows", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        for i in 0..lim {
+            draw_import_row(s, mut v, th, vis[i], s.import_resp.projects[vis[i]], inner_w)
+        }
+        if vis.len() > lim {
+            v.row("imp_more_row", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+                flesh_button(mut v, th, "imp_more", "Show more (${vis.len() - lim})", "ghost", Msg.ImportShowMore)
+            }
+        }
+    }
+}
+
+/// Modal listing projects found in other local tools (`POST /api/projects/discover`), with
+/// multi-select import (`POST /api/projects/import`).
+fn draw_import_modal(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
+    if !s.show_import { return }
+    let vw = if v.width() > 1.0f32 { v.width() } else { 1280.0f32 }
+    let vh = if v.height() > 1.0f32 { v.height() } else { 800.0f32 }
+    let is_mobile = vw < 780.0f32
+    // Short viewports (landscape phone, open keyboard) scroll the filters together with the list
+    let roll_filters = is_mobile || vh < 560.0f32
+    let margin = if roll_filters { 8.0f32 } else { 24.0f32 }
+    let card_w = if vw - margin * 2.0f32 > 720.0f32 { 720.0f32 } else { vw - margin * 2.0f32 }
+    let card_h = if vh - margin * 2.0f32 > 680.0f32 && !is_mobile { 680.0f32 } else { vh - margin * 2.0f32 }
+    let inner_w = card_w - 26.0f32
+    let e = anim_ease_panel(if s.import_t < 0.05f32 { 0.05f32 } else { s.import_t }, true)
+
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(ui.Color.with_alpha(th.scrim_rgb, 0.70f32))
+        overlay: true
+        blocks_input: true
+        opacity: e
+    })
+    // Concentric: 8px-radius fields and buttons + 12px padding = 20px
+    let card_st = v.style(ui.Style {
+        bg: .Some(th.bg_overlay)
+        border: .Some(th.border_strong)
+        border_w: 1.0
+        radius: 20.0
+        pad: ui.Insets.all(12.0)
+        clip_children: true
+        shadow_blur: 30.0
+        shadow_dy: 12.0
+        shadow_alpha: theme_shadow(th, 0.6f32)
+    })
+    let title_st = style_card_title(mut v, th)
+    let muted_st = style_muted(mut v, th)
+    let sep_st = style_hairline(mut v, th)
+
+    let vis = import_visible(s)
+    let new_shown: u64 = 0u64
+    for i in 0..vis.len() {
+        if import_is_new(s.import_resp.projects[vis[i]]) { new_shown += 1u64 }
+    }
+    let new_total: u64 = 0u64
+    for i in 0..s.import_resp.projects.len() {
+        if import_is_new(s.import_resp.projects[i]) { new_total += 1u64 }
+    }
+    let sel_n = s.import_selected.len()
+
+    v.stack("import_modal", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        // The modal blocks window-level bindings, so state-sync redraws and Escape are bound again here
+        v.key(ui.KeyIn.Char { ch: 30u32 }, ui.Mods { cmd: true, opt: true, ctrl: true }, Msg.EditNoop)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.GlobalEscape)
+        v.on_click(Msg.CloseImportProjects)
+        v.describe(0u8, "Dismiss import")
+        v.col("imp_pos", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("imp_card", ui.Box { w: .Fixed(card_w), h: .Fixed(card_h), gap: 10.0, style: card_st }) { mut v =>
+                v.describe_dialog()
+                v.row("imp_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.col("imp_ht", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("t", "Import workspaces", title_st)
+                        let sub = if s.import_loading {
+                            "Scanning..."
+                        } else if s.import_loaded {
+                            "${s.import_resp.projects.len()} found · $new_total new"
+                        } else {
+                            "From your other coding tools"
+                        }
+                        v.text("s", sub, muted_st)
+                    }
+                    // 7px-radius icon buttons + 1px + 12px card padding = 20px
+                    v.row("imp_hr", ui.Box { w: .Hug, align: .Center, gap: 4.0, pad: ui.Insets.all(1.0) }) { mut v =>
+                        let icon_sz = if is_mobile { 36.0f32 } else { 30.0f32 }
+                        flesh_icon_button(mut v, th, "imp_rescan", "refresh", "Scan again", s.import_loading, "ghost", icon_sz, Msg.ImportRescan)
+                        flesh_icon_button(mut v, th, "imp_close", "close", "Close import", false, "ghost", icon_sz, Msg.CloseImportProjects)
+                    }
+                }
+                flesh_field(
+                    mut v,
+                    th,
+                    "imp_search",
+                    "Filter by name, path, stack or branch...",
+                    s.import_search_field,
+                    { move ch => Msg.ImportSearchInput(move ch) },
+                )
+                if !roll_filters {
+                    draw_import_controls(s, mut v, th, new_shown, inner_w, is_mobile)
+                }
+                v.rect("imp_sep1", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                v.scroll("imp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                    if roll_filters {
+                        draw_import_controls(s, mut v, th, new_shown, inner_w, is_mobile)
+                    }
+                    draw_import_list(s, mut v, th, vis, inner_w)
+                    if !s.import_resp.warnings.is_empty() && !s.import_loading {
+                        let wn = s.import_resp.warnings.len()
+                        v.text_box("imp_warn", "$wn note${if wn == 1u64 { "" } else { "s" }} from the scan: ${s.import_resp.warnings[0]}", .Fill, .Hug, muted_st)
+                    }
+                }
+                v.rect("imp_sep2", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                if !s.import_error.is_empty() {
+                    flesh_wrapped_text(mut v, "imp_err", s.import_error.clone(), inner_w, ui.Font.sized(12.5, FACE_BODY_MED), th.danger_text, .Start)
+                }
+                v.row("imp_foot", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    let foot_h = if is_mobile { 40.0f32 } else { 32.0f32 }
+                    flesh_button_tall(mut v, th, "imp_cancel", "Cancel", "ghost", foot_h, Msg.CloseImportProjects)
+                    let go_lbl = if s.import_submitting { "Importing..." } else { "Import $sel_n selected" }
+                    let go_kind = if sel_n > 0u64 && !s.import_submitting { "primary" } else { "ghost" }
+                    flesh_button_tall(mut v, th, "imp_go", go_lbl, go_kind, foot_h, Msg.ImportSubmit)
+                }
+            }
+            // Clicks on the card stay on the card instead of reaching the closing backdrop
+            v.on_input({ move ev =>
+                match ev.kind {
+                    ui.InputKind.Down { .. } | ui.InputKind.Up { .. } => ui.Reply.Take
+                    _ => ui.Reply.Pass
+                }
+            })
+        }
+        draw_floating_tooltip(s, mut v, th)
+    }
+}
+
+/// Short-lived result pill ("Imported 3 projects") shown over the workspace after an import.
+fn draw_import_notice(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
+    if s.import_notice.is_empty() || s.show_import { return }
+    let is_mobile = v.width() > 1.0f32 && v.width() < 780.0f32
+    // Concentric capsule: 24px round button (r 12) + 5px padding = r 17
+    let pill_st = v.style(ui.Style {
+        bg: .Some(th.bg_overlay)
+        border: .Some(th.border_strong)
+        border_w: 1.0
+        radius: 17.0
+        pad: ui.Insets { top: 5.0, bottom: 5.0, left: 13.0, right: 5.0 }
+        shadow_blur: 18.0
+        shadow_dy: 6.0
+        shadow_alpha: theme_shadow(th, 0.5f32)
+    })
+    let txt_st = v.style(ui.Style { color: .Some(th.fg_primary), font: ui.Font.sized(12.5, FACE_BODY_MED), text_trim: .Cap })
+    v.col("import_notice", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        pad: ui.Insets { top: if is_mobile { 58.0 } else { 14.0 }, right: 10.0, bottom: 0.0, left: 10.0 }
+    }) { mut v =>
+        v.row("pill", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0, style: pill_st }) { mut v =>
+            flesh_check_icon(mut v, th, "ok")
+            v.text("t", s.import_notice.clone(), txt_st)
+            flesh_icon_button(mut v, th, "x", "close", "Dismiss", false, "ghost_round", 24.0, Msg.ImportDismissNotice)
+        }
+    }
+}

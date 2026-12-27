@@ -30,8 +30,17 @@ fn push_active_settings_outbound(mut app: WebApp) {
     } else {
         app.state.settings_target_machine.trim()
     }
-    if tgt == "all" {
+    if flesh.ui.settings_is_project_scoped(app.state) && !flesh.ui.settings_is_remote(app.state) {
+        let active_s = flesh.ui.settings_read_active(app.state)
+        push_outbound(mut app, "/api/projects/settings-override", std.json.encode(flesh.agents.UpdateProjectSettingsReq {
+            project_id: app.state.settings_target_project.clone()
+            settings: .Some(active_s)
+        }))
+    } else if tgt == "all" {
         push_outbound(mut app, "/api/settings", std.json.encode(app.state.orch.settings))
+        if app.state.mesh.peers.len() > 1u64 {
+            push_outbound(mut app, "/api/mesh/settings/all", "{}")
+        }
     } else {
         let active_s = flesh.ui.settings_read_active(app.state)
         push_outbound(mut app, "/api/mesh/settings/push", std.json.encode(flesh.mesh.SettingsPushReq {
@@ -39,6 +48,9 @@ fn push_active_settings_outbound(mut app: WebApp) {
             settings_json: std.json.encode(active_s)
             reset_to_cluster: false
         }))
+        if app.state.mesh.peers.len() > 1u64 {
+            push_outbound(mut app, "/api/mesh/settings/all", "{}")
+        }
     }
 }
 
@@ -77,6 +89,7 @@ fn execute_radial_action(
         "proj_rm" => handle_web_msg(mut app, flesh.ui.Msg.ProjectRemove(proj_idx), move cmds)
         "sb_toggle" => handle_web_msg(mut app, flesh.ui.Msg.ToggleSidebarCollapse, move cmds)
         "sb_archived" => handle_web_msg(mut app, flesh.ui.Msg.ToggleShowArchivedProjects, move cmds)
+        "sb_import" => handle_web_msg(mut app, flesh.ui.Msg.OpenImportProjects, move cmds)
         "tpl_adaptive" => {
             app.state.pending_confirm_tpl = "adaptive"
             handle_web_msg(mut app, flesh.ui.Msg.ApplyStarterTemplate("adaptive"), move cmds)
@@ -164,6 +177,46 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
             }
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SubmitAddProject, mut cmds)
+            }
+        }
+        flesh.ui.Msg.OpenImportProjects => {
+            let was_loading = app.state.import_loading
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.OpenImportProjects, mut cmds)
+            }
+            if app.state.import_loading && !was_loading {
+                let body = flesh.ui.import_discover_body(app.state)
+                push_outbound(mut app, "/api/projects/discover", body)
+            }
+        }
+        flesh.ui.Msg.ImportRescan => {
+            let was_loading = app.state.import_loading
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ImportRescan, mut cmds)
+            }
+            if app.state.import_loading && !was_loading {
+                let body = flesh.ui.import_discover_body(app.state)
+                push_outbound(mut app, "/api/projects/discover", body)
+            }
+        }
+        flesh.ui.Msg.ImportToggleScanFs => {
+            let was_loading = app.state.import_loading
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ImportToggleScanFs, mut cmds)
+            }
+            if app.state.import_loading && !was_loading {
+                let body = flesh.ui.import_discover_body(app.state)
+                push_outbound(mut app, "/api/projects/discover", body)
+            }
+        }
+        flesh.ui.Msg.ImportSubmit => {
+            let was_submitting = app.state.import_submitting
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ImportSubmit, mut cmds)
+            }
+            if app.state.import_submitting && !was_submitting {
+                let body = flesh.ui.import_request_body(app.state)
+                push_outbound(mut app, "/api/projects/import", body)
             }
         }
         flesh.ui.Msg.RadialRelease { x, y } => {
@@ -421,6 +474,26 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
             }
             push_active_settings_outbound(mut app)
         }
+        flesh.ui.Msg.SetThemeMode(mode) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetThemeMode(mode), mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.SetNoGore(on) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetNoGore(on), mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.SetUiScale { pct, dragging, commit } => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetUiScale { pct, dragging, commit }, mut cmds)
+            }
+            if commit {
+                push_active_settings_outbound(mut app)
+            }
+        }
         flesh.ui.Msg.SetBloodSeepSpeed { pct, dragging, commit } => {
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetBloodSeepSpeed { pct, dragging, commit }, mut cmds)
@@ -437,11 +510,44 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                 push_active_settings_outbound(mut app)
             }
         }
+        flesh.ui.Msg.SetBloodCursorResponse { pct, dragging, commit } => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetBloodCursorResponse { pct, dragging, commit }, mut cmds)
+            }
+            if commit {
+                push_active_settings_outbound(mut app)
+            }
+        }
+        flesh.ui.Msg.InsertAttachmentRef(id) => {
+            for i in 0..app.state.pending_attachments.len() {
+                if app.state.pending_attachments[i].id == id {
+                    let tok = flesh.ui.attachment_inline_token(app.state.pending_attachments[i])
+                    queue_inline_insert(mut app.state, tok)
+                    break
+                }
+            }
+        }
         flesh.ui.Msg.SetAgentTimeout(secs) => {
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetAgentTimeout(secs), mut cmds)
             }
             push_active_settings_outbound(mut app)
+        }
+        flesh.ui.Msg.OpenSettings(tab) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.OpenSettings(tab), mut cmds)
+            }
+            if tab != 0u64 && app.state.mesh.peers.len() > 1u64 {
+                push_outbound(mut app, "/api/mesh/settings/all", "{}")
+            }
+        }
+        flesh.ui.Msg.SelectSettingsTab(tab) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SelectSettingsTab(tab), mut cmds)
+            }
+            if tab != 0u64 && app.state.mesh.peers.len() > 1u64 {
+                push_outbound(mut app, "/api/mesh/settings/all", "{}")
+            }
         }
         flesh.ui.Msg.SelectSettingsMachine(mid) => {
             let target_id = mid.clone()
@@ -453,6 +559,19 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                     machine_id: target_id
                 }))
             }
+            if app.state.mesh.peers.len() > 1u64 {
+                push_outbound(mut app, "/api/mesh/settings/all", "{}")
+            }
+        }
+        flesh.ui.Msg.ResetProjectSettingsToGlobal(pid) => {
+            let pid_c = pid.clone()
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ResetProjectSettingsToGlobal(pid), mut cmds)
+            }
+            push_outbound(mut app, "/api/projects/settings-override", std.json.encode(flesh.agents.UpdateProjectSettingsReq {
+                project_id: pid_c
+                settings: .None
+            }))
         }
         flesh.ui.Msg.ConfigurePeerSettings(mid) => {
             let target_id = mid.clone()
@@ -464,6 +583,9 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                     machine_id: target_id
                 }))
             }
+            if app.state.mesh.peers.len() > 1u64 {
+                push_outbound(mut app, "/api/mesh/settings/all", "{}")
+            }
         }
         flesh.ui.Msg.SyncClusterSettingsNow => {
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
@@ -474,6 +596,29 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                 settings_json: std.json.encode(app.state.orch.settings)
                 reset_to_cluster: false
             }))
+            push_outbound(mut app, "/api/mesh/settings/all", "{}")
+        }
+        flesh.ui.Msg.SyncSingleSetting(field) => {
+            let field_c = field.clone()
+            let was_proj = flesh.ui.settings_is_project_scoped(app.state) && !flesh.ui.settings_is_remote(app.state)
+            let src_s = flesh.ui.settings_read_active(app.state)
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SyncSingleSetting(field), mut cmds)
+            }
+            if was_proj {
+                push_outbound(mut app, "/api/settings", std.json.encode(app.state.orch.settings))
+            } else {
+                push_outbound(mut app, "/api/mesh/settings/sync-field", std.json.encode(flesh.mesh.SyncFieldReq {
+                    field: field_c
+                    settings_json: std.json.encode(src_s)
+                }))
+            }
+        }
+        flesh.ui.Msg.RefreshClusterSettings => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.RefreshClusterSettings, mut cmds)
+            }
+            push_outbound(mut app, "/api/mesh/settings/all", "{}")
         }
         flesh.ui.Msg.ResetMachineToCluster(mid) => {
             let target_id = mid.clone()
@@ -485,6 +630,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                 settings_json: std.json.encode(app.state.orch.settings)
                 reset_to_cluster: true
             }))
+            push_outbound(mut app, "/api/mesh/settings/all", "{}")
         }
         flesh.ui.Msg.CopyText { label, text } => {
             push_outbound(mut app, "__local__:copy_text", text.clone())
@@ -639,7 +785,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
             app.state.orch.is_running = false
             app.state.orch.active_prompt = ""
             flesh.ui.trigger_blood_swell(mut app.state, 1.45f32, -0.35f32)
-            app.state.status_banner = "Severed active run"
+            app.state.status_banner = flesh.ui.run_stopped_banner(app.state)
             push_outbound(mut app, "/api/agent/cancel", "{}")
         }
         flesh.ui.Msg.QueuePromote(id) => {
@@ -859,6 +1005,51 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.MeshRevokePeer(mid), mut cmds)
             }
         }
+        flesh.ui.Msg.MeshLinkDragEnd => {
+            if app.state.mesh_link_drag && !app.state.mesh_link_hover_id.is_empty() && app.state.mesh_link_hover_id != app.state.mesh_link_from {
+                let fid = app.state.mesh_link_from.clone()
+                let tid = app.state.mesh_link_hover_id.clone()
+                push_outbound(
+                    mut app,
+                    "/api/mesh/link",
+                    std.json.encode(flesh.mesh.PeerLinkReq {
+                        from_id: fid
+                        to_id: tid
+                        access: "Full access"
+                    }),
+                )
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.MeshLinkDragEnd, mut cmds)
+            }
+        }
+        flesh.ui.Msg.MeshCommitLink { from_id, to_id, access } => {
+            push_outbound(
+                mut app,
+                "/api/mesh/link",
+                std.json.encode(flesh.mesh.PeerLinkReq {
+                    from_id: from_id.clone()
+                    to_id: to_id.clone()
+                    access: access.clone()
+                }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.MeshCommitLink { from_id, to_id, access }, mut cmds)
+            }
+        }
+        flesh.ui.Msg.MeshRemoveLink { from_id, to_id } => {
+            push_outbound(
+                mut app,
+                "/api/mesh/unlink",
+                std.json.encode(flesh.mesh.PeerUnlinkReq {
+                    from_id: from_id.clone()
+                    to_id: to_id.clone()
+                }),
+            )
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.MeshRemoveLink { from_id, to_id }, mut cmds)
+            }
+        }
         flesh.ui.Msg.MeshToggleLocal => {
             let next_en = !app.state.mesh.local_enabled
             push_outbound(mut app, "/api/mesh/local", std.json.encode(flesh.mesh.LocalEnabledReq { enabled: next_en }))
@@ -870,7 +1061,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
             if app.state.mesh.peers.len() >= 3u64 {
                 let a = app.state.mesh.peers[1].machine_id.clone()
                 let b = app.state.mesh.peers[2].machine_id.clone()
-                push_outbound(mut app, "/api/mesh/link", std.json.encode(flesh.mesh.PeerLinkReq { from_id: a, to_id: b }))
+                push_outbound(mut app, "/api/mesh/link", std.json.encode(flesh.mesh.PeerLinkReq { from_id: a, to_id: b, access: "Full access" }))
             }
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.MeshLinkAllPeers, mut cmds)
@@ -1326,7 +1517,10 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
             if dto.id == snap.project_id {
                 active_idx = i
             }
-            projs.push(flesh.project.sample_profile(dto.name, dto.path, kind))
+            // Keep the daemon's id: imports disambiguate same-named projects ("api", "api-work")
+            let prof = flesh.project.sample_profile(dto.name, dto.path, kind)
+            prof.id = dto.id
+            projs.push(move prof)
         }
         sess.app.state.orch.projects = move projs
         sess.app.state.orch.active_idx = active_idx
@@ -1342,6 +1536,26 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
         sess.app.dirty = true
         1u32
     } catch { std.json.Bad { .. } => 0u32 }
+    std.hot.box_put(handle, move sess)
+    ok
+}
+
+@export("flesh_apply_discover_resp")
+pub fn flesh_apply_discover_resp(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let text = try { std.text.from_utf8_slice(data)? } catch { std.Malformed { .. } => "The daemon sent an unreadable reply" }
+    let ok = if flesh.ui.remote_apply_discover_resp(mut sess.app.state, text) { 1u32 } else { 0u32 }
+    sess.app.dirty = true
+    std.hot.box_put(handle, move sess)
+    ok
+}
+
+@export("flesh_apply_import_resp")
+pub fn flesh_apply_import_resp(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let text = try { std.text.from_utf8_slice(data)? } catch { std.Malformed { .. } => "The daemon sent an unreadable reply" }
+    let ok = if flesh.ui.remote_apply_import_resp(mut sess.app.state, text) { 1u32 } else { 0u32 }
+    sess.app.dirty = true
     std.hot.box_put(handle, move sess)
     ok
 }
@@ -1430,13 +1644,63 @@ pub fn flesh_apply_settings_push(handle: u64, data: [u8]) -> u32 {
     ok
 }
 
+@export("flesh_apply_cluster_settings")
+pub fn flesh_apply_cluster_settings(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let ok = try {
+        let resp = std.json.decode_bytes<flesh.mesh.ClusterSettingsResp>(data)?
+        if resp.ok {
+            sess.app.state.cluster_peer_settings = resp.peers
+            sess.app.dirty = true
+        }
+        1u32
+    } catch { std.json.Bad { .. } => 0u32 }
+    std.hot.box_put(handle, move sess)
+    ok
+}
+
+@export("flesh_apply_sync_field")
+pub fn flesh_apply_sync_field(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let ok = try {
+        let resp = std.json.decode_bytes<flesh.mesh.SyncFieldResp>(data)?
+        if resp.ok {
+            if !resp.peers.is_empty() {
+                sess.app.state.cluster_peer_settings = resp.peers.clone()
+            }
+            if resp.failed_peers.is_empty() {
+                sess.app.state.status_banner = "Synced '${resp.field}' to ${resp.synced_peers} peer(s)"
+            } else {
+                sess.app.state.status_banner = "Synced '${resp.field}' (${resp.synced_peers} ok; offline: ${std.text.join(resp.failed_peers, ", ")})"
+            }
+        } else {
+            sess.app.state.status_banner = if resp.error.is_empty() { "Single-setting sync failed" } else { resp.error }
+        }
+        sess.app.dirty = true
+        1u32
+    } catch { std.json.Bad { .. } => 0u32 }
+    std.hot.box_put(handle, move sess)
+    ok
+}
+
+/// Queues a reference token for the composer; several can queue up before the next frame takes them.
+fn queue_inline_insert(mut s: flesh.ui.FleshState, tok: str) {
+    s.pending_inline_insert = if s.pending_inline_insert.is_empty() {
+        tok.clone()
+    } else {
+        "${s.pending_inline_insert} ${tok}"
+    }
+}
+
 @export("flesh_add_attachment")
 pub fn flesh_add_attachment(handle: u64, data: [u8]) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     let ok = try {
         let att = std.json.decode_bytes<flesh.agents.AttachmentRef>(data)?
         let name = att.name.clone()
+        let tok = flesh.ui.attachment_inline_token(att)
         sess.app.state.pending_attachments.push(move att)
+        queue_inline_insert(mut sess.app.state, tok)
         sess.app.state.status_banner = "Attached $name inline (${sess.app.state.pending_attachments.len()} ready)"
         sess.app.dirty = true
         1u32
@@ -1537,6 +1801,20 @@ pub fn flesh_get_prompt(handle: u64, mut out: [u8]) -> u32 {
     n.to_u32()
 }
 
+/// Moves the queued inline reference tokens (UTF-8) into `out` and returns the byte count (0 if none).
+@export("flesh_take_inline_insert")
+pub fn flesh_take_inline_insert(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let bs = std.bytes.of_str(sess.app.state.pending_inline_insert)
+    let n = if bs.len() < out.len() { bs.len() } else { out.len() }
+    for i in 0..n {
+        out[i] = bs[i]
+    }
+    sess.app.state.pending_inline_insert = ""
+    std.hot.box_put(handle, move sess)
+    n.to_u32()
+}
+
 fn step_panel_t(cur: f32, target_on: bool, dt: f32, open_ms: f32, close_ms: f32) -> (f32, bool) {
     let goal = if target_on { 1.0f32 } else { 0.0f32 }
     let diff = goal - cur
@@ -1625,6 +1903,10 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
     let (ap_next, ap_act) = step_panel_t(sess.app.state.add_proj_t, sess.app.state.show_add_project, dt, 165.0f32, 125.0f32)
     sess.app.state.add_proj_t = ap_next
     if ap_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+
+    let (imp_active, imp_changed) = flesh.ui.import_tick(mut sess.app.state, dt)
+    if imp_active { active = true }
+    if imp_changed { sess.app.dirty = true }
 
     let (eb_next, eb_act) = step_panel_t(sess.app.state.edit_banner_t, sess.app.state.edit_mode, dt, 160.0f32, 125.0f32)
     sess.app.state.edit_banner_t = eb_next
@@ -1767,6 +2049,27 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
         sess.app.state.seg_scope_pos = sc_t; sess.app.dirty = true
     }
 
+    let ps_t: f32 = 0.0f32
+    if sess.app.state.settings_target_project != "all" {
+        let vis_idx: u64 = 0u64
+        for pi in 0..sess.app.state.orch.projects.len() {
+            let pr = sess.app.state.orch.projects[pi].clone()
+            if flesh.agents.orchestrator_is_project_archived(sess.app.state.orch, pr.path) { continue }
+            if pr.id == sess.app.state.settings_target_project {
+                ps_t = (vis_idx + 1u64).to_f32()
+                break
+            }
+            vis_idx += 1u64
+        }
+    }
+    let d_ps = ps_t - sess.app.state.seg_project_scope_pos
+    if d_ps > 0.005f32 || d_ps < -0.005f32 {
+        active = true
+        if dt > 0.0f32 { sess.app.state.seg_project_scope_pos = sess.app.state.seg_project_scope_pos + d_ps * seg_k; sess.app.dirty = true }
+    } else if sess.app.state.seg_project_scope_pos != ps_t {
+        sess.app.state.seg_project_scope_pos = ps_t; sess.app.dirty = true
+    }
+
     let lk_s = sess.app.state.proj_link_kind.clone()
     let lk_t = if lk_s == "repo" { 1.0f32 } else if lk_s == "url" { 2.0f32 } else if lk_s == "ref" { 3.0f32 } else { 0.0f32 }
     let d_lk = lk_t - sess.app.state.seg_link_kind_pos
@@ -1777,7 +2080,8 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
         sess.app.state.seg_link_kind_pos = lk_t; sess.app.dirty = true
     }
 
-    let to_sec = sess.app.state.orch.settings.agent_timeout_sec
+    let act_st = flesh.ui.settings_read_active(sess.app.state)
+    let to_sec = act_st.agent_timeout_sec
     let to_t = if to_sec == 600u64 { 1.0f32 } else if to_sec == 1800u64 { 2.0f32 } else if to_sec == 3600u64 { 3.0f32 } else { 0.0f32 }
     let d_to = to_t - sess.app.state.seg_timeout_pos
     if d_to > 0.005f32 || d_to < -0.005f32 {
@@ -1787,11 +2091,43 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
         sess.app.state.seg_timeout_pos = to_t; sess.app.dirty = true
     }
 
+    let st_t = flesh.ui.settings_tab_shown(sess.app.state).to_f32()
+    let d_st = st_t - sess.app.state.seg_settings_tab_pos
+    if d_st > 0.005f32 || d_st < -0.005f32 {
+        active = true
+        if dt > 0.0f32 { sess.app.state.seg_settings_tab_pos = sess.app.state.seg_settings_tab_pos + d_st * seg_k; sess.app.dirty = true }
+    } else if sess.app.state.seg_settings_tab_pos != st_t {
+        sess.app.state.seg_settings_tab_pos = st_t; sess.app.dirty = true
+    }
+
+    let tm_t = if act_st.theme_mode == "light" { 1.0f32 } else { 0.0f32 }
+    let d_tm = tm_t - sess.app.state.seg_theme_mode_pos
+    if d_tm > 0.005f32 || d_tm < -0.005f32 {
+        active = true
+        if dt > 0.0f32 { sess.app.state.seg_theme_mode_pos = sess.app.state.seg_theme_mode_pos + d_tm * seg_k; sess.app.dirty = true }
+    } else if sess.app.state.seg_theme_mode_pos != tm_t {
+        sess.app.state.seg_theme_mode_pos = tm_t; sess.app.dirty = true
+    }
+
+    let ng_t = if act_st.no_gore { 1.0f32 } else { 0.0f32 }
+    let d_ng = ng_t - sess.app.state.seg_no_gore_pos
+    if d_ng > 0.005f32 || d_ng < -0.005f32 {
+        active = true
+        if dt > 0.0f32 { sess.app.state.seg_no_gore_pos = sess.app.state.seg_no_gore_pos + d_ng * seg_k; sess.app.dirty = true }
+    } else if sess.app.state.seg_no_gore_pos != ng_t {
+        sess.app.state.seg_no_gore_pos = ng_t; sess.app.dirty = true
+    }
+
+    if flesh.ui.tick_model_drag_springs(mut sess.app.state, dt) {
+        active = true
+        if dt > 0.0f32 { sess.app.dirty = true }
+    }
+
     // 3. Active run visceral flesh & blood death sequence (~720ms)
     if sess.app.state.active_die_t > 0.0f32 {
         active = true
         if dt > 0.0f32 {
-            let next_d = sess.app.state.active_die_t + dt / 720.0f32
+            let next_d = sess.app.state.active_die_t + dt / flesh.ui.run_death_ms(sess.app.state)
             if next_d >= 1.0f32 {
                 sess.app.state.active_die_t = 0.0f32
                 sess.app.state.dying_prompt = ""
@@ -1903,6 +2239,7 @@ pub fn flesh_get_cursor(handle: u64) -> u32 {
         || sess.app.state.sub_ctx_open
         || sess.app.state.show_model_picker
         || sess.app.state.show_add_project
+        || sess.app.state.show_import
     let code = if !modal_open && (sess.app.state.sidebar_resizing || sess.app.state.sidebar_resize_hover) {
         1u32
     } else if !sess.app.state.drag_model_id.is_empty() || sess.app.state.drag_queue_id != 0u64 || sess.app.state.drag_sub_queue_id != 0u64 {
@@ -1920,6 +2257,28 @@ pub fn flesh_get_cursor(handle: u64) -> u32 {
 /// Packs ambient blood fluid settings into a u32 for instant live sync into WebGL2:
 ///   bits 0..15  = blood_seep_speed_pct (0..100, default 5)
 ///   bits 16..31 = blood_fade_reach_pct (0..100, default 65)
+/// Active palette flags for the web host: bit 0 = light, bit 1 = business (no gore).
+/// Kept out of `flesh_get_blood_config` because `host.js` reads both of its 16-bit halves as percentages.
+@export("flesh_get_theme_flags")
+pub fn flesh_get_theme_flags(handle: u64) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let light = if sess.app.state.orch.settings.theme_mode == "light" { 1u32 } else { 0u32 }
+    let clean = if sess.app.state.orch.settings.no_gore { 2u32 } else { 0u32 }
+    std.hot.box_put(handle, move sess)
+    light | clean
+}
+
+/// Presets the theme from the page's cached value (same bits as `flesh_get_theme_flags`) so the first
+/// frames before the settings snapshot arrives are not painted in the default dark palette.
+@export("flesh_set_theme_flags")
+pub fn flesh_set_theme_flags(handle: u64, flags: u32) {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return }
+    sess.app.state.orch.settings.theme_mode = if (flags & 1u32) != 0u32 { "light" } else { "dark" }
+    sess.app.state.orch.settings.no_gore = (flags & 2u32) != 0u32
+    sess.app.dirty = true
+    std.hot.box_put(handle, move sess)
+}
+
 @export("flesh_get_blood_config")
 pub fn flesh_get_blood_config(handle: u64) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return (65u32 << 16u32) | 5u32 }
@@ -1929,6 +2288,15 @@ pub fn flesh_get_blood_config(handle: u64) -> u32 {
     let fc = if f > 100u64 { 100u32 } else { f.to_u32() }
     std.hot.box_put(handle, move sess)
     (fc << 16u32) | sc
+}
+
+/// Cursor responsiveness of the background blood (0 = off, 55 = default, 100 = vivid).
+@export("flesh_get_blood_cursor_pct")
+pub fn flesh_get_blood_cursor_pct(handle: u64) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 55u32 }
+    let c = sess.app.state.orch.settings.blood_cursor_response_pct
+    std.hot.box_put(handle, move sess)
+    if c > 100u64 { 100u32 } else { c.to_u32() }
 }
 
 @export("flesh_pop_blood_swell")

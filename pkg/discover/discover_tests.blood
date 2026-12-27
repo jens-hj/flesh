@@ -1,0 +1,140 @@
+namespace flesh.discover
+
+test "agent indexes, file URIs and worktrees merge without leaking unrelated fields" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.MemFs } {
+        let home = "/home/test"
+        let path = "/home/test/my app"
+        for dir in [".claude/projects/encoded", ".codex/sessions/2026/12/05", ".gemini/antigravity-cli/brain/abc",
+                    ".gemini/tmp/demo", ".config/Code/User/globalStorage", ".config/JetBrains/Idea/options",
+                    ".local/share/opencode/storage/project", "my app/.git/worktrees/feat", "my app/.agents/skills/test", "feat"] {
+            std.sys.Fs.make_dir_all("$home/$dir")?
+        }
+        std.sys.Fs.symlink(path, "$home/alias")?
+        std.sys.write_text("$home/.claude.json", r#"{"projects":{"/home/test/alias":{"token":"HIDDEN"}}}"#)?
+        std.sys.write_text("$home/.claude/history.jsonl", r#"{"project":"/home/test/my app/","sessionId":"abc","timestamp":1700000001000,"display":"HIDDEN"}"#)?
+        std.sys.write_text("$home/.claude/projects/encoded/sessions-index.json", r#"{"originalPath":"/home/test/my app","entries":[{"sessionId":"abc"}]}"#)?
+        std.sys.write_text("$home/.codex/config.toml", "[projects.\"/home/test/my app\"]\n[projects.'/gone']")?
+        std.sys.write_text("$home/.codex/sessions/2026/12/05/rollout-abc.jsonl", r#"{"type":"session_meta","payload":{"cwd":"/home/test/feat","id":"codex-123"}} "#)?
+        std.sys.write_text("$home/.gemini/antigravity-cli/brain/abc/metadata.json", r#"{"workspaceUri":"file:///home/test/my%20app"}"#)?
+        std.sys.write_text("$home/.gemini/projects.json", r#"{"projects":{"/home/test/my app":"a"}}"#)?
+        std.sys.write_text("$home/.config/Code/User/globalStorage/storage.json", r#"{"entries":[{"folderUri":"file:///home/test/my%20app"},{"folderUri":"vscode-remote://ignored"}]}"#)?
+        std.sys.write_text("$home/.config/JetBrains/Idea/options/recentProjects.xml", "<entry key=\"$$USER_HOME$$/my app\"/>")?
+        std.sys.write_text("$home/.local/share/opencode/storage/project/a.json", r#"{"worktree":"/home/test/my app"}"#)?
+        std.sys.write_text("$path/.git/config", "[remote \"origin\"]\nurl = https://user:HIDDEN@example.com/repo.git")?
+        std.sys.write_text("$path/.git/HEAD", "ref: refs/heads/main")?
+        std.sys.write_text("$home/feat/.git", "gitdir: ../my app/.git/worktrees/feat")?
+        std.sys.write_text("$path/.mcp.json", r#"{"mcpServers":{"server":{"env":{"TOKEN":"HIDDEN"}}}}"#)?
+        std.sys.write_text("$path/AGENTS.md", "HIDDEN")?
+        std.sys.write_text("$path/.agents/skills/test/SKILL.md", "HIDDEN")?
+        std.sys.write_text("$path/Cargo.toml", "")?
+        let r = discover_all(home, flesh.agents.DiscoverProjectsReq {})
+        assert r.projects.len() == 1
+        let p = r.projects[0]
+        assert p.path == path && p.stack == "Rust"
+        assert p.sources == ["claude", "codex", "opencode", "gemini", "antigravity", "vscode", "jetbrains"]
+        assert p.last_active_unix == 1700000001 && p.source_hits[0].session_count == 1
+        assert p.worktrees == ["/home/test/feat"] && p.git_branch == "main"
+        assert p.instruction_files.contains("AGENTS.md") && p.skill_count == 1
+        assert p.git_remote == "https://example.com/repo.git" && p.mcp_servers == ["server"]
+        assert !std.json.encode(r).contains("HIDDEN")
+        let all = discover_all(home, flesh.agents.DiscoverProjectsReq { sources: ["codex"], include_missing: true })
+        assert all.projects.len() == 2
+        assert !all.projects[0].exists
+    }
+}
+
+test "WAL snapshot reads active projects, excludes deleted entries, counts threads and cleans up" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/.t3/userdata")?
+        std.sys.Fs.make_dir_all("/repo")?
+        let file = "/h/.t3/userdata/statev2.sqlite"
+        let db = bsqlite.Database.open_writer(file, "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE projection_projects(project_id TEXT, workspace_root TEXT, deleted_at TEXT); CREATE TABLE projection_threads(project_id TEXT, updated_at INTEGER, deleted_at TEXT); INSERT INTO projection_projects VALUES('a','/repo',NULL),('b','/gone','deleted'); INSERT INTO projection_threads VALUES('a',12,NULL),('a',20,NULL),('a',42,'deleted')")?
+        let wal = std.sys.Fs.read("$file-wal")?
+        let r = discover_all("/h", flesh.agents.DiscoverProjectsReq { sources: ["t3-code"], include_missing: true })
+        assert r.warnings.is_empty()
+        assert r.projects.len() == 1 && r.projects[0].source_hits[0].session_count == 2
+        assert r.projects[0].last_active_unix == 20
+        assert std.sys.Fs.read("$file-wal")? == wal
+        assert std.sys.Fs.list("/h/.cache/flesh/import-tmp")?.is_empty()
+        std.sys.write_text("/h/.t3/userdata/state.sqlite", "malformed")?
+        let again = discover_all("/h", flesh.agents.DiscoverProjectsReq { sources: ["t3-code"] })
+        assert again.warnings.len() == 1 && again.projects.len() == 1
+        assert std.sys.Fs.list("/h/.cache/flesh/import-tmp")?.is_empty()
+    }
+}
+
+test "filesystem scan is opt-in and does not descend into dependency directories" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/repos/org/repo/.git")?
+        std.sys.Fs.make_dir_all("/h/repos/node_modules/dep/.git")?
+        assert discover_all("/h", flesh.agents.DiscoverProjectsReq {}).projects.is_empty()
+        let r = discover_all("/h", flesh.agents.DiscoverProjectsReq { scan_filesystem: true })
+        assert r.projects.len() == 1 && r.projects[0].path == "/h/repos/org/repo"
+    }
+}
+
+// Explicit local smoke test. Never read a developer's real indexes in the regular test suite.
+test "opt-in local discovery smoke test reports aggregate counts only" {
+    provide { std.sys.Host } {
+        assert discover_all("", flesh.agents.DiscoverProjectsReq {}).projects.is_empty()
+        if (std.sys.Env.var("FLESH_DISCOVERY_SMOKE") ?? "") == "1" {
+            let home = std.sys.Env.var("HOME") ?? ""
+            let r = discover_all(home, flesh.agents.DiscoverProjectsReq {})
+            std.sys.Stdio.eprintln("Discovery: ${r.projects.len()} directories in ${r.duration_ms} ms")
+            for c in r.source_counts {
+                if c.available { std.sys.Stdio.eprintln("${c.id} ${c.count}") }
+            }
+            for w in r.warnings { std.sys.Stdio.eprintln(w) }
+            assert !r.projects.is_empty()
+        }
+    }
+}
+
+test "editor workspace, extensions and secondary indexes merge their directory metadata" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.MemFs } {
+        let home = "/h"
+        let global = "$home/.config/Cursor/User/globalStorage"
+        std.sys.Fs.make_dir_all("$global/saoudrizwan.claude-dev/state")?
+        std.sys.Fs.make_dir_all("$global/rooveterinaryinc.roo-cline/state")?
+        std.sys.Fs.make_dir_all("/repos/app")?
+        std.sys.Fs.make_dir_all("/repos/library")?
+        std.sys.Fs.make_dir_all("/h/.local/share/zed/db/0-stable")?
+        std.sys.Fs.make_dir_all("/h/.local/share/opencode")?
+        std.sys.Fs.make_dir_all("/h/.local/share/goose/sessions")?
+        std.sys.Fs.make_dir_all("/h/.warp/launch_configurations")?
+        std.sys.write_text("/repos/demo.code-workspace", r#"{"folders":[{"path":"app"},{"path":"library"}]}"#)?
+        std.sys.write_text("$global/saoudrizwan.claude-dev/state/taskHistory.json", r#"[{"cwdOnTaskInitialization":"/repos/app","task":"HIDDEN"}]"#)?
+        std.sys.write_text("$global/rooveterinaryinc.roo-cline/state/taskHistory.json", r#"[{"cwdOnTaskInitialization":"/repos/app"}]"#)?
+        std.sys.write_text("/h/.warp/launch_configurations/demo.yaml", "    cwd: /repos/app")?
+        std.sys.write_text("/repos/app/.aider.chat.history.md", "HIDDEN")?
+        {
+            let db = bsqlite.Database.open_writer("$global/state.vscdb", "")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(r#"CREATE TABLE ItemTable(key TEXT, value TEXT); INSERT INTO ItemTable VALUES('history.recentlyOpenedPathsList','{"entries":[{"workspace":{"configPath":"file:///repos/demo.code-workspace"}}]}')"#)?
+        }
+        {
+            let db = bsqlite.Database.open_writer("/h/.local/share/zed/db/0-stable/db.sqlite", "")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(r#"CREATE TABLE workspaces(paths TEXT); INSERT INTO workspaces VALUES('["/repos/app"]')"#)?
+        }
+        {
+            let db = bsqlite.Database.open_writer("/h/.local/share/opencode/opencode.db", "")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE project(worktree TEXT); INSERT INTO project VALUES('/repos/app')")?
+        }
+        {
+            let db = bsqlite.Database.open_writer("/h/.local/share/goose/sessions/sessions.db", "")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE sessions(working_dir TEXT); INSERT INTO sessions VALUES('/repos/app')")?
+        }
+        let r = discover_all(home, flesh.agents.DiscoverProjectsReq {})
+        assert r.warnings.is_empty()
+        assert r.projects.len() == 1
+        let p = r.projects[0]
+        assert p.sources == ["opencode", "cursor", "cline", "roo", "zed", "goose", "warp", "aider"]
+        assert p.extra_links.len() == 1 && p.extra_links[0].target == "/repos/library"
+        assert !std.json.encode(r).contains("HIDDEN")
+    }
+}

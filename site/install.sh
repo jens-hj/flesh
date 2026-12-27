@@ -5,7 +5,7 @@
 #   curl -fsSL https://flesh.sh/install.sh | sh -s -- 'flesh-pair://v1/...'
 #   curl -fsSL https://flesh.sh/install.sh | sh -s -- --yes
 #   curl -fsSL https://flesh.sh/install.sh | sh -s -- --uninstall
-#   FLESH_VERSION=0.1.1 curl -fsSL https://flesh.sh/install.sh | sh
+#   FLESH_VERSION=0.1.2 curl -fsSL https://flesh.sh/install.sh | sh
 set -eu
 
 REPO="${FLESH_REPO:-jens-hj/flesh}"
@@ -423,6 +423,8 @@ EOF
   if command -v systemctl >/dev/null 2>&1; then
     UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     mkdir -p "$UNIT_DIR"
+    USER_NAME="$(id -un 2>/dev/null || basename "$HOME")"
+    SVC_PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${HOME}/.bun/bin:${HOME}/.nix-profile/bin:/etc/profiles/per-user/${USER_NAME}/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin"
     cat >"$UNIT_DIR/flesh-daemon.service" <<EOF
 [Unit]
 Description=FLESH Dynamic Agent Orchestrator Daemon
@@ -431,7 +433,7 @@ After=network-online.target
 [Service]
 Type=simple
 Environment=HOME=${HOME}
-Environment=PATH=${HOME}/.local/bin:${HOME}/.cargo/bin:${HOME}/.bun/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=${SVC_PATH}
 ExecStart=${FLESH_HOME}/bin/flesh-daemon --port ${PORT} --web-root ${FLESH_HOME}/web
 Restart=on-failure
 RestartSec=1
@@ -476,7 +478,7 @@ done
 # Auto-join existing FLESH Ed25519 mesh cluster if pairing URI was passed
 if [ -n "$PAIR_URI" ]; then
   say "Joining FLESH Ed25519 mesh cluster..."
-  curl -sfX POST "http://127.0.0.1:${PORT}/api/mesh/join" \
+  curl -q -H "@$HOME/.config/flesh/mesh/owner.header" -sfX POST "http://127.0.0.1:${PORT}/api/mesh/join" \
     -H 'Content-Type: application/json' \
     -d "{\"uri\":\"${PAIR_URI}\"}" >/dev/null \
     && say "Linked cleanly into cluster!" \

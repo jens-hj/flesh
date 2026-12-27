@@ -588,6 +588,7 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
       const live = new Set()
       let baseIx = 0, ovIx = 0
       for (const c of frame.controls) {
+        if (typeof c.name === 'string' && c.name.startsWith('__flesh_bleed:')) continue
         live.add(c.id)
         const isOverlay = !!(c.flags & CTRL_OVERLAY)
         const host = (isOverlay && accessOverlay) ? accessOverlay : access
@@ -934,15 +935,20 @@ export async function start(opts = {}) {
     y: typeof window !== 'undefined' ? window.innerHeight * 0.80 : 640,
   }
   let lastBloodCfgPacked = -1
+  let lastBloodCursorPct = -1
   function syncBloodConfig() {
     const br = typeof window !== 'undefined' ? window.__fleshWasm : null
     if (!br || typeof br.exports?.flesh_get_blood_config !== 'function' || !bloodFluid?.setConfig) return
     const packed = br.exports.flesh_get_blood_config(br.handle) >>> 0
-    if (packed === lastBloodCfgPacked) return
+    const cursorPct = typeof br.exports.flesh_get_blood_cursor_pct === 'function'
+      ? br.exports.flesh_get_blood_cursor_pct(br.handle) >>> 0
+      : 55
+    if (packed === lastBloodCfgPacked && cursorPct === lastBloodCursorPct) return
     lastBloodCfgPacked = packed
+    lastBloodCursorPct = cursorPct
     const seepPct = packed & 0xffff
     const spreadPct = (packed >>> 16) & 0xffff
-    bloodFluid.setConfig({ seepPct, spreadPct })
+    bloodFluid.setConfig({ seepPct, spreadPct, cursorPct })
   }
 
   function drainBloodSwells() {
@@ -1071,10 +1077,36 @@ export async function start(opts = {}) {
       frame.pointerFocus = lastInputWasPointer
       paint(frame)
       sync(frame, type === ev.down)
-      mdPrompt?.sync(frame)
+      mdPrompt?.sync(frame, uiScale)
       syncCursor()
       syncBloodConfig()
       drainBloodSwells()
+      if (bloodFluid?.setExtraEmitters) {
+        // resize() already measured the surface. Avoid forcing layout after sync().
+        const cssW = width * uiScale || 1
+        const cssH = height * uiScale || 1
+        const bleedList = []
+        if (Array.isArray(frame?.controls)) {
+          for (const c of frame.controls) {
+            if (typeof c.name !== 'string' || !c.name.startsWith('__flesh_bleed:')) continue
+            const [rx, ry, rw, rh] = c.rect
+            const cx = (rx + rw * 0.5) * uiScale
+            const cy = (ry + rh * 0.5) * uiScale
+            // Usage bars scrolled beneath the header must not bleed through it; header anchors (`h`) may
+            const minY = c.name.endsWith('h') ? 0 : 44
+            if (rh <= 0 || cy < minY || cy > cssH - 8 || cx < 0 || cx > cssW) continue
+            const rawPct = parseInt(c.name.slice(14), 10)
+            const intensity = Number.isFinite(rawPct) ? Math.max(0.2, Math.min(1.0, rawPct / 100)) : 0.55
+            bleedList.push({
+              u: cx / cssW,
+              v: 1 - cy / cssH,
+              spanU: (rw * uiScale) / cssW,
+              intensity,
+            })
+          }
+        }
+        bloodFluid.setExtraEmitters(bleedList)
+      }
       radialOverlay?.sync()
     } catch (err) {
       failRuntime(err, serial === 0)
@@ -1117,20 +1149,45 @@ export async function start(opts = {}) {
     return captureScroll || (before !== null && frameDigest(after) !== before)
   }
 
-  function resize() {
+  let uiScale = 1
+  const applyAccessScale = () => {
+    for (const box of [access, accessOverlay]) {
+      if (!box?.style) continue
+      if (uiScale === 1) {
+        box.style.transform = ''
+        box.style.transformOrigin = ''
+        box.style.width = '100%'
+        box.style.height = '100%'
+      } else {
+        box.style.transformOrigin = '0 0'
+        box.style.transform = `scale(${uiScale})`
+        box.style.width = `${width}px`
+        box.style.height = `${height}px`
+      }
+    }
+    if (lastFrame) mdPrompt?.sync(lastFrame, uiScale)
+  }
+
+  function resize(force = false) {
     if (tornDown || ui.dead) return
-    const nextW = posFinite(surface.clientWidth)
-    const nextH = fixedHeight || posFinite(surface.clientHeight)
+    const cssW = posFinite(surface.clientWidth)
+    const cssH = fixedHeight || posFinite(surface.clientHeight)
     const rawDpr = typeof devicePixelRatio === 'number' ? posFinite(devicePixelRatio) : 0
-    const nextS = Math.min(rawDpr || 1, 3)
-    if (!nextW || !nextH || (nextW === width && nextH === height && nextS === scale)) return
+    const baseDpr = Math.min(rawDpr || 1, 3)
+    const nextW = cssW / uiScale
+    const nextH = cssH / uiScale
+    const nextS = baseDpr * uiScale
+    if (!cssW || !cssH || (!force && nextW === width && nextH === height && nextS === scale)) return
     width = nextW
     height = nextH
     scale = nextS
+    const pxW = Math.max(1, Math.round(cssW * baseDpr))
+    const pxH = Math.max(1, Math.round(cssH * baseDpr))
     for (const canvas of surface.querySelectorAll('canvas')) {
-      canvas.width = Math.round(width * scale)
-      canvas.height = Math.round(height * scale)
+      canvas.width = pxW
+      canvas.height = pxH
     }
+    applyAccessScale()
     send(ev.resize, 0, Math.round(width * 16), Math.round(height * 16))
   }
 
@@ -1198,7 +1255,7 @@ export async function start(opts = {}) {
     )
     bloodFluid = createBloodFluid(el('blood-fluid'))
     if (typeof window !== 'undefined') window.__fleshBlood = bloodFluid
-    radialOverlay = createRadialOverlay(surface)
+    radialOverlay = createRadialOverlay(surface, () => uiScale)
     let lastBloodX = NaN
     let lastBloodY = NaN
     listen(window, 'pointermove', e => {
@@ -1220,6 +1277,7 @@ export async function start(opts = {}) {
         if (!tornDown && !ui.dead) send(EV.tick, 0, 0, 0)
         mdPrompt?.textarea?.focus({ preventScroll: true })
       },
+      () => uiScale,
     )
     setText('status', `Blood / Wasm / ${kind}`)
     setText('renderer', kind === 'WebGPU' ? 'WebGPU uses the shared WGSL shader' : 'Canvas 2D draws the shapes here')
@@ -1284,10 +1342,20 @@ export async function start(opts = {}) {
         send(ev.cancel)
       }
     }
+    const press = (pt, target) => {
+      const frame = send(ev.down, 0, pt[0], pt[1])
+      if (frame && !tornDown && !access.contains(target) && !accessOverlay.contains(target)
+          && (!frame.focus || (!access.contains(document.activeElement) && !accessOverlay.contains(document.activeElement)))
+          && document.activeElement !== surface) {
+        surface.focus?.({ preventScroll: true })
+      }
+    }
     const onPointerUp = e => {
-      if (textSel?.onPointerUp(e)) {
+      if (pointer === e.pointerId && textSel?.onPointerUp(e)) {
+        const pressed = !touchScroll || touchScroll.dragging
+        touchScroll = null
         releasePointer()
-        send(ev.cancel)
+        if (pressed) send(ev.cancel)
         return
       }
       if (rightDragId !== null && e.pointerId === rightDragId) {
@@ -1295,10 +1363,11 @@ export async function start(opts = {}) {
         return
       }
       if (pointer === null || pointer !== e.pointerId) return
-      const wasScrolling = !!(touchScroll && touchScroll.scrolling)
+      const touch = touchScroll
       touchScroll = null
       releasePointer()
-      if (wasScrolling) return
+      if (touch?.scrolling) return
+      if (touch && !touch.dragging) press(touch.pt, touch.target)
       if (!point(ev.up, e)) send(ev.cancel)
     }
     const onPointerCancel = e => {
@@ -1313,6 +1382,7 @@ export async function start(opts = {}) {
         return
       }
       if (pointer === null || e.pointerId !== pointer) return
+      textSel?.clear()
       touchScroll = null
       releasePointer()
       send(ev.cancel)
@@ -1408,12 +1478,14 @@ export async function start(opts = {}) {
         return
       }
       if (e.target?.closest?.('.flesh-cite-pill')) return
-      textSel?.onPointerDown(e)
       e.preventDefault()
       const pt = readPoint(e)
       if (!pt) return
+      textSel?.onPointerDown(e)
+      // Some Blood controls apply a value immediately on Down, even if a
+      // subsequent Cancel arrives. Defer touch Down until tap or drag intent.
       touchScroll = e.pointerType === 'touch'
-        ? { x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, scrolling: false, pt }
+        ? { x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, target: e.target, pt }
         : null
       let captured = false
       if (typeof surface.setPointerCapture === 'function') {
@@ -1433,12 +1505,28 @@ export async function start(opts = {}) {
           window.removeEventListener('pointercancel', onPointerCancel, capture)
         }
       }
-      const frame = send(ev.down, 0, pt[0], pt[1])
-      if (frame && !tornDown && !access.contains(e.target) && !accessOverlay.contains(e.target)
-          && (!frame.focus || (!access.contains(document.activeElement) && !accessOverlay.contains(document.activeElement)))
-          && document.activeElement !== surface) {
-        surface.focus?.({ preventScroll: true })
+      if (!touchScroll) press(pt, e.target)
+    })
+    // Coalesce high-frequency pointermove events (e.g. 1000Hz mice on Linux WebKitGTK) to 1 per rAF
+    let pendingMovePt = null
+    let pendingMoveRaf = 0
+    const flushPendingMove = () => {
+      if (pendingMoveRaf) {
+        cancelAnimationFrame(pendingMoveRaf)
+        pendingMoveRaf = 0
       }
+      if (!pendingMovePt || tornDown || ui.dead) {
+        pendingMovePt = null
+        return
+      }
+      const pt = pendingMovePt
+      pendingMovePt = null
+      send(ev.move, 0, pt[0], pt[1])
+    }
+    cleanups.push(() => {
+      if (pendingMoveRaf) cancelAnimationFrame(pendingMoveRaf)
+      pendingMoveRaf = 0
+      pendingMovePt = null
     })
     listen(surface, 'pointermove', e => {
       if (radialOverlay?.isOpen()) {
@@ -1455,26 +1543,49 @@ export async function start(opts = {}) {
       if (touchScroll && pointer === e.pointerId) {
         const dxTotal = e.clientX - touchScroll.x
         const dyTotal = e.clientY - touchScroll.y
-        if (!touchScroll.scrolling && Math.hypot(dxTotal, dyTotal) > 8) {
-          touchScroll.scrolling = true
-          send(ev.cancel)
+        if (!touchScroll.scrolling && !touchScroll.dragging) {
+          if (Math.hypot(dxTotal, dyTotal) <= 8) return
+          textSel?.clear()
+          // The current ABI exposes flesh_slider's 28px input row as a
+          // group. Only lock to it for an unambiguous horizontal gesture.
+          const [px, py] = touchScroll.pt
+          const slider = Math.abs(dxTotal) > Math.abs(dyTotal) * 1.5 &&
+            lastFrame?.controls.some(({ role, rect: [x, y, w, h] }) =>
+              role === ROLE.group && h === 28 && w >= 150 &&
+              px >= x * 16 && px <= (x + w) * 16 && py >= y * 16 && py <= (y + h) * 16)
+          if (slider) {
+            touchScroll.dragging = true
+            press(touchScroll.pt, touchScroll.target)
+          } else {
+            touchScroll.scrolling = true
+          }
         }
         if (touchScroll.scrolling) {
           const dx = e.clientX - touchScroll.lastX
           const dy = e.clientY - touchScroll.lastY
           touchScroll.lastX = e.clientX
           touchScroll.lastY = e.clientY
-          const sx = clampI32(dx * 16)
-          const sy = clampI32(dy * 16)
+          const sx = clampI32(dx * 16 / uiScale)
+          const sy = clampI32(dy * 16 / uiScale)
           if (sx !== 0 || sy !== 0) {
             dispatchScroll(touchScroll.pt, sx, sy)
           }
           return
         }
       }
-      if (e.isPrimary && (pointer === null || e.pointerId === pointer)) point(ev.move, e)
+      if (e.isPrimary && (pointer === null || e.pointerId === pointer)) {
+        const pt = readPoint(e)
+        if (!pt) return
+        pendingMovePt = pt
+        if (!pendingMoveRaf) {
+          pendingMoveRaf = requestAnimationFrame(flushPendingMove)
+        }
+      }
     })
-    listen(surface, 'pointerup', onPointerUp)
+    listen(surface, 'pointerup', e => {
+      flushPendingMove()
+      onPointerUp(e)
+    })
     listen(surface, 'dblclick', e => {
       if (tornDown || ui.dead || isNativeEditable(e.target)) return
       textSel?.onDblClick(e)
@@ -1701,22 +1812,34 @@ export async function start(opts = {}) {
     listen(window, 'blur', () => {
       ctrlHeld = false
       updateMorphTarget()
+      touchScroll = null
+      textSel?.clear()
       releasePointer()
       send(ev.cancel)
     })
     observer = new ResizeObserver(resize)
     observer.observe(surface)
     listen(window, 'resize', resize)
-    if (window.visualViewport) {
+    if (window.visualViewport && !fixedHeight) {
+      // Safari pans the visual viewport independently of the layout viewport
+      // when the keyboard opens. Keep canvas, accessibility and editor together.
+      const vv = window.visualViewport
       const onVv = () => {
-        const vv = window.visualViewport
-        if (vv && vv.height > 100) {
-          surface.style.height = `${Math.round(vv.height)}px`
-        }
+        if (vv.height <= 100 || vv.width <= 0 || Math.abs(vv.scale - 1) >= 0.01) return
+        const top = 'var(--safe-top, env(safe-area-inset-top, 0px))'
+        const left = 'var(--safe-left, env(safe-area-inset-left, 0px))'
+        const right = 'var(--safe-right, env(safe-area-inset-right, 0px))'
+        const bottom = window.innerHeight - vv.height > 120
+          ? '0px' : 'var(--safe-bottom, env(safe-area-inset-bottom, 0px))'
+        surface.style.top = `calc(${vv.offsetTop || 0}px + ${top})`
+        surface.style.left = `calc(${vv.offsetLeft || 0}px + ${left})`
+        surface.style.width = `calc(${vv.width}px - ${left} - ${right})`
+        surface.style.height = `calc(${vv.height}px - ${top} - ${bottom})`
         resize()
       }
-      listen(window.visualViewport, 'resize', onVv)
-      listen(window.visualViewport, 'scroll', onVv)
+      listen(vv, 'resize', onVv)
+      listen(vv, 'scroll', onVv)
+      onVv()
     }
     listen(window, 'pagehide', e => {
       if (e.persisted) return
@@ -1795,6 +1918,14 @@ export async function start(opts = {}) {
       if (!tornDown && !ui.dead) send(EV.tick, 0, 0, 0)
     }
     window.__fleshSetFonts = applyFonts
+    window.__fleshSetUiScale = pct => {
+      const n = Number(pct)
+      const clamped = Number.isFinite(n) && n >= 75 && n <= 150 ? Math.round(n) : 100
+      const next = clamped / 100
+      if (Math.abs(next - uiScale) < 0.001) return
+      uiScale = next
+      resize(true)
+    }
     if (typeof document !== 'undefined' && document.fonts?.ready) {
       document.fonts.ready.then(() => {
         if (!tornDown && !ui.dead) send(EV.tick, 0, 0, 0)
