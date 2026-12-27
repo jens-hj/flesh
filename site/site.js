@@ -149,7 +149,7 @@ function bindFluidControls() {
   const CONTENT_SELECTOR = [
     'h1, h2, h3, h4, h5, h6, p, pre, code, span, li, a, button, summary, strong, em',
     'input, textarea, select, label, svg',
-    '.card, .code-box, .inline-cmd, .pill-selector, .badge, .footer-note, .seep-control',
+    '.card, .code-box, .inline-cmd, .pill-selector, .badge, .footer-note',
   ].join(', ')
 
   let draggingFromEmpty = false
@@ -232,16 +232,12 @@ function bindFluidControls() {
   }
 
   const seepSlider = document.getElementById('seep-speed-slider')
-  const seepValueEl = document.getElementById('seep-speed-val')
 
   function updateSeepUi(pct) {
     const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)))
     if (seepSlider) {
       seepSlider.value = String(clamped)
       seepSlider.style.setProperty('--pct', `${clamped}%`)
-    }
-    if (seepValueEl) {
-      seepValueEl.textContent = `${clamped}%`
     }
     blood?.setConfig?.({ seepPct: clamped })
   }
