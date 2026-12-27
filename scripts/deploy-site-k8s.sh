@@ -48,7 +48,7 @@ font_files = sorted(
     if os.path.isfile(os.path.join(fonts_dir, f)) and not f.startswith(".")
 )
 
-# Deterministic content hash so Flux automatically rolls pods whenever site/ changes
+# Deterministic hash so Flux automatically rolls pods whenever site/ or the manifest below changes
 h = hashlib.sha256()
 for name in root_files:
     p = os.path.join(site_dir, name)
@@ -58,7 +58,7 @@ for name in font_files:
     p = os.path.join(fonts_dir, name)
     h.update(f"fonts/{name}\0".encode())
     h.update(open(p, "rb").read())
-content_sha = h.hexdigest()[:16]
+SHA_PLACEHOLDER = "@CONTENT_SHA@"
 
 def yaml_block(text: str, indent: int = 4) -> str:
     pad = " " * indent
@@ -150,6 +150,10 @@ data:
         add_header Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=()" always;
         add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'; connect-src 'none'" always;
 
+        # Always revalidate. Without this Cloudflare keeps scripts for 4h, including an old copy
+        # fetched under a new ?v= while a rollout is still in progress.
+        add_header Cache-Control "no-cache" always;
+
         location /fonts/ {{
             alias /srv/www/fonts/;
             add_header Cache-Control "public, max-age=31536000, immutable" always;
@@ -196,7 +200,7 @@ spec:
       labels:
         app: flesh-site
       annotations:
-        flesh.panastra.dev/content-sha256: "{content_sha}"
+        flesh.panastra.dev/content-sha256: "{SHA_PLACEHOLDER}"
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -391,6 +395,10 @@ spec:
           port: 8080
   egress: []
 """
+
+h.update(manifest.encode())
+content_sha = h.hexdigest()[:16]
+manifest = manifest.replace(SHA_PLACEHOLDER, content_sha)
 
 with open(os.path.join(out_dir, "flesh-site.yml"), "w", encoding="utf-8") as f:
     f.write(manifest)
