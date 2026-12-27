@@ -60,9 +60,23 @@ jobs:
   build-macos-arm64:
     name: macOS Apple Silicon (Metal GPU App + Daemon)
     needs: [build-wasm]
-    runs-on: macos-15
+    runs-on: [self-hosted, macOS, ARM64, flesh-mac]
+    permissions:
+      contents: read
+    env:
+      PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
     steps:
       - uses: actions/checkout@v7
+        with:
+          clean: true
+          persist-credentials: false
+
+      - name: Verify Apple toolchain
+        run: |
+          set -euo pipefail
+          xcrun --find clang
+          clang --version
+          printf 'int main(void) { return 0; }\n' | clang -x c - -o "$RUNNER_TEMP/clang-check"
 
       - uses: actions/download-artifact@v8
         with:
@@ -75,20 +89,36 @@ jobs:
           ver="$BLOOD_VERSION"
           archive="blood-${ver}-macos-arm64.tar.gz"
           base="https://github.com/anomalyco/blood/releases/download/v${ver}"
-          tmp="$(mktemp -d)"
-          curl -fsSL "$base/$archive" -o "$tmp/$archive"
-          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
-          (cd "$tmp" && grep "  $archive\$" SHA256SUMS.txt | shasum -a 256 -c -)
-          mkdir -p "$HOME/.blood/toolchains/v${ver}" "$HOME/.blood/bin"
-          tar -xzf "$tmp/$archive" -C "$HOME/.blood/toolchains/v${ver}"
-          ln -sfn "$HOME/.blood/toolchains/v${ver}" "$HOME/.blood/default"
-          ln -sfn "$HOME/.blood/default/blood" "$HOME/.blood/bin/blood"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
+          cache="${RUNNER_TOOL_CACHE:-$HOME/.cache/flesh-runner}"
+          root="$cache/blood-$ver"
+          valid_install() {
+            [[ -f "$1/blood" && -x "$1/blood" && -s "$1/std-store/sysroot.k2" ]]
+          }
+          if ! valid_install "$root"; then
+            mkdir -p "$cache"
+            tmp="$(mktemp -d "$cache/.blood-$ver.XXXXXX")"
+            trap 'rm -rf "$tmp"' EXIT
+            curl -fsSL "$base/$archive" -o "$tmp/$archive"
+            curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+            (cd "$tmp" && awk -v file="$archive" '$2 == file { print }' SHA256SUMS.txt | shasum -a 256 -c -)
+            mkdir "$tmp/install"
+            tar -xzf "$tmp/$archive" -C "$tmp/install"
+            valid_install "$tmp/install"
+            if [[ -e "$root" || -L "$root" ]]; then
+              mv "$root" "$tmp/incomplete"
+            fi
+            mv "$tmp/install" "$root"
+          fi
+          "$root/blood" --version
+          echo "$root" >> "$GITHUB_PATH"
 
       - name: Check & Build Native macOS Metal GPU App & Daemon
         run: |
           set -euo pipefail
+          # Keep user-level Blood store locks local to this build.
+          build_home="$(mktemp -d "$RUNNER_TEMP/flesh-home.XXXXXX")"
+          trap 'rm -rf "$build_home"' EXIT
+          export HOME="$build_home"
           mkdir -p dist-macos
           blood pkg fetch
           blood check
@@ -96,9 +126,10 @@ jobs:
           blood build flesh.desktop.main -o dist-macos/flesh-desktop
 
       - name: Package FLESH.app & Tarball
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
           VER="${TAG#v}"
           mkdir -p stage/macos-arm64
           ./scripts/package-macos-app.sh \
