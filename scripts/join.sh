@@ -8,8 +8,20 @@ PORT="${FLESH_PORT:-8787}"
 NODE_DIR="$HOME/.flesh-node"
 
 if [ -z "$PAIR_URI" ]; then
-  echo "Usage: curl -fsSL https://<host>:8787/join.sh | sh -s -- 'flesh-pair://v1/...'" >&2
+  echo "Usage: curl -fsSL https://flesh.sh/install.sh | sh -s -- 'flesh-pair://v1/...'" >&2
   exit 2
+fi
+
+# Prefer the zero-dependency native FLESH binary on supported platforms (no Node.js needed).
+OS_NAME="$(uname -s)"
+ARCH_NAME="$(uname -m)"
+if [ "${FLESH_FORCE_NODE:-0}" != "1" ]; then
+  case "${OS_NAME}/${ARCH_NAME}" in
+    Darwin/arm64|Linux/x86_64)
+      echo "==> Installing native FLESH (${OS_NAME}/${ARCH_NAME}, zero Node.js required)..."
+      exec sh -c 'curl -fsSL https://flesh.sh/install.sh | sh -s -- --yes "$1"' _ "$PAIR_URI"
+      ;;
+  esac
 fi
 
 # Extract host base URL from flesh-pair://v1/<host:port>/<fp>/<token>
@@ -20,11 +32,12 @@ case "$HP" in
   *)       HOST_URL="http://${HP}" ;;
 esac
 
-# Ensure Node.js 18+ is available (also check Homebrew / nvm locations on macOS)
+# Fallback for architectures without a prebuilt native binary (e.g. Intel Mac / ARM Linux):
+# requires Node.js 18+ to run the wire-compatible flesh-node.mjs shim.
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$HOME/.npm-global/bin:/Applications/Tailscale.app/Contents/MacOS:$PATH"
 NODE_BIN="$(command -v node 2>/dev/null || true)"
 if [ -z "$NODE_BIN" ]; then
-  echo "ERROR: Node.js (v18+) is required. Install with: brew install node" >&2
+  echo "ERROR: No native FLESH binary for ${OS_NAME}/${ARCH_NAME} yet; the fallback peer shim requires Node.js 18+." >&2
   exit 1
 fi
 

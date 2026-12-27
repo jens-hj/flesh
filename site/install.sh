@@ -226,6 +226,18 @@ if [ -z "$VER" ]; then
 fi
 TAG="v${VER}"
 
+# Fast-path: if pairing onto an already-installed, up-to-date, running FLESH daemon, join directly
+if [ -n "$PAIR_URI" ] && [ -z "$REQUESTED_ACTION" ] && [ "$EXISTING_FOUND" = "1" ] && [ "$EXISTING_PARTIAL" = "0" ] && [ "$EXISTING_RUNNING" = "1" ] && [ -n "$EXISTING_VER" ] && [ "$EXISTING_VER" = "$VER" ]; then
+  say "FLESH ${TAG} is already installed and running — joining mesh cluster..."
+  if [ -s "$HOME/.config/flesh/mesh/owner.header" ] && curl -q -H "@$HOME/.config/flesh/mesh/owner.header" -sfX POST "http://127.0.0.1:${PORT}/api/mesh/join" \
+    -H 'Content-Type: application/json' \
+    -d "{\"uri\":\"${PAIR_URI}\"}" >/dev/null; then
+    say "Linked cleanly into cluster!"
+    exit 0
+  fi
+  warn "Direct join failed; continuing with installer repair..."
+fi
+
 # Report existing install and ask the user what they want to do
 ACTION="install"
 if [ "$EXISTING_FOUND" = "1" ]; then
@@ -331,6 +343,16 @@ say "Verifying SHA-256 checksum..."
 
 mkdir -p "$TMP_DIR/extract" "$BIN_DIR" "$FLESH_HOME/bin" "$HOME/.cache/flesh" "$HOME/.config/flesh"
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR/extract"
+
+# Expose over Tailscale HTTPS :8787 BEFORE starting flesh-daemon so its first-boot
+# endpoint probe discovers https://<host>.ts.net:8787 immediately.
+TS_BIN="$(command -v tailscale 2>/dev/null || true)"
+if [ -z "$TS_BIN" ] && [ -x "/Applications/Tailscale.app/Contents/MacOS/Tailscale" ]; then
+  TS_BIN="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+fi
+if [ -n "$TS_BIN" ]; then
+  "$TS_BIN" serve --bg --https="$PORT" "http://127.0.0.1:$PORT" >/dev/null 2>&1 || true
+fi
 
 if [ "$OS" = "Darwin" ]; then
   APP_DST="/Applications/FLESH.app"
@@ -463,33 +485,27 @@ if [ -n "$SERVER_URL" ]; then
   printf '{"server_url":"%s"}\n' "$SERVER_URL" > "$HOME/.config/flesh/desktop.json"
 fi
 
-# Optionally expose over Tailscale HTTPS :8787 (tailnet-only, zero port forwarding)
-TS_BIN="$(command -v tailscale 2>/dev/null || true)"
-if [ -z "$TS_BIN" ] && [ -x "/Applications/Tailscale.app/Contents/MacOS/Tailscale" ]; then
-  TS_BIN="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-fi
-if [ -n "$TS_BIN" ]; then
-  "$TS_BIN" serve --bg --https="$PORT" "http://127.0.0.1:$PORT" >/dev/null 2>&1 || true
-fi
-
-# Wait briefly for local daemon health
+# Wait for local daemon health and owner.header before attempting mesh join
 i=0
-while [ "$i" -lt 20 ]; do
-  if curl -sf "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
+while [ "$i" -lt 60 ]; do
+  if curl -sf "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1 \
+     && [ -s "$HOME/.config/flesh/mesh/owner.header" ]; then
     break
   fi
-  sleep 0.15
+  sleep 0.25
   i=$((i + 1))
 done
 
 # Auto-join existing FLESH Ed25519 mesh cluster if pairing URI was passed
 if [ -n "$PAIR_URI" ]; then
   say "Joining FLESH Ed25519 mesh cluster..."
-  curl -q -H "@$HOME/.config/flesh/mesh/owner.header" -sfX POST "http://127.0.0.1:${PORT}/api/mesh/join" \
+  if [ -s "$HOME/.config/flesh/mesh/owner.header" ] && curl -q -H "@$HOME/.config/flesh/mesh/owner.header" -sfX POST "http://127.0.0.1:${PORT}/api/mesh/join" \
     -H 'Content-Type: application/json' \
-    -d "{\"uri\":\"${PAIR_URI}\"}" >/dev/null \
-    && say "Linked cleanly into cluster!" \
-    || warn "Mesh join deferred — run: flesh join '${PAIR_URI}'"
+    -d "{\"uri\":\"${PAIR_URI}\"}" >/dev/null; then
+    say "Linked cleanly into cluster!"
+  else
+    warn "Mesh join deferred — run: flesh join '${PAIR_URI}'"
+  fi
 fi
 
 # Ensure ~/.local/bin is mentioned if not on PATH
