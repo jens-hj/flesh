@@ -148,9 +148,29 @@ $fleshInstall = {
     }
     function Write-Would([string]$Message) { Write-Item 'RUN' $Message }
 
-    # Bayer-dithered divider that bleeds out from arterial to ash.
+    # Current console width in columns, honouring $env:COLUMNS override first.
+    function Get-TermCols {
+        if ($env:COLUMNS -match '^\d+$' -and [int]$env:COLUMNS -gt 0) { return [int]$env:COLUMNS }
+        try {
+            $w = $Host.UI.RawUI.WindowSize.Width
+            if ($w -gt 0) { return [int]$w }
+        } catch { }
+        return 80
+    }
+
+    # Bayer-dithered divider that bleeds out from arterial to ash (fits narrow consoles without wrapping).
     function Write-Dither {
-        $runs = @(@('Vein', '.:'), @('Blood', '=#'), @('Hot', '#####'), @('Blood', '#=##=#'), @('Vein', '==:==:'), @('Clot', ':.::.:'), @('Ash', '..:...'))
+        $width = 80
+        if ($IsConsole) { $width = Get-TermCols }
+        if ($width -ge 66) {
+            $runs = @(@('Vein', '.:'), @('Blood', '=#'), @('Hot', '#####'), @('Blood', '#=##=#'), @('Vein', '==:==:'), @('Clot', ':.::.:'), @('Ash', '..:...'))
+        } elseif ($width -ge 54) {
+            $runs = @(@('Vein', '.:'), @('Blood', '=#'), @('Hot', '#####'), @('Blood', '#=##=#'), @('Vein', '==:==:'), @('Clot', ':.::.:'))
+        } elseif ($width -ge 40) {
+            $runs = @(@('Vein', '.:'), @('Blood', '=#'), @('Hot', '#####'), @('Blood', '#=#='), @('Vein', '=:=:'), @('Ash', '.:.'))
+        } else {
+            $runs = @(@('Vein', '.:'), @('Blood', '=#'), @('Hot', '###'), @('Blood', '#='), @('Vein', '=:'), @('Ash', '.:.'))
+        }
         $line = ''
         foreach ($run in $runs) {
             $cells = $run[1]
@@ -159,29 +179,190 @@ $fleshInstall = {
             }
             $line += $C[$run[0]] + (($cells.ToCharArray() -join ' ') + ' ')
         }
-        Write-Host ($line + $C.Reset)
+        Write-Host ($line.TrimEnd() + $C.Reset)
     }
 
-    # Emblem and wordmark on a console, one plain line when redirected.
+    # Renders pairs of ASCII palette rows ('.' = empty, '0'..'c' = palette index) into half-block lines.
+    # Keeps this file pure ASCII while rendering truecolor, 256-colour, and monochrome half-blocks cleanly.
+    function Format-HalfBlockRows([string[]]$Grid, [hashtable]$Fg, [hashtable]$Bg, [bool]$PadRight) {
+        $upper = [string][char]0x2580
+        $lower = [string][char]0x2584
+        $full = [string][char]0x2588
+        $reset = $C.Reset
+        $lines = @()
+        for ($r = 0; $r -lt $Grid.Count; $r += 2) {
+            $top = $Grid[$r]
+            $bot = $Grid[$r + 1]
+            $end = $top.Length
+            if (-not $PadRight) {
+                while ($end -gt 0 -and ($top[$end - 1] -eq '.' -or (-not $UseColor -and $top[$end - 1] -eq 'c')) -and ($bot[$end - 1] -eq '.' -or (-not $UseColor -and $bot[$end - 1] -eq 'c'))) { $end-- }
+            }
+            $sb = New-Object System.Text.StringBuilder
+            $curFg = ''
+            $curBg = ''
+            for ($x = 0; $x -lt $end; $x++) {
+                $t = [string]$top[$x]
+                $b = [string]$bot[$x]
+                if (-not $UseColor) {
+                    $tOn = $t -ne '.' -and $t -ne 'c'
+                    $bOn = $b -ne '.' -and $b -ne 'c'
+                    if ($tOn -and $bOn) { $null = $sb.Append($full) }
+                    elseif ($tOn) { $null = $sb.Append($upper) }
+                    elseif ($bOn) { $null = $sb.Append($lower) }
+                    else { $null = $sb.Append(' ') }
+                    continue
+                }
+                if ($t -eq '.' -and $b -eq '.') {
+                    if ($curBg) { $null = $sb.Append($reset); $curFg = ''; $curBg = '' }
+                    $null = $sb.Append(' ')
+                } elseif ($t -ne '.' -and $b -eq '.') {
+                    if ($curBg) { $null = $sb.Append($reset); $curFg = ''; $curBg = '' }
+                    if ($curFg -ne $t) { $null = $sb.Append($Fg[$t]); $curFg = $t }
+                    $null = $sb.Append($upper)
+                } elseif ($t -eq '.' -and $b -ne '.') {
+                    if ($curBg) { $null = $sb.Append($reset); $curFg = ''; $curBg = '' }
+                    if ($curFg -ne $b) { $null = $sb.Append($Fg[$b]); $curFg = $b }
+                    $null = $sb.Append($lower)
+                } elseif ($t -eq $b) {
+                    if ($curBg) { $null = $sb.Append($reset); $curFg = ''; $curBg = '' }
+                    if ($curFg -ne $t) { $null = $sb.Append($Fg[$t]); $curFg = $t }
+                    $null = $sb.Append($full)
+                } else {
+                    if ($curFg -eq $b -and $curBg -eq $t) {
+                        $null = $sb.Append($lower)
+                    } else {
+                        if ($curFg -ne $t) { $null = $sb.Append($Fg[$t]); $curFg = $t }
+                        if ($curBg -ne $b) { $null = $sb.Append($Bg[$b]); $curBg = $b }
+                        $null = $sb.Append($upper)
+                    }
+                }
+            }
+            if ($curFg -or $curBg) { $null = $sb.Append($reset) }
+            $lines += $sb.ToString()
+        }
+        return $lines
+    }
+
+    # Official 14x14 Wet Pool / Bone Ribbing emblem and wide Syne ExtraBold FLESH wordmark on a console,
+    # one plain line when redirected, and width-aware scaling so narrow consoles never wrap.
     function Write-Banner([string]$Tagline, [string]$Detail) {
         if ($IsConsole) {
-            $wordmark = @(
-                (ConvertFrom-Codes '2588 2580 2580 20 2588 20 20 20 2588 2580 2580 20 2588 2580 2580 20 2588 20 2588')
-                (ConvertFrom-Codes '2588 2580 20 20 2588 20 20 20 2588 2580 20 20 2580 2580 2588 20 2588 2580 2588')
-                (ConvertFrom-Codes '2580 20 20 20 2580 2580 2580 20 2580 2580 2580 20 2580 2580 2580 20 2580 20 2580')
-            )
-            if ($RichGlyphs) {
-                $drop = @('20 20 28F0 28C6 20 20', '20 28E0 28FF 28FF 28C4 20', '28B8 285F 28FF 28FF 28FF 2847', '2818 28BF 28FE 28FF 287F 2803')
-            } else {
-                $drop = @('20 20 2592 20 20 20', '20 2591 2593 2591 20 20', '2591 2593 2593 2593 2591 20', '20 2592 2593 2592 20 20')
+            $cols = Get-TermCols
+            if ($cols -lt 42) {
+                Write-Host "$($C.Bold)$($C.Bone)FLESH$($C.Reset)  $Tagline ($Detail)"
+                Write-Dither
+                return
             }
-            $drop = @($drop | ForEach-Object { ConvertFrom-Codes $_ })
-            $bone = $C.Bold + $C.Bone
+            $specs = if ($NoGore) {
+                @{
+                    '0' = @('240;244;248', 255); '1' = @('23;41;70', 17);    '2' = @('147;197;253', 117)
+                    '3' = @('36;73;133', 24);    '4' = @('25;56;123', 18);   '5' = @('59;130;246', 69)
+                    '6' = @('37;99;235', 26);    '7' = @('148;163;184', 247); '8' = @('30;58;138', 18)
+                    '9' = @('19;33;74', 17);     'a' = @('21;35;74', 17)
+                    'b' = @('240;244;248', 255); 'c' = @('29;78;216', 26)
+                }
+            } else {
+                @{
+                    '0' = @('239;232;223', 254); '1' = @('55;16;23', 52);    '2' = @('214;145;155', 174)
+                    '3' = @('112;24;38', 88);    '4' = @('82;23;33', 52);    '5' = @('212;38;65', 161)
+                    '6' = @('158;38;56', 124);   '7' = @('162;150;146', 247); '8' = @('94;18;32', 52)
+                    '9' = @('59;10;19', 234);    'a' = @('49;14;21', 234)
+                    'b' = @('239;232;223', 254); 'c' = @('142;26;45', 88)
+                }
+            }
+            $fg = @{}; $bg = @{}
+            if ($UseColor) {
+                foreach ($k in $specs.Keys) {
+                    $fg[$k] = Get-Tone 38 $specs[$k][0] $specs[$k][1]
+                    $bg[$k] = Get-Tone 48 $specs[$k][0] $specs[$k][1]
+                }
+            }
+            if ($UseColor) {
+                $emblemGrid = @(
+                    '...........0...'
+                    '........000....'
+                    '......0000..1..'
+                    '.....002...0...'
+                    '...3002..00..4.'
+                    '..1.00..002.5..'
+                    '..5600.002.6..3'
+                    '.45552700552561'
+                    '.85266555880556'
+                    '.65588998885558'
+                    '..6555866555684'
+                    '..40255566889.5'
+                    '...86889898.1..'
+                    '..1..3...a.....'
+                )
+            } else {
+                $emblemGrid = @(
+                    '...........0...'
+                    '........000....'
+                    '......0000.....'
+                    '.....002...0...'
+                    '....002..00....'
+                    '....00..002.5..'
+                    '..5600.002.6...'
+                    '..5552.0055256.'
+                    '..5266555..0556'
+                    '.655.......555.'
+                    '..6555.665556..'
+                    '...0255566....5'
+                    '....6..........'
+                    '...............'
+                )
+            }
+            $wideGrid = @(
+                '.........................................................'
+                'bbbbbbbbbb..bbb.......bbbbbbbbbb....bbbbbb....bbb.....bbb'
+                'bbbbbbbbbb..bbb.......bbbbbbbbbb..bbbbbbbbbb..bbb.....bbb'
+                'bbbccccccc..bbb.......bbbccccccc..bbbccccccc..bbbbbbbbbbb'
+                'bbbbbbbbb...bbb.......bbbbbbbbb...cbbbbbbbb...bbbbbbbbbbb'
+                'bbbbbbbbb...bbb.......bbbcccccc....ccccccbbb..bbbcccccbbb'
+                'bbbcccccc...bbbbbbbb..bbbbbbbbbb..bbbbbbbbbb..bbb.....bbb'
+                'bbb.........bbbbbbbb..bbbbbbbbbb..ccbbbbbbcc..bbb.....bbb'
+                'ccc.........cccccccc..cccccccccc....cccccc....ccc.....ccc'
+                '.........................................................'
+            )
+            $compactGrid = @(
+                '.......................................'
+                'bbbbbbb.bb.....bbbbbbb..bbbbb..bb....bb'
+                'bbccccc.bb.....bbccccc.bbcccc..bb....bb'
+                'bbbbbb..bb.....bbbbbb..cbbbbb..bbbbbbbb'
+                'bbcccc..bb.....bbcccc...ccccbb.bbccccbb'
+                'bb......bbbbbb.bbbbbbb..bbbbbc.bb....bb'
+                'cc......cccccc.ccccccc..ccccc..cc....cc'
+                '.......................................'
+            )
+            $emblem = Format-HalfBlockRows $emblemGrid $fg $bg $true
             Write-Host ''
-            Write-Host " $($C.Bone)$($drop[0])$($C.Reset)"
-            Write-Host " $($C.Pale)$($drop[1])$($C.Reset)    $bone$($wordmark[0])$($C.Reset)"
-            Write-Host " $($C.Hot)$($drop[2])$($C.Reset)    $bone$($wordmark[1])$($C.Reset)   $Tagline"
-            Write-Host " $($C.Vein)$($drop[3])$($C.Reset)    $bone$($wordmark[2])$($C.Reset)   $($C.Ash)$Detail$($C.Reset)"
+            if ($cols -ge 76) {
+                $word = Format-HalfBlockRows $wideGrid $fg $bg $false
+                Write-Host "$($emblem[0])   $($word[0])"
+                Write-Host "$($emblem[1])   $($word[1])"
+                Write-Host "$($emblem[2])   $($word[2])"
+                Write-Host "$($emblem[3])   $($word[3])"
+                if ($word[4]) { Write-Host "$($emblem[4])   $($word[4])" } else { Write-Host $emblem[4] }
+                Write-Host "$($emblem[5])   $Tagline"
+                Write-Host "$($emblem[6])   $($C.Ash)$Detail$($C.Reset)"
+            } elseif ($cols -ge 58) {
+                $word = Format-HalfBlockRows $compactGrid $fg $bg $false
+                Write-Host $emblem[0]
+                Write-Host "$($emblem[1])  $($word[0])"
+                Write-Host "$($emblem[2])  $($word[1])"
+                Write-Host "$($emblem[3])  $($word[2])"
+                if ($word[3]) { Write-Host "$($emblem[4])  $($word[3])" } else { Write-Host $emblem[4] }
+                Write-Host "$($emblem[5])  $Tagline"
+                Write-Host "$($emblem[6])  $($C.Ash)$Detail$($C.Reset)"
+            } else {
+                $word = Format-HalfBlockRows $compactGrid $fg $bg $false
+                Write-Host " $($word[0])"
+                Write-Host " $($word[1])"
+                Write-Host " $($word[2])"
+                if ($word[3]) { Write-Host " $($word[3])" }
+                Write-Host " $Tagline"
+                Write-Host " $($C.Ash)$Detail$($C.Reset)"
+            }
             Write-Host ''
         } else {
             Write-Host "FLESH  $Tagline ($Detail)"
