@@ -36,7 +36,16 @@ fn short_fp(full_sha: str) -> str {
     }
 }
 
-pub fn detect_os_arch() -> str needs { std.sys.Process } {
+pub fn detect_os_arch() -> str needs { std.sys.Process, std.sys.Env } {
+    if is_windows() {
+        let raw = (std.sys.Env.var("PROCESSOR_ARCHITECTURE") ?? "").trim().lower()
+        let win_arch = match raw {
+            "amd64" | "x86_64" => "x86_64"
+            "" => "unknown"
+            _ => raw.clone()
+        }
+        return "windows/$win_arch"
+    }
     let cmd = std.sys.command("sh")
     cmd.args = ["-c", "uname -s; uname -m"]
     cmd.timeout_ns = 2_000_000_000u64
@@ -62,10 +71,26 @@ pub fn detect_os_arch() -> str needs { std.sys.Process } {
     "$os/$arch"
 }
 
-fn detect_local_endpoint(port: u16) -> str needs { std.sys.Process } {
+fn win_tailscale_endpoint(port: u16) -> str needs { std.sys.Process } {
+    let head = "$$port = '$port'\n"
+    let body = r#"$ts = (Get-Command tailscale.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if (-not $ts) { $ts = 'C:\Program Files\Tailscale\tailscale.exe' }
+if (-not (Test-Path -LiteralPath $ts)) { exit 0 }
+& $ts status *> $null
+if ($LASTEXITCODE -ne 0) { exit 0 }
+$m = [regex]::Match((& $ts serve status 2>$null | Out-String), "https://[A-Za-z0-9._-]+:$port(?![0-9])")
+if ($m.Success) { [Console]::Out.Write($m.Value) }"#
+    run_ps_stdout("${head}${body}", 10_000_000_000u64)
+}
+
+fn detect_local_endpoint(port: u16) -> str needs { std.sys.Process, std.sys.Env } {
     // Only advertise a Tailscale URL when Tailscale is actually running AND `tailscale serve`
     // is actively proxying this port (since flesh-daemon binds 127.0.0.1:$port).
     // Otherwise accurately report local loopback `http://127.0.0.1:$port`.
+    if is_windows() {
+        let win_ep = win_tailscale_endpoint(port)
+        return if win_ep.is_empty() { "http://127.0.0.1:$port" } else { win_ep }
+    }
     let cmd = std.sys.command("sh")
     cmd.args = [
         "-c",
@@ -126,7 +151,7 @@ pub fn mesh_init(key_dir: str, endpoint_override: str, port: u16) -> State needs
     st
 }
 
-pub fn mesh_init_live(key_dir: str, endpoint_override: str, port: u16) -> State needs { std.sys.Fs, std.sys.Process, Crypto } {
+pub fn mesh_init_live(key_dir: str, endpoint_override: str, port: u16) -> State needs { std.sys.Fs, std.sys.Process, std.sys.Env, Crypto } {
     let ep = if valid_endpoint(endpoint_override) {
         endpoint_override.clone()
     } else {

@@ -23,9 +23,56 @@ fn run_sh_stdout(script: str, arg1: str, arg2: str) -> str needs { std.sys.Proce
     s.trim()
 }
 
+/// Build target rather than `OS=Windows_NT`, so `Crypto.Live` does not need `std.sys.Env`.
+fn is_windows() -> bool { std.os.windows() }
+
+/// `s` as a PowerShell single-quoted literal: no `$` expansion and no backtick escapes.
+/// PowerShell also ends such a literal at U+2018..U+201B, so those are doubled like `'`.
+fn ps_literal(s: str) -> str {
+    let body = s.replace("'", "''").replace("‘", "‘‘").replace("’", "’’").replace("‚", "‚‚").replace("‛", "‛‛")
+    "'$body'"
+}
+
+/// `-InputFormat None` keeps PowerShell from reading stdin itself, so the script owns every byte.
+fn ps_command(script: str, timeout_ns: u64) -> std.sys.Command {
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", script.clone()]
+    cmd.timeout_ns = timeout_ns
+    cmd
+}
+
+fn run_ps_stdout(script: str, timeout_ns: u64) -> str needs { std.sys.Process } {
+    let cmd = ps_command(script, timeout_ns)
+    let out: Option<std.sys.BytesOutput> = try { .Some(std.sys.run_bytes(cmd, 65536u64)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(res) = move out else { return "" }
+    let s = std.text.from_utf8(res.stdout) ?? ""
+    s.trim()
+}
+
+// Same frame as the POSIX command. PowerShell cold starts are slow, hence the longer budget.
+fn win_digest_command() -> std.sys.Command {
+    ps_command(r#"$ErrorActionPreference = 'Stop'
+$s = [Console]::OpenStandardInput()
+$m = New-Object System.IO.MemoryStream
+$s.CopyTo($m)
+$a = $m.ToArray()
+$i = [Array]::IndexOf($a, [byte]10)
+if ($i -lt 0) { exit 2 }
+if ($i -gt 0) {
+  $k = New-Object byte[] ([int]($i / 2))
+  for ($j = 0; $j -lt $k.Length; $j++) { $k[$j] = [Convert]::ToByte([Text.Encoding]::ASCII.GetString($a, 2 * $j, 2), 16) }
+  $h = New-Object System.Security.Cryptography.HMACSHA256
+  $h.Key = $k
+} else {
+  $h = [System.Security.Cryptography.SHA256]::Create()
+}
+$d = $h.ComputeHash($a, $i + 1, $a.Length - $i - 1)
+[Console]::Out.Write([BitConverter]::ToString($d).Replace('-', '').ToLowerInvariant())"#, 20_000_000_000u64)
+}
+
 // A single stdin frame: one line of hex key (empty for SHA256), then raw bytes.
 // Python uses OpenSSL for hmac.digest. Stock macOS also ships Digest::SHA.
-fn digest_stdin(key: str, data: str) -> str needs { std.sys.Process } {
+fn posix_digest_command() -> std.sys.Command {
     let cmd = std.sys.command("sh")
     cmd.args = ["-c", r#"if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/perl ]; then
   exec /usr/bin/perl -MDigest::SHA=sha256_hex,hmac_sha256_hex -e 'chomp(my $k=<STDIN>); local $/; my $b=<STDIN> // ""; print length($k) ? hmac_sha256_hex($b,pack("H*",$k)) : sha256_hex($b)'
@@ -40,6 +87,11 @@ exec node -e 'const b=require("node:fs").readFileSync(0), c=require("node:crypto
 const h=i ? c.createHmac("sha256", Buffer.from(b.subarray(0,i).toString(),"hex")) : c.createHash("sha256");
 console.log(h.update(b.subarray(i+1)).digest("hex"))' "#]
     cmd.timeout_ns = 5_000_000_000u64
+    cmd
+}
+
+fn digest_stdin(key: str, data: str) -> str needs { std.sys.Process } {
+    let cmd = if is_windows() { win_digest_command() } else { posix_digest_command() }
     let child = try { std.sys.spawn_stdin(cmd)? } catch { std.sys.IoError { .. } => return "" }
     try {
         child.write_all("$key\n")?
@@ -55,9 +107,47 @@ console.log(h.update(b.subarray(i+1)).digest("hex"))' "#]
     if (out.status == std.sys.Exit.Code { code: 0u8 }) && valid_hex(hex, 64u64) { hex } else { "" }
 }
 
+// Windows 10/11 ship OpenSSH, so new identities come from ssh-keygen. An existing OpenSSL PEM is
+// reused when openssl.exe is present. The ACL grant names the current user's SID (`*S-1-...`)
+// because `$env:USERNAME` alone is ambiguous between local and domain accounts.
+// Windows PowerShell drops empty native arguments, so the empty passphrase is spelled '""'.
+fn win_ensure_ed25519_pubkey(key_dir: str) -> str needs { std.sys.Process } {
+    if key_dir.is_empty() { return "" }
+    let head = "$$d = [IO.Path]::GetFullPath(${ps_literal(key_dir)})\n"
+    let body = r#"[void][IO.Directory]::CreateDirectory($d)
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+& icacls.exe $d /inheritance:r /grant:r "*${sid}:(OI)(CI)F" *> $null
+$pem = Join-Path $d 'ed25519.pem'
+$key = Join-Path $d 'ed25519_ssh'
+$pub = "$key.pub"
+if ((Test-Path -LiteralPath $pem) -and (Get-Command openssl.exe -CommandType Application -ErrorAction SilentlyContinue)) {
+  $b = ((& openssl.exe pkey -in $pem -pubout 2>$null) | Where-Object { $_ -notmatch '^-----' }) -join ''
+  if ($b) { [Console]::Out.Write($b); exit 0 }
+}
+if (-not (Test-Path -LiteralPath $pub)) {
+  $gen = 'ssh-keygen.exe'
+  if (-not (Get-Command $gen -CommandType Application -ErrorAction SilentlyContinue)) {
+    $gen = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh-keygen.exe'
+  }
+  & $gen -q -t ed25519 -N '""' -C 'flesh-mesh' -f $key *> $null
+}
+if (Test-Path -LiteralPath $pub) {
+  [Console]::Out.Write(([IO.File]::ReadAllText($pub).Trim() -split '\s+')[1])
+}"#
+    run_ps_stdout("${head}${body}", 30_000_000_000u64)
+}
+
 pub layer Crypto.Live: Crypto needs { std.sys.Process, std.sys.Clock } {
     fn random_hex(num_bytes: u64) -> str {
         let n = if num_bytes == 0u64 { 32u64 } else { num_bytes }
+        if is_windows() {
+            let head = "$$b = New-Object byte[] $n\n"
+            let body = r#"$r = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+$r.GetBytes($b)
+[Console]::Out.Write([BitConverter]::ToString($b).Replace('-', '').ToLowerInvariant())"#
+            let hex = run_ps_stdout("${head}${body}", 20_000_000_000u64)
+            return if valid_hex(hex, n * 2u64) { hex } else { "" }
+        }
         run_sh_stdout(r#"openssl rand -hex "$1" </dev/null"#, "$n", "")
     }
 
@@ -71,6 +161,7 @@ pub layer Crypto.Live: Crypto needs { std.sys.Process, std.sys.Clock } {
     }
 
     fn ensure_ed25519_pubkey(key_dir: str) -> str {
+        if is_windows() { return win_ensure_ed25519_pubkey(key_dir) }
         // Generates a persistent 0600 Ed25519 private key via OpenSSL 3+ when available,
         // falling back cleanly to stock macOS/POSIX `ssh-keygen -t ed25519` when `/usr/bin/openssl`
         // is LibreSSL without Ed25519 support.
@@ -108,6 +199,10 @@ fi"#,
     }
 
     fn hostname() -> str {
+        if is_windows() {
+            let win = run_ps_stdout(r#"if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { & hostname.exe }"#, 20_000_000_000u64)
+            return if win.is_empty() { "flesh-host" } else { win }
+        }
         let h = run_sh_stdout("hostname 2>/dev/null || uname -n", "", "")
         if h.is_empty() { "flesh-host" } else { h }
     }

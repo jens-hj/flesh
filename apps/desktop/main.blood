@@ -139,6 +139,33 @@ fn http_post_json(credential: str, url: str, body: str, timeout_ms: u64) -> Opti
     }
 }
 
+fn is_windows() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("OS") ?? "") == "Windows_NT"
+}
+
+/// Detached launch command. `Start-Process` keeps the daemon out of the desktop app's console and
+/// pipes. No timeout here: a time budget would put the daemon in a job that dies with it.
+fn windows_daemon_command(chosen: str) -> std.sys.Command {
+    let cmd = std.sys.command("powershell.exe")
+    let path = flesh.agents.ps_quote(chosen)
+    cmd.args = [
+        "-NoProfile", "-NonInteractive", "-InputFormat", "None", "-WindowStyle", "Hidden", "-Command",
+        "Start-Process -FilePath $path -ArgumentList '--port','8787' -WindowStyle Hidden",
+    ]
+    cmd
+}
+
+fn posix_daemon_command(chosen: str) -> std.sys.Command {
+    let cmd = std.sys.command("sh")
+    cmd.args = [
+        "-c",
+        r#"mkdir -p "$HOME/.cache/flesh" && nohup "$1" --port 8787 >"$HOME/.cache/flesh/daemon.log" 2>&1 </dev/null &"#,
+        "flesh-autostart",
+        chosen.clone(),
+    ]
+    cmd
+}
+
 fn ensure_local_daemon_running(base_url: str, home: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client } {
     if !is_local_endpoint(base_url) {
         return
@@ -159,6 +186,13 @@ fn ensure_local_daemon_running(base_url: str, home: str) needs { std.sys.Fs, std
         candidates.push("$home/.local/bin/flesh-daemon")
         candidates.push("$home/.flesh/bin/flesh-daemon")
     }
+    let windows = is_windows()
+    if windows {
+        let local_app_data = std.sys.Env.var("LOCALAPPDATA") ?? ""
+        if !home.is_empty() { candidates.push("$home/.flesh/bin/flesh-daemon.exe") }
+        if !local_app_data.is_empty() { candidates.push("$local_app_data/FLESH/bin/flesh-daemon.exe") }
+        candidates.push("./flesh-daemon.exe")
+    }
 
     let chosen = ""
     for i in 0..candidates.len() {
@@ -173,13 +207,7 @@ fn ensure_local_daemon_running(base_url: str, home: str) needs { std.sys.Fs, std
     }
 
     // Spawn daemon detached so closing the desktop window keeps background agents/mesh alive
-    let cmd = std.sys.command("sh")
-    cmd.args = [
-        "-c",
-        r#"mkdir -p "$HOME/.cache/flesh" && nohup "$1" --port 8787 >"$HOME/.cache/flesh/daemon.log" 2>&1 </dev/null &"#,
-        "flesh-autostart",
-        chosen,
-    ]
+    let cmd = if windows { windows_daemon_command(chosen) } else { posix_daemon_command(chosen) }
     let _ = try {
         let _ = std.sys.Process.run(cmd)?
         true
@@ -340,16 +368,19 @@ fn register_font_if_exists(
     }
 }
 
-fn register_flesh_fonts(mut r: ui.app.Runner<ui.app.Main, flesh.ui.Msg>, home: str) needs { std.sys.Fs, ui.WindowHost } {
+fn register_flesh_fonts(mut r: ui.app.Runner<ui.app.Main, flesh.ui.Msg>, home: str) needs { std.sys.Fs, std.sys.Env, ui.WindowHost } {
     // Blood native Window.font registers user slots >= ui.FACE_USER (16..255).
     // Bundle static OTF/TTF files inside FLESH.app/Contents/Resources/fonts so CoreText
-    // renders Space Grotesk, IBM Plex Sans, and JetBrains Mono cleanly without system install.
+    // renders Space Grotesk, IBM Plex Sans, JetBrains Mono, and Syne cleanly without system install.
     let font_dirs: Vec<str> = [
         "/Applications/FLESH.app/Contents/Resources/fonts",
         "$home/Applications/FLESH.app/Contents/Resources/fonts",
         "$home/.local/share/flesh/fonts",
-        "./apps/desktop/fonts",
+        "$home/.flesh/fonts",
     ]
+    let local_app_data = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    if !local_app_data.is_empty() { font_dirs.push("$local_app_data/FLESH/fonts") }
+    font_dirs.push("./apps/desktop/fonts")
     let found_dir = ""
     for i in 0..font_dirs.len() {
         let d = font_dirs[i].clone()
@@ -369,6 +400,7 @@ fn register_flesh_fonts(mut r: ui.app.Runner<ui.app.Main, flesh.ui.Msg>, home: s
         register_font_if_exists(mut r, flesh.ui.FACE_BODY_BOLD, "$found_dir/IBMPlexSans-Bold.otf", "IBM Plex Sans")
         register_font_if_exists(mut r, flesh.ui.FACE_MONO_REG, "$found_dir/JetBrainsMono-Regular.ttf", "JetBrains Mono")
         register_font_if_exists(mut r, flesh.ui.FACE_MONO_SEMI, "$found_dir/JetBrainsMono-SemiBold.ttf", "JetBrains Mono")
+        register_font_if_exists(mut r, flesh.ui.FACE_WORDMARK, "$found_dir/Syne-ExtraBold.ttf", "Syne")
     } else {
         r.font(flesh.ui.FACE_DISPLAY_BOLD, "Space Grotesk", 0u8)
         r.font(flesh.ui.FACE_DISPLAY_SEMI, "Space Grotesk", 0u8)
@@ -380,6 +412,7 @@ fn register_flesh_fonts(mut r: ui.app.Runner<ui.app.Main, flesh.ui.Msg>, home: s
         r.font(flesh.ui.FACE_BODY_BOLD, "IBM Plex Sans", 0u8)
         r.font(flesh.ui.FACE_MONO_REG, "JetBrains Mono", 0u8)
         r.font(flesh.ui.FACE_MONO_SEMI, "JetBrains Mono", 0u8)
+        r.font(flesh.ui.FACE_WORDMARK, "Syne", 0u8)
     }
 }
 
@@ -404,7 +437,7 @@ pub fn main() -> u8 {
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         ui.WindowHost,
     } {
-        let home = std.sys.Env.var("HOME") ?? ""
+        let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
         let cfg = load_desktop_config(home)
         let server_url = std.sys.Env.var("FLESH_SERVER_URL") ?? cfg.server_url
         let save_server = false

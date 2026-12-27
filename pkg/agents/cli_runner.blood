@@ -280,8 +280,123 @@ pub fn exit_code_of(e: std.sys.Exit) -> i32 {
     }
 }
 
+/// Build target rather than `OS=Windows_NT`: `AgentRunner` is `shareable`, so its layer cannot
+/// need `std.sys.Env`.
+fn is_windows() -> bool { std.os.windows() }
+
+/// `s` as a PowerShell single-quoted literal: no `$` expansion and no backtick escapes, across lines.
+/// PowerShell also ends such a literal at U+2018..U+201B, so those are doubled like `'`.
+pub fn ps_quote(s: str) -> str {
+    let body = s.replace("'", "''").replace("‘", "‘‘").replace("’", "’’").replace("‚", "‚‚").replace("‛", "‛‛")
+    "'$body'"
+}
+
+/// A literal argument for a native program started by Windows PowerShell 5.1, which wraps an
+/// argument holding whitespace in `"` but never escapes the quotes or backslashes inside it.
+fn ps_native_arg(s: str) -> str {
+    if s.is_empty() { return "'\"\"'" }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    let slashes: u64 = 0u64
+    let spaced = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            // The run of k backslashes before a quote becomes 2k + 1.
+            for _ in 0..slashes + 1u64 { out.push_byte('\\') }
+        }
+        if b == ' ' || (b >= 9u8 && b <= 13u8) { spaced = true }
+        slashes = if b == '\\' { slashes + 1u64 } else { 0u64 }
+        out.push_byte(b)
+    }
+    if spaced {
+        for _ in 0..slashes { out.push_byte('\\') }
+    }
+    ps_quote(out.into_str_lossy())
+}
+
+/// `-InputFormat None` stops PowerShell reading stdin. The process-scoped execution policy lets
+/// npm's `.ps1` shims run; their `.cmd` twins would re-parse the prompt through cmd.exe.
+fn ps_command(script: str, timeout_ns: u64) -> std.sys.Command {
+    let cmd = std.sys.command("powershell.exe")
+    let utf8 = "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $$false } catch {}\n"
+    cmd.args = ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-ExecutionPolicy", "Bypass", "-Command", "$utf8$script"]
+    cmd.timeout_ns = timeout_ns
+    cmd
+}
+
+/// Runs `cli` with stdin closed and passes its exit code on; 127 when it never started.
+fn ps_cli_script(cli: str) -> str {
+    "$$null | & $cli\nif ($$null -eq $$LASTEXITCODE) { exit 127 }\nexit $$LASTEXITCODE"
+}
+
+/// Windows twin of `build_command`: same flags, every dynamic value quoted as a literal.
+pub fn build_windows_command(req: AgentRequest) -> std.sys.Command {
+    let full = compose_prompt(req)
+    let prompt = ps_native_arg(full)
+    let model = ps_native_arg(req.model)
+    let sess_id = req.session_id.trim()
+    let sess = ps_native_arg(sess_id)
+    let has_model = !req.model.is_empty()
+    let has_sess = !sess_id.is_empty()
+    let is_full = req.permission_mode == "full-access"
+
+    let script = match req.kind {
+        AgentKind.Claude => {
+            let perm = ps_native_arg(claude_perm_flag(req.permission_mode))
+            let c = "claude -p $prompt"
+            if has_model { c.push(" --model $model") }
+            c.push(" --output-format stream-json --verbose --include-partial-messages --permission-mode $perm")
+            if has_sess { c.push(" --resume $sess") }
+            if is_full { c.push(" --dangerously-skip-permissions") }
+            c.push(claude_effort_flag(req.effort_level))
+            ps_cli_script(c)
+        }
+        AgentKind.Antigravity => {
+            let mode = ps_native_arg(agy_mode_flag(req.permission_mode))
+            let c = "agy -p $prompt"
+            if has_model { c.push(" --model $model") }
+            c.push(" --output-format stream-json --mode $mode")
+            if has_sess { c.push(" --conversation $sess") }
+            if is_full { c.push(" --dangerously-skip-permissions") }
+            c.push(cli_effort_flag(req.effort_level))
+            if !req.pipe_slash_commands { c.push(" --disable-slash-commands") }
+            ps_cli_script(c)
+        }
+        AgentKind.OpenCode => {
+            let c = "opencode run --format json"
+            if has_model { c.push(" -m $model") }
+            if has_sess { c.push(" --session $sess") }
+            c.push(" $prompt")
+            ps_cli_script(c)
+        }
+        AgentKind.Codex => {
+            let sandbox = ps_native_arg(codex_sandbox_flag(req.permission_mode))
+            let c = if has_sess { "codex exec resume --json" } else { "codex exec --json" }
+            if has_model { c.push(" --model $model") }
+            c.push(cli_effort_flag(req.effort_level))
+            if is_full {
+                c.push(" --dangerously-bypass-approvals-and-sandbox")
+            } else if !has_sess {
+                c.push(" --sandbox $sandbox")
+            }
+            c.push(" --skip-git-repo-check")
+            if has_sess { c.push(" $sess") }
+            c.push(" $prompt")
+            ps_cli_script(c)
+        }
+        AgentKind.Shell => req.prompt.clone()
+    }
+    let cmd = ps_command(script, req.timeout_ms * 1_000_000u64)
+    cmd.cwd = req.cwd.clone()
+    cmd
+}
+
+fn build_host_command(req: AgentRequest) -> std.sys.Command {
+    if is_windows() { build_windows_command(req) } else { build_command(req) }
+}
+
 pub fn build_raw_command(req: AgentRequest) -> std.sys.RawCommand {
-    let cmd = build_command(req)
+    let cmd = build_host_command(req)
     let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(cmd.program))]
     for i in 0..cmd.args.len() {
         argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(cmd.args[i].clone())))
@@ -349,7 +464,7 @@ pub fn sanitize_effort_variants(list: Vec<ModelOption>) -> Vec<ModelOption> {
 
 pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
     fn run(req: AgentRequest) -> AgentRunResult {
-        let cmd = build_command(req)
+        let cmd = build_host_command(req)
         let out = try {
             std.sys.run_bytes(cmd, 4u64 * 1024u64 * 1024u64)?
         } catch {
@@ -746,6 +861,14 @@ pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
             AgentKind.Codex => "codex"
             AgentKind.Shell => "sh"
         }
+        if is_windows() {
+            if kind == AgentKind.Shell { return true }
+            let where_cmd = std.sys.command("where.exe")
+            where_cmd.args = [prog]
+            where_cmd.timeout_ns = 5_000_000_000u64
+            let found = try { std.sys.run_bytes(where_cmd, 4096u64)? } catch { std.sys.IoError { .. } => return false }
+            return exit_code_of(found.status) == 0i32
+        }
         let cmd = std.sys.command("sh")
         cmd.args = ["-c", "command -v $prog >/dev/null 2>&1"]
         cmd.timeout_ns = 3_000_000_000u64
@@ -756,9 +879,14 @@ pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
     fn list_models(kind: AgentKind) -> Vec<ModelOption> {
         match kind {
             AgentKind.OpenCode => {
-                let cmd = std.sys.command("sh")
-                cmd.args = ["-c", "opencode models 2>/dev/null </dev/null"]
-                cmd.timeout_ns = 5_000_000_000u64
+                let cmd = if is_windows() {
+                    ps_command(ps_cli_script("opencode models 2>$$null"), 15_000_000_000u64)
+                } else {
+                    let sh = std.sys.command("sh")
+                    sh.args = ["-c", "opencode models 2>/dev/null </dev/null"]
+                    sh.timeout_ns = 5_000_000_000u64
+                    sh
+                }
                 let res = try { std.sys.run_bytes(cmd, 256u64 * 1024u64)? } catch { std.sys.IoError { .. } => return models_for_agent(kind) }
                 let raw = std.text.from_utf8(res.stdout) ?? ""
                 let lines = raw.lines()
@@ -778,9 +906,14 @@ pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
                 if parsed.is_empty() { models_for_agent(kind) } else { merge_model_catalog(parsed, models_for_agent(kind)) }
             }
             AgentKind.Antigravity => {
-                let cmd = std.sys.command("sh")
-                cmd.args = ["-c", "agy models 2>/dev/null </dev/null"]
-                cmd.timeout_ns = 4_000_000_000u64
+                let cmd = if is_windows() {
+                    ps_command(ps_cli_script("agy models 2>$$null"), 15_000_000_000u64)
+                } else {
+                    let sh = std.sys.command("sh")
+                    sh.args = ["-c", "agy models 2>/dev/null </dev/null"]
+                    sh.timeout_ns = 4_000_000_000u64
+                    sh
+                }
                 let res = try { std.sys.run_bytes(cmd, 65536u64)? } catch { std.sys.IoError { .. } => return models_for_agent(kind) }
                 if exit_code_of(res.status) != 0i32 {
                     return models_for_agent(kind)
