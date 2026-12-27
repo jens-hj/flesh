@@ -1,7 +1,7 @@
 <div align="center">
 
 <a href="https://flesh.sh">
-  <img src="assets/readme-banner.svg" alt="FLESH — Dynamic multi-device agent orchestrator" width="100%" />
+  <img src="assets/readme-banner.svg?v=2" alt="FLESH — Dynamic multi-device agent orchestrator" width="100%" />
 </a>
 
 <br />
