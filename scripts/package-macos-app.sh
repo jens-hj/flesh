@@ -23,8 +23,15 @@ chmod +x "$MACOS_DIR/flesh-desktop" "$MACOS_DIR/flesh-daemon"
 
 # Bundle web UI assets (so local flesh-daemon also serves Tailscale mobile/web UI cleanly)
 cp -R "$WEB_ROOT"/. "$RES_DIR/web/"
-# Bundle native static OTF/TTF fonts for CoreText/Metal desktop rendering (preferred over WOFF2)
+# Bundle peer join/leave/node scripts so /join.sh, /leave.sh, /node/flesh-node.mjs work from FLESH.app
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+mkdir -p "$RES_DIR/web/scripts"
+for s in join.sh leave.sh flesh-node.mjs; do
+  if [ -f "$SCRIPT_DIR/$s" ]; then
+    cp "$SCRIPT_DIR/$s" "$RES_DIR/web/scripts/$s"
+  fi
+done
+# Bundle native static OTF/TTF fonts for CoreText/Metal desktop rendering (preferred over WOFF2)
 DESKTOP_FONTS_DIR="$SCRIPT_DIR/../apps/desktop/fonts"
 if [ -d "$DESKTOP_FONTS_DIR" ]; then
   cp -R "$DESKTOP_FONTS_DIR"/. "$RES_DIR/fonts/"
