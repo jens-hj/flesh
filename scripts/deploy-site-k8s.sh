@@ -251,6 +251,12 @@ spec:
           ports:
             - containerPort: 8080
               name: http
+          # Keep serving until Traefik has dropped this pod from its server list, which takes a few
+          # seconds. Without this, each replaced pod causes about 2s of 502s and timeouts.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "10"]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
