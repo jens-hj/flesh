@@ -206,9 +206,108 @@ jobs:
           name: flesh-linux-x86_64
           path: artifacts/*
 
+  build-windows-x86_64:
+    name: Windows x86_64 (Direct3D 12 App + Daemon + Web)
+    needs: [build-wasm]
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # Blood on Windows expects sources with LF line endings.
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: surface-wasm
+          path: apps/web
+
+      - name: Set up MSVC, Windows SDK & LLVM
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'No Visual Studio installation with the C++ x64 tools found' }
+          $before = $env:PATH -split ';'
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $env:PATH -split ';' | Where-Object { $_ -and $_ -notin $before } | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          foreach ($name in 'INCLUDE', 'LIB', 'LIBPATH', 'WindowsSdkDir', 'WindowsSDKVersion', 'VCToolsInstallDir') {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($value) { "$name=$value" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append }
+          }
+          $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (Test-Path -LiteralPath $llvm) {
+            $llvm | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$llvm;$env:PATH"
+          }
+          $PSNativeCommandUseErrorActionPreference = $true
+          clang.exe --version
+          lld-link.exe --version
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ver = $env:BLOOD_VERSION
+          $archive = "blood-$ver-windows-x86_64.zip"
+          $base = "https://github.com/anomalyco/blood/releases/download/v$ver"
+          $tmp = Join-Path $env:RUNNER_TEMP 'blood-download'
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          Invoke-WebRequest "$base/$archive" -OutFile "$tmp/$archive"
+          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile "$tmp/SHA256SUMS.txt"
+          $entry = @(Get-Content "$tmp/SHA256SUMS.txt" | Where-Object { $_ -match "^[0-9a-f]{64}  $([regex]::Escape($archive))$" })
+          if ($entry.Count -ne 1) { throw "Checksum entry missing for $archive" }
+          $actual = (Get-FileHash -Algorithm SHA256 "$tmp/$archive").Hash
+          if ($actual -ine $entry[0].Substring(0, 64)) { throw "SHA-256 mismatch for $archive" }
+          $root = Join-Path $env:USERPROFILE ".blood\toolchains\v$ver"
+          Expand-Archive "$tmp/$archive" -DestinationPath $root -Force
+          $blood = Get-ChildItem $root -Recurse -Filter blood.exe | Select-Object -First 1
+          if (-not $blood) { throw "blood.exe not found in $archive" }
+          $blood.DirectoryName | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          & $blood.FullName --version
+
+      - name: Check & Test
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          blood pkg fetch
+          blood check
+          blood test pkg/a2ui pkg/project pkg/agents pkg/mesh pkg/discover apps/daemon
+
+      - name: Build flesh-daemon.exe
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
+          blood build flesh.daemon.main -o dist-windows/flesh-daemon.exe
+
+      # Required, not best-effort: a release must not ship without the native Direct3D 12 app.
+      - name: Build flesh-desktop.exe (Direct3D 12)
+        run: blood build flesh.desktop.main -o dist-windows/flesh-desktop.exe
+
+      - name: Package Windows Zip
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          $ver = $env:TAG -replace '^v', ''
+          $stage = 'stage/windows-x86_64'
+          New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/web", "$stage/fonts", artifacts | Out-Null
+          Copy-Item dist-windows/flesh-daemon.exe, dist-windows/flesh-desktop.exe, scripts/flesh.ps1, scripts/flesh.cmd "$stage/bin"
+          Copy-Item apps/web/* "$stage/web" -Recurse
+          Copy-Item apps/desktop/fonts/* "$stage/fonts" -Recurse
+          Copy-Item site/icon.svg "$stage/icon.svg"
+          if (-not (Test-Path "$stage/web/surface.wasm")) { throw 'surface.wasm is missing from the web bundle' }
+          Compress-Archive -Path "$stage/*" -DestinationPath "artifacts/flesh-$ver-windows-x86_64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flesh-windows-x86_64
+          path: artifacts/*
+
   publish-release:
     name: Publish GitHub Release
-    needs: [build-macos-arm64, build-linux-x86_64]
+    needs: [build-macos-arm64, build-linux-x86_64, build-windows-x86_64]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -232,5 +331,5 @@ jobs:
           else
             gh release create "$TAG" -R "$GH_REPO" * \
               --title "FLESH $TAG" \
-              --notes "Native Blood Metal GPU desktop app (\`FLESH.app\` + \`.dmg\` for Apple Silicon macOS), native \`flesh-daemon\`, PWA/WASM web UI, and \`flesh\` CLI. Install anywhere with \`curl -fsSL https://flesh.sh/install.sh | sh\`."
+              --notes "Native Blood GPU desktop app (Metal \`FLESH.app\` + \`.dmg\` for Apple Silicon macOS, Direct3D 12 \`flesh-desktop.exe\` for Windows x86_64), Linux x86_64 desktop app, native \`flesh-daemon\`, PWA/WASM web UI, and \`flesh\` CLI. Install on macOS or Linux with \`curl -fsSL https://flesh.sh/install.sh | sh\`, or on Windows (PowerShell) with \`irm https://flesh.sh/install.ps1 | iex\`."
           fi
