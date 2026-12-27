@@ -38,7 +38,7 @@ function measureLogoEmitter() {
 
 let blood = null
 if (root.dataset.style === 'flesh' && fluidCanvas) {
-  import('./blood_fluid.js?v=7').then(({ createBloodFluid }) => {
+  import('./blood_fluid.js?v=8').then(({ createBloodFluid }) => {
     const pos = measureLogoEmitter()
     blood = createBloodFluid(fluidCanvas, {
       lightMode: root.dataset.theme === 'light',
@@ -47,7 +47,15 @@ if (root.dataset.style === 'flesh' && fluidCanvas) {
     })
     window.__fleshBlood = blood
     if (blood) bindFluidControls()
+    if (blood?.setDyeTap) bindInkText()
   }).catch((error) => console.warn('Fluid background unavailable:', error))
+}
+
+// Exposed text turns bone over dark blood in Flesh Light
+function bindInkText() {
+  Promise.all([import('./ink_text.js?v=1'), document.fonts.ready])
+    .then(([{ createInkText }]) => createInkText(root, blood))
+    .catch((error) => console.warn('Blood-aware text unavailable:', error))
 }
 
 function syncLogoSeepOrigin() {

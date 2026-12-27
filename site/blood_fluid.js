@@ -8,6 +8,7 @@
 //   blood.setEmitter(nx, ny)  // WebGL UV coords: nx = x / innerWidth, ny = 1 - y / innerHeight
 //   blood.setLightMode(bool)  // recolor the current dye without restarting the simulation
 //   blood.setConfig({ seepPct, spreadPct })
+//   blood.setDyeTap(tap)      // WebGL only: stream the dye behind given areas (see ink_text.js)
 //   blood.destroy()
 
 const BG_RGB = [11 / 255, 10 / 255, 11 / 255] // #0B0A0B
@@ -247,28 +248,12 @@ void main() {
 }
 `
 
-const DISPLAY_FRAG = `#version 300 es
-precision highp float;
-in vec2 vUv;
-out vec4 outColor;
+// Dye -> on-screen color, shared with ink_text.js so text flips on exactly the blood you see
+const BLOOD_COLOR_GLSL = `
 uniform sampler2D uDye;
 uniform vec2 uTexel;
 uniform float uSpread;
 uniform int uLightMode;
-
-// 4x4 Bayer micro-dither removes 8-bit dark-crimson banding completely
-float bayer4(vec2 p) {
-  int x = int(mod(p.x, 4.0));
-  int y = int(mod(p.y, 4.0));
-  int idx = y * 4 + x;
-  const float m[16] = float[16](
-     0.0,  8.0,  2.0, 10.0,
-    12.0,  4.0, 14.0,  6.0,
-     3.0, 11.0,  1.0,  9.0,
-    15.0,  7.0, 13.0,  5.0
-  );
-  return (m[idx] / 16.0) - 0.5;
-}
 
 // Exact sRGB <-> linear <-> Oklab conversions (Björn Ottosson) so crimson-to-obsidian
 // blending is perceptually uniform and NEVER dips darker than the #0B0A0B background.
@@ -313,8 +298,8 @@ vec3 oklabToLinear(vec3 lab) {
   );
 }
 
-void main() {
-  vec2 dye = texture(uDye, vUv).rg;
+vec3 bloodColor(vec2 uv) {
+  vec2 dye = texture(uDye, uv).rg;
   // Wide, velvety soft-knee tone curve so dark crimson feathers across a long, lush gradient into obsidian
   float sp = clamp(uSpread, 0.5, 2.0);
   float d = 1.0 - exp(-dye.r * (0.95 + 0.35 * sp));
@@ -323,10 +308,10 @@ void main() {
   float halo = pow(clamp(d, 0.0, 1.0), mix(1.05, 0.62, clamp((sp - 0.5) / 1.5, 0.0, 1.0)));
 
   // Subtle fluid surface gradient sheen on dense curling ridges
-  float dL = texture(uDye, vUv - vec2(uTexel.x, 0.0)).r;
-  float dR = texture(uDye, vUv + vec2(uTexel.x, 0.0)).r;
-  float dB = texture(uDye, vUv - vec2(0.0, uTexel.y)).r;
-  float dT = texture(uDye, vUv + vec2(0.0, uTexel.y)).r;
+  float dL = texture(uDye, uv - vec2(uTexel.x, 0.0)).r;
+  float dR = texture(uDye, uv + vec2(uTexel.x, 0.0)).r;
+  float dB = texture(uDye, uv - vec2(0.0, uTexel.y)).r;
+  float dT = texture(uDye, uv + vec2(0.0, uTexel.y)).r;
   float ridge = clamp(length(vec2(dR - dL, dT - dB)) * 1.25, 0.0, 1.0) * smoothstep(0.08, 0.6, d);
 
   // Strictly monotonic Oklab lightness (L >= obsidian.L) & in-gamut crimson stops:
@@ -357,7 +342,31 @@ void main() {
   lab = mix(lab, freshLab,    smoothstep(0.58,  0.98, d) * 0.66);
   lab += ridgeLab * ridge * 0.42;
 
-  vec3 col = linearToSrgb(oklabToLinear(lab));
+  return linearToSrgb(oklabToLinear(lab));
+}
+`
+
+const DISPLAY_FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 outColor;
+${BLOOD_COLOR_GLSL}
+// 4x4 Bayer micro-dither removes 8-bit dark-crimson banding completely
+float bayer4(vec2 p) {
+  int x = int(mod(p.x, 4.0));
+  int y = int(mod(p.y, 4.0));
+  int idx = y * 4 + x;
+  const float m[16] = float[16](
+     0.0,  8.0,  2.0, 10.0,
+    12.0,  4.0, 14.0,  6.0,
+     3.0, 11.0,  1.0,  9.0,
+    15.0,  7.0, 13.0,  5.0
+  );
+  return (m[idx] / 16.0) - 0.5;
+}
+
+void main() {
+  vec3 col = bloodColor(vUv);
 
   // Anti-banding micro-dither
   col += (bayer4(gl_FragCoord.xy) / 255.0) * 1.35;
@@ -444,7 +453,8 @@ function createDoubleFbo(gl, w, h, internalFormat, format, type, filter) {
   }
 }
 
-const LIGHT_PALETTE = { bg: '#f5f0e8', core: '120, 15, 32', mid: '174, 29, 51', edge: '245, 240, 232' }
+// Text cannot flip over the 2D fallback, so its light blood stays bright enough for black type.
+const LIGHT_PALETTE = { bg: '#f5f0e8', core: '238, 56, 54', mid: '245, 96, 88', edge: '245, 240, 232' }
 const DARK_PALETTE = { bg: '#0b0a0b', core: '105, 11, 21', mid: '56, 6, 13', edge: '11, 10, 11' }
 
 function createCanvas2dFallback(canvas, initialOpts = {}) {
@@ -644,6 +654,8 @@ function createCanvas2dFallback(canvas, initialOpts = {}) {
   }
 }
 
+export { BLOOD_COLOR_GLSL, VERT_SRC, compileShader, linkProgram }
+
 export function createBloodFluid(canvas, initialOpts = {}) {
   if (!canvas) return null
   const gl = canvas.getContext('webgl2', {
@@ -725,6 +737,8 @@ export function createBloodFluid(canvas, initialOpts = {}) {
   let viewW = Math.max(1, window.innerWidth)
   let viewH = Math.max(1, window.innerHeight)
   let lightMode = !!initialOpts.lightMode
+  let dyeTap = null
+  let tapRead = null // in-flight async readback
   let seepPct = 5
   let spreadPct = 65
   let emitterU = typeof initialOpts.emitterU === 'number' && Number.isFinite(initialOpts.emitterU) ? initialOpts.emitterU : 0.5
@@ -798,6 +812,58 @@ export function createBloodFluid(canvas, initialOpts = {}) {
     if (destroyed || contextLost || lightMode === !!light) return
     lightMode = !!light
     renderDisplay()
+    streamDye(true)
+  }
+
+  function setDyeTap(tap) {
+    if (destroyed || contextLost) return
+    dyeTap = tap
+    streamDye(true)
+  }
+
+  function finishTapRead() {
+    const { sync, buffer, rects, size } = tapRead
+    const data = new Float32Array(size)
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer)
+    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, data)
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
+    gl.deleteBuffer(buffer)
+    gl.deleteSync(sync)
+    tapRead = null
+    dyeTap.receive(data, rects, { size: dye.w, spread: 0.55 + (spreadPct / 100) * 1.25 })
+  }
+
+  // Hand the tap the dye texels behind its areas. Reads finish a frame later without
+  // stalling the GPU, except for `now` (first paint and theme changes).
+  function streamDye(now = false) {
+    if (!dyeTap || !lightMode) return
+    if (tapRead) {
+      const state = gl.clientWaitSync(tapRead.sync, 0, 0)
+      if (state === gl.TIMEOUT_EXPIRED && !now) return
+      finishTapRead()
+    }
+    const rects = []
+    let size = 0
+    for (const a of dyeTap.areas()) {
+      const x = Math.max(0, Math.floor((a.left / viewW) * dye.w) - 2)
+      const y = Math.max(0, Math.floor((1 - a.bottom / viewH) * dye.h) - 2)
+      const w = Math.min(dye.w, Math.ceil((a.right / viewW) * dye.w) + 2) - x
+      const h = Math.min(dye.h, Math.ceil((1 - a.top / viewH) * dye.h) + 2) - y
+      if (w <= 0 || h <= 0) continue
+      rects.push({ x, y, w, h, offset: size })
+      size += w * h * 4
+    }
+    if (!size) return
+    const buffer = gl.createBuffer()
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer)
+    gl.bufferData(gl.PIXEL_PACK_BUFFER, size * 4, gl.STREAM_READ)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dye.read.fbo)
+    for (const r of rects) gl.readPixels(r.x, r.y, r.w, r.h, gl.RGBA, gl.FLOAT, r.offset * 4)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
+    tapRead = { sync: gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0), buffer, rects, size }
+    gl.flush()
+    if (now) finishTapRead()
   }
 
   function renderDisplay() {
@@ -1016,6 +1082,7 @@ export function createBloodFluid(canvas, initialOpts = {}) {
     lastNow = now
     stepSim(dt)
     renderDisplay()
+    streamDye()
     raf = requestAnimationFrame(loop)
   }
 
@@ -1029,6 +1096,7 @@ export function createBloodFluid(canvas, initialOpts = {}) {
   function onContextLost(e) {
     e.preventDefault()
     contextLost = true
+    dyeTap?.lost()
     if (raf) {
       cancelAnimationFrame(raf)
       raf = 0
@@ -1121,9 +1189,11 @@ export function createBloodFluid(canvas, initialOpts = {}) {
     setEmitter,
     setConfig,
     setLightMode,
+    setDyeTap,
     swellNorm(nx, ny, opts) { swell(nx * viewW, ny * viewH, opts) },
     destroy() {
       destroyed = true
+      dyeTap?.lost()
       emitters.length = 0
       if (raf) {
         cancelAnimationFrame(raf)
