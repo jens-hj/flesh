@@ -289,7 +289,8 @@ banner() {
   if [ "$TTY_OUT" = "1" ] && [ "$UTF8" = "1" ]; then
     _bw="$(term_cols)"
     if [ "$_bw" -lt 42 ]; then
-      printf '%sFLESH%s  %s (%s)\n' "${C_BOLD}${C_BONE}" "$C_0" "$1" "$2"
+      printf '%sFLESH%s  %s%s%s\n' "${C_BOLD}${C_BONE}" "$C_0" "$C_ASH" "$2" "$C_0"
+      printf '%s\n' "$1"
       dither
       return 0
     fi
