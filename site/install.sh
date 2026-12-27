@@ -394,8 +394,15 @@ else
   ln -sfn "$FLESH_HOME/bin/flesh-daemon" "$BIN_DIR/flesh-daemon"
 
   if [ -x "$TMP_DIR/extract/bin/flesh-desktop" ]; then
-    install -m 755 "$TMP_DIR/extract/bin/flesh-desktop" "$FLESH_HOME/bin/flesh-desktop"
-    ln -sfn "$FLESH_HOME/bin/flesh-desktop" "$BIN_DIR/flesh-desktop"
+    if "$TMP_DIR/extract/bin/flesh-desktop" --version >/dev/null 2>&1; then
+      install -m 755 "$TMP_DIR/extract/bin/flesh-desktop" "$FLESH_HOME/bin/flesh-desktop"
+      ln -sfn "$FLESH_HOME/bin/flesh-desktop" "$BIN_DIR/flesh-desktop"
+    elif [ -x "$FLESH_HOME/bin/flesh-desktop" ] && "$FLESH_HOME/bin/flesh-desktop" --version >/dev/null 2>&1; then
+      warn "Downloaded flesh-desktop requires system GTK4/WebKitGTK6 (missing here); keeping your existing working flesh-desktop."
+      ln -sfn "$FLESH_HOME/bin/flesh-desktop" "$BIN_DIR/flesh-desktop"
+    else
+      warn "Downloaded flesh-desktop requires system GTK4/WebKitGTK6 (libgtk-4.so.1, libwebkitgtk-6.0.so.4); skipping desktop binary (flesh will launch via browser/PWA)."
+    fi
   fi
 
   # Always install Linux XDG desktop entry + hicolor icons so launchers (Vicinae, Rofi, GNOME, KDE) find FLESH
