@@ -10,7 +10,7 @@
 <a href="https://flesh.sh"><img src="https://img.shields.io/badge/site-flesh.sh-0B0A0B?style=flat-square&labelColor=181416&color=9E2638" alt="flesh.sh" /></a>
 <a href="https://github.com/jens-hj/flesh/releases/latest"><img src="https://img.shields.io/github/v/release/jens-hj/flesh?style=flat-square&label=release&labelColor=181416&color=EFE8DF" alt="Latest release" /></a>
 <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/engine-Blood%20v0.0.23-0B0A0B?style=flat-square&labelColor=181416&color=2A2326" alt="Blood v0.0.23" /></a>
-<img src="https://img.shields.io/badge/targets-macOS%20Metal%20%C2%B7%20Linux%20%C2%B7%20WebGPU-0B0A0B?style=flat-square&labelColor=181416&color=2A2326" alt="Targets" />
+<img src="https://img.shields.io/badge/targets-macOS%20Metal%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20WebGPU-0B0A0B?style=flat-square&labelColor=181416&color=2A2326" alt="Targets" />
 
 <br />
 <br />
@@ -34,16 +34,27 @@
 
 ## Install
 
-One command installs the native desktop app (`FLESH.app` on Apple Silicon macOS), background `flesh-daemon` service, and the `flesh` CLI:
+One command installs the native desktop app, background `flesh-daemon`, and the `flesh` CLI.
+
+macOS and Linux:
 
 ```sh
 curl -fsSL https://flesh.sh/install.sh | sh
 ```
 
+Windows (PowerShell):
+
+```powershell
+irm https://flesh.sh/install.ps1 | iex
+```
+
+Run `flesh update` on any platform to move to the latest release.
+
 | Platform | Delivered artifact | Runtime |
 |---|---|---|
 | **macOS (Apple Silicon)** | `/Applications/FLESH.app` + `flesh` CLI + `LaunchAgent` | Native Blood Metal GPU app + local daemon + mobile/web surface |
 | **Linux (`x86_64`)** | `flesh-desktop` + `flesh-daemon` + `surface.wasm` + `flesh` CLI + `systemd --user` | Wayland/X11 window with GTK 4 and WebKitGTK 6.0 |
+| **Windows 10/11 (`x86_64`)** | `flesh-desktop.exe` + `flesh-daemon.exe` + `surface.wasm` + `flesh` CLI + Start Menu and login shortcuts | Native Blood Direct3D 12 app + local daemon |
 | **Phone / Tablet / Browser** | Served directly from your daemon (loopback or Tailscale HTTPS) | Responsive zero-import WASM PWA (`manifest.webmanifest` + icons) |
 
 <p align="center">
@@ -106,8 +117,11 @@ flesh status              # Inspect daemon health, agents, and mesh peers
 flesh invite              # Generate a single-use flesh-pair://v1/... invite URI
 flesh join <uri>          # Pair this machine with another FLESH node
 flesh daemon logs         # Tail background daemon logs
+flesh update              # Update to the latest release (--check only looks, --version <ver> pins)
 flesh uninstall           # Cleanly remove FLESH binaries and service units
 ```
+
+The commands are the same in PowerShell, Windows Terminal, and Command Prompt. On Windows, FLESH installs into `%USERPROFILE%\.flesh` without administrator rights, and `flesh uninstall` keeps your settings and mesh keys in `%USERPROFILE%\.config\flesh`.
 
 <p align="center">
   <img src="assets/readme-divider.svg" alt="" width="100%" />
