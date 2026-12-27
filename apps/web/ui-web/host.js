@@ -888,6 +888,15 @@ export async function start(opts = {}) {
   let detachWindowPointer = null, observer = null, sync = null, mdPrompt = null, textSel = null, tornDown = false
   let fxRaf = 0, fxLastMs = 0, inFxTick = false, ensureFxLoop = () => {}
   let morphRaf = 0, cancelRightDrag = () => {}
+  // Wheel glide: undelivered content motion in EV.scroll units (1/16 px), plus sub-unit trackpad carry.
+  let smoothRaf = 0, smoothLastMs = 0, smoothRemX = 0, smoothRemY = 0, smoothPt = null
+  let fineRemX = 0, fineRemY = 0
+  function cancelSmoothScroll() {
+    if (smoothRaf) { cancelAnimationFrame(smoothRaf); smoothRaf = 0 }
+    smoothLastMs = 0
+    smoothRemX = smoothRemY = fineRemX = fineRemY = 0
+    smoothPt = null
+  }
   let lastInputWasPointer = false, lastFrame = null, lastStepNow = 0
   let showShapes = el('back-toggle')?.checked !== false, showLabels = el('labels-toggle')?.checked !== false, lastInterleaved = false
   function applyShapesVis() {
@@ -975,6 +984,7 @@ export async function start(opts = {}) {
     clearSchedule()
     if (fxRaf) { cancelAnimationFrame(fxRaf); fxRaf = 0 }
     if (morphRaf) { cancelAnimationFrame(morphRaf); morphRaf = 0 }
+    cancelSmoothScroll()
   }
 
   function paint(frame) {
@@ -1023,6 +1033,7 @@ export async function start(opts = {}) {
       if (window.__fleshBlood) window.__fleshBlood = null
       window.__fleshSetFonts = null
       window.__fleshCheckFx = null
+      window.__fleshNav = null
       window.__fleshRedraw = null
     }
     destroyRenderer()
@@ -1391,31 +1402,21 @@ export async function start(opts = {}) {
       const br = typeof window !== 'undefined' ? window.__fleshWasm : null
       if (!br || typeof br.exports?.flesh_nav_step !== 'function') return false
       const moved = (br.exports.flesh_nav_step(br.handle, dir) >>> 0) === 1
-      if (moved && !tornDown && !ui.dead) {
-        send(EV.tick, 0, 0, 0)
-        window.__fleshOnStep?.()
-      }
+      if (moved) window.__fleshRedraw?.()
       return moved
     }
-    // Capture standard mouse Back (button 3) & Forward (button 4) buttons anywhere in window
-    listen(window, 'pointerdown', e => {
-      if (tornDown || ui.dead) return
-      if (e.button === 3) {
-        e.preventDefault()
-        triggerNavStep(-1)
-      } else if (e.button === 4) {
-        e.preventDefault()
-        triggerNavStep(1)
-      }
-    }, true)
-    listen(window, 'mouseup', e => {
-      if (tornDown || ui.dead) return
-      if (e.button === 3 || e.button === 4) e.preventDefault()
-    }, true)
-    listen(window, 'auxclick', e => {
-      if (tornDown || ui.dead) return
-      if (e.button === 3 || e.button === 4) e.preventDefault()
-    }, true)
+    window.__fleshNav = triggerNavStep
+    // Keep side buttons out of drag handlers and browser history. Cancelling
+    // pointerdown suppresses compatibility mouse events, so only stop it here.
+    const handleSideButton = e => {
+      if (tornDown || ui.dead || (e.button !== 3 && e.button !== 4)) return
+      if (e.type !== 'pointerdown') e.preventDefault()
+      e.stopImmediatePropagation()
+      if (e.type === 'mouseup') triggerNavStep(e.button === 3 ? -1 : 1)
+    }
+    for (const type of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'auxclick']) {
+      listen(window, type, handleSideButton, true)
+    }
     listen(surface, 'pointerdown', e => {
       if (tornDown) return
       if (Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
@@ -1577,6 +1578,7 @@ export async function start(opts = {}) {
         const pt = readPoint(e)
         if (!pt) return
         pendingMovePt = pt
+        if (smoothRaf) smoothPt = pt
         if (!pendingMoveRaf) {
           pendingMoveRaf = requestAnimationFrame(flushPendingMove)
         }
@@ -1598,25 +1600,89 @@ export async function start(opts = {}) {
     })
     listen(surface, 'pointerleave', () => {
       if (pointer === null) {
+        cancelSmoothScroll()
         send(ev.move, 0, -16, -16)
         syncCursor()
       }
     })
     listen(surface, 'lostpointercapture', onPointerCancel)
     listen(surface, 'pointercancel', onPointerCancel)
+    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
+    let lastFineWheelMs = -Infinity
+    const tickSmoothScroll = now => {
+      smoothRaf = 0
+      if (tornDown || ui.dead) return
+      const dt = smoothLastMs ? Math.min(0.05, Math.max(0.001, (now - smoothLastMs) / 1000)) : 1 / 60
+      smoothLastMs = now
+      const k = 1 - Math.exp(-16 * dt)
+      // Below 0.25 px flush the rest. Otherwise move at least one wire unit so high refresh rates never stall.
+      const take = rem => Math.abs(rem) < 4 ? clampI32(rem) : clampI32(rem * k) || Math.sign(rem)
+      const sx = take(smoothRemX)
+      const sy = take(smoothRemY)
+      smoothRemX -= sx
+      smoothRemY -= sy
+      if ((sx !== 0 || sy !== 0) && !dispatchScroll(smoothPt, sx, sy)) {
+        cancelSmoothScroll()
+        return
+      }
+      if (tornDown || ui.dead) return
+      // What is left under half a unit cannot be sent yet; it carries into the next notch.
+      if (Math.abs(smoothRemX) > 0.5 || Math.abs(smoothRemY) > 0.5) {
+        smoothRaf = requestAnimationFrame(tickSmoothScroll)
+      } else {
+        smoothLastMs = 0
+      }
+    }
+    listen(window, 'pointerdown', cancelSmoothScroll, true)
+    listen(window, 'blur', cancelSmoothScroll)
+    listen(window, 'keydown', e => {
+      if (e.key === 'PageUp' || e.key === 'PageDown' || e.key === 'Home' || e.key === 'End' || e.key === 'Escape') {
+        cancelSmoothScroll()
+      }
+    }, true)
     listen(surface, 'wheel', e => {
       if (tornDown || ui.dead || e.defaultPrevented || e.ctrlKey || e.metaKey) return
       if (e.target && e.target.tagName === 'TEXTAREA' && e.target.scrollHeight > e.target.clientHeight) return
+      // Read deltaMode first: Firefox reports pixel deltas when the deltas are read before it.
+      const mode = e.deltaMode
       if (!Number.isFinite(e.deltaX) || !Number.isFinite(e.deltaY)) return
-      const mult = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? (height || 600) : 1
+      const mult = mode === 1 ? 28 : mode === 2 ? (height || 600) * uiScale * 0.85 : 1
       // EV_SCROLL uses content-motion sign (+a content right, +b content down); DOM wheel is viewport-offset.
-      const dx = -e.deltaX * mult
-      const dy = -e.deltaY * mult
-      if (!Number.isFinite(dx) || !Number.isFinite(dy)) return
-      const sx = clampI32(dx * 16)
-      const sy = clampI32(dy * 16)
-      if ((dx === 0 && dy === 0) || (sx === 0 && sy === 0)) return
-      if (dispatchScroll(readPoint(e), sx, sy)) {
+      const dx = -e.deltaX * mult * 16 / uiScale
+      const dy = -e.deltaY * mult * 16 / uiScale
+      if (!Number.isFinite(dx) || !Number.isFinite(dy) || (dx === 0 && dy === 0)) return
+      // Large steps are wheel notches, unless they continue a trackpad stream (a fast flick).
+      const nowMs = performance.now()
+      const large = Math.max(Math.abs(e.deltaX), Math.abs(e.deltaY)) >= 40
+      const notch = mode !== 0 || (large && nowMs - lastFineWheelMs > 120)
+      if (!notch) lastFineWheelMs = nowMs
+      if (dx * smoothRemX < 0) smoothRemX = 0
+      if (dy * smoothRemY < 0) smoothRemY = 0
+      const pt = readPoint(e)
+      // Without captureScroll the page needs a synchronous consumed/unconsumed answer, so never defer.
+      if (notch && captureScroll && !reducedMotion.matches) {
+        smoothRemX += dx
+        smoothRemY += dy
+        smoothPt = pt
+        if (!smoothRaf) smoothRaf = requestAnimationFrame(tickSmoothScroll)
+        textSel?.clear()
+        e.preventDefault()
+        return
+      }
+      if (smoothRaf) smoothPt = pt
+      if (dx * fineRemX < 0) fineRemX = 0
+      if (dy * fineRemY < 0) fineRemY = 0
+      fineRemX += dx
+      fineRemY += dy
+      const sx = clampI32(fineRemX)
+      const sy = clampI32(fineRemY)
+      fineRemX -= sx
+      fineRemY -= sy
+      if (sx === 0 && sy === 0) {
+        if (captureScroll) e.preventDefault()
+        return
+      }
+      if (dispatchScroll(pt, sx, sy)) {
         textSel?.clear()
         e.preventDefault()
       }

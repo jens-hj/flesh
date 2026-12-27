@@ -14,10 +14,111 @@ pub struct RemoteRpc {
 pub fn remote_is_settings_rpc(endpoint: str) -> bool {
     endpoint == "/api/settings"
         || endpoint == "/api/agent/select"
+        || endpoint == "/api/providers/select"
         || endpoint == "/api/model/select"
         || endpoint == "/api/projects/settings-override"
         || endpoint == "/api/mesh/settings/push"
         || endpoint == "/api/mesh/settings/sync-field"
+}
+
+/// Both frontends send the same wire format. Selection is optimistic, while the
+/// editor stays open until the daemon confirms a save or delete.
+pub fn provider_rpc(mut s: FleshState, msg: Msg) -> Option<RemoteRpc> {
+    match msg {
+        Msg.SelectProvider(id) => return .Some(RemoteRpc {
+            endpoint: "/api/providers/select"
+            body_json: std.json.encode(flesh.agents.ProviderSelectReq { id: id.clone() })
+        })
+        Msg.SelectProviderModel { id, model } => return .Some(RemoteRpc {
+            endpoint: "/api/providers/select"
+            body_json: std.json.encode(flesh.agents.ProviderSelectReq { id: id.clone(), model: model.clone() })
+        })
+        Msg.ToggleProvider { .. } | Msg.ProbeAcp | Msg.SaveAcp | Msg.DeleteAcp => {}
+        _ => return .None
+    }
+    if !s.provider_pending.is_empty() { return .None }
+    s.provider_error = ""
+    let (action, body) = match msg {
+        Msg.ToggleProvider { id, enabled } => ("toggle", std.json.encode(flesh.agents.ProviderToggleReq { id: id.clone(), enabled }))
+        Msg.DeleteAcp => ("delete", std.json.encode(flesh.agents.ProviderDeleteReq { id: s.acp.id.clone() }))
+        Msg.ProbeAcp => {
+            if s.acp.command.trim().is_empty() {
+                s.provider_error = "Enter an executable to test."
+                return .None
+            }
+            s.acp_probe_result = ""
+            s.acp_probe_current = true
+            ("probe", std.json.encode(flesh.agents.ProviderProbeReq {
+                id: s.acp.id.clone()
+                command: s.acp.command.trim()
+                args: s.acp.args.clone()
+                env: s.acp.env.clone()
+                auth_method_id: s.acp.auth_method_id.trim()
+            }))
+        }
+        Msg.SaveAcp => {
+            let config = s.acp.clone()
+            config.command = config.command.trim()
+            config.default_model = config.default_model.trim()
+            config.auth_method_id = config.auth_method_id.trim()
+            if config.id.is_empty() {
+                // A blank id otherwise upserts an existing provider of the same name.
+                let slug = flesh.agents.slugify_project_name(config.name)
+                let stem = if slug.len() > 40u64 { slug[0..40u64].clone() } else { slug }
+                config.id = "acp-$stem"
+                let n = 2u64
+                while provider_index(s.orch, config.id).is_some() {
+                    config.id = "acp-$stem-$n"
+                    n += 1u64
+                }
+            }
+            ("save", std.json.encode(config))
+        }
+        _ => return .None
+    }
+    s.provider_pending = action.clone()
+    .Some(RemoteRpc { endpoint: "/api/providers/$action", body_json: body })
+}
+
+pub fn remote_apply_provider_probe(mut s: FleshState, raw: str) {
+    if s.provider_pending != "probe" { return }
+    s.provider_pending = ""
+    if !s.acp_open || !s.acp_probe_current { return }
+    let reply = try { std.json.decode<flesh.agents.ProviderProbeResp>(raw)? } catch {
+        std.json.Bad { .. } => flesh.agents.ProviderProbeResp { ok: false, error: "Invalid probe response" }
+    }
+    if !reply.ok {
+        s.provider_error = if reply.error.is_empty() { "Connection failed" } else { reply.error }
+        return
+    }
+    let agent = "${reply.agent_name} ${reply.agent_version}".trim()
+    let identity = if agent.is_empty() { "" } else { " · $agent" }
+    s.acp_probe_result = "Connected · ACP v${reply.protocol_version}$identity · ${reply.models.len()} models · ${reply.modes.len()} modes"
+    if !reply.auth_methods.is_empty() {
+        s.acp_probe_result.push(" · Auth: ${std.text.join(reply.auth_methods, ", ")}")
+    }
+    if !reply.models.is_empty() { s.acp.models = reply.models }
+    if s.acp.default_model.is_empty() {
+        for i in 0..s.acp.models.len() {
+            if s.acp.models[i].enabled {
+                s.acp.default_model = s.acp.models[i].id.clone()
+                break
+            }
+        }
+    }
+}
+
+/// Acknowledgements are separate from snapshots so a background poll never
+/// closes an unsaved editor, even if the new snapshot is byte-for-byte identical.
+pub fn remote_provider_done(mut s: FleshState, error: str) {
+    let action = s.provider_pending.clone()
+    s.provider_pending = ""
+    if !error.is_empty() {
+        s.provider_error = error.clone()
+        s.status_banner = error.clone()
+    } else if action == "save" || action == "delete" {
+        reset_acp(mut s)
+    }
 }
 
 /// Shared daemon-backed UI state wrapper that emits non-blocking `RemoteRpc` commands
@@ -143,6 +244,9 @@ fn remote_execute_radial(
 /// daemon HTTP RPCs into `app.outbound`.
 pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     app.dirty = true
+    if provider_rpc(mut app.state, msg) is .Some(rpc) {
+        app.outbound.push(move rpc)
+    }
     match move msg {
         Msg.NavBack => {
             let prev_idx = app.state.orch.active_idx
@@ -699,15 +803,15 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
                     app.state.status_banner = "Opened Settings"
                 } else {
                     let m = flesh.agents.orchestrator_active_model(app.state.orch)
-                    let m_lbl = flesh.agents.model_display_label(app.state.orch.active_agent, m)
+                    let m_lbl = active_model_name(app.state.orch, m)
                     app.state.status_banner = if app.state.orch.is_running {
-                        "Steering ${flesh.agents.agent_label(app.state.orch.active_agent)} ($m_lbl)..."
+                        "Steering ${active_provider_name(app.state.orch)} ($m_lbl)..."
                     } else {
-                        "Running ${flesh.agents.agent_label(app.state.orch.active_agent)} ($m_lbl)..."
+                        "Running ${active_provider_name(app.state.orch)} ($m_lbl)..."
                     }
                     remote_push(mut app, "/api/agent/prompt", std.json.encode(flesh.agents.PromptReq {
                         prompt
-                        agent: flesh.agents.agent_slug(app.state.orch.active_agent)
+                        agent: flesh.agents.orchestrator_active_provider_id(app.state.orch)
                         model: m
                         mode: "steer"
                         attachments: move atts
@@ -756,10 +860,10 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
                     app.state.status_banner = "Opened Settings"
                 } else {
                     let m = flesh.agents.orchestrator_active_model(app.state.orch)
-                    app.state.status_banner = "Queued follow-up for ${flesh.agents.agent_label(app.state.orch.active_agent)}..."
+                    app.state.status_banner = "Queued follow-up for ${active_provider_name(app.state.orch)}..."
                     remote_push(mut app, "/api/agent/prompt", std.json.encode(flesh.agents.PromptReq {
                         prompt
-                        agent: flesh.agents.agent_slug(app.state.orch.active_agent)
+                        agent: flesh.agents.orchestrator_active_provider_id(app.state.orch)
                         model: m
                         mode: "queue"
                         attachments: move atts
@@ -941,7 +1045,7 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
             }
         }
         Msg.AdaptWorkspaceNow => {
-            app.state.status_banner = "Asking ${flesh.agents.agent_label(app.state.orch.active_agent)} to adapt workspace with A2UI..."
+            app.state.status_banner = "Asking ${active_provider_name(app.state.orch)} to adapt workspace with A2UI..."
             remote_push(mut app, "/api/a2ui/action", std.json.encode(flesh.agents.ActionReq {
                 surface_id: "workspace"
                 component_id: "btn_adapt_ui"
@@ -1196,7 +1300,13 @@ pub fn remote_apply_snapshot_value(mut state: FleshState, snap: flesh.agents.Wor
     // Never let an older snapshot undo a settings edit the daemon has not confirmed yet
     let hold = state.settings_sync_hold
     if !hold {
-        state.orch.active_agent = flesh.agents.parse_agent_kind(snap.active_agent)
+        state.orch.provider_states = snap.providers.clone()
+        state.orch.active_agent = if snap.active_provider_id.is_empty() {
+            flesh.agents.parse_agent_kind(snap.active_agent)
+        } else {
+            flesh.agents.provider_legacy_kind(snap.active_provider_id)
+        }
+        state.orch.active_provider_id = snap.active_provider_id.clone()
         state.orch.settings = snap.settings.clone()
         state.orch.project_configs = snap.project_configs.clone()
     }
@@ -1247,7 +1357,7 @@ pub fn remote_apply_snapshot_value(mut state: FleshState, snap: flesh.agents.Wor
     }
     state.orch.projects = move projs
     state.orch.active_idx = active_idx
-    let m_lbl = flesh.agents.model_display_label(state.orch.active_agent, snap.active_model)
+    let m_lbl = active_model_name(state.orch, if hold { flesh.agents.orchestrator_active_model(state.orch) } else { snap.active_model.clone() })
     let run_note = if snap.is_running {
         " · RUNNING (${snap.queue.len()} queued)"
     } else if !snap.queue.is_empty() {
@@ -1255,7 +1365,7 @@ pub fn remote_apply_snapshot_value(mut state: FleshState, snap: flesh.agents.Wor
     } else {
         ""
     }
-    state.status_banner = "${snap.project_name} · ${snap.active_agent} ($m_lbl)$run_note"
+    state.status_banner = "${snap.project_name} · ${active_provider_name(state.orch)} ($m_lbl)$run_note"
     if !state.tip_text.is_empty()
         && (snap.queue.len() != prev_q_len
             || snap.subagents.len() != prev_sub_len
@@ -1432,7 +1542,7 @@ pub fn remote_tick_fx(mut state: FleshState, dt_ms: f32) -> bool {
         let e: Vec<flesh.agents.AutocompleteItem> = []
         e
     } else {
-        flesh.agents.compute_autocomplete_full(
+        flesh.agents.compute_autocomplete_with_providers(
             prompt_current_text(state),
             state.orch.active_agent,
             state.orch.settings,
@@ -1440,6 +1550,8 @@ pub fn remote_tick_fx(mut state: FleshState, dt_ms: f32) -> bool {
             state.orch.store,
             state.orch.subagents,
             ap_path,
+            state.orch.provider_states,
+            state.orch.active_provider_id,
         )
     }
     let ac_open = !ac_now.is_empty()
@@ -1541,8 +1653,7 @@ pub fn remote_tick_fx(mut state: FleshState, dt_ms: f32) -> bool {
     }
     let ut_t = state.usage_tab.to_f32()
     let ud_t = if state.orch.settings.usage_show_remaining { 0.0f32 } else { 1.0f32 }
-    let up_s = state.usage_provider_filter.clone()
-    let up_t = if up_s == "claude" { 1.0f32 } else if up_s == "antigravity" { 2.0f32 } else if up_s == "codex" { 3.0f32 } else if up_s == "opencode" { 4.0f32 } else { 0.0f32 }
+    let up_t = usage_provider_index(state).to_f32()
     let ev_t = if state.mesh_list_view { 1.0f32 } else { 0.0f32 }
     let ef_s = state.orch.settings.effort_level.clone()
     let ef_t = if ef_s == "low" { 0.0f32 } else if ef_s == "medium" { 1.0f32 } else if ef_s == "xhigh" { 3.0f32 } else { 2.0f32 }

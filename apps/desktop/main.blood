@@ -7,6 +7,8 @@ struct DesktopConfig {
 
 enum SyncEvent {
     WorkspaceJson(str)
+    ProviderProbeJson(str)
+    ProviderDone(str)
     MeshJson(str)
     PeerSettingsJson(str)
     ClusterSettingsJson(str)
@@ -125,7 +127,12 @@ fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) ?? false
 }
 
-fn http_post_json(credential: str, url: str, body: str, timeout_ms: u64) -> Option<str> needs { http.Client } {
+@derive(std.Json)
+struct RpcError {
+    message: str = ""
+}
+
+fn http_post_json(credential: str, url: str, body: str, timeout_ms: u64) -> Result<str, str> needs { http.Client } {
     try {
         let req = http.ClientRequest.post(url)
             .with_header("Authorization", credential)?
@@ -135,13 +142,15 @@ fn http_post_json(credential: str, url: str, body: str, timeout_ms: u64) -> Opti
             .with_timeout(http.ClientTimeout { total_ms: timeout_ms })
         let resp = http.Client.execute(req)?
         if resp.status >= 200u16 && resp.status < 300u16 {
-            .Some(resp.text()?)
+            .Ok(resp.text()?)
         } else {
-            .None
+            let raw = resp.text()?
+            let detail = std.json.decode<RpcError>(raw) ?? RpcError {}
+            .Err(if detail.message.is_empty() { "HTTP ${resp.status}" } else { detail.message })
         }
     } catch {
-        http.ClientError.Request { .. } | http.ClientError.Response { .. } => .None
-        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .None
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => .Err("Could not reach the FLESH daemon")
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Err("Could not reach the FLESH daemon")
     }
 }
 
@@ -244,7 +253,7 @@ fn dispatch_rpc_on_worker(
     } else if ep == "/api/models/refresh" || ep == "/api/usage/refresh" || ep == "/api/settings" {
         // `/api/settings` also waits for the fan-out to every peer, offline ones included
         15_000u64
-    } else if ep == "/api/projects/discover" || ep == "/api/projects/import" {
+    } else if ep == "/api/providers/probe" || ep == "/api/projects/discover" || ep == "/api/projects/import" {
         60_000u64
     } else {
         6_000u64
@@ -255,9 +264,28 @@ fn dispatch_rpc_on_worker(
     if rpc.settings_seq > 0u64 {
         let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.SettingsDone(rpc.settings_seq))
     }
-    if move reply is .Some(resp_txt) {
+    let provider_edit = ep == "/api/providers/save" || ep == "/api/providers/toggle" || ep == "/api/providers/delete"
+    if reply is .Err(e) {
+        let detail = e.clone()
+        if ep == "/api/providers/probe" {
+            let raw = std.json.encode(flesh.agents.ProviderProbeResp { ok: false, error: detail })
+            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.ProviderProbeJson(raw))
+            return
+        }
+        if provider_edit {
+            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.ProviderDone(detail))
+            return
+        }
+        if ep == "/api/providers/select" {
+            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.Status(detail))
+            return
+        }
+    }
+    if move reply is .Ok(resp_txt) {
         let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.Connected(true))
-        if ep == "/api/mesh/settings/fetch" {
+        if ep == "/api/providers/probe" {
+            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.ProviderProbeJson(resp_txt))
+        } else if ep == "/api/mesh/settings/fetch" {
             let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.PeerSettingsJson(resp_txt))
         } else if ep == "/api/mesh/settings/all" {
             let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.ClusterSettingsJson(resp_txt))
@@ -273,6 +301,9 @@ fn dispatch_rpc_on_worker(
             let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.MeshJson(resp_txt))
         } else {
             let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.WorkspaceJson(resp_txt))
+            if provider_edit {
+                let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.ProviderDone(""))
+            }
         }
     } else {
         // The import modal waits on these two, so it has to hear about failures as well
@@ -606,6 +637,14 @@ pub fn main() -> u8 {
                                     SyncEvent.WorkspaceJson(j) => {
                                         let _ = flesh.ui.remote_apply_snapshot(mut a.client.state, j)
                                         a.connected = true
+                                        a.client.dirty = true
+                                    }
+                                    SyncEvent.ProviderProbeJson(j) => {
+                                        flesh.ui.remote_apply_provider_probe(mut a.client.state, j)
+                                        a.client.dirty = true
+                                    }
+                                    SyncEvent.ProviderDone(detail) => {
+                                        flesh.ui.remote_provider_done(mut a.client.state, detail)
                                         a.client.dirty = true
                                     }
                                     SyncEvent.MeshJson(j) => {

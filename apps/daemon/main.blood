@@ -84,6 +84,12 @@ const ROUTE_MESH_SETTINGS_SYNC_FIELD: u32 = 135u32
 const ROUTE_MESH_SETTINGS_SYNC_FIELD_PEER: u32 = 136u32
 const ROUTE_PROJECTS_DISCOVER: u32 = 137u32
 const ROUTE_PROJECTS_IMPORT: u32 = 138u32
+const ROUTE_PROVIDERS_LIST: u32 = 139u32
+const ROUTE_PROVIDERS_SAVE: u32 = 140u32
+const ROUTE_PROVIDERS_DELETE: u32 = 141u32
+const ROUTE_PROVIDERS_TOGGLE: u32 = 142u32
+const ROUTE_PROVIDERS_SELECT: u32 = 143u32
+const ROUTE_PROVIDERS_PROBE: u32 = 144u32
 // Every POST route registered via `add_post_route` automatically registers a unique
 // CORS OPTIONS preflight route at `ROUTE_OPT_BASE + post_id`.
 const ROUTE_OPT_BASE: u32 = 1000u32
@@ -141,6 +147,16 @@ fn is_read_only_workspace_route(rid: u32) -> bool {
         || rid == ROUTE_AGENTS_USAGE
         || rid == ROUTE_SCHEDULES_LIST
         || rid == ROUTE_AGENTS_LIST
+        || rid == ROUTE_PROVIDERS_LIST
+}
+
+/// 200 with the fresh snapshot, or 400 with the reason a provider change was refused.
+fn provider_response(move res: (Result<str, str>, flesh.agents.WorkspaceSnapshot)) -> http.Response {
+    let (r, snap) = move res
+    match move r {
+        .Ok(_) => json_ok(snap)
+        .Err(e) => protected_response(http.Response.error_json(400u16, "provider_rejected", e))
+    }
 }
 
 fn protected_response(move r: http.Response) -> http.Response {
@@ -219,7 +235,14 @@ fn send_signed_mesh_request(
     if !flesh.mesh.valid_hex(sig, 64u64) { return .None }
     let url = "${sp.peer.endpoint}$path"
     // Settings saves wait for every peer in turn, so a peer that just timed out gets a short retry only
-    let total_ms = if sp.peer.status == "offline" && path.starts_with("/api/mesh/settings/") { 2_000u64 } else { 8_000u64 }
+    let total_ms = if sp.peer.status == "offline" && path.starts_with("/api/mesh/settings/") {
+        2_000u64
+    } else if path == "/api/providers/probe" {
+        // The peer may wait 15 s for a slow agent
+        20_000u64
+    } else {
+        8_000u64
+    }
     try {
         let base_req = if method_str == "GET" {
             http.ClientRequest.get(url)
@@ -845,6 +868,12 @@ pub layer DaemonApp(
         add_post_route(mut b, "/api/ui/template", ROUTE_UI_TEMPLATE)?
         add_post_route(mut b, "/api/attachments/upload", ROUTE_ATTACH_UPLOAD)?
         add_post_route(mut b, "/api/models/refresh", ROUTE_MODELS_REFRESH)?
+        b.add(http.Method.Get, "/api/providers", ROUTE_PROVIDERS_LIST)?
+        add_post_route(mut b, "/api/providers/save", ROUTE_PROVIDERS_SAVE)?
+        add_post_route(mut b, "/api/providers/delete", ROUTE_PROVIDERS_DELETE)?
+        add_post_route(mut b, "/api/providers/toggle", ROUTE_PROVIDERS_TOGGLE)?
+        add_post_route(mut b, "/api/providers/select", ROUTE_PROVIDERS_SELECT)?
+        add_post_route(mut b, "/api/providers/probe", ROUTE_PROVIDERS_PROBE)?
         b.add(http.Method.Get, "/api/usage", ROUTE_USAGE)?
         add_post_route(mut b, "/api/usage/refresh", ROUTE_USAGE_REFRESH)?
         b.add(http.Method.Get, "/api/agents/usage", ROUTE_AGENTS_USAGE)?
@@ -1312,26 +1341,87 @@ pub layer DaemonApp(
             let body = try { req.json<flesh.agents.SelectAgentReq>()? } catch {
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"agent\": \"...\"}"))
             }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                flesh.agents.orchestrator_select_agent(mut o, flesh.agents.parse_agent_kind(body.agent.clone()))
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
+            return provider_response(std.sync.Shared.with_mutex(state, { mut o =>
+                let r = flesh.agents.orchestrator_select_provider(mut o, body.agent)
+                (move r, flesh.agents.orchestrator_snapshot(o))
+            }))
+        }
+        if rid == ROUTE_PROVIDERS_LIST {
+            return json_ok(std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_provider_states(o) }))
+        }
+        if rid == ROUTE_PROVIDERS_SAVE {
+            let body = try { req.json<flesh.agents.AcpProviderConfig>()? } catch {
+                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"id\",\"name\",\"command\",\"args\",\"env\"}"))
+            }
+            return provider_response(std.sync.Shared.with_mutex(state, { mut o =>
+                let r = flesh.agents.orchestrator_save_provider(mut o, body)
+                (move r, flesh.agents.orchestrator_snapshot(o))
+            }))
+        }
+        if rid == ROUTE_PROVIDERS_DELETE {
+            let body = try { req.json<flesh.agents.ProviderDeleteReq>()? } catch {
+                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"id\": \"...\"}"))
+            }
+            return provider_response(std.sync.Shared.with_mutex(state, { mut o =>
+                let r = flesh.agents.orchestrator_delete_provider(mut o, body.id)
+                (move r, flesh.agents.orchestrator_snapshot(o))
+            }))
+        }
+        if rid == ROUTE_PROVIDERS_TOGGLE {
+            let body = try { req.json<flesh.agents.ProviderToggleReq>()? } catch {
+                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"id\": \"...\", \"enabled\": true}"))
+            }
+            return provider_response(std.sync.Shared.with_mutex(state, { mut o =>
+                let r = flesh.agents.orchestrator_toggle_provider(mut o, body.id, body.enabled)
+                (move r, flesh.agents.orchestrator_snapshot(o))
+            }))
+        }
+        if rid == ROUTE_PROVIDERS_SELECT {
+            let body = try { req.json<flesh.agents.ProviderSelectReq>()? } catch {
+                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"id\": \"...\"}"))
+            }
+            return provider_response(std.sync.Shared.with_mutex(state, { mut o =>
+                let r = if body.id.trim().is_empty() || body.model.is_empty() {
+                    flesh.agents.orchestrator_select_provider(mut o, body.id)
+                } else {
+                    flesh.agents.orchestrator_select_provider_model(mut o, body.id, body.model)
+                }
+                (move r, flesh.agents.orchestrator_snapshot(o))
+            }))
+        }
+        if rid == ROUTE_PROVIDERS_PROBE {
+            let body = try { req.json<flesh.agents.ProviderProbeReq>()? } catch {
+                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"id\",\"command\",\"args\",\"env\",\"auth_method_id\"}"))
+            }
+            let planned = std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_plan_probe(o, body) })
+            let plan = match move planned {
+                .Ok(p) => p
+                .Err(e) => return protected_response(http.Response.error_json(400u16, "provider_rejected", e))
+            }
+            // Outside the mutex: the agent may take seconds to start
+            let found = flesh.agents.AgentRunner.probe_acp(plan.command, plan.args, plan.env, plan.cwd, plan.auth_method_id)
+            if found.ok && plan.is_saved && !found.models.is_empty() {
+                std.sync.Shared.with_mutex(state, { mut o =>
+                    let _ = flesh.agents.orchestrator_cache_provider_models(mut o, plan.id, found.models)
+                })
+            }
+            return json_ok(found)
         }
         if rid == ROUTE_SELECT_MODEL {
             let body = try { req.json<flesh.agents.SelectModelReq>()? } catch {
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"agent\": \"...\", \"model\": \"...\"}"))
             }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
+            return provider_response(std.sync.Shared.with_mutex(state, { mut o =>
                 if !body.effort.is_empty() {
                     flesh.agents.orchestrator_set_effort(mut o, body.effort.clone())
                 }
-                if !body.agent.is_empty() || !body.model.is_empty() {
-                    flesh.agents.orchestrator_select_model(mut o, body.agent.clone(), body.model.clone())
+                let r: Result<str, str> = if !body.agent.is_empty() || !body.model.is_empty() {
+                    flesh.agents.orchestrator_select_provider_model(mut o, body.agent, body.model)
+                } else {
+                    Result.Ok("")
                 }
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
+                (move r, flesh.agents.orchestrator_snapshot(o))
+            }))
         }
         if rid == ROUTE_SETTINGS {
             let body = try { req.json<flesh.agents.HarnessSettings>()? } catch {
@@ -1349,6 +1439,10 @@ pub layer DaemonApp(
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"prompt\": \"...\"}"))
             }
             let ceiling = flesh.mesh.mesh_access_to_permission_mode(access)
+            if ceiling == "full-access" && !body.agent.trim().is_empty() {
+                let bad = std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_resolve_provider(o, body.agent).err() })
+                if bad is .Some(e) { return protected_response(http.Response.error_json(400u16, "provider_rejected", e)) }
+            }
             let submitted = std.sync.Shared.with_mutex(state, { mut o =>
                 if ceiling != "full-access" && !flesh.agents.restricted_prompt_allowed(o, body) {
                     Option.None
@@ -1903,13 +1997,19 @@ priv fn try_write_stdout(msg: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
+/// The environment children start from when a provider adds variables. Holds secrets: never log it.
+fn capture_base_env() -> Vec<(str, str)> needs { std.sys.Env } {
+    std.sys.Env.vars()
+}
+
 pub fn main() -> u8 {
+    let base_env = provide { std.sys.Host } { capture_base_env() }
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-        flesh.agents.AgentRunner.Live,
+        flesh.agents.AgentRunner.Live(base_env),
         flesh.mesh.Crypto.Live,
     } {
         let args = std.os.args()

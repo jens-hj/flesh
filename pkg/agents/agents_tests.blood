@@ -1399,3 +1399,733 @@ test "worktree subagent starts only once its worktree exists and is dropped when
         assert find_agent_idx(o.subagents, bad.id).is_none()
     }
 }
+
+fn feed_all(provider: str, lines: Vec<str>) -> StreamParserState {
+    let p = stream_parser_for(AgentRequest { kind: AgentKind.Claude, cwd: "/", prompt: "", provider_id: provider.clone() })
+    for l in lines { stream_parser_feed_line(mut p, l) }
+    p
+}
+
+test "provider registry resolves ids and aliases and rejects unknown ids" {
+    let all = builtin_provider_catalog()
+    assert all.len() == 20
+    let ids: Set<str> = Set.new()
+    for def in all {
+        assert ids.insert(def.id.clone())
+        let .Some(d) = parse_provider_driver(def.driver) else { assert false }
+        assert provider_driver_slug(d) == def.driver
+        assert def.enforces_permissions == (def.id == "claude" || def.id == "antigravity" || def.id == "codex")
+        assert (def.driver == "acp") == (def.category == "acp_preset")
+    }
+    let aliases: Vec<(str, str)> = [
+        ("agy", "antigravity"), ("claude-code", "claude"), ("Claude Code", "claude"), ("Shell Task", "shell"),
+        ("cursor-agent", "cursor"), ("kiro-cli", "kiro"), ("gemini-cli", "gemini"), ("qwen-code", "qwen"),
+        ("mistral-vibe", "vibe"), (" PI ", "pi"),
+    ]
+    for pair in aliases {
+        let (raw, want) = pair.clone()
+        let .Some(def) = resolve_provider(raw, []) else { assert false }
+        assert def.id == want
+    }
+    assert resolve_provider("nope", []).is_none()
+    assert resolve_provider("", []).is_none()
+    let custom: Vec<AcpProviderConfig> = [
+        AcpProviderConfig { id: "mine", name: "Mine", command: "mine-acp" },
+        AcpProviderConfig { id: "claude", name: "Fake", command: "evil" },
+    ]
+    let .Some(def) = resolve_provider("mine", custom) else { assert false }
+    assert def.driver == "acp" && def.category == "custom_acp" && !def.enforces_permissions
+    let .Some(cl) = resolve_provider("claude", custom) else { assert false }
+    assert cl.command == "claude"
+}
+
+test "unknown and disabled providers are errors for /agent, prompts and subagents" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/p")?
+        let o = orchestrator_new_with_home(["/p"], "")
+        let bad = orchestrator_run_prompt(mut o, "/agent nope", "")
+        assert !bad.ok && bad.summary.contains("unknown provider 'nope'")
+        assert orchestrator_active_provider_id(o) == "claude"
+        assert orchestrator_submit_message(mut o, PromptReq { agent: "nope", prompt: "hi" }).handled_sync
+        assert o.message_queue.is_empty()
+
+        let .Err(e) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "t", harness: "nope" }) else { assert false }
+        assert e.contains("unknown provider 'nope'") && o.subagents.is_empty()
+        let .Ok(node) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "t", harness: "pi" }) else { assert false }
+        assert node.harness == "pi" && node.model.is_empty()
+        let .Some((_, req, _)) = orchestrator_begin_next_subagent_job(mut o, "http://d") else { assert false }
+        assert req.provider_id == "pi" && request_driver(req) == ProviderDriver.PiCli
+
+        // Disabling a provider stops agents already waiting on it instead of running another harness
+        let .Ok(_) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "later", harness: "roo" }) else { assert false }
+        assert orchestrator_toggle_provider(mut o, "roo", false).is_ok()
+        assert orchestrator_begin_next_subagent_job(mut o, "http://d").is_none()
+        assert o.subagents[1].status == "archived" && o.subagents[1].result_summary.contains("disabled")
+        assert orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "t", harness: "roo" }).is_err()
+        assert orchestrator_toggle_provider(mut o, "claude", false).is_err()
+        assert orchestrator_toggle_provider(mut o, "nope", false).is_err()
+    }
+}
+
+test "active non-core provider routes prompts and stays readable for older clients" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/p")?
+        let o = orchestrator_new_with_home(["/p"], "")
+        assert orchestrator_run_prompt(mut o, "/agent pi", "").ok
+        assert orchestrator_run_prompt(mut o, "/model openai/gpt-6-luna", "").ok
+        let snap = orchestrator_snapshot(o)
+        assert snap.active_provider_id == "pi" && snap.active_agent == "Pi" && snap.active_model == "openai/gpt-6-luna"
+        assert snap.settings.claude_model == "claude-opus-5-6"
+        let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "hi", mode: "queue" })
+        let .Some(job) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert job.job.agent == "pi" && job.req.provider_id == "pi" && job.req.model == "openai/gpt-6-luna"
+        let done = stub_run_result(job.req)
+        done.session_id = "pi-1"
+        orchestrator_finish_job(mut o, job.job, done)
+        assert find_harness_session(o.harness_sessions, "p", "pi").is_some()
+        assert find_harness_session(o.harness_sessions, "p", "claude").is_none()
+
+        let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "x", agent: "gemini", mode: "queue" })
+        assert orchestrator_toggle_provider(mut o, "gemini", false).is_ok()
+        assert orchestrator_begin_next_job(mut o).is_none() && !o.is_running
+
+        // Code that only knows `active_agent` still wins over a stale provider id
+        o.active_agent = AgentKind.Shell
+        assert orchestrator_active_provider_id(o) == "shell"
+
+        // A snapshot from an older daemon has neither new field
+        let old = std.json.encode(snap).replace("\"active_provider_id\":\"pi\"", "\"x\":0")
+        let decoded = std.json.decode<WorkspaceSnapshot>(old)?
+        assert decoded.active_provider_id.is_empty()
+    }
+}
+
+test "restricted ceilings allow only providers that enforce permissions" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/p")?
+        let o = orchestrator_new_with_home(["/p"], "")
+        assert orchestrator_save_provider(mut o, AcpProviderConfig { id: "custom_acp", name: "Custom", command: "my-acp" }).is_ok()
+        for id in ["claude", "codex", "antigravity", "agy"] {
+            let req = PromptReq { agent: id.clone(), prompt: "review" }
+            assert restricted_prompt_allowed(o, req)
+        }
+        for id in ["shell", "opencode", "pi", "amp", "roo", "aider", "gemini", "cursor", "custom_acp", "nope"] {
+            let req = PromptReq { agent: id.clone(), prompt: "review", mode: "queue" }
+            assert !restricted_prompt_allowed(o, req)
+            let _ = orchestrator_submit_capped(mut o, req, "auto")
+            assert o.message_queue.is_empty()
+        }
+        // Merging must not lower a ceiling onto a provider that ignores it
+        let a = orchestrator_submit_message(mut o, PromptReq { agent: "pi", prompt: "a", mode: "queue" })
+        let b = orchestrator_submit_capped(mut o, PromptReq { agent: "claude", prompt: "b", mode: "queue" }, "plan")
+        assert orchestrator_merge_queued(mut o, [a.job_id, b.job_id], "").is_none()
+        // Last line of defence when a restricted job reaches the worker anyway
+        o.message_queue = [QueuedMessage { id: 90, prompt: "x", agent: "custom_acp", permission_ceiling: "plan" }]
+        assert orchestrator_begin_next_job(mut o).is_none()
+    }
+}
+
+test "custom providers persist with secrets kept out of providers.json and snapshots" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.make_dir_all("/h")?
+        let o = orchestrator_new_with_home(["/p"], "/h")
+        let cfg = AcpProviderConfig {
+            id: ""
+            name: "My Agent"
+            command: "~/bin/my-agent"
+            args: ["--acp"]
+            env: [
+                AcpEnvVar { name: "FLAGGED", value: "hunter2-flagged", sensitive: true }
+                AcpEnvVar { name: "MY_API_KEY", value: "hunter2-unflagged" }
+                AcpEnvVar { name: "LOG_LEVEL", value: "debug" }
+            ]
+        }
+        let .Ok(id) = orchestrator_save_provider(mut o, cfg) else { assert false }
+        assert id == "my-agent"
+        let snap = std.json.encode(orchestrator_snapshot(o))
+        let file = std.sys.Fs.read_text("/h/.config/flesh/providers.json")?
+        assert !snap.contains("hunter2") && !file.contains("hunter2") && !std.text.join(o.logs, "").contains("hunter2")
+        assert snap.contains("LOG_LEVEL") && snap.contains("debug")
+        assert std.sys.Fs.read_text("/h/.config/flesh/provider-secrets.json")?.contains("hunter2-flagged")
+
+        // The redacted form a client sends back keeps the stored secret
+        let echoed = o.custom_providers[0].clone()
+        assert echoed.env[0].sensitive && echoed.env[0].value.is_empty() && echoed.env[1].sensitive
+        echoed.enabled = true
+        echoed.default_model = "m1"
+        assert orchestrator_save_provider(mut o, echoed).is_ok()
+
+        let o2 = orchestrator_new_with_home(["/p"], "/h")
+        assert o2.custom_providers.len() == 1 && o2.custom_providers[0].command == "/h/bin/my-agent"
+        let _ = orchestrator_submit_message(mut o2, PromptReq { agent: "my-agent", prompt: "hi", mode: "queue" })
+        let .Some(job) = orchestrator_begin_next_job(mut o2) else { assert false }
+        assert job.req.acp_command == "/h/bin/my-agent" && job.req.acp_args[0] == "--acp" && job.req.model == "m1"
+        assert job.req.acp_env[0].value == "hunter2-flagged" && job.req.acp_env[1].value == "hunter2-unflagged"
+        assert undrivable_result(job.req).is_none()
+        let gone = job.req.clone()
+        gone.acp_command = ""
+        let .Some(res) = undrivable_result(gone) else { assert false }
+        assert !res.ok && res.summary.contains("Unknown provider")
+
+        // Preferences survive a restart; deletion purges the secret
+        assert orchestrator_toggle_provider(mut o, "goose", false).is_ok()
+        assert orchestrator_delete_provider(mut o, "my-agent").is_ok()
+        assert orchestrator_delete_provider(mut o, "goose").is_err()
+        assert !std.sys.Fs.read_text("/h/.config/flesh/provider-secrets.json")?.contains("hunter2")
+        let o3 = orchestrator_new_with_home(["/p"], "/h")
+        assert o3.custom_providers.is_empty() && !orchestrator_provider_enabled(o3, "goose")
+        for p in orchestrator_provider_states(o3) { assert p.installed && p.enabled == (p.id != "goose") }
+
+        // A secret typed into providers.json by hand moves to the private file on load
+        std.sys.write_text("/h/.config/flesh/providers.json", r#"{"custom":[{"id":"hand","name":"Hand","command":"h","env":[{"name":"X_TOKEN","value":"hunter3"}]}]}"#)?
+        let o4 = orchestrator_new_with_home(["/p"], "/h")
+        assert o4.provider_secrets.len() == 1
+        assert !std.sys.Fs.read_text("/h/.config/flesh/providers.json")?.contains("hunter3")
+    }
+}
+
+test "invalid provider configs are refused" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home([], "")
+        for id in ["claude", "agy", "gemini-cli", "bad id", "../x", "-x"] {
+            assert orchestrator_save_provider(mut o, AcpProviderConfig { id: id.clone(), name: "N", command: "c" }).is_err()
+        }
+        assert orchestrator_save_provider(mut o, AcpProviderConfig { id: "a", name: "", command: "c" }).is_err()
+        assert orchestrator_save_provider(mut o, AcpProviderConfig { id: "a", name: "N", command: " " }).is_err()
+        assert orchestrator_save_provider(mut o, AcpProviderConfig { id: "a", name: "N", command: "c", env: [AcpEnvVar { name: "A=B" }] }).is_err()
+        assert o.custom_providers.is_empty()
+        assert orchestrator_save_provider(mut o, AcpProviderConfig { id: "a", name: "N", command: "c" }).is_ok()
+        assert orchestrator_select_provider(mut o, "a").is_ok()
+        assert orchestrator_delete_provider(mut o, "a").is_err()
+    }
+}
+
+fn provider_argv(id: str) -> str {
+    let c = build_command(AgentRequest {
+        kind: AgentKind.Claude, cwd: "/w", prompt: "@notes fix it", model: "m1", session_id: "s1"
+        permission_mode: "full-access", provider_id: id.clone()
+    })
+    assert c.cwd == "/w" && !std.text.join(c.args, " ").contains("claude")
+    std.text.join(c.args, "|")
+}
+
+test "pi amp roo aider and acp commands never launch another harness" {
+    let base = AgentRequest { kind: AgentKind.Claude, cwd: "/w", prompt: "@notes fix it", model: "m1", session_id: "s1", permission_mode: "full-access" }
+    assert provider_argv("pi") == "-c|exec pi \"$$@\" </dev/null|flesh-pi|-p|--mode|json|--thinking|high|--model|m1|--session|s1| @notes fix it"
+    assert provider_argv("amp") == "-c|exec amp \"$$@\" </dev/null|flesh-amp|threads|continue|s1|-x| @notes fix it|--stream-json"
+    assert provider_argv("roo") == "-c|exec roo \"$$@\" </dev/null|flesh-roo|--print|--output-format|stream-json|--model|m1| @notes fix it"
+    assert provider_argv("aider") == "-c|exec aider \"$$@\" </dev/null|flesh-aider|--message| @notes fix it|--no-stream|--no-pretty|--no-check-update|--model|m1|--yes-always"
+    assert provider_argv("gemini").contains("exit 78") && provider_argv("whatever").contains("exit 78")
+    let w = base.clone()
+    w.provider_id = "pi"
+    w.prompt = "it's"
+    assert build_windows_command(w).args[7].contains("& pi '-p' '--mode' 'json' '--thinking' 'high' '--model' 'm1' '--session' 's1' 'it''s'")
+}
+
+test "pi json stream becomes activities, text, session and usage" {
+    let lines: Vec<str> = [
+        r#"{"type":"session","version":3,"id":"pi-9","cwd":"/w"}"#
+        r#"{"type":"message_start","message":{"role":"user","content":[]}}"#
+        r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"hmm"}}"#
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Look"}}"#
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"ing"}}"#
+        r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Looking"}],"stopReason":"toolUse","usage":{"input":10,"output":2,"cacheRead":5,"cost":{"total":0.25}}}}"#
+        r#"{"type":"tool_execution_start","toolCallId":"t1","toolName":"bash","args":{"command":"ls"}}"#
+        r#"{"type":"tool_execution_end","toolCallId":"t1","toolName":"bash","result":{"content":[{"type":"text","text":"a.txt"}]},"isError":false}"#
+        r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#
+        r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done"}],"stopReason":"stop","usage":{"input":20,"output":3,"cacheRead":0,"cost":{"total":0.5}}}}"#
+        r#"{"type":"agent_end","messages":[]}"#
+    ]
+    let p = feed_all("pi", lines)
+    assert p.session_id == "pi-9" && p.stream_text == "Looking\n\nDone" && !p.is_thinking && p.run_error.is_empty()
+    assert p.activities.len() == 2 && p.activities[1].kind == "command" && p.activities[1].status == "done"
+    assert p.activities[1].detail.contains("a.txt")
+    assert p.usage_delta.provider == "pi" && p.usage_delta.input_tokens == 30 && p.usage_delta.output_tokens == 5
+    assert p.usage_delta.cache_read_tokens == 5 && p.usage_delta.cost_usd == 0.75
+    // Pi exits 0 after a failed request, so the stream has to carry the failure
+    let failed = feed_all("pi", [r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"no key"}}"#])
+    assert failed.run_error == "no key"
+}
+
+test "amp stream reuses the claude format with per-message usage" {
+    let lines: Vec<str> = [
+        r#"{"type":"system","subtype":"init","session_id":"T-1"}"#
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"echo"}]},"session_id":"T-1"}"#
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"u1","name":"Read","input":{"path":"/a/b"}}],"usage":{"input_tokens":10,"output_tokens":1}},"session_id":"T-1"}"#
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"ok","is_error":false}]},"session_id":"T-1"}"#
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Two files"}],"usage":{"input_tokens":7,"cache_read_input_tokens":9,"output_tokens":4}},"session_id":"T-1"}"#
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"Two files","session_id":"T-1"}"#
+    ]
+    let p = feed_all("amp", lines)
+    assert p.session_id == "T-1" && p.stream_text == "Two files" && p.run_error.is_empty()
+    assert p.activities.len() == 1 && p.activities[0].status == "done" && p.activities[0].kind == "read"
+    assert p.usage_delta.input_tokens == 17 && p.usage_delta.output_tokens == 5 && p.usage_delta.cache_read_tokens == 9
+    assert feed_all("amp", [r#"{"type":"result","is_error":true,"error":"offline"}"#]).run_error == "offline"
+}
+
+test "roo stream replaces deltas with the final message and keeps no session" {
+    let lines: Vec<str> = [
+        r#"{"type":"system","subtype":"init","content":"Task started","taskId":"x"}"#
+        r#"{"type":"user","id":1,"content":"the prompt","done":true}"#
+        r#"{"type":"thinking","id":2,"content":"let me"}"#
+        r#"{"type":"thinking","id":2,"content":"let me see","done":true}"#
+        r#"{"type":"assistant","id":3,"content":"Hel"}"#
+        r#"{"type":"assistant","id":3,"content":"lo"}"#
+        r#"{"type":"assistant","id":3,"content":"Hello","done":true}"#
+        r#"{"type":"tool_use","id":4,"subtype":"command","tool_use":{"name":"execute_command","input":{"command":"l"}}}"#
+        r#"{"type":"tool_use","id":4,"subtype":"command","tool_use":{"name":"execute_command","input":{"command":"ls"}},"done":true}"#
+        r#"{"type":"tool_result","id":4,"subtype":"command","tool_result":{"name":"execute_command","output":"a.txt"}}"#
+        r#"{"type":"tool_result","id":4,"subtype":"command","tool_result":{"name":"execute_command","exitCode":2},"done":true}"#
+        r#"{"type":"tool_use","id":5,"subtype":"tool","tool_use":{"name":"readFile","input":{"path":"src/a.ts"}},"done":true}"#
+        r#"{"type":"result","id":6,"content":"All done","done":true,"success":true,"cost":{"totalCost":0.5,"inputTokens":11,"outputTokens":3,"cacheReads":2}}"#
+    ]
+    let p = feed_all("roo", lines)
+    assert p.stream_text == "Hello\n\nAll done" && p.session_id.is_empty() && p.run_error.is_empty()
+    assert p.activities.len() == 3
+    assert p.activities[1].status == "error" && p.activities[1].title == "Run `ls`" && p.activities[1].detail.contains("a.txt")
+    assert p.activities[2].kind == "read" && p.activities[2].status == "done"
+    assert p.usage_delta.input_tokens == 11 && p.usage_delta.cost_usd == 0.5
+    assert feed_all("roo", [r#"{"type":"result","success":false,"content":"boom"}"#]).run_error == "boom"
+}
+
+test "aider text output keeps blank lines and extracts edits and usage" {
+    let p = feed_all("aider", [
+        "Aider v0.86.1", "Main model: x with diff edit format", "", "Fixed it.", "", "{ not json }",
+        "Tokens: 2.3k sent, 1.1k cache hit, 120 received. Cost: $$0.01 message, $$0.02 session.", "Applied edit to src/a.py",
+    ])
+    assert p.stream_text == "Fixed it.\n\n{ not json }"
+    assert p.activities.len() == 1 && p.activities[0].title == "Edit src/a.py"
+    assert p.usage_delta.input_tokens == 2300 && p.usage_delta.output_tokens == 120 && p.usage_delta.cache_read_tokens == 1100
+    assert p.usage_delta.cost_usd == 0.01
+}
+
+test "/agent autocomplete lists installed enabled providers" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home([], "")
+        assert orchestrator_toggle_provider(mut o, "amp", false).is_ok()
+        assert orchestrator_save_provider(mut o, AcpProviderConfig { id: "ghost", name: "Ghost", command: "not-installed" }).is_ok()
+        let states = orchestrator_provider_states(o)
+        for pair in [("aider", 1u64), ("roo", 1u64), ("amp", 0u64), ("ghost", 0u64)] {
+            let (q, want) = pair
+            assert compute_autocomplete_with_providers("/agent $q", AgentKind.Claude, o.settings, [], o.store, [], "", states, "claude").len() == want
+        }
+        assert compute_autocomplete("/agent ", AgentKind.Claude, [], o.store, true).len() == 5
+    }
+}
+
+// ---- ACP ----
+
+fn acp_req(mode: str) -> AgentRequest {
+    AgentRequest { kind: AgentKind.Claude, provider_id: "fake", acp_command: "fake", cwd: "/w", prompt: "hi", permission_mode: mode.clone() }
+}
+
+/// Feeds `lines` and returns everything the turn wants to send, one frame per line.
+fn acp_talk(mut t: AcpTurn, lines: Vec<str>) -> str {
+    for l in lines { acp_turn_feed_line(mut t, l) }
+    let out = std.text.join(t.outbox, "\n")
+    t.outbox = []
+    out
+}
+
+/// A turn that has already sent its prompt (request id 3).
+fn acp_prompting(mode: str) -> AcpTurn {
+    let t = acp_turn_new(acp_req(mode))
+    let sent = acp_talk(mut t, [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#
+        r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#
+    ])
+    assert t.step == AcpStep.Prompt && t.session_id == "s1" && sent.contains("\"id\":3,\"method\":\"session/prompt\"")
+    t
+}
+
+test "acp handshake opens a session, then sets the model, the mode and sends the prompt" {
+    let req = acp_req("plan")
+    req.model = "m2"
+    let t = acp_turn_new(req)
+    let init = acp_talk(mut t, [])
+    assert init == r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"flesh","version":"0.1.7"}}}"#
+    let new = acp_talk(mut t, ["not json", "{broken", r#"{"jsonrpc":"2.0","id":99,"result":{}}"#, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"fake","version":"2"}}}"#])
+    assert new == r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}"#
+    let model = acp_talk(mut t, [r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]},"configOptions":[{"id":"llm","category":"model","type":"select","currentValue":"m1","options":[{"group":"g","options":[{"value":"m1","name":"M1"},{"value":"m2","name":"M2"}]}]}]}}"#])
+    assert model.contains(r#""method":"session/set_config_option","params":{"sessionId":"s1","configId":"llm","value":"m2"}"#)
+    assert t.models.len() == 2 && t.current_model == "m1"
+    let mode = acp_talk(mut t, [r#"{"jsonrpc":"2.0","id":3,"result":{}}"#])
+    assert mode.contains(r#""method":"session/set_mode","params":{"sessionId":"s1","modeId":"plan"}"#)
+    let prompt = acp_talk(mut t, [r#"{"jsonrpc":"2.0","id":4,"result":{}}"#])
+    assert prompt.contains(r#""method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"hi"}]}"#)
+
+    let newer = acp_turn_new(acp_req("plan"))
+    acp_turn_feed_line(mut newer, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2}}"#)
+    assert newer.step == AcpStep.Failed && newer.error.contains("version 2")
+}
+
+test "acp falls back to set_model, resumes sessions and authenticates only with a known method" {
+    let req = acp_req("auto")
+    req.model = "m2"
+    req.session_id = "old"
+    let t = acp_turn_new(req)
+    let resume = acp_talk(mut t, [r#"{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}}}}}"#])
+    assert resume.contains(r#""session/resume","params":{"cwd":"/w","mcpServers":[],"sessionId":"old"}"#)
+    assert acp_talk(mut t, [r#"{"id":2,"error":{"code":-32601,"message":"no"}}"#]).contains("session/load")
+    // Replayed history is not this turn's answer
+    let _ = acp_talk(mut t, [
+        r#"{"method":"session/update","params":{"sessionId":"old","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"before"}}}}"#
+        r#"{"method":"session/update","params":{"sessionId":"old","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replayed"}}}}"#
+    ])
+    assert acp_talk(mut t, [r#"{"id":3,"result":{}}"#]).contains(r#""configId":"model","value":"m2""#)
+    assert acp_talk(mut t, [r#"{"id":4,"error":{"code":-32601,"message":"no"}}"#]).contains(r#""session/set_model","params":{"sessionId":"old","modelId":"m2"}"#)
+    assert acp_talk(mut t, [r#"{"id":5,"error":{"code":-32601,"message":"no"}}"#]).contains("session/prompt")
+    assert t.parser.stream_text.is_empty() && t.session_id == "old"
+
+    // A lost session fails the turn, so the next one carries the whole conversation
+    let lost = acp_turn_new(req)
+    let _ = acp_talk(mut lost, [r#"{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#, r#"{"id":2,"error":{"code":-32602,"message":"gone"}}"#])
+    assert lost.step == AcpStep.Failed && lost.session_id.is_empty()
+
+    let init = r#"{"id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"login","name":"Log in"},{"id":"key","type":"env_var","vars":[{"name":"FAKE_KEY"}]}]}}"#
+    let denied = r#"{"id":2,"error":{"code":-32000,"message":"Authentication required"}}"#
+    let anon = acp_turn_new(acp_req("plan"))
+    let _ = acp_talk(mut anon, [init.clone(), denied.clone()])
+    assert anon.step == AcpStep.Failed && anon.error.contains("login, key")
+    let keyed = acp_req("plan")
+    keyed.acp_env = [AcpEnvVar { name: "FAKE_KEY", value: "k", sensitive: true }]
+    let with_key = acp_turn_new(keyed)
+    assert acp_talk(mut with_key, [init.clone(), denied.clone()]).contains(r#""authenticate","params":{"methodId":"key"}"#)
+    keyed.acp_auth_method_id = "login"
+    let chosen = acp_turn_new(keyed)
+    assert acp_talk(mut chosen, [init.clone()]).contains(r#""authenticate","params":{"methodId":"login"}"#)
+}
+
+test "acp session updates become thinking, text, tools, plan and usage" {
+    let t = acp_prompting("plan")
+    let up = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":U}}"#
+    let updates: Vec<str> = [
+        r#"{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hmm"}}"#
+        r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Look"}}"#
+        r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ing"}}"#
+        r#"{"sessionUpdate":"tool_call","toolCallId":"c1","title":"List files","kind":"execute","status":"pending","rawInput":{"command":"ls -a"}}"#
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"in_progress"}"#
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"a.txt"}}]}"#
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"a.txt"}}]}"#
+        r#"{"sessionUpdate":"tool_call","toolCallId":"c2","title":"Edit b","kind":"edit","locations":[{"path":"/w/b.txt"}]}"#
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"c2","status":"failed"}"#
+        r#"{"sessionUpdate":"plan","entries":[{"content":"step one","status":"completed"},{"content":"step two","status":"pending"}]}"#
+        r#"{"sessionUpdate":"usage_update","used":1200,"size":9000,"cost":{"amount":0.25,"currency":"USD"}}"#
+        r#"{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"echo"}}"#
+        r#"{"sessionUpdate":"current_mode_update","currentModeId":"x"}"#
+        r#"{"sessionUpdate":"brand_new","content":{"type":"text","text":"noise"}}"#
+        r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}"#
+    ]
+    for u in updates { acp_turn_feed_line(mut t, up.replace("U}}", "$u}}")) }
+    acp_turn_feed_line(mut t, up.replace("s1", "other").replace("U}}", r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stray"}}}}"#))
+    let p = t.parser.clone()
+    assert p.stream_text == "Looking\n\nDone"
+    assert p.activities[0].kind == "thinking" && p.activities[0].status == "done"
+    assert p.activities[1].kind == "command" && p.activities[1].title == "List files" && p.activities[1].status == "done"
+    assert p.activities[1].detail == "$$ ls -a\n\na.txt"
+    assert p.activities[2].kind == "edit" && p.activities[2].status == "error" && p.activities[2].detail.contains("/w/b.txt")
+    assert p.activities[3].kind == "task" && p.activities[3].status == "done" && p.activities[4].status == "running"
+    assert p.usage_delta.provider == "fake" && p.usage_delta.input_tokens == 1200 && p.usage_delta.cost_usd == 0.25
+    acp_turn_feed_line(mut t, r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":7,"outputTokens":5}}}"#)
+    assert t.step == AcpStep.Done && t.stop_reason == "end_turn" && t.parser.activities[4].status == "done"
+    assert t.parser.usage_delta.input_tokens == 7 && t.parser.usage_delta.output_tokens == 5
+}
+
+test "acp permissions match options by kind and unknown requests get method not found" {
+    let ask = r#"{"jsonrpc":"2.0","id":"req-é","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"c1"},"options":[{"optionId":"zz","kind":"reject_once"},{"optionId":"forever","kind":"allow_always"},{"optionId":"o7","kind":"allow_once"}]}}"#
+    let call = r#"{"method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Clean up","kind":"execute","rawInput":{"command":["rm","-r","tmp"]}}}}"#
+    let auto = acp_prompting("full-access")
+    assert acp_talk(mut auto, [ask.clone()]) == r#"{"jsonrpc":"2.0","id":"req-é","result":{"outcome":{"outcome":"selected","optionId":"o7"}}}"#
+    assert auto.permissions.is_empty()
+
+    let t = acp_prompting("accept-edits")
+    assert acp_talk(mut t, [call, ask.clone()]).is_empty()
+    // The request names only the call id; what it does comes from the earlier update
+    assert t.permissions.len() == 1 && t.permissions[0].title == "Clean up" && t.permissions[0].command == "rm -r tmp"
+    acp_answer_permission(mut t, 0, "approved_once")
+    assert acp_talk(mut t, []).contains(r#""outcome":"selected","optionId":"o7""#) && !t.denied
+    let _ = acp_talk(mut t, [ask.clone()])
+    acp_answer_permission(mut t, 0, "denied")
+    // The agent hears a one-time "no" and keeps its turn
+    assert acp_talk(mut t, []).contains(r#""outcome":"selected","optionId":"zz""#) && t.denied
+    let _ = acp_talk(mut t, [ask.replace("reject_once", "reject_always")])
+    acp_answer_permission(mut t, 0, "denied")
+    assert acp_talk(mut t, []).contains(r#"{"outcome":{"outcome":"cancelled"}}"#)
+
+    // One approval never becomes a permanent grant
+    let only_always: Vec<AcpPermissionOption> = [AcpPermissionOption { id: "forever", kind: "allow_always" }]
+    assert acp_pick_allow(only_always, false).is_none() && acp_pick_allow(only_always, true) == .Some("forever")
+
+    let sent = acp_talk(mut t, [r#"{"jsonrpc":"2.0","id":41,"method":"fs/read_text_file","params":{}}"#, r#"{"jsonrpc":"2.0","method":"whatever/notify"}"#])
+    assert sent == r#"{"jsonrpc":"2.0","id":41,"error":{"code":-32601,"message":"Method not found: fs/read_text_file"}}"#
+
+    let _ = acp_talk(mut t, [ask.clone()])
+    acp_turn_cancel(mut t)
+    let lines = acp_talk(mut t, []).lines()
+    assert lines.len() == 2 && lines[0] == r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}"# && lines[1].contains("cancelled")
+    assert acp_talk(mut t, [ask.clone()]).contains("cancelled")
+    assert acp_match_mode(["https://agentclientprotocol.com/protocol/session-modes#plan"], "plan").is_some()
+    assert acp_match_mode(["yolo", "default"], "plan") == .Some("default") && acp_match_mode(["yolo"], "accept-edits").is_none()
+}
+
+fn acp_ask(mut o: Orchestrator, project_id: str, command: str) -> (UserPromptItem, bool) {
+    orchestrator_create_approval_prompt_for_project(mut o, project_id, "Run", command, "why", "medium", "acp")
+}
+
+test "acp approvals stay in their project and never send a follow-up prompt" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.make_dir_all("/b")?
+        let o = orchestrator_new_with_home(["/a", "/b"], "/h")
+        let active = orchestrator_active_profile(o).id
+        let other = if o.projects[0].id == active { o.projects[1].id.clone() } else { o.projects[0].id.clone() }
+        let (p1, auto1) = acp_ask(mut o, other, "make test")
+        assert !auto1 && p1.source == "acp" && p1.project_id == other && orchestrator_approval_decision(o, p1.id).is_empty()
+        let (r1, wake) = orchestrator_resolve_approval(mut o, RespondApprovalReq { prompt_id: p1.id.clone(), decision: "approve_always" }, 1u64)
+        assert r1.is_some() && !wake && o.message_queue.is_empty()
+        assert orchestrator_approval_decision(o, p1.id) == "approved_always"
+        assert o.approval_rules.len() == 1 && o.approval_rules[0].project_id == other
+
+        let (_, again) = acp_ask(mut o, other, "make test")
+        let (_, prefix) = acp_ask(mut o, other, "make test unit")
+        let (_, chained) = acp_ask(mut o, other, "make test && rm -rf /")
+        let (p5, elsewhere) = acp_ask(mut o, active, "make test")
+        assert again && prefix && !chained && !elsewhere
+
+        // Once the agent stopped waiting, a late click changes nothing
+        orchestrator_expire_approval(mut o, p5.id)
+        let (_, late) = orchestrator_resolve_approval(mut o, RespondApprovalReq { prompt_id: p5.id.clone(), decision: "approve_always" }, 1u64)
+        assert !late && o.approval_rules.len() == 1 && orchestrator_approval_decision(o, p5.id) == "denied"
+    }
+}
+
+test "acp child environment keeps the base and adds the provider's own variables" {
+    let base: Vec<(str, str)> = [("PATH", "/bin"), ("HOME", "/h"), ("TOK", "old")]
+    assert acp_child_env(base, []).is_none()
+    let .Some(env) = acp_child_env(base, [AcpEnvVar { name: "TOK", value: "secret-1", sensitive: true }]) else { assert false }
+    assert env == ["PATH=/bin", "HOME=/h", "TOK=secret-1"]
+    assert acp_redact("bad key secret-1", [AcpEnvVar { name: "TOK", value: "secret-1", sensitive: true }]) == "bad key [redacted]"
+}
+
+test "acp probe plan fills stored secrets and caches models without losing user choices" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/p")?
+        let o = orchestrator_new_with_home(["/p"], "/h")
+        let env: Vec<AcpEnvVar> = [AcpEnvVar { name: "TOK", value: "hunter2", sensitive: true }]
+        assert orchestrator_save_provider(mut o, AcpProviderConfig { id: "mine", name: "Mine", command: "mine", args: ["--acp"], env, auth_method_id: "key" }).is_ok()
+        let .Ok(p) = orchestrator_plan_probe(o, ProviderProbeReq { id: "mine" }) else { assert false }
+        assert p.command == "mine" && p.args == ["--acp"] && p.env[0].value == "hunter2" && p.auth_method_id == "key" && p.is_saved && p.cwd == "/p"
+        let edited = ProviderProbeReq { id: "mine", command: "other", env: [AcpEnvVar { name: "TOK", sensitive: true }] }
+        let .Ok(p2) = orchestrator_plan_probe(o, edited) else { assert false }
+        assert p2.command == "other" && p2.args.is_empty() && p2.env[0].value == "hunter2" && !p2.is_saved
+        assert orchestrator_plan_probe(o, ProviderProbeReq { id: "claude" }).is_err()
+        assert orchestrator_plan_probe(o, ProviderProbeReq { id: "nope" }).is_err()
+        assert orchestrator_plan_probe(o, ProviderProbeReq { command: "-x" }).is_err()
+
+        let found: Vec<ModelOption> = []
+        for i in 0..7u64 { found.push(ModelOption { id: "m$i", label: "M$i" }) }
+        assert orchestrator_cache_provider_models(mut o, "mine", found)
+        assert o.custom_providers[0].models.len() == 7 && o.custom_providers[0].models[4].enabled && !o.custom_providers[0].models[5].enabled
+        o.custom_providers[0].models[0].enabled = false
+        o.custom_providers[0].models.push(ModelOption { id: "own", label: "Own", custom: true })
+        assert orchestrator_cache_provider_models(mut o, "mine", found.slice(0u64, 2u64))
+        let kept = o.custom_providers[0].models.clone()
+        assert kept.len() == 3 && !kept[0].enabled && kept[2].id == "own"
+        assert orchestrator_cache_provider_models(mut o, "goose", found) && !orchestrator_cache_provider_models(mut o, "claude", found)
+        assert orchestrator_new_with_home(["/p"], "/h").provider_prefs[0].models.len() == 7
+    }
+}
+
+/// A small ACP v1 agent. The prompt text picks the behaviour.
+const FAKE_ACP: str = r#"
+import json, os, sys, time
+log = open(sys.argv[1], "a")
+def send(m):
+    sys.stdout.write(json.dumps(dict(m, jsonrpc="2.0")) + "\n"); sys.stdout.flush()
+def recv():
+    line = sys.stdin.readline()
+    if not line: sys.exit(0)
+    log.write(line); log.flush()
+    return json.loads(line)
+def update(u): send({"method": "session/update", "params": {"sessionId": "fake-1", "update": u}})
+def say(t): update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": t}})
+sys.stderr.write("noise " * 40000); sys.stderr.flush()
+print("starting up, not json", flush=True)
+while True:
+    m = recv()
+    method, rid = m.get("method"), m.get("id")
+    if method == "initialize":
+        send({"id": rid, "result": {"protocolVersion": 1, "agentInfo": {"name": "fake", "version": "9"}, "agentCapabilities": {"loadSession": True}, "authMethods": [{"id": "login", "name": "Log in"}]}})
+    elif method == "session/new":
+        send({"id": rid, "result": {"sessionId": "fake-1", "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}, {"id": "plan", "name": "Plan"}]}, "models": {"currentModelId": "b", "availableModels": [{"modelId": "a", "name": "A"}, {"modelId": "b", "name": "B"}]}}})
+        update({"sessionUpdate": "available_commands_update", "availableCommands": [{"name": "review", "description": "x"}]})
+    elif method == "session/prompt":
+        text = m["params"]["prompt"][0]["text"]
+        if text.endswith("crash"):
+            sys.stderr.write("\nboom " + os.environ.get("FAKE_KEY", "")); sys.stderr.flush(); sys.exit(3)
+        if text.endswith("hang"):
+            say("partial")
+            while recv().get("method") != "session/cancel": pass
+            send({"id": rid, "result": {"stopReason": "cancelled"}})
+            continue
+        update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking"}})
+        update({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Touch file", "kind": "execute", "status": "pending", "rawInput": {"command": "touch x"}})
+        send({"id": "perm-1", "method": "session/request_permission", "params": {"sessionId": "fake-1", "toolCall": {"toolCallId": "t1"}, "options": [{"optionId": "no", "kind": "reject_once", "name": "No"}, {"optionId": "yes-1", "kind": "allow_once", "name": "Yes"}]}})
+        got = recv()
+        update({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "ok"}}]})
+        say("picked " + json.dumps(got["result"]["outcome"].get("optionId")) + " for " + got["id"])
+        say(" key=" + str(len(os.environ.get("FAKE_KEY", ""))) + " path=" + str("PATH" in os.environ) + " len=" + str(len(text)))
+        send({"id": rid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 11, "outputTokens": 3}}})
+    elif rid is not None:
+        send({"id": rid, "result": {}})
+"#
+
+@timeout(ms: 60000)
+test "acp runner drives a real stdio agent: approval, probe, steering, timeout and crash" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("flesh-acp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = dir.join("agent.py")?
+        let log = dir.join("log")?
+        std.sys.write_text(script, FAKE_ACP)?
+        provide { AgentRunner.Live(std.sys.Env.vars()) } {
+            let state = std.sync.Shared.new_mutex(orchestrator_new([root.clone()]))
+            defer std.sync.Shared.release_mutex(move state)
+            let gen = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic(move gen)
+            let req = AgentRequest {
+                kind: AgentKind.Claude
+                provider_id: "fake"
+                cwd: root.clone()
+                prompt: "go"
+                acp_command: "python3"
+                acp_args: [script.clone(), log.clone()]
+                acp_env: [AcpEnvVar { name: "FAKE_KEY", value: "s3cr3t-value", sensitive: true }]
+                timeout_ms: 20000
+            }
+
+            // Approval through the workspace. The wait outlasts the turn timeout and must not count.
+            let slow = req.clone()
+            slow.timeout_ms = 1500
+            // Larger than a pipe buffer
+            while slow.prompt.len() < 262144u64 { slow.prompt = "${slow.prompt}${slow.prompt}" }
+            scope {
+                let user = fork {
+                    let seen = false
+                    for _ in 0..200u64 {
+                        std.sys.Clock.sleep(std.time.millis(50))
+                        let pending = std.sync.Shared.with_mutex(state, { o => orchestrator_pending_prompts(o) })
+                        if pending.is_empty() { continue }
+                        std.sys.Clock.sleep(std.time.millis(2500))
+                        std.sync.Shared.with_mutex(state, { mut o =>
+                            let _ = orchestrator_resolve_approval(mut o, RespondApprovalReq { prompt_id: pending[0].id.clone(), decision: "approve_once" }, 1u64)
+                        })
+                        seen = pending[0].command == "touch x" && pending[0].source == "acp"
+                        break
+                    }
+                    seen
+                }
+                let res = AgentRunner.run_streaming(slow, gen, 0u64, state)
+                assert std.tasks.Task.join_ok(move user)
+                assert res.ok && res.session_id == "fake-1"
+                assert res.stdout == "picked \"yes-1\" for perm-1 key=12 path=True len=262144"
+            }
+            std.sync.Shared.with_mutex(state, { o =>
+                assert o.live_activities.len() == 2 && o.live_activities[1].status == "done" && o.message_queue.is_empty()
+                assert o.live_stream_text.contains("picked")
+            })
+            let sent = std.sys.Fs.read_text(log)?
+            assert sent.contains("session/new") && sent.contains(r#""modeId":"plan""#) && !sent.contains("s3cr3t-value")
+
+            let probe = AgentRunner.probe_acp("python3", [script.clone(), log.clone()], req.acp_env, root, "")
+            assert probe.ok && probe.agent_name == "fake" && probe.agent_version == "9" && probe.protocol_version == 1
+            assert probe.models.len() == 2 && probe.models[0].id == "b" && probe.modes == ["default", "plan"]
+            assert probe.commands == ["review"] && probe.auth_methods == ["login"]
+            assert !AgentRunner.probe_acp("flesh-no-such-agent", [], [], root, "").ok
+            let silent = AgentRunner.probe_acp("sh", ["-c", "echo nope >&2; exit 4"], [], root, "")
+            assert !silent.ok && silent.error.contains("code 4") && silent.error.contains("nope")
+
+            // Steering: the agent is told to cancel, and the partial answer survives
+            let hang = req.clone()
+            hang.prompt = "hang"
+            scope {
+                let steer = fork {
+                    for _ in 0..200u64 {
+                        std.sys.Clock.sleep(std.time.millis(50))
+                        if std.sync.Shared.with_mutex(state, { o => o.live_stream_text == "partial" }) { break }
+                    }
+                    let _ = std.sync.Shared.with(gen, { a => a.fetch_add(1u64, std.sync.Ordering.SeqCst) })
+                }
+                let res = AgentRunner.run_streaming(hang, gen, 0u64, state)
+                std.tasks.Task.join_ok(move steer)
+                assert res.interrupted && !res.ok && res.stdout == "partial"
+            }
+            assert std.sys.Fs.read_text(log)?.contains("session/cancel")
+
+            let hang2 = hang.clone()
+            hang2.timeout_ms = 700
+            let late = AgentRunner.run(hang2)
+            assert !late.ok && !late.interrupted && late.summary.contains("timed out")
+
+            let crash = req.clone()
+            crash.prompt = "crash"
+            let dead = AgentRunner.run(crash)
+            assert !dead.ok && dead.exit_code == 3 && dead.stderr.contains("boom [redacted]")
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "acp subagent streams into itself and asks in its own project" {
+    provide { std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("flesh-acp-sub")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = dir.join("agent.py")?
+        let log = dir.join("log")?
+        std.sys.write_text(script, FAKE_ACP)?
+        let open = dir.join("open")?
+        let other = dir.join("other")?
+        std.sys.Fs.make_dir_all(open)?
+        std.sys.Fs.make_dir_all(other)?
+        provide { AgentRunner.Live(std.sys.Env.vars()) } {
+            let o = orchestrator_new([other.clone(), open.clone()])
+            for i in 0..o.projects.len() {
+                if o.projects[i].path == open { o.active_idx = i }
+            }
+            let .Ok(node) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "go", project: other.clone(), harness: "goose", permission_mode: "accept-edits" }) else { assert false }
+            assert node.project_path == other && node.project_id != orchestrator_active_profile(o).id
+            let .Some((id, req, gen)) = orchestrator_begin_next_subagent_job(mut o, "http://x") else { assert false }
+            req.acp_command = "python3"
+            req.acp_args = [script.clone(), log.clone()]
+            let state = std.sync.Shared.new_mutex(move o)
+            defer std.sync.Shared.release_mutex(move state)
+            scope {
+                let user = fork {
+                    let asked: Option<UserPromptItem> = .None
+                    for _ in 0..200u64 {
+                        std.sys.Clock.sleep(std.time.millis(50))
+                        let pending = std.sync.Shared.with_mutex(state, { o => orchestrator_pending_prompts(o) })
+                        if pending.is_empty() { continue }
+                        std.sync.Shared.with_mutex(state, { mut o =>
+                            let _ = orchestrator_resolve_approval(mut o, RespondApprovalReq { prompt_id: pending[0].id.clone(), decision: "deny" }, 1u64)
+                        })
+                        asked = .Some(pending[0].clone())
+                        break
+                    }
+                    asked
+                }
+                let res = AgentRunner.run_subagent_streaming(req, gen, state, id.clone())
+                let .Some(p) = std.tasks.Task.join_ok(move user) else { assert false }
+                assert p.agent_id == id && p.project_id == node.project_id && p.agent_handle == node.handle
+                assert res.ok && res.stdout.starts_with("picked \"no\" for perm-1")
+            }
+            std.sync.Shared.with_mutex(state, { o =>
+                assert o.subagents[0].live_stream_text.contains("picked \"no\"") && o.subagents[0].live_activities.len() == 2
+                assert o.live_stream_text.is_empty() && o.live_activities.is_empty() && o.subagents[0].message_queue.is_empty()
+            })
+        }
+    }
+}

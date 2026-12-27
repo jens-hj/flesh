@@ -6,6 +6,7 @@
 //   blood.swell(clientX, clientY, { strength, radius, dirX, dirY })
 //   blood.swellNorm(nx, ny, opts)
 //   blood.setEmitter(nx, ny)  // WebGL UV coords: nx = x / innerWidth, ny = 1 - y / innerHeight
+//   blood.setLightMode(bool)  // recolor the current dye without restarting the simulation
 //   blood.setConfig({ seepPct, spreadPct })
 //   blood.destroy()
 
@@ -253,6 +254,7 @@ out vec4 outColor;
 uniform sampler2D uDye;
 uniform vec2 uTexel;
 uniform float uSpread;
+uniform int uLightMode;
 
 // 4x4 Bayer micro-dither removes 8-bit dark-crimson banding completely
 float bayer4(vec2 p) {
@@ -329,19 +331,31 @@ void main() {
 
   // Strictly monotonic Oklab lightness (L >= obsidian.L) & in-gamut crimson stops:
   // guarantees the outer bleed fades smoothly into #0B0A0B with zero dark-trench rim.
-  vec3 obsidianLab = linearToOklab(srgbToLinear(vec3(${BG_RGB[0].toFixed(5)}, ${BG_RGB[1].toFixed(5)}, ${BG_RGB[2].toFixed(5)})));
-  vec3 auraLab     = vec3(obsidianLab.x + 0.014, 0.028, 0.006); // velvety warm crimson outer mist
-  vec3 venousLab   = vec3(obsidianLab.x + 0.046, 0.058, 0.016); // deep clotted oxblood wisps
-  vec3 arterialLab = vec3(obsidianLab.x + 0.098, 0.086, 0.029); // rich swirling dark venous blood
-  vec3 freshLab    = vec3(obsidianLab.x + 0.168, 0.114, 0.043); // velvety arterial upwelling core
+  vec3 baseLab     = linearToOklab(srgbToLinear(vec3(${BG_RGB[0].toFixed(5)}, ${BG_RGB[1].toFixed(5)}, ${BG_RGB[2].toFixed(5)})));
+  vec3 auraLab     = vec3(baseLab.x + 0.014, 0.028, 0.006); // velvety warm crimson outer mist
+  vec3 venousLab   = vec3(baseLab.x + 0.046, 0.058, 0.016); // deep clotted oxblood wisps
+  vec3 arterialLab = vec3(baseLab.x + 0.098, 0.086, 0.029); // rich swirling dark venous blood
+  vec3 freshLab    = vec3(baseLab.x + 0.168, 0.114, 0.043); // velvety arterial upwelling core
+  vec3 ridgeLab    = vec3(0.024, 0.014, 0.005);             // subtle wet curl highlight
 
-  vec3 lab = obsidianLab;
+  // Flesh Light: pigment on parchment (#F5F0E8). Lightness strictly DEcreases through
+  // dilute crimson (#D47A82) and arterial (#AE1D33) to a clotted core (#780F20), so it reads
+  // as wet blood soaking into the paper. Same stops as blood_ramp(true) in pkg/ui/fluid.blood.
+  if (uLightMode == 1) {
+    baseLab     = vec3(0.9568, 0.0021, 0.0117);
+    auraLab     = vec3(0.8868, 0.0295, 0.0109);
+    venousLab   = vec3(0.6797, 0.1085, 0.0287);
+    arterialLab = vec3(0.4882, 0.1673, 0.0604);
+    freshLab    = vec3(0.3712, 0.1288, 0.0461);
+    ridgeLab    = vec3(-0.042, 0.022, 0.008);
+  }
+
+  vec3 lab = baseLab;
   lab = mix(lab, auraLab,     smoothstep(0.002, 0.22, halo));
   lab = mix(lab, venousLab,   smoothstep(0.050, 0.46, halo));
   lab = mix(lab, arterialLab, smoothstep(0.22,  0.76, d * 0.85 + v * 0.25));
   lab = mix(lab, freshLab,    smoothstep(0.58,  0.98, d) * 0.66);
-  // Subtle dark wet curl highlight in Oklab
-  lab += vec3(0.024, 0.014, 0.005) * ridge * 0.42;
+  lab += ridgeLab * ridge * 0.42;
 
   vec3 col = linearToSrgb(oklabToLinear(lab));
 
@@ -430,13 +444,26 @@ function createDoubleFbo(gl, w, h, internalFormat, format, type, filter) {
   }
 }
 
+const LIGHT_PALETTE = { bg: '#f5f0e8', core: '120, 15, 32', mid: '174, 29, 51', edge: '245, 240, 232' }
+const DARK_PALETTE = { bg: '#0b0a0b', core: '105, 11, 21', mid: '56, 6, 13', edge: '11, 10, 11' }
+
 function createCanvas2dFallback(canvas, initialOpts = {}) {
-  const ctx = canvas.getContext('2d')
+  // WebGL can initialize but lack float targets. A canvas already bound to
+  // WebGL cannot also provide a 2D context, so preserve its DOM attributes.
+  let ctx = canvas.getContext('2d')
+  if (!ctx) {
+    const replacement = canvas.cloneNode(false)
+    ctx = replacement.getContext('2d')
+    if (!ctx) return null
+    canvas.replaceWith(replacement)
+    canvas = replacement
+  }
   const plumes = []
   let raf = 0
   let lastNow = 0
   let destroyed = false
   let seepGrad = null
+  let palette = initialOpts.lightMode ? LIGHT_PALETTE : DARK_PALETTE
   let seepPct = 5
   let emitterU = typeof initialOpts.emitterU === 'number' && Number.isFinite(initialOpts.emitterU) ? initialOpts.emitterU : 0.5
   let emitterV = typeof initialOpts.emitterV === 'number' && Number.isFinite(initialOpts.emitterV) ? initialOpts.emitterV : 0.86
@@ -451,7 +478,7 @@ function createCanvas2dFallback(canvas, initialOpts = {}) {
       seepGrad = null
     }
     if (!plumes.length && ctx) {
-      ctx.fillStyle = '#0b0a0b'
+      ctx.fillStyle = palette.bg
       ctx.fillRect(0, 0, canvas.width, canvas.height)
     }
   }
@@ -492,7 +519,7 @@ function createCanvas2dFallback(canvas, initialOpts = {}) {
     resize()
     const dpr = canvas.width / Math.max(1, window.innerWidth)
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    ctx.fillStyle = '#0b0a0b'
+    ctx.fillStyle = palette.bg
     ctx.fillRect(0, 0, window.innerWidth, window.innerHeight)
 
     for (let i = plumes.length - 1; i >= 0; i--) {
@@ -516,9 +543,9 @@ function createCanvas2dFallback(canvas, initialOpts = {}) {
       const fade = Math.sin(Math.min(1, t * 4) * Math.PI * 0.5) * Math.pow(1 - t, 1.8)
       const a = Math.min(0.42, p.alpha * fade)
       const grad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.r)
-      grad.addColorStop(0, `rgba(105, 11, 21, ${a.toFixed(3)})`)
-      grad.addColorStop(0.48, `rgba(56, 6, 13, ${(a * 0.62).toFixed(3)})`)
-      grad.addColorStop(1, 'rgba(11, 10, 11, 0)')
+      grad.addColorStop(0, `rgba(${palette.core}, ${a.toFixed(3)})`)
+      grad.addColorStop(0.48, `rgba(${palette.mid}, ${(a * 0.62).toFixed(3)})`)
+      grad.addColorStop(1, `rgba(${palette.edge}, 0)`)
       ctx.fillStyle = grad
       ctx.beginPath()
       ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2)
@@ -532,9 +559,9 @@ function createCanvas2dFallback(canvas, initialOpts = {}) {
       if (!seepGrad) {
         const a0 = Math.min(0.48, 0.24 + (seepPct / 100) * 0.24)
         seepGrad = ctx.createRadialGradient(sx, sy, 0, sx, sy, r)
-        seepGrad.addColorStop(0, `rgba(98, 10, 22, ${a0.toFixed(3)})`)
-        seepGrad.addColorStop(0.5, `rgba(56, 6, 13, ${(a0 * 0.48).toFixed(3)})`)
-        seepGrad.addColorStop(1, 'rgba(11, 10, 11, 0)')
+        seepGrad.addColorStop(0, `rgba(${palette === LIGHT_PALETTE ? palette.core : '98, 10, 22'}, ${a0.toFixed(3)})`)
+        seepGrad.addColorStop(0.5, `rgba(${palette.mid}, ${(a0 * 0.48).toFixed(3)})`)
+        seepGrad.addColorStop(1, `rgba(${palette.edge}, 0)`)
       }
       ctx.fillStyle = seepGrad
       ctx.beginPath()
@@ -542,6 +569,15 @@ function createCanvas2dFallback(canvas, initialOpts = {}) {
       ctx.fill()
     }
     if (plumes.length > 0) raf = requestAnimationFrame(loop)
+  }
+
+  function setLightMode(light) {
+    const next = light ? LIGHT_PALETTE : DARK_PALETTE
+    if (destroyed || next === palette) return
+    palette = next
+    seepGrad = null
+    if (raf) cancelAnimationFrame(raf)
+    loop(performance.now())
   }
 
   function stir(x, y, dx, dy) {
@@ -598,6 +634,7 @@ function createCanvas2dFallback(canvas, initialOpts = {}) {
     stir,
     setEmitter,
     setConfig,
+    setLightMode,
     swellNorm(nx, ny, opts) { swell(nx * window.innerWidth, ny * window.innerHeight, opts) },
     destroy() {
       destroyed = true
@@ -687,6 +724,7 @@ export function createBloodFluid(canvas, initialOpts = {}) {
   let activeUntil = 0
   let viewW = Math.max(1, window.innerWidth)
   let viewH = Math.max(1, window.innerHeight)
+  let lightMode = !!initialOpts.lightMode
   let seepPct = 5
   let spreadPct = 65
   let emitterU = typeof initialOpts.emitterU === 'number' && Number.isFinite(initialOpts.emitterU) ? initialOpts.emitterU : 0.5
@@ -756,12 +794,19 @@ export function createBloodFluid(canvas, initialOpts = {}) {
     }
   }
 
+  function setLightMode(light) {
+    if (destroyed || contextLost || lightMode === !!light) return
+    lightMode = !!light
+    renderDisplay()
+  }
+
   function renderDisplay() {
     const p = programs.display
     gl.useProgram(p.program)
     bindTex(0, dye.read.tex)
     gl.uniform1i(p.uniforms.uDye, 0)
     gl.uniform2f(p.uniforms.uTexel, 1 / dye.w, 1 / dye.h)
+    gl.uniform1i(p.uniforms.uLightMode, lightMode ? 1 : 0)
     gl.uniform1f(p.uniforms.uSpread, 0.55 + (spreadPct / 100) * 1.25)
     blit(null)
   }
@@ -1075,6 +1120,7 @@ export function createBloodFluid(canvas, initialOpts = {}) {
     stir,
     setEmitter,
     setConfig,
+    setLightMode,
     swellNorm(nx, ny, opts) { swell(nx * viewW, ny * viewH, opts) },
     destroy() {
       destroyed = true

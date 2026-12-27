@@ -321,7 +321,7 @@ pub fn orchestrator_spawn_agent(mut o: Orchestrator, req: SpawnAgentReq) -> Resu
 
     let depth: u64 = 1u64
     let parent_perm = o.settings.permission_mode.clone()
-    let parent_harness = agent_slug(o.active_agent)
+    let parent_harness = orchestrator_active_provider_id(o)
     let parent_model = orchestrator_active_model(o)
     let parent_effort = o.settings.effort_level.clone()
     let resolved_parent_id = ""
@@ -339,6 +339,11 @@ pub fn orchestrator_spawn_agent(mut o: Orchestrator, req: SpawnAgentReq) -> Resu
         return .Err("max subagent nesting depth ($MAX_SUBAGENT_DEPTH) exceeded")
     }
 
+    let def = match orchestrator_resolve_provider(o, if req.harness.trim().is_empty() { parent_harness } else { req.harness }) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+
     let prof = resolve_target_project(o, req.project, resolved_parent_id)
     let num = o.next_agent_seq
     o.next_agent_seq += 1u64
@@ -347,14 +352,13 @@ pub fn orchestrator_spawn_agent(mut o: Orchestrator, req: SpawnAgentReq) -> Resu
     let handle = unique_agent_handle(handle_seed, o.subagents, num)
     let title = if !req.name.trim().is_empty() { req.name.trim() } else { derive_title_from_task(task, handle) }
 
-    let harness = if req.harness.trim().is_empty() { parent_harness } else { agent_slug(parse_agent_kind(req.harness)) }
-    let kind = parse_agent_kind(harness)
+    let harness = def.id.clone()
     let model = if !req.model.trim().is_empty() {
         req.model.trim()
-    } else if harness == agent_slug(o.active_agent) && !parent_model.is_empty() {
+    } else if harness == parent_harness && !parent_model.is_empty() {
         parent_model
     } else {
-        settings_model_for(o.settings, kind)
+        orchestrator_provider_model(o, o.settings, harness)
     }
     let effort = if req.effort.trim().is_empty() { parent_effort } else { req.effort.trim() }
     let perm = clamp_permission_mode(req.permission_mode.trim(), parent_perm)
@@ -545,7 +549,7 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq) -> 
         let ws_item = QueuedMessage {
             id: qid
             prompt: formatted_ws.clone()
-            agent: agent_slug(o.active_agent)
+            agent: orchestrator_active_provider_id(o)
             model: orchestrator_active_model(o)
             mode: mode.clone()
             from_handle: sender_handle.clone()
@@ -580,7 +584,7 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq) -> 
             project_id: prof.id
             project_path: prof.path
             depth: 0u64
-            harness: agent_slug(o.active_agent)
+            harness: orchestrator_active_provider_id(o)
             model: orchestrator_active_model(o)
             effort: o.settings.effort_level.clone()
             permission_mode: o.settings.permission_mode.clone()
@@ -986,7 +990,7 @@ pub fn orchestrator_return_result(mut o: Orchestrator, req: ReturnResultReq) -> 
         o.message_queue.push(QueuedMessage {
             id: qid
             prompt: result_payload.clone()
-            agent: agent_slug(o.active_agent)
+            agent: orchestrator_active_provider_id(o)
             model: orchestrator_active_model(o)
             mode: "queue"
             from_handle: child_handle.clone()
@@ -1109,6 +1113,17 @@ pub fn orchestrator_begin_next_subagent_job(
         let has_q = !o.subagents[i].message_queue.is_empty()
         let has_legacy = !o.subagents[i].pending_prompt.is_empty()
         if o.subagents[i].status != "running" && !o.subagents[i].worker_busy && (has_q || has_legacy) {
+            let def = match orchestrator_resolve_provider(o, o.subagents[i].harness) {
+                .Ok(d) => d
+                .Err(e) => {
+                    // The provider was deleted or disabled: report failure rather than run another one
+                    o.subagents[i].message_queue = []
+                    o.subagents[i].pending_prompt = ""
+                    let failed_id = o.subagents[i].id.clone()
+                    let _ = orchestrator_return_result(mut o, ReturnResultReq { agent_id: failed_id, summary: e })
+                    continue
+                }
+            }
             let prompt = ""
             if has_q {
                 let first = o.subagents[i].message_queue[0].clone()
@@ -1142,14 +1157,14 @@ pub fn orchestrator_begin_next_subagent_job(
             o.subagents[i].active_prompt = prompt.clone()
             o.subagents[i].status = "running"
             o.subagents[i].worker_busy = true
-            let kind = parse_agent_kind(o.subagents[i].harness)
+            let kind = provider_legacy_kind(def.id)
             o.subagents[i].is_thinking = kind != AgentKind.Shell
             o.subagents[i].active_phase = if kind == AgentKind.Shell { "Running command" } else { "Thinking" }
             o.subagents[i].live_stream_text = ""
             o.subagents[i].live_activities = []
             o.store.revision += 1u64
             let node = o.subagents[i].clone()
-            let req = AgentRequest {
+            let req = with_provider(o, def, AgentRequest {
                 kind
                 cwd: if !node.worktree_path.is_empty() { node.worktree_path.clone() } else { node.project_path.clone() }
                 prompt
@@ -1161,7 +1176,7 @@ pub fn orchestrator_begin_next_subagent_job(
                 timeout_ms: orchestrator_effective_timeout_ms(o)
                 attachments: []
                 session_id: node.session_id.clone()
-            }
+            })
             save_agents_disk(o.home_dir, o.subagents)
             return .Some((node.id, move req, node.cancel_gen))
         }

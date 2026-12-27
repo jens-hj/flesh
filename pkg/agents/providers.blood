@@ -1,0 +1,937 @@
+namespace flesh.agents
+
+// ============================================================================
+// PROVIDER REGISTRY
+// String-keyed catalog of every harness FLESH can drive: the core CLIs, direct
+// JSON/text CLIs, native ACP presets, and user-defined ACP commands. Custom
+// configs and preferences live in `~/.config/flesh/providers.json` rather than
+// `HarnessSettings`, because an older mesh peer drops settings fields it does
+// not know. Sensitive env values live only in `provider-secrets.json` (0600).
+// ============================================================================
+
+pub const MAX_CUSTOM_PROVIDERS: u64 = 32u64
+
+@derive(Copy, Eq)
+pub enum ProviderDriver {
+    ClaudeCli
+    AgyCli
+    OpenCodeCli
+    CodexCli
+    PiCli
+    AmpCli
+    RooCli
+    AiderCli
+    Shell
+    Acp
+}
+
+@derive(std.Json, Eq)
+pub struct ProviderDef {
+    pub id: str
+    pub label: str
+    pub short_label: str
+    /// "claude_cli" | "agy_cli" | "opencode_cli" | "codex_cli" | "pi_cli" | "amp_cli" | "roo_cli" | "aider_cli" | "shell" | "acp"
+    pub driver: str
+    pub command: str
+    pub alt_command: str = ""
+    pub args: Vec<str> = []
+    /// "builtin" | "acp_preset" | "custom_acp"
+    pub category: str = "builtin"
+    /// True only when FLESH passes a sandbox/permission flag this harness is known to honour
+    pub enforces_permissions: bool = false
+    pub supports_models: bool = true
+    pub accent_hex: str = ""
+    pub docs_url: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct AcpEnvVar {
+    pub name: str
+    pub value: str = ""
+    pub sensitive: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct AcpProviderConfig {
+    pub id: str
+    pub name: str
+    pub command: str
+    pub args: Vec<str> = []
+    pub env: Vec<AcpEnvVar> = []
+    pub enabled: bool = true
+    pub default_model: str = ""
+    pub models: Vec<ModelOption> = []
+    pub auth_method_id: str = ""
+    pub accent_color: str = ""
+}
+
+/// Merged registry + preference + probe view for clients. Never carries a sensitive env value.
+@derive(std.Json, Eq)
+pub struct ProviderStateDto {
+    pub id: str
+    pub label: str
+    pub short_label: str
+    pub driver: str
+    pub category: str = "builtin"
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub enabled: bool = true
+    pub installed: bool = false
+    pub enforces_permissions: bool = false
+    pub default_model: str = ""
+    pub models: Vec<ModelOption> = []
+    pub accent_color: str = ""
+    /// Custom ACP only: which advertised login to use. An id, not a credential
+    pub auth_method_id: str = ""
+    pub env_redacted: Vec<AcpEnvVar> = []
+}
+
+@derive(std.Json, Eq)
+pub struct ProviderToggleReq {
+    pub id: str
+    pub enabled: bool
+}
+
+@derive(std.Json, Eq)
+pub struct ProviderDeleteReq {
+    pub id: str
+}
+
+@derive(std.Json, Eq)
+pub struct ProviderSelectReq {
+    pub id: str
+    pub model: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct ProviderProbeResp {
+    pub ok: bool
+    pub error: str = ""
+    pub protocol_version: u64 = 0
+    pub agent_name: str = ""
+    pub agent_version: str = ""
+    pub models: Vec<ModelOption> = []
+    pub modes: Vec<str> = []
+    pub commands: Vec<str> = []
+    pub auth_methods: Vec<str> = []
+}
+
+/// "Test connection". A blank `command` means the stored one; a blank sensitive value means the stored
+/// secret of provider `id`, because clients only hold the redacted form.
+@derive(std.Json, Eq)
+pub struct ProviderProbeReq {
+    pub id: str = ""
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub env: Vec<AcpEnvVar> = []
+    pub auth_method_id: str = ""
+}
+
+/// A resolved probe. Holds real secret values: never log or serialize.
+pub struct ProviderProbePlan {
+    pub id: str
+    pub command: str
+    pub args: Vec<str>
+    pub env: Vec<AcpEnvVar>
+    pub cwd: str
+    pub auth_method_id: str
+    /// The launch command is the stored one, so what it reports describes the saved provider
+    pub is_saved: bool
+}
+
+/// Preferences of a catalog provider. The core CLIs keep their models in `HarnessSettings`.
+@derive(std.Json, Eq)
+pub struct ProviderPref {
+    pub id: str
+    pub enabled: bool = true
+    pub default_model: str = ""
+    pub models: Vec<ModelOption> = []
+}
+
+/// One sensitive env value. Only ever serialized into `provider-secrets.json`.
+@derive(std.Json, Eq)
+pub struct ProviderSecret {
+    pub provider_id: str
+    pub name: str
+    pub value: str
+}
+
+/// Result of the last passive `AgentRunner.probe_binary` pass.
+@derive(Eq)
+pub struct ProviderProbe {
+    pub id: str
+    pub installed: bool = false
+    /// Resolved command: `command`, or `alt_command` when only that one is installed
+    pub command: str = ""
+}
+
+@derive(std.Json)
+struct SavedProviders {
+    pub version: u64 = 1
+    pub custom: Vec<AcpProviderConfig> = []
+    pub prefs: Vec<ProviderPref> = []
+}
+
+@derive(std.Json)
+struct SavedProviderSecrets {
+    pub secrets: Vec<ProviderSecret> = []
+}
+
+pub fn provider_driver_slug(d: ProviderDriver) -> str {
+    match d {
+        ProviderDriver.ClaudeCli => "claude_cli"
+        ProviderDriver.AgyCli => "agy_cli"
+        ProviderDriver.OpenCodeCli => "opencode_cli"
+        ProviderDriver.CodexCli => "codex_cli"
+        ProviderDriver.PiCli => "pi_cli"
+        ProviderDriver.AmpCli => "amp_cli"
+        ProviderDriver.RooCli => "roo_cli"
+        ProviderDriver.AiderCli => "aider_cli"
+        ProviderDriver.Shell => "shell"
+        ProviderDriver.Acp => "acp"
+    }
+}
+
+pub fn parse_provider_driver(slug: str) -> Option<ProviderDriver> {
+    match slug {
+        "claude_cli" => .Some(ProviderDriver.ClaudeCli)
+        "agy_cli" => .Some(ProviderDriver.AgyCli)
+        "opencode_cli" => .Some(ProviderDriver.OpenCodeCli)
+        "codex_cli" => .Some(ProviderDriver.CodexCli)
+        "pi_cli" => .Some(ProviderDriver.PiCli)
+        "amp_cli" => .Some(ProviderDriver.AmpCli)
+        "roo_cli" => .Some(ProviderDriver.RooCli)
+        "aider_cli" => .Some(ProviderDriver.AiderCli)
+        "shell" => .Some(ProviderDriver.Shell)
+        "acp" => .Some(ProviderDriver.Acp)
+        _ => .None
+    }
+}
+
+fn acp_preset(id: str, label: str, short_label: str, command: str, args: Vec<str>) -> ProviderDef {
+    ProviderDef {
+        id: id.clone()
+        label: label.clone()
+        short_label: short_label.clone()
+        driver: "acp"
+        command: command.clone()
+        args: args.clone()
+        category: "acp_preset"
+    }
+}
+
+pub fn builtin_provider_catalog() -> Vec<ProviderDef> {
+    let cursor = acp_preset("cursor", "Cursor", "Cursor", "cursor-agent", ["acp"])
+    cursor.alt_command = "agent"
+    [
+        ProviderDef { id: "claude", label: "Claude Code", short_label: "Claude", driver: "claude_cli", command: "claude", enforces_permissions: true },
+        ProviderDef { id: "antigravity", label: "Antigravity", short_label: "AGY", driver: "agy_cli", command: "agy", enforces_permissions: true },
+        ProviderDef { id: "opencode", label: "OpenCode", short_label: "OpenCode", driver: "opencode_cli", command: "opencode" },
+        ProviderDef { id: "codex", label: "Codex", short_label: "Codex", driver: "codex_cli", command: "codex", enforces_permissions: true },
+        ProviderDef { id: "shell", label: "Shell", short_label: "Shell", driver: "shell", command: "sh", supports_models: false },
+        ProviderDef { id: "pi", label: "Pi", short_label: "Pi", driver: "pi_cli", command: "pi" },
+        // Amp picks its own models; its CLI has no model flag
+        ProviderDef { id: "amp", label: "Amp", short_label: "Amp", driver: "amp_cli", command: "amp", supports_models: false },
+        ProviderDef { id: "roo", label: "Roo Code", short_label: "Roo", driver: "roo_cli", command: "roo" },
+        ProviderDef { id: "aider", label: "Aider", short_label: "Aider", driver: "aider_cli", command: "aider" },
+        cursor,
+        acp_preset("gemini", "Gemini CLI", "Gemini", "gemini", ["--acp"]),
+        acp_preset("kiro", "Kiro", "Kiro", "kiro-cli", ["acp"]),
+        acp_preset("goose", "Goose", "Goose", "goose", ["acp"]),
+        acp_preset("copilot", "GitHub Copilot", "Copilot", "copilot", ["--acp", "--stdio"]),
+        acp_preset("droid", "Factory Droid", "Droid", "droid", ["exec", "--output-format", "acp-daemon"]),
+        acp_preset("fx", "fx", "fx", "fx", ["acp"]),
+        acp_preset("cline", "Cline", "Cline", "cline", ["--acp"]),
+        acp_preset("qwen", "Qwen Code", "Qwen", "qwen", ["--acp"]),
+        acp_preset("vibe", "Mistral Vibe", "Vibe", "vibe-acp", []),
+        acp_preset("auggie", "Auggie", "Auggie", "auggie", ["--acp"]),
+    ]
+}
+
+/// Maps ids, binary names and the labels older clients send onto a permanent catalog id.
+fn canonical_provider_id(raw: str) -> str {
+    let low = raw.trim().lower()
+    match low {
+        "agy" => "antigravity"
+        "claude-code" | "claude code" => "claude"
+        "shell task" => "shell"
+        "roo-code" | "roo code" => "roo"
+        "cursor-agent" => "cursor"
+        "kiro-cli" => "kiro"
+        "gemini-cli" | "gemini cli" => "gemini"
+        "github-copilot" | "github copilot" => "copilot"
+        "factory-droid" | "factory droid" => "droid"
+        "qwen-code" | "qwen code" => "qwen"
+        "mistral-vibe" | "mistral vibe" => "vibe"
+        _ => low
+    }
+}
+
+fn builtin_provider(raw: str) -> Option<ProviderDef> {
+    let id = canonical_provider_id(raw)
+    let all = builtin_provider_catalog()
+    for i in 0..all.len() {
+        if all[i].id == id { return .Some(all[i].clone()) }
+    }
+    .None
+}
+
+fn find_custom_provider_idx(custom: Vec<AcpProviderConfig>, id: str) -> Option<u64> {
+    let low = id.trim().lower()
+    for i in 0..custom.len() {
+        if custom[i].id == low { return .Some(i) }
+    }
+    .None
+}
+
+/// Strict lookup: an unknown id is `.None`, never another provider. Catalog ids win over custom ones.
+pub fn resolve_provider(id: str, custom: Vec<AcpProviderConfig>) -> Option<ProviderDef> {
+    if builtin_provider(id) is .Some(def) { return .Some(def) }
+    let .Some(i) = find_custom_provider_idx(custom, id) else { return .None }
+    let c = custom[i].clone()
+    .Some(ProviderDef {
+        id: c.id
+        label: c.name.clone()
+        short_label: c.name
+        driver: "acp"
+        command: c.command
+        args: c.args
+        category: "custom_acp"
+        accent_hex: c.accent_color
+    })
+}
+
+/// The five providers `AgentKind` can name. Everything else exists only as a string id.
+pub fn is_core_provider(id: str) -> bool {
+    id == "claude" || id == "antigravity" || id == "opencode" || id == "codex" || id == "shell"
+}
+
+/// `AgentKind` for legacy fields. A non-core provider reads as a generic LLM vessel (`Claude`);
+/// anything that launches a process must look at the provider id instead.
+pub fn provider_legacy_kind(id: str) -> AgentKind {
+    if is_core_provider(id) { parse_agent_kind(id) } else { AgentKind.Claude }
+}
+
+/// Core labels stay what `parse_agent_kind` in older clients understands ("Shell Task").
+pub fn provider_label(def: ProviderDef) -> str {
+    if is_core_provider(def.id) { agent_label(parse_agent_kind(def.id)) } else { def.label.clone() }
+}
+
+/// Allowlist: below full access only harnesses known to honour a permission flag may run.
+pub fn provider_allowed_under_ceiling(def: ProviderDef, ceiling: str) -> bool {
+    ceiling == "full-access" || def.enforces_permissions
+}
+
+/// Driver of a request. An id outside the catalog is a custom ACP command, never Claude.
+pub fn request_driver(req: AgentRequest) -> ProviderDriver {
+    if req.provider_id.is_empty() {
+        return match req.kind {
+            AgentKind.Claude => ProviderDriver.ClaudeCli
+            AgentKind.Antigravity => ProviderDriver.AgyCli
+            AgentKind.OpenCode => ProviderDriver.OpenCodeCli
+            AgentKind.Codex => ProviderDriver.CodexCli
+            AgentKind.Shell => ProviderDriver.Shell
+        }
+    }
+    if builtin_provider(req.provider_id) is .Some(def) {
+        return parse_provider_driver(def.driver) ?? ProviderDriver.Acp
+    }
+    ProviderDriver.Acp
+}
+
+pub fn request_label(req: AgentRequest) -> str {
+    if req.provider_id.is_empty() { return agent_label(req.kind) }
+    match builtin_provider(req.provider_id) {
+        .Some(def) => provider_label(def)
+        .None => req.provider_id.clone()
+    }
+}
+
+fn request_model_label(req: AgentRequest) -> str {
+    if req.provider_id.is_empty() || is_core_provider(req.provider_id) {
+        return model_display_label(req.kind, req.model)
+    }
+    if req.model.is_empty() { "Default" } else { req.model.clone() }
+}
+
+// ============================================================================
+// Persistence
+// ============================================================================
+
+fn providers_file_path(home_dir: str) -> str {
+    if home_dir.is_empty() { "" } else { std.path.join(home_dir, ".config/flesh/providers.json") }
+}
+
+fn provider_secrets_file_path(home_dir: str) -> str {
+    if home_dir.is_empty() { "" } else { std.path.join(home_dir, ".config/flesh/provider-secrets.json") }
+}
+
+/// Treats credential-looking names as sensitive even when the client forgot the flag.
+fn env_name_is_sensitive(name: str) -> bool {
+    let low = name.lower()
+    low.contains("key") || low.contains("token") || low.contains("secret") || low.contains("passw") || low.contains("credential")
+}
+
+/// Moves sensitive values out of `cfg` into `secrets`. A blank sensitive value keeps the stored one,
+/// because clients only ever see and send back the redacted form.
+fn split_provider_secrets(mut cfg: AcpProviderConfig, mut secrets: Vec<ProviderSecret>) {
+    let next: Vec<ProviderSecret> = []
+    for i in 0..secrets.len() {
+        if secrets[i].provider_id != cfg.id { next.push(secrets[i].clone()) }
+    }
+    for i in 0..cfg.env.len() {
+        if !cfg.env[i].sensitive && !env_name_is_sensitive(cfg.env[i].name) { continue }
+        cfg.env[i].sensitive = true
+        let value = cfg.env[i].value.clone()
+        if value.is_empty() {
+            for si in 0..secrets.len() {
+                if secrets[si].provider_id == cfg.id && secrets[si].name == cfg.env[i].name {
+                    value = secrets[si].value.clone()
+                    break
+                }
+            }
+        }
+        cfg.env[i].value = ""
+        if !value.is_empty() {
+            next.push(ProviderSecret { provider_id: cfg.id.clone(), name: cfg.env[i].name.clone(), value })
+        }
+    }
+    secrets = move next
+}
+
+fn redact_env(env: Vec<AcpEnvVar>) -> Vec<AcpEnvVar> {
+    let out: Vec<AcpEnvVar> = []
+    for i in 0..env.len() {
+        let hide = env[i].sensitive || env_name_is_sensitive(env[i].name)
+        out.push(AcpEnvVar {
+            name: env[i].name.clone()
+            value: if hide { "" } else { env[i].value.clone() }
+            sensitive: hide
+        })
+    }
+    out
+}
+
+fn load_saved_provider_secrets(home_dir: str) -> Vec<ProviderSecret> needs { std.sys.Fs } {
+    let p = provider_secrets_file_path(home_dir)
+    if p.is_empty() { return [] }
+    let .Some(raw) = try_read_text(p) else { return [] }
+    let saved = try { std.json.decode<SavedProviderSecrets>(raw)? } catch { std.json.Bad { .. } => return [] }
+    saved.secrets
+}
+
+/// Loads `(custom, prefs, secrets)`. A sensitive value hand-written into `providers.json` moves to the
+/// private file on the way in.
+fn load_saved_providers(home_dir: str) -> (Vec<AcpProviderConfig>, Vec<ProviderPref>, Vec<ProviderSecret>) needs { std.sys.Fs } {
+    let secrets = load_saved_provider_secrets(home_dir)
+    let custom: Vec<AcpProviderConfig> = []
+    let prefs: Vec<ProviderPref> = []
+    let p = providers_file_path(home_dir)
+    if p.is_empty() { return (move custom, move prefs, move secrets) }
+    let .Some(raw) = try_read_text(p) else { return (move custom, move prefs, move secrets) }
+    let saved = try { std.json.decode<SavedProviders>(raw)? } catch { std.json.Bad { .. } => return (move custom, move prefs, move secrets) }
+    let leaked = false
+    for i in 0..saved.custom.len() {
+        let c = saved.custom[i].clone()
+        c.id = c.id.trim().lower()
+        if !valid_provider_id(c.id) || builtin_provider(c.id).is_some() || find_custom_provider_idx(custom, c.id).is_some() { continue }
+        for ei in 0..c.env.len() {
+            if (c.env[ei].sensitive || env_name_is_sensitive(c.env[ei].name)) && !c.env[ei].value.is_empty() { leaked = true }
+        }
+        split_provider_secrets(mut c, mut secrets)
+        custom.push(move c)
+    }
+    prefs = saved.prefs
+    if leaked { let _ = save_providers_disk(home_dir, custom, prefs, secrets) }
+    (move custom, move prefs, move secrets)
+}
+
+/// Writes the private file first, so a failure never leaves a config whose secret was lost.
+fn save_providers_disk(
+    home_dir: str,
+    custom: Vec<AcpProviderConfig>,
+    prefs: Vec<ProviderPref>,
+    secrets: Vec<ProviderSecret>,
+) -> bool needs { std.sys.Fs } {
+    if home_dir.is_empty() { return true }
+    let dir = std.path.join(home_dir, ".config/flesh")
+    let sp = provider_secrets_file_path(home_dir)
+    let had_secrets = try { std.sys.Fs.exists(sp)? } catch { std.sys.IoError { .. } => true }
+    if !secrets.is_empty() || had_secrets {
+        // A fresh 0600 file renamed over the old one: replacing in place would keep a looser old mode
+        let tmp = "$sp.tmp"
+        if !write_private_secret_file(dir, tmp, std.json.encode(SavedProviderSecrets { secrets: secrets.clone() })) { return false }
+        let moved = try {
+            std.sys.Fs.rename(tmp, sp)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !moved {
+            let _ = try_remove_file(tmp)
+            return false
+        }
+    }
+    if !try_make_dir_all(dir) { return false }
+    let clean: Vec<AcpProviderConfig> = []
+    for i in 0..custom.len() {
+        let c = custom[i].clone()
+        c.env = redact_env(c.env)
+        clean.push(move c)
+    }
+    let body = std.json.encode(SavedProviders { custom: move clean, prefs: prefs.clone() })
+    let buf = std.bytes.Bytes.from_vec(std.bytes.of_str(body))
+    try_write_atomic(providers_file_path(home_dir), buf.view_of())
+}
+
+// ============================================================================
+// Orchestrator integration
+// ============================================================================
+
+/// The active provider id. `active_agent` stays authoritative for the core five, so code that only
+/// sets `active_agent` keeps working.
+pub fn orchestrator_active_provider_id(o: Orchestrator) -> str {
+    if !o.active_provider_id.is_empty()
+        && !is_core_provider(o.active_provider_id)
+        && o.active_agent == provider_legacy_kind(o.active_provider_id) {
+        return o.active_provider_id.clone()
+    }
+    agent_slug(o.active_agent)
+}
+
+fn find_provider_pref_idx(prefs: Vec<ProviderPref>, id: str) -> Option<u64> {
+    for i in 0..prefs.len() {
+        if prefs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn orchestrator_provider_enabled(o: Orchestrator, id: str) -> bool {
+    if find_custom_provider_idx(o.custom_providers, id) is .Some(i) { return o.custom_providers[i].enabled }
+    if find_provider_pref_idx(o.provider_prefs, id) is .Some(i) { return o.provider_prefs[i].enabled }
+    true
+}
+
+/// Strict resolution for anything about to run: empty means the active provider, unknown and
+/// disabled ids are errors.
+pub fn orchestrator_resolve_provider(o: Orchestrator, raw: str) -> Result<ProviderDef, str> {
+    let want = if raw.trim().is_empty() { orchestrator_active_provider_id(o) } else { raw.trim() }
+    let .Some(def) = resolve_provider(want, o.custom_providers) else {
+        return .Err("unknown provider '$want' (registered: ${std.text.join(registered_provider_ids(o), ", ")})")
+    }
+    if !orchestrator_provider_enabled(o, def.id) {
+        return .Err("provider '${def.id}' is disabled; enable it before using it")
+    }
+    .Ok(def)
+}
+
+fn registered_provider_ids(o: Orchestrator) -> Vec<str> {
+    let ids: Vec<str> = []
+    let all = builtin_provider_catalog()
+    for i in 0..all.len() { ids.push(all[i].id.clone()) }
+    for i in 0..o.custom_providers.len() { ids.push(o.custom_providers[i].id.clone()) }
+    ids
+}
+
+/// For labelling work that already ran: falls back to the raw id when the provider was deleted meanwhile.
+fn provider_or_placeholder(o: Orchestrator, raw: str) -> ProviderDef {
+    let want = if raw.trim().is_empty() { orchestrator_active_provider_id(o) } else { raw.trim() }
+    resolve_provider(want, o.custom_providers)
+        ?? ProviderDef { id: want.clone(), label: want.clone(), short_label: want.clone(), driver: "acp", command: "", category: "custom_acp" }
+}
+
+fn provider_models(o: Orchestrator, settings: HarnessSettings, id: str) -> Vec<ModelOption> {
+    if is_core_provider(id) { return settings_all_models_for(settings, parse_agent_kind(id)) }
+    if find_custom_provider_idx(o.custom_providers, id) is .Some(i) { return o.custom_providers[i].models.clone() }
+    if find_provider_pref_idx(o.provider_prefs, id) is .Some(i) { return o.provider_prefs[i].models.clone() }
+    // A remote client only holds the merged states from its last snapshot
+    for i in 0..o.provider_states.len() {
+        if o.provider_states[i].id == id { return o.provider_states[i].models.clone() }
+    }
+    []
+}
+
+/// Model to run `id` with; empty lets the harness choose its own default.
+pub fn orchestrator_provider_model(o: Orchestrator, settings: HarnessSettings, id: str) -> str {
+    if is_core_provider(id) { return settings_model_for(settings, parse_agent_kind(id)) }
+    if find_custom_provider_idx(o.custom_providers, id) is .Some(i) {
+        if !o.custom_providers[i].default_model.is_empty() { return o.custom_providers[i].default_model.clone() }
+    } else if find_provider_pref_idx(o.provider_prefs, id) is .Some(i) {
+        if !o.provider_prefs[i].default_model.is_empty() { return o.provider_prefs[i].default_model.clone() }
+    } else {
+        for i in 0..o.provider_states.len() {
+            if o.provider_states[i].id == id { return o.provider_states[i].default_model.clone() }
+        }
+    }
+    let ms = provider_models(o, settings, id)
+    for i in 0..ms.len() {
+        if ms[i].enabled { return ms[i].id.clone() }
+    }
+    ""
+}
+
+fn provider_model_label(o: Orchestrator, id: str, model: str) -> str {
+    if is_core_provider(id) { return model_display_label(parse_agent_kind(id), model) }
+    model_display_label_in(provider_models(o, o.settings, id), model)
+}
+
+/// Checks `PATH` for every registered provider. Only looks binaries up, never runs them: some presets
+/// would download or start something (`gh copilot`), and `agent` may belong to an unrelated tool.
+pub fn probe_providers(custom: Vec<AcpProviderConfig>) -> Vec<ProviderProbe> needs { AgentRunner } {
+    let out: Vec<ProviderProbe> = []
+    let all = builtin_provider_catalog()
+    for i in 0..all.len() { out.push(probe_provider(all[i])) }
+    for i in 0..custom.len() {
+        if resolve_provider(custom[i].id, custom) is .Some(def) { out.push(probe_provider(def)) }
+    }
+    out
+}
+
+fn probe_provider(def: ProviderDef) -> ProviderProbe needs { AgentRunner } {
+    if def.id == "shell" || AgentRunner.probe_binary(def.command) {
+        return ProviderProbe { id: def.id.clone(), installed: true, command: def.command.clone() }
+    }
+    if !def.alt_command.is_empty() && AgentRunner.probe_binary(def.alt_command) {
+        return ProviderProbe { id: def.id.clone(), installed: true, command: def.alt_command.clone() }
+    }
+    ProviderProbe { id: def.id.clone(), installed: false, command: def.command.clone() }
+}
+
+fn find_provider_probe(probes: Vec<ProviderProbe>, id: str) -> Option<ProviderProbe> {
+    for i in 0..probes.len() {
+        if probes[i].id == id { return .Some(probes[i].clone()) }
+    }
+    .None
+}
+
+pub fn orchestrator_refresh_providers(mut o: Orchestrator) needs { AgentRunner } {
+    o.provider_probes = probe_providers(o.custom_providers)
+    o.store.revision += 1u64
+}
+
+/// Client view of every provider, built only from redacted state.
+pub fn orchestrator_provider_states(o: Orchestrator) -> Vec<ProviderStateDto> {
+    let out: Vec<ProviderStateDto> = []
+    let ids = registered_provider_ids(o)
+    for i in 0..ids.len() {
+        let .Some(def) = resolve_provider(ids[i], o.custom_providers) else { continue }
+        let custom_idx = find_custom_provider_idx(o.custom_providers, def.id)
+        let probe = find_provider_probe(o.provider_probes, def.id) ?? ProviderProbe { id: def.id.clone(), command: def.command.clone() }
+        out.push(ProviderStateDto {
+            id: def.id.clone()
+            label: def.label.clone()
+            short_label: def.short_label.clone()
+            driver: def.driver.clone()
+            category: def.category.clone()
+            command: probe.command
+            args: def.args.clone()
+            enabled: orchestrator_provider_enabled(o, def.id)
+            installed: probe.installed
+            enforces_permissions: def.enforces_permissions
+            default_model: orchestrator_provider_model(o, o.settings, def.id)
+            models: provider_models(o, o.settings, def.id)
+            accent_color: def.accent_hex.clone()
+            auth_method_id: if custom_idx is .Some(ci) { o.custom_providers[ci].auth_method_id.clone() } else { "" }
+            env_redacted: if custom_idx is .Some(ci) {
+                redact_env(o.custom_providers[ci].env)
+            } else {
+                []
+            }
+        })
+    }
+    out
+}
+
+/// Adds the provider identity and, for ACP, the launch command with its real secret values.
+fn with_provider(o: Orchestrator, def: ProviderDef, move req: AgentRequest) -> AgentRequest {
+    req.provider_id = def.id.clone()
+    req.kind = provider_legacy_kind(def.id)
+    if def.driver != "acp" { return req }
+    req.acp_command = match find_provider_probe(o.provider_probes, def.id) {
+        .Some(p) => p.command
+        .None => def.command.clone()
+    }
+    req.acp_args = def.args.clone()
+    if find_custom_provider_idx(o.custom_providers, def.id) is .Some(i) {
+        req.acp_env = fill_provider_secrets(o, def.id, o.custom_providers[i].env)
+        req.acp_auth_method_id = o.custom_providers[i].auth_method_id.clone()
+    }
+    req
+}
+
+/// Puts the stored secrets of provider `id` back into blank sensitive values.
+fn fill_provider_secrets(o: Orchestrator, id: str, env: Vec<AcpEnvVar>) -> Vec<AcpEnvVar> {
+    let out = env.clone()
+    for ei in 0..out.len() {
+        if !out[ei].value.is_empty() || !(out[ei].sensitive || env_name_is_sensitive(out[ei].name)) { continue }
+        out[ei].sensitive = true
+        for si in 0..o.provider_secrets.len() {
+            if o.provider_secrets[si].provider_id == id && o.provider_secrets[si].name == out[ei].name {
+                out[ei].value = o.provider_secrets[si].value.clone()
+            }
+        }
+    }
+    out
+}
+
+/// Works out what `req` launches. Runs nothing, so it is safe under the state mutex.
+pub fn orchestrator_plan_probe(o: Orchestrator, req: ProviderProbeReq) -> Result<ProviderProbePlan, str> {
+    let saved = resolve_provider(req.id, o.custom_providers)
+    let id = match saved { .Some(d) => d.id.clone(), .None => req.id.trim().lower() }
+    let command = expand_user_path(req.command, o.home_dir)
+    let args = req.args.clone()
+    let env = req.env.clone()
+    let auth = req.auth_method_id.trim()
+    let is_saved = false
+    if saved is .Some(def) {
+        if def.driver != "acp" { return .Err("${def.label} is not an ACP provider") }
+        let stored = with_provider(o, def, AgentRequest { kind: AgentKind.Claude, cwd: "", prompt: "" })
+        if command.is_empty() {
+            command = stored.acp_command.clone()
+            if args.is_empty() { args = stored.acp_args.clone() }
+            if env.is_empty() { env = stored.acp_env.clone() }
+            if auth.is_empty() { auth = stored.acp_auth_method_id.clone() }
+        }
+        is_saved = command == stored.acp_command && args == stored.acp_args
+    }
+    if command.is_empty() {
+        return .Err(if id.is_empty() { "provider id or command is required" } else { "unknown provider '$id'" })
+    }
+    if clean_launch(mut command, mut env, o.home_dir) is .Some(e) { return .Err(e) }
+    let prof = orchestrator_active_profile(o)
+    .Ok(ProviderProbePlan {
+        id: id.clone()
+        command
+        args: move args
+        env: fill_provider_secrets(o, id, env)
+        cwd: if prof.path.starts_with("/") || prof.path.contains(":") || o.home_dir.is_empty() { prof.path } else { o.home_dir.clone() }
+        auth_method_id: auth
+        is_saved
+    })
+}
+
+/// Stores the models an agent reported. Keeps the user's order, switches and own entries; models the
+/// agent no longer offers go away.
+pub fn orchestrator_cache_provider_models(mut o: Orchestrator, id: str, found: Vec<ModelOption>) -> bool needs { std.sys.Fs } {
+    let .Some(def) = resolve_provider(id, o.custom_providers) else { return false }
+    if found.is_empty() || def.driver != "acp" { return false }
+    let old = provider_models(o, o.settings, def.id)
+    let next: Vec<ModelOption> = []
+    let enabled: u64 = 0u64
+    for i in 0..old.len() {
+        let m = old[i].clone()
+        let fresh = found.filter { f => f.id == m.id }
+        if fresh.is_empty() && !m.custom { continue }
+        if !fresh.is_empty() { m.label = fresh[0].label.clone() }
+        if m.enabled { enabled += 1u64 }
+        next.push(move m)
+    }
+    for i in 0..found.len() {
+        let m = found[i].clone()
+        let known = next.filter { n => n.id == m.id }
+        if !known.is_empty() { continue }
+        // Some agents list hundreds; the picker starts with the first few
+        m.enabled = enabled < 5u64
+        if m.enabled { enabled += 1u64 }
+        next.push(move m)
+    }
+    if next == old { return true }
+    let custom = o.custom_providers.clone()
+    let prefs = o.provider_prefs.clone()
+    if find_custom_provider_idx(custom, def.id) is .Some(i) {
+        custom[i].models = move next
+    } else {
+        let i = ensure_provider_pref(mut prefs, def.id)
+        prefs[i].models = move next
+    }
+    if !save_providers_disk(o.home_dir, custom, prefs, o.provider_secrets) { return false }
+    o.custom_providers = move custom
+    o.provider_prefs = move prefs
+    o.store.revision += 1u64
+    true
+}
+
+pub fn orchestrator_select_provider(mut o: Orchestrator, raw: str) -> Result<str, str> {
+    if raw.trim().is_empty() { return .Err("provider id is required") }
+    let def = match orchestrator_resolve_provider(o, raw) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    set_active_provider(mut o, def.id)
+    let m = provider_model_label(o, def.id, orchestrator_active_model(o))
+    let label = provider_label(def)
+    o.logs.push("Active vessel -> $label ($m)")
+    sync_agent_badges(mut o)
+    sync_console_logs(mut o, "$label ($m) · Ready")
+    .Ok(label)
+}
+
+fn set_active_provider(mut o: Orchestrator, id: str) {
+    o.active_agent = provider_legacy_kind(id)
+    o.active_provider_id = id.clone()
+}
+
+/// Sets the model of `raw` (empty: the active provider) and activates `raw` when given.
+pub fn orchestrator_select_provider_model(mut o: Orchestrator, raw: str, model: str) -> Result<str, str> needs { std.sys.Fs } {
+    let def = match orchestrator_resolve_provider(o, raw) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    if !model.is_empty() {
+        if is_core_provider(def.id) {
+            settings_set_model(mut o.settings, parse_agent_kind(def.id), model)
+        } else {
+            if !def.supports_models { return .Err("${def.label} does not support choosing a model") }
+            if model.starts_with("-") { return .Err("invalid model id '$model'") }
+            let custom = o.custom_providers.clone()
+            let prefs = o.provider_prefs.clone()
+            if find_custom_provider_idx(custom, def.id) is .Some(i) {
+                custom[i].default_model = model.clone()
+            } else {
+                let i = ensure_provider_pref(mut prefs, def.id)
+                prefs[i].default_model = model.clone()
+            }
+            if !save_providers_disk(o.home_dir, custom, prefs, o.provider_secrets) { return .Err("could not save providers.json") }
+            o.custom_providers = move custom
+            o.provider_prefs = move prefs
+        }
+    }
+    if !raw.trim().is_empty() { set_active_provider(mut o, def.id) }
+    save_settings_disk(o.home_dir, o.settings)
+    let eff = orchestrator_provider_model(o, o.settings, def.id)
+    let m_lbl = model_display_label_in(provider_models(o, o.settings, def.id), eff)
+    let label = provider_label(def)
+    o.logs.push("Active agent -> $label · $m_lbl (${effort_label(o.settings.effort_level)})")
+    sync_agent_badges(mut o)
+    sync_console_logs(mut o, "$label ($m_lbl) · Ready")
+    .Ok(label)
+}
+
+fn ensure_provider_pref(mut prefs: Vec<ProviderPref>, id: str) -> u64 {
+    if find_provider_pref_idx(prefs, id) is .Some(i) { return i }
+    prefs.push(ProviderPref { id: id.clone() })
+    prefs.len() - 1u64
+}
+
+fn valid_provider_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 48u64 || id.starts_with("-") { return false }
+    for b in std.bytes.of_str(id) {
+        if !((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8) { return false }
+    }
+    true
+}
+
+fn valid_env_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128u64 { return false }
+    let bs = std.bytes.of_str(name)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+        if !alpha && !(i > 0u64 && b >= 48u8 && b <= 57u8) { return false }
+    }
+    true
+}
+
+fn has_control_byte(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+/// Normalizes a launch command and its environment; returns why they cannot be used.
+fn clean_launch(mut command: str, mut env: Vec<AcpEnvVar>, home_dir: str) -> Option<str> {
+    command = expand_user_path(command, home_dir)
+    if command.is_empty() || command.starts_with("-") || has_control_byte(command) { return .Some("provider command is missing or invalid") }
+    let seen: Set<str> = Set.new()
+    for i in 0..env.len() {
+        env[i].name = env[i].name.trim()
+        if !valid_env_name(env[i].name) { return .Some("invalid environment variable name '${env[i].name}'") }
+        if !seen.insert(env[i].name.clone()) { return .Some("duplicate environment variable '${env[i].name}'") }
+    }
+    .None
+}
+
+/// Normalizes and validates a config from a client. Catalog ids and aliases are reserved.
+fn clean_provider_config(cfg: AcpProviderConfig, home_dir: str) -> Result<AcpProviderConfig, str> {
+    let c = cfg.clone()
+    c.name = c.name.trim()
+    if c.name.is_empty() || c.name.len() > 80u64 || has_control_byte(c.name) { return .Err("provider name must be 1-80 printable characters") }
+    c.id = if c.id.trim().is_empty() { slugify_project_name(c.name) } else { c.id.trim().lower() }
+    if !valid_provider_id(c.id) { return .Err("provider id '${c.id}' must be 1-48 characters of a-z, 0-9, '-' or '_'") }
+    if builtin_provider(c.id).is_some() { return .Err("provider id '${c.id}' is reserved by a built-in provider") }
+    if clean_launch(mut c.command, mut c.env, home_dir) is .Some(e) { return .Err(e) }
+    .Ok(c)
+}
+
+/// Creates or replaces a custom ACP provider.
+pub fn orchestrator_save_provider(mut o: Orchestrator, cfg: AcpProviderConfig) -> Result<str, str> needs { std.sys.Fs, AgentRunner } {
+    let c = match clean_provider_config(cfg, o.home_dir) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let id = c.id.clone()
+    if !c.enabled && orchestrator_active_provider_id(o) == id { return .Err(active_provider_msg(id)) }
+    let custom = o.custom_providers.clone()
+    let secrets = o.provider_secrets.clone()
+    split_provider_secrets(mut c, mut secrets)
+    if find_custom_provider_idx(custom, id) is .Some(i) {
+        custom[i] = move c
+    } else {
+        if custom.len() >= MAX_CUSTOM_PROVIDERS { return .Err("custom provider limit reached ($MAX_CUSTOM_PROVIDERS)") }
+        custom.push(move c)
+    }
+    if !save_providers_disk(o.home_dir, custom, o.provider_prefs, secrets) { return .Err("could not save providers.json") }
+    o.custom_providers = move custom
+    o.provider_secrets = move secrets
+    let probes = o.provider_probes.filter { p => p.id != id }
+    if resolve_provider(id, o.custom_providers) is .Some(def) { probes.push(probe_provider(def)) }
+    o.provider_probes = move probes
+    o.logs.push("Saved provider $id")
+    sync_console_logs(mut o, "Saved provider $id")
+    .Ok(id)
+}
+
+fn active_provider_msg(id: str) -> str {
+    "'$id' is the active provider; switch to another one first"
+}
+
+pub fn orchestrator_delete_provider(mut o: Orchestrator, raw: str) -> Result<str, str> needs { std.sys.Fs } {
+    let id = raw.trim().lower()
+    if find_custom_provider_idx(o.custom_providers, id).is_none() {
+        return .Err(if builtin_provider(id).is_some() { "built-in provider '$id' cannot be deleted, only disabled" } else { "unknown provider '$id'" })
+    }
+    if orchestrator_active_provider_id(o) == id { return .Err(active_provider_msg(id)) }
+    let custom = o.custom_providers.filter { c => c.id != id }
+    let secrets = o.provider_secrets.filter { s => s.provider_id != id }
+    if !save_providers_disk(o.home_dir, custom, o.provider_prefs, secrets) { return .Err("could not save providers.json") }
+    o.custom_providers = move custom
+    o.provider_secrets = move secrets
+    o.provider_probes = o.provider_probes.filter { p => p.id != id }
+    // A later provider reusing this id must not resume the old one's sessions
+    o.harness_sessions = o.harness_sessions.filter { s => s.harness != id }
+    o.logs.push("Deleted provider $id")
+    sync_console_logs(mut o, "Deleted provider $id")
+    .Ok(id)
+}
+
+pub fn orchestrator_toggle_provider(mut o: Orchestrator, raw: str, enabled: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(def) = resolve_provider(raw, o.custom_providers) else { return .Err("unknown provider '${raw.trim()}'") }
+    let id = def.id.clone()
+    if !enabled && orchestrator_active_provider_id(o) == id { return .Err(active_provider_msg(id)) }
+    let custom = o.custom_providers.clone()
+    let prefs = o.provider_prefs.clone()
+    if find_custom_provider_idx(custom, id) is .Some(i) {
+        custom[i].enabled = enabled
+    } else {
+        let i = ensure_provider_pref(mut prefs, id)
+        prefs[i].enabled = enabled
+    }
+    if !save_providers_disk(o.home_dir, custom, prefs, o.provider_secrets) { return .Err("could not save providers.json") }
+    o.custom_providers = move custom
+    o.provider_prefs = move prefs
+    let word = if enabled { "Enabled" } else { "Disabled" }
+    o.logs.push("$word provider $id")
+    sync_console_logs(mut o, "$word provider $id")
+    .Ok(id)
+}

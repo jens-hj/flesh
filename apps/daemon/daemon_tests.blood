@@ -787,3 +787,88 @@ test "H2 merged jobs retain the lowest effective permission" {
         assert safe.req.permission_mode == "plan" && o.settings.permission_mode.is_empty()
     }
 }
+
+test "provider routes save, redact, toggle, select and delete" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a", "box", 1700000000u64),
+    } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.make_dir_all("/home")?
+        let state = std.sync.Shared.new_mutex(flesh.agents.orchestrator_new_with_home(["/proj"], "/home"))
+        defer std.sync.Shared.release_mutex(move state)
+        let mesh = std.sync.Shared.new_mutex(flesh.mesh.mesh_init("", test_auth().endpoint, 8787u16))
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(4u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        provide { DaemonApp(state, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
+            let api = "http://127.0.0.1:8787/api"
+            let auth = "Bearer ${test_auth().token}"
+            assert http.Call.execute(http.ClientRequest.get("$api/providers"))?.status == 401
+            let list = http.Call.execute(http.ClientRequest.get("$api/providers").with_header("Authorization", auth)?)?
+            assert list.status == 200 && list.json<Vec<flesh.agents.ProviderStateDto>>()?.len() == 20
+
+            let save = http.ClientRequest.post("$api/providers/save").with_header("Authorization", auth)?
+                .with_text_body(r#"{"id":"mine","name":"Mine","command":"mine-acp","auth_method_id":"login","env":[{"name":"TOK","value":"hunter2","sensitive":true}]}"#)
+            let saved = http.Call.execute(save)?
+            assert saved.status == 200 && !saved.text()?.contains("hunter2")
+            let snap = saved.json<flesh.agents.WorkspaceSnapshot>()?
+            assert snap.providers.len() == 21 && snap.providers[20].id == "mine" && snap.providers[20].env_redacted[0].sensitive
+            assert snap.providers[20].auth_method_id == "login" && snap.providers[0].auth_method_id.is_empty()
+            assert !std.sys.Fs.read_text("/home/.config/flesh/providers.json")?.contains("hunter2")
+
+            // (path, body, status), in order: each step builds on the one before
+            let steps: Vec<(str, str, u16)> = [
+                ("save", r#"{"id":"claude","name":"X","command":"x"}"#, 400u16),
+                ("save", "nope", 400u16),
+                ("toggle", r#"{"id":"mine","enabled":false}"#, 200u16),
+                ("select", r#"{"id":"mine"}"#, 400u16),
+                ("toggle", r#"{"id":"nope","enabled":true}"#, 400u16),
+                ("toggle", r#"{"id":"mine","enabled":true}"#, 200u16),
+                ("select", r#"{"id":"mine"}"#, 200u16),
+                ("delete", r#"{"id":"mine"}"#, 400u16),
+                ("select", r#"{"id":"nope"}"#, 400u16),
+                ("select", r#"{"id":"pi","model":"m1"}"#, 200u16),
+                ("probe", r#"{"id":"mine"}"#, 200u16),
+                ("probe", r#"{"command":"any-acp","env":[{"name":"K","value":"v"}]}"#, 200u16),
+                ("probe", r#"{"id":"claude"}"#, 400u16),
+                ("probe", r#"{"id":"nope"}"#, 400u16),
+                ("probe", r#"{"command":"x","env":[{"name":"A=B"}]}"#, 400u16),
+                ("probe", "nope", 400u16),
+                ("delete", r#"{"id":"mine"}"#, 200u16),
+                ("delete", r#"{"id":"mine"}"#, 400u16),
+            ]
+            for step in steps {
+                let (path, body, want) = step.clone()
+                let resp = http.Call.execute(http.ClientRequest.post("$api/providers/$path").with_header("Authorization", auth)?.with_text_body(body))?
+                assert resp.status == want
+            }
+            let (active, model) = std.sync.Shared.with_mutex(state, { o =>
+                (flesh.agents.orchestrator_active_provider_id(o), flesh.agents.orchestrator_active_model(o))
+            })
+            assert active == "pi" && model == "m1"
+            // A probe of a saved provider reports what the agent offers and keeps its models
+            let probe = http.Call.execute(http.ClientRequest.post("$api/providers/probe").with_header("Authorization", auth)?.with_text_body(r#"{"id":"goose"}"#))?
+            let found = probe.json<flesh.agents.ProviderProbeResp>()?
+            assert found.ok && found.protocol_version == 1 && found.agent_name == "Stub ACP"
+            let cached = std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_provider_states(o).filter { p => p.id == "goose" } })
+            assert cached[0].models.len() == 1 && cached[0].models[0].id == "stub-model"
+            assert http.Call.execute(http.ClientRequest.post("$api/providers/probe").with_text_body(r#"{"id":"goose"}"#))?.status == 401
+            for path in ["agent/select", "agent/prompt", "agents/spawn"] {
+                let body = r#"{"agent":"nope","prompt":"x","task":"x","harness":"nope"}"#
+                assert http.Call.execute(http.ClientRequest.post("$api/$path").with_header("Authorization", auth)?.with_text_body(body))?.status == 400
+            }
+            let rpc = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"flesh_spawn_agent","arguments":{"task":"x","harness":"HARNESS"}}}"#
+            for pair in [("nope", true), ("roo-code", false)] {
+                let (id, is_err) = pair
+                let resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/mcp").with_header("Authorization", auth)?.with_text_body(rpc.replace("HARNESS", id)))?
+                assert resp.text()?.contains("unknown provider") == is_err
+            }
+            assert std.sync.Shared.with_mutex(state, { o => o.subagents[0].harness.clone() }) == "roo"
+        }
+    }
+}

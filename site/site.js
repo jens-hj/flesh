@@ -1,4 +1,6 @@
-import { createBloodFluid } from './blood_fluid.js?v=4'
+const root = document.documentElement
+const business = root.dataset.style === 'business'
+const themeButtons = document.querySelectorAll('[data-theme-btn]')
 
 const BAYER4 = [
    0,  8,  2, 10,
@@ -34,14 +36,19 @@ function measureLogoEmitter() {
   }
 }
 
-const initialLogoPos = measureLogoEmitter()
-const blood = fluidCanvas
-  ? createBloodFluid(
-      fluidCanvas,
-      initialLogoPos ? { emitterU: initialLogoPos.nx, emitterV: initialLogoPos.ny } : undefined,
-    )
-  : null
-if (typeof window !== 'undefined') window.__fleshBlood = blood
+let blood = null
+if (root.dataset.style === 'flesh' && fluidCanvas) {
+  import('./blood_fluid.js?v=7').then(({ createBloodFluid }) => {
+    const pos = measureLogoEmitter()
+    blood = createBloodFluid(fluidCanvas, {
+      lightMode: root.dataset.theme === 'light',
+      emitterU: pos?.nx,
+      emitterV: pos?.ny,
+    })
+    window.__fleshBlood = blood
+    if (blood) bindFluidControls()
+  }).catch((error) => console.warn('Fluid background unavailable:', error))
+}
 
 function syncLogoSeepOrigin() {
   if (!blood?.setEmitter) return
@@ -50,167 +57,204 @@ function syncLogoSeepOrigin() {
   blood.setEmitter(pos.nx, pos.ny)
 }
 
-let lastPtrX = NaN
-let lastPtrY = NaN
-window.addEventListener('pointermove', (e) => {
-  if (!blood || prefersReducedMotion) return
-  if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return
-  if (!Number.isNaN(lastPtrX)) {
-    blood.stir?.(e.clientX, e.clientY, e.clientX - lastPtrX, e.clientY - lastPtrY)
-  }
-  lastPtrX = e.clientX
-  lastPtrY = e.clientY
-}, { passive: true })
-
-window.addEventListener('pointerleave', () => {
-  lastPtrX = NaN
-  lastPtrY = NaN
-}, { passive: true })
-
-window.addEventListener('blur', () => {
-  lastPtrX = NaN
-  lastPtrY = NaN
-})
-
 function triggerSwell(x, y, opts = {}) {
   if (!blood || prefersReducedMotion) return
   blood.swell(x, y, opts)
 }
 
-// Press-and-hold: blood keeps welling up at the live pointer for as long as the button is down
-const HOLD_CONTROL_DELAY_MS = 180
-let holdRaf = 0
-let holdPointerId = null
-let holdX = 0
-let holdY = 0
-let holdFromX = 0
-let holdFromY = 0
-let holdStart = 0
-let holdNextAt = 0
-
-const clampUnit = (n) => Math.max(-1, Math.min(1, n))
-
-function holdLoop(now) {
-  holdRaf = 0
-  if (holdPointerId === null) return
-  if (now >= holdNextAt) {
-    // Ease from a light trickle to a thick pool over ~2.2s of holding
-    const ramp = Math.min(1, Math.max(0, now - holdStart) / 2200)
-    const ease = ramp * (2 - ramp)
-    triggerSwell(holdX, holdY, {
-      strength: 0.4 + 0.34 * ease + Math.random() * 0.08,
-      radius: 0.62 + 0.46 * ease + Math.random() * 0.1,
-      dirX: clampUnit((holdX - holdFromX) / 48) * 0.85,
-      dirY: clampUnit((holdY - holdFromY) / 48) * 0.85,
-    })
-    holdFromX = holdX
-    holdFromY = holdY
-    holdNextAt = now + 65 + Math.random() * 20
-  }
-  holdRaf = requestAnimationFrame(holdLoop)
-}
-
-function startHold(e, onControl) {
-  if (!blood || prefersReducedMotion) return
-  stopHold()
-  holdPointerId = e.pointerId
-  holdX = holdFromX = e.clientX
-  holdY = holdFromY = e.clientY
-  holdStart = performance.now()
-  // Buttons and links swell on click already, so only a deliberate hold feeds them
-  holdNextAt = holdStart + (onControl ? HOLD_CONTROL_DELAY_MS : 75)
-  if (!onControl) triggerSwell(holdX, holdY, { strength: 0.72, radius: 0.88 })
-  holdRaf = requestAnimationFrame(holdLoop)
-}
-
-function stopHold() {
-  holdPointerId = null
-  if (holdRaf) cancelAnimationFrame(holdRaf)
-  holdRaf = 0
-}
-
-// Anything not inside one of these is empty space (page, column gaps, hero, footer wrapper, dividers)
-const CONTENT_SELECTOR = [
-  'h1, h2, h3, h4, h5, h6, p, pre, code, span, li, a, button, strong, em',
-  'input, textarea, select, label, svg',
-  '.card, .code-box, .inline-cmd, .pill-selector, .badge, .footer-note, .seep-control',
-].join(', ')
-
-let draggingFromEmpty = false
-
-function isEmptySpace(target) {
-  return target instanceof Element && !target.closest(CONTENT_SELECTOR)
-}
-
-function isOnScrollbar(e) {
-  const root = document.documentElement
-  return e.clientX >= root.clientWidth || e.clientY >= root.clientHeight
-}
-
-function endPress() {
-  stopHold()
-  draggingFromEmpty = false
-  document.body.classList.remove('is-blood-dragging')
-}
-
-document.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0 || !e.isPrimary || isOnScrollbar(e)) return
-  const target = e.target instanceof Element ? e.target : null
-  if (isEmptySpace(target)) {
-    e.preventDefault()
-    draggingFromEmpty = true
-    document.body.classList.add('is-blood-dragging')
-    // preventDefault also skips the usual click-away deselect and blur, so do both here
-    window.getSelection()?.removeAllRanges()
-    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
-  }
-  if (target?.closest('input, textarea, select, label')) return
-  startHold(e, !!target?.closest('button, a'))
-}, { passive: false })
-
-// Native text selection starts from mousedown, not pointerdown
-document.addEventListener('mousedown', (e) => {
-  if (e.button === 0 && !isOnScrollbar(e) && isEmptySpace(e.target)) e.preventDefault()
-}, { passive: false })
-
-document.addEventListener('selectstart', (e) => {
-  if (draggingFromEmpty) e.preventDefault()
-})
-
-window.addEventListener('pointermove', (e) => {
-  if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
-    if (holdPointerId !== null || draggingFromEmpty) endPress()
-    return
-  }
-  if (e.pointerId !== holdPointerId) return
-  holdX = e.clientX
-  holdY = e.clientY
-}, { passive: true })
-
-for (const type of ['pointerup', 'pointercancel']) {
-  window.addEventListener(type, (e) => {
-    if (e.isPrimary) endPress()
+function bindFluidControls() {
+  let lastPtrX = NaN
+  let lastPtrY = NaN
+  window.addEventListener('pointermove', (e) => {
+    if (!blood || prefersReducedMotion) return
+    if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return
+    if (!Number.isNaN(lastPtrX)) {
+      blood.stir?.(e.clientX, e.clientY, e.clientX - lastPtrX, e.clientY - lastPtrY)
+    }
+    lastPtrX = e.clientX
+    lastPtrY = e.clientY
   }, { passive: true })
-}
-window.addEventListener('blur', endPress)
-window.addEventListener('contextmenu', endPress)
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) endPress()
-})
 
-if (logoAnchor) {
-  logoAnchor.addEventListener('click', () => {
-    const pos = measureLogoEmitter()
-    if (!pos) return
-    blood?.setEmitter?.(pos.nx, pos.ny)
-    triggerSwell(pos.cx, pos.cy, { strength: 1.4, radius: 1.18 })
+  window.addEventListener('pointerleave', () => {
+    lastPtrX = NaN
+    lastPtrY = NaN
+  }, { passive: true })
+
+  window.addEventListener('blur', () => {
+    lastPtrX = NaN
+    lastPtrY = NaN
   })
-}
 
-syncLogoSeepOrigin()
-window.addEventListener('load', syncLogoSeepOrigin, { passive: true })
-if (document.fonts && document.fonts.ready) {
-  document.fonts.ready.then(syncLogoSeepOrigin).catch(() => {})
+  // Press-and-hold: blood keeps welling up at the live pointer for as long as the button is down
+  const HOLD_CONTROL_DELAY_MS = 180
+  let holdRaf = 0
+  let holdPointerId = null
+  let holdX = 0
+  let holdY = 0
+  let holdFromX = 0
+  let holdFromY = 0
+  let holdStart = 0
+  let holdNextAt = 0
+
+  const clampUnit = (n) => Math.max(-1, Math.min(1, n))
+
+  function holdLoop(now) {
+    holdRaf = 0
+    if (holdPointerId === null) return
+    if (now >= holdNextAt) {
+      // Ease from a light trickle to a thick pool over ~2.2s of holding
+      const ramp = Math.min(1, Math.max(0, now - holdStart) / 2200)
+      const ease = ramp * (2 - ramp)
+      triggerSwell(holdX, holdY, {
+        strength: 0.4 + 0.34 * ease + Math.random() * 0.08,
+        radius: 0.62 + 0.46 * ease + Math.random() * 0.1,
+        dirX: clampUnit((holdX - holdFromX) / 48) * 0.85,
+        dirY: clampUnit((holdY - holdFromY) / 48) * 0.85,
+      })
+      holdFromX = holdX
+      holdFromY = holdY
+      holdNextAt = now + 65 + Math.random() * 20
+    }
+    holdRaf = requestAnimationFrame(holdLoop)
+  }
+
+  function startHold(e, onControl) {
+    if (!blood || prefersReducedMotion) return
+    stopHold()
+    holdPointerId = e.pointerId
+    holdX = holdFromX = e.clientX
+    holdY = holdFromY = e.clientY
+    holdStart = performance.now()
+    // Buttons and links swell on click already, so only a deliberate hold feeds them
+    holdNextAt = holdStart + (onControl ? HOLD_CONTROL_DELAY_MS : 75)
+    if (!onControl) triggerSwell(holdX, holdY, { strength: 0.72, radius: 0.88 })
+    holdRaf = requestAnimationFrame(holdLoop)
+  }
+
+  function stopHold() {
+    holdPointerId = null
+    if (holdRaf) cancelAnimationFrame(holdRaf)
+    holdRaf = 0
+  }
+
+  // Anything not inside one of these is empty space (page, column gaps, hero, footer wrapper, dividers)
+  const CONTENT_SELECTOR = [
+    'h1, h2, h3, h4, h5, h6, p, pre, code, span, li, a, button, summary, strong, em',
+    'input, textarea, select, label, svg',
+    '.card, .code-box, .inline-cmd, .pill-selector, .badge, .footer-note, .seep-control',
+  ].join(', ')
+
+  let draggingFromEmpty = false
+
+  function isEmptySpace(target) {
+    return target instanceof Element && !target.closest(CONTENT_SELECTOR)
+  }
+
+  function isOnScrollbar(e) {
+    return e.clientX >= root.clientWidth || e.clientY >= root.clientHeight
+  }
+
+  function endPress() {
+    stopHold()
+    draggingFromEmpty = false
+    document.body.classList.remove('is-blood-dragging')
+  }
+
+  document.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || !e.isPrimary || isOnScrollbar(e)) return
+    const target = e.target instanceof Element ? e.target : null
+    if (isEmptySpace(target)) {
+      e.preventDefault()
+      draggingFromEmpty = true
+      document.body.classList.add('is-blood-dragging')
+      // preventDefault also skips the usual click-away deselect and blur, so do both here
+      window.getSelection()?.removeAllRanges()
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    }
+    if (target?.closest('input, textarea, select, label')) return
+    startHold(e, !!target?.closest('button, a, summary'))
+  }, { passive: false })
+
+  // Native text selection starts from mousedown, not pointerdown
+  document.addEventListener('mousedown', (e) => {
+    if (e.button === 0 && !isOnScrollbar(e) && isEmptySpace(e.target)) e.preventDefault()
+  }, { passive: false })
+
+  document.addEventListener('selectstart', (e) => {
+    if (draggingFromEmpty) e.preventDefault()
+  })
+
+  window.addEventListener('pointermove', (e) => {
+    if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+      if (holdPointerId !== null || draggingFromEmpty) endPress()
+      return
+    }
+    if (e.pointerId !== holdPointerId) return
+    holdX = e.clientX
+    holdY = e.clientY
+  }, { passive: true })
+
+  for (const type of ['pointerup', 'pointercancel']) {
+    window.addEventListener(type, (e) => {
+      if (e.isPrimary) endPress()
+    }, { passive: true })
+  }
+  window.addEventListener('blur', endPress)
+  window.addEventListener('contextmenu', endPress)
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) endPress()
+  })
+
+  if (logoAnchor) {
+    logoAnchor.disabled = false
+    logoAnchor.removeAttribute('aria-hidden')
+    logoAnchor.setAttribute('aria-label', 'FLESH — trigger arterial swell')
+    logoAnchor.addEventListener('click', () => {
+      const pos = measureLogoEmitter()
+      if (!pos) return
+      blood?.setEmitter?.(pos.nx, pos.ny)
+      triggerSwell(pos.cx, pos.cy, { strength: 1.4, radius: 1.18 })
+    })
+  }
+
+  syncLogoSeepOrigin()
+  window.addEventListener('load', syncLogoSeepOrigin, { passive: true })
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(syncLogoSeepOrigin).catch(() => {})
+  }
+
+  const seepSlider = document.getElementById('seep-speed-slider')
+  const seepValueEl = document.getElementById('seep-speed-val')
+
+  function updateSeepUi(pct) {
+    const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)))
+    if (seepSlider) {
+      seepSlider.value = String(clamped)
+      seepSlider.style.setProperty('--pct', `${clamped}%`)
+    }
+    if (seepValueEl) {
+      seepValueEl.textContent = `${clamped}%`
+    }
+    blood?.setConfig?.({ seepPct: clamped })
+  }
+
+  if (seepSlider) {
+    updateSeepUi(5)
+    seepSlider.addEventListener('input', () => {
+      updateSeepUi(seepSlider.value)
+    })
+  }
+
+  let scrollRaf = 0
+  function handleScroll() {
+    if (scrollRaf) return
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0
+      syncLogoSeepOrigin()
+    })
+  }
+
+  window.addEventListener('scroll', handleScroll, { passive: true })
 }
 
 // ---------------------------------------------------------------------------
@@ -224,6 +268,7 @@ function dividerHash(seed, r, c) {
 }
 
 function drawBayerDivider(canvas, seed = 0) {
+  const light = root.dataset.theme === 'light'
   const rect = canvas.getBoundingClientRect()
   const w = Math.max(1, Math.floor(rect.width))
   const h = 8
@@ -238,6 +283,11 @@ function drawBayerDivider(canvas, seed = 0) {
   if (!ctx) return
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
   ctx.clearRect(0, 0, w, h)
+  if (root.dataset.style === 'business') {
+    ctx.fillStyle = getComputedStyle(canvas).getPropertyValue('--border-soft').trim()
+    ctx.fillRect(0, Math.round(3.5 * dpr) / dpr, w, 1)
+    return
+  }
 
   const step = 4
   const maxCols = Math.max(2, Math.floor(w / step))
@@ -266,7 +316,19 @@ function drawBayerDivider(canvas, seed = 0) {
         const fleckRoll = dividerHash(seed + 97, r + 11, c + 31)
         const isBoneFleck = fleckRoll < (0.14 + 0.16 * density) && density > 0.24
         const alphaJitter = 0.84 + dividerHash(seed + 41, r + 5, c + 17) * 0.32
-        if (isBoneFleck) {
+        if (business) {
+          ctx.globalAlpha = 0.18 + 0.26 * density
+          ctx.fillStyle = isBoneFleck
+            ? (light ? '#2563EB' : '#60A5FA')
+            : (light ? '#64748B' : '#94A3B8')
+          ctx.fillRect(x, r * step + 1, 2, 2)
+          continue
+        }
+        if (light) {
+          // Interleave bone with dark ink so the pattern survives a passing swell.
+          ctx.globalAlpha = 0.52 + 0.20 * density
+          ctx.fillStyle = isBoneFleck ? '#FAF6F0' : fleckRoll > 0.78 ? '#751223' : '#1A1214'
+        } else if (isBoneFleck) {
           const a = Math.min(0.42, (0.24 * density + 0.08) * alphaJitter).toFixed(3)
           ctx.fillStyle = `rgba(239, 232, 223, ${a})`
         } else {
@@ -277,12 +339,26 @@ function drawBayerDivider(canvas, seed = 0) {
       }
     }
   }
+  ctx.globalAlpha = 1
 }
 
 const bayerDividers = Array.from(document.querySelectorAll('canvas.bayer-divider'))
 function redrawAllDividers() {
   for (let i = 0; i < bayerDividers.length; i++) drawBayerDivider(bayerDividers[i], i)
 }
+
+// The synchronous bootstrap owns the theme, including cross-tab changes.
+function syncTheme() {
+  const theme = root.dataset.theme
+  for (const button of themeButtons) {
+    button.setAttribute('aria-pressed', String(button.dataset.themeBtn === theme))
+  }
+  blood?.setLightMode(theme === 'light')
+  redrawAllDividers()
+}
+
+document.addEventListener('flesh-theme-change', syncTheme)
+syncTheme()
 
 // ---------------------------------------------------------------------------
 // 3. Sleek Boney White Sliding Pill Selector ("For Humans" | "For Agents")
@@ -368,65 +444,59 @@ const startAgents = initUrl.hash === '#agents' || initUrl.searchParams.get('mode
 setMode(startAgents ? 'agents' : 'humans', { instant: true, silent: true, updateUrl: false })
 
 // ---------------------------------------------------------------------------
-// 4. Install Mode Sliding Pill Selector (Native App & CLI | Zero-Build Peer | From Source)
+// 4. Install target selector, preset to the visitor's OS
 // ---------------------------------------------------------------------------
-const installToggle = document.getElementById('install-toggle')
-const installTabs = Array.from(document.querySelectorAll('[data-install-tab]'))
-const installPanels = Array.from(document.querySelectorAll('[data-install-panel]'))
-const installOrder = installTabs.map((t) => t.dataset.installTab)
-let currentInstallTab = installOrder[0] || 'native'
+const osSwitch = document.getElementById('os-switch')
+const osButtons = Array.from(document.querySelectorAll('[data-os]'))
+const installPanels = document.querySelectorAll('[data-install-panel]')
+const unixPanel = document.getElementById('install-unix')
+const unixLabel = document.getElementById('unix-label')
 
-function setInstallTab(name, opts = {}) {
-  const prevIdx = installOrder.indexOf(currentInstallTab)
-  const nextIdx = installOrder.indexOf(name)
-  if (nextIdx === -1) return
-  const changed = name !== currentInstallTab
-  currentInstallTab = name
-
-  if (installToggle) {
-    installToggle.dataset.active = name
+function selectOs(os) {
+  const unix = os === 'macos' || os === 'linux'
+  osSwitch.dataset.active = os
+  for (const btn of osButtons) {
+    const active = btn.dataset.os === os
+    btn.classList.toggle('is-active', active)
+    btn.setAttribute('aria-selected', String(active))
+    btn.tabIndex = active ? 0 : -1
   }
-
-  for (const t of installTabs) {
-    const active = t.dataset.installTab === name
-    t.classList.toggle('is-active', active)
-    t.setAttribute('aria-selected', active ? 'true' : 'false')
-    t.tabIndex = active ? 0 : -1
+  for (const panel of installPanels) {
+    panel.hidden = panel.dataset.installPanel !== (unix ? 'unix' : os)
   }
-  for (const p of installPanels) {
-    p.hidden = p.dataset.installPanel !== name
-  }
-
-  if (changed && !opts.silent && installToggle) {
-    const r = installToggle.getBoundingClientRect()
-    const frac = (nextIdx + 0.5) / Math.max(1, installOrder.length)
-    const cx = Number.isFinite(opts.clientX) && opts.clientX > 0
-      ? opts.clientX
-      : r.left + r.width * frac
-    const cy = Number.isFinite(opts.clientY) && opts.clientY > 0
-      ? opts.clientY
-      : r.top + r.height * 0.5
-    const dirX = nextIdx > prevIdx ? 0.85 : -0.85
-    triggerSwell(cx, cy, { strength: 0.85, radius: 0.9, dirX })
+  // macOS and Linux share one command, so only its label changes.
+  if (unix) {
+    unixPanel.setAttribute('aria-labelledby', `tab-os-${os}`)
+    unixLabel.textContent = `${os === 'linux' ? 'Linux' : 'macOS'} · Terminal`
   }
 }
 
-for (const t of installTabs) {
-  t.addEventListener('click', (e) => {
-    setInstallTab(t.dataset.installTab, { clientX: e.clientX, clientY: e.clientY })
-  })
-  t.addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-      e.preventDefault()
-      const idx = installOrder.indexOf(currentInstallTab)
-      const delta = e.key === 'ArrowRight' ? 1 : -1
-      const next = installOrder[(idx + delta + installOrder.length) % installOrder.length]
-      setInstallTab(next)
-      const nextBtn = installTabs.find((b) => b.dataset.installTab === next)
-      nextBtn?.focus()
-    }
-  })
+function detectOs() {
+  const platform = navigator.userAgentData?.platform || navigator.platform || navigator.userAgent
+  if (/mac|iphone|ipad|darwin/i.test(platform)) return 'macos'
+  if (/win/i.test(platform)) return 'windows'
+  if (/linux|android|x11|cros|chrome ?os/i.test(platform)) return 'linux'
+  return 'macos'
 }
+
+selectOs(detectOs())
+
+osButtons.forEach((btn, i) => {
+  btn.addEventListener('click', () => selectOs(btn.dataset.os))
+  btn.addEventListener('keydown', (e) => {
+    const last = osButtons.length - 1
+    const next = {
+      ArrowLeft: i === 0 ? last : i - 1,
+      ArrowRight: i === last ? 0 : i + 1,
+      Home: 0,
+      End: last,
+    }[e.key]
+    if (next === undefined) return
+    e.preventDefault()
+    selectOs(osButtons[next].dataset.os)
+    osButtons[next].focus()
+  })
+})
 
 // ---------------------------------------------------------------------------
 // 5. 1-Click Copy Buttons with Vital Confirmation + Subtle Swell
@@ -480,32 +550,7 @@ for (const btn of document.querySelectorAll('[data-copy-target]')) {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Reactive Seep Speed Micro-Control (footer, default 5%)
-// ---------------------------------------------------------------------------
-const seepSlider = document.getElementById('seep-speed-slider')
-const seepValueEl = document.getElementById('seep-speed-val')
-
-function updateSeepUi(pct) {
-  const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)))
-  if (seepSlider) {
-    seepSlider.value = String(clamped)
-    seepSlider.style.setProperty('--pct', `${clamped}%`)
-  }
-  if (seepValueEl) {
-    seepValueEl.textContent = `${clamped}%`
-  }
-  blood?.setConfig?.({ seepPct: clamped })
-}
-
-if (seepSlider) {
-  updateSeepUi(5)
-  seepSlider.addEventListener('input', () => {
-    updateSeepUi(seepSlider.value)
-  })
-}
-
-// ---------------------------------------------------------------------------
-// 7. Resize & Scroll Handling for Sharp Canvases + Live Hero Seep Tracking
+// 6. Resize handling for dividers and the optional fluid canvas
 // ---------------------------------------------------------------------------
 let resizeRaf = 0
 function handleResize() {
@@ -517,15 +562,4 @@ function handleResize() {
   })
 }
 
-let scrollRaf = 0
-function handleScroll() {
-  if (scrollRaf) return
-  scrollRaf = requestAnimationFrame(() => {
-    scrollRaf = 0
-    syncLogoSeepOrigin()
-  })
-}
-
 window.addEventListener('resize', handleResize, { passive: true })
-window.addEventListener('scroll', handleScroll, { passive: true })
-redrawAllDividers()

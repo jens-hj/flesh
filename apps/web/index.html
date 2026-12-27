@@ -1170,6 +1170,29 @@
     const OUTBOUND_CAP = 1 << 20;
     let outboundBuf = { exports: null, ptr: 0 };
 
+    // A probe returns capabilities, never a workspace. Run it independently
+    // of the settings queue so a slow ACP subprocess cannot block sending.
+    async function runProviderProbe(rpc) {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 60000);
+      let result;
+      try {
+        const res = await apiFetch(rpc.endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: rpc.body_json,
+          signal: ctl.signal,
+        });
+        const reply = await res.json();
+        result = res.ok ? reply : { ok: false, error: reply.message || reply.error || 'HTTP ' + res.status };
+      } catch (err) {
+        result = { ok: false, error: ctl.signal.aborted ? 'Connection test timed out' : String(err) };
+      } finally {
+        clearTimeout(timer);
+      }
+      pushJsonToWasm('flesh_apply_provider_probe', JSON.stringify(result));
+    }
+
     async function drainOutbound() {
       const bridge = window.__fleshWasm;
       if (!bridge || syncInFlight) return;
@@ -1195,8 +1218,15 @@
       let saved = false;
       // Lets WASM accept the daemon's settings again, unless a newer edit is already queued
       const rpcDone = () => bridge.exports.flesh_rpc_done?.(bridge.handle);
+      let providerEdit = false;
       try {
         const rpc = JSON.parse(msg);
+        if (rpc.endpoint === '/api/providers/probe') {
+          runProviderProbe(rpc);
+          saved = true;
+          return;
+        }
+        providerEdit = ['/api/providers/save', '/api/providers/delete', '/api/providers/toggle'].includes(rpc.endpoint);
         if (rpc.endpoint === '__local__:open_file_picker') {
           const inp = document.getElementById('attach-input');
           if (inp) {
@@ -1280,6 +1310,7 @@
             }
           } else {
             applyWorkspaceSnapshotText(text);
+            if (providerEdit) pushJsonToWasm('flesh_provider_done', JSON.stringify(''));
           }
         } else {
           let detail = `HTTP ${res.status}`;
@@ -1287,10 +1318,12 @@
             const errJson = await res.json();
             if (errJson?.message) detail = `${errJson.message} (${res.status})`;
           } catch (_) {}
+          if (providerEdit) pushJsonToWasm('flesh_provider_done', JSON.stringify(detail));
           console.error('flesh-daemon RPC rejected:', rpc.endpoint, detail);
           showToast({ seq: Date.now(), level: 'error', title: `Action failed (${rpc.endpoint})`, body: detail });
         }
       } catch (err) {
+        if (providerEdit) pushJsonToWasm('flesh_provider_done', JSON.stringify(String(err)));
         console.error('flesh-daemon RPC failed:', err);
       } finally {
         clearTimeout(guard);

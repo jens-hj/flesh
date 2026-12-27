@@ -1,4 +1,6 @@
 # FLESH CLI for Windows - launch the native app, manage the local daemon, and pair Ed25519 mesh nodes.
+# Every command accepts --dry-run (or -DryRun, -n), before or after the command name: it prints what
+# would happen and changes nothing.
 # Runs on Windows PowerShell 5.1 and PowerShell 7. Keep this file ASCII: 5.1 misreads UTF-8 without a BOM.
 
 $ErrorActionPreference = 'Stop'
@@ -22,8 +24,204 @@ $CacheDir = Join-Path $HOME '.cache\flesh'
 $LogFile = Join-Path $CacheDir 'daemon.log'
 $PowerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
+
+# Take --dry-run out of the arguments, wherever it was written.
+$DryRun = $env:FLESH_DRY_RUN -eq '1'
+$CliArgs = @()
+foreach ($argument in $args) {
+    if ([string]$argument -in @('--dry-run', '-DryRun', '--DryRun', '-dry-run', '-n')) { $DryRun = $true } else { $CliArgs += [string]$argument }
+}
+
+# >>> FLESH terminal identity (keep identical in scripts/flesh.ps1 and site/install.ps1)
+# Colour, glyphs, and animation appear only on a console, and never with NO_COLOR or TERM=dumb.
+# Glyphs are built from code points because this file must stay ASCII. No $script: variables here:
+# under `irm | iex` they would leak into the caller's session.
+$NoGore = $false
+if ($env:FLESH_NO_GORE -match '^(1|true|yes)$') {
+    $NoGore = $true
+} elseif ($env:FLESH_NO_GORE -notmatch '^(0|false|no)$') {
+    try {
+        $settingsText = [IO.File]::ReadAllText((Join-Path $HOME '.config\flesh\settings.json'))
+        $NoGore = $settingsText -match '"no_gore"\s*:\s*true'
+    } catch { }
+}
+
+$IsConsole = $false
+try { $IsConsole = -not [Console]::IsOutputRedirected } catch { }
+$UseColor = $IsConsole -and -not $env:NO_COLOR -and $env:TERM -ne 'dumb' -and [bool]$Host.UI.SupportsVirtualTerminal
+$TrueColor = $env:COLORTERM -match 'truecolor|24bit' -or [bool]$env:WT_SESSION -or `
+    ($env:OS -eq 'Windows_NT' -and [Environment]::OSVersion.Version.Build -ge 15063)
+# The classic console fonts have no Braille or geometric extras, so they get CP437 look-alikes.
+$RichGlyphs = [bool]$env:WT_SESSION -or [bool]$env:TERM_PROGRAM -or $env:OS -ne 'Windows_NT'
+
+function Get-Tone([int]$Layer, [string]$Rgb, [int]$Index) {
+    if (-not $UseColor) { return '' }
+    if ($TrueColor) { return "$([char]27)[$Layer;2;${Rgb}m" }
+    return "$([char]27)[$Layer;5;${Index}m"
+}
+
+$C = @{ Reset = ''; Bold = '' }
+if ($UseColor) { $C.Reset = "$([char]27)[0m"; $C.Bold = "$([char]27)[1m" }
+if ($NoGore) {
+    $C.Hot = Get-Tone 38 '96;165;250' 75
+    $C.Blood = Get-Tone 38 '59;130;246' 69
+    $C.Vein = Get-Tone 38 '29;78;216' 26
+    $C.Clot = Get-Tone 38 '23;37;84' 17
+    $C.Pale = Get-Tone 38 '191;219;254' 153
+    $C.OnVein = (Get-Tone 48 '29;78;216' 26) + (Get-Tone 38 '239;232;223' 254)
+} else {
+    $C.Hot = Get-Tone 38 '224;58;82' 197
+    $C.Blood = Get-Tone 38 '196;44;68' 161
+    $C.Vein = Get-Tone 38 '142;20;40' 88
+    $C.Clot = Get-Tone 38 '90;13;24' 52
+    $C.Pale = Get-Tone 38 '214;145;155' 174
+    $C.OnVein = (Get-Tone 48 '142;20;40' 88) + (Get-Tone 38 '239;232;223' 254)
+}
+$C.Bone = Get-Tone 38 '239;232;223' 254
+$C.Ash = Get-Tone 38 '154;142;138' 245
+$C.Ok = Get-Tone 38 '92;184;138' 72
+$C.Amber = Get-Tone 38 '214;158;80' 179
+
+# Turns '25C6 2713' into text. Keeps the glyph tables readable in an ASCII file.
+function ConvertFrom-Codes([string]$Codes) {
+    return -join @($Codes -split ' ' | ForEach-Object { [char][Convert]::ToInt32($_, 16) })
+}
+
+$G = @{ Step = '*'; Ok = '+'; Sub = '>'; Err = 'x'; Keep = '-'; Spin = @('|', '/', '-', '\'); Full = '#'; Edge = '='; Void = '.'; Frame = 0 }
+if ($IsConsole) {
+    $G.Full = ConvertFrom-Codes '2593'
+    $G.Edge = ConvertFrom-Codes '2592'
+    $G.Void = ConvertFrom-Codes 'B7'
+    if ($RichGlyphs) {
+        $G.Step = ConvertFrom-Codes '25C6'
+        $G.Ok = ConvertFrom-Codes '2713'
+        $G.Sub = ConvertFrom-Codes '25B8'
+        $G.Err = ConvertFrom-Codes '2715'
+        $G.Keep = ConvertFrom-Codes '25C7'
+        $G.Spin = @('280B', '2819', '2839', '2838', '283C', '2834', '2826', '2827', '2807', '280F' | ForEach-Object { ConvertFrom-Codes $_ })
+    } else {
+        $G.Step = ConvertFrom-Codes '2666'
+        $G.Ok = ConvertFrom-Codes '221A'
+        $G.Sub = ConvertFrom-Codes '25BA'
+        $G.Err = ConvertFrom-Codes 'D7'
+        $G.Keep = ConvertFrom-Codes '25CA'
+    }
+}
+
+function Select-Gore([string]$Visceral, [string]$Plain) {
+    if ($NoGore) { return $Plain }
+    return $Visceral
+}
+
+function Write-Step([string]$Message) { Write-Host "$($C.Hot)$($G.Step)$($C.Reset) $Message" }
+function Write-Good([string]$Message) { Write-Host "$($C.Ok)$($G.Ok)$($C.Reset) $Message" }
+function Write-Note([string]$Message) { Write-Host "  $($C.Ash)$($G.Sub) $Message$($C.Reset)" }
+function Write-More([string]$Message) { Write-Host "                $($C.Ash)$Message$($C.Reset)" }
+function Write-Warn([string]$Message) { Write-Host "$($C.Amber)warn:$($C.Reset) $Message" }
+
+function Format-Pill([string]$Name) {
+    $tone = $C.Bold + $C.Bone
+    switch -Regex ($Name) {
+        '^(ONLINE|DONE)$' { $tone = $C.Bold + $C.Ok }
+        '^(OFFLINE|KEPT|SKIPPED)$' { $tone = $C.Ash }
+        '^(DRY-RUN|PURGE)$' { $tone = $C.Bold + $C.OnVein }
+        '^(REMOVED?|MISSING)$' { $tone = $C.Bold + $C.Hot }
+        '^RUN$' { $tone = $C.Pale }
+    }
+    return "$($tone)[$Name]$($C.Reset)"
+}
+
+# One line of a plan or a removal report.
+function Write-Item([string]$Name, [string]$Message) {
+    $mark = $C.Hot + $G.Sub
+    if ($Name -in @('KEPT', 'SKIPPED')) { $mark = $C.Ash + $G.Keep }
+    Write-Host "  $mark$($C.Reset) $(Format-Pill $Name)$(' ' * [Math]::Max(1, 10 - $Name.Length))$Message"
+}
+function Write-Would([string]$Message) { Write-Item 'RUN' $Message }
+
+# Bayer-dithered divider that bleeds out from arterial to ash.
+function Write-Dither {
+    $runs = @(@('Vein', '.:'), @('Blood', '=#'), @('Hot', '#####'), @('Blood', '#=##=#'), @('Vein', '==:==:'), @('Clot', ':.::.:'), @('Ash', '..:...'))
+    $line = ''
+    foreach ($run in $runs) {
+        $cells = $run[1]
+        if ($IsConsole) {
+            $cells = $cells.Replace('.', [string][char]0xB7).Replace(':', [string][char]0x2591).Replace('=', [string][char]0x2592).Replace('#', [string][char]0x2593)
+        }
+        $line += $C[$run[0]] + (($cells.ToCharArray() -join ' ') + ' ')
+    }
+    Write-Host ($line + $C.Reset)
+}
+
+# Emblem and wordmark on a console, one plain line when redirected.
+function Write-Banner([string]$Tagline, [string]$Detail) {
+    if ($IsConsole) {
+        $wordmark = @(
+            (ConvertFrom-Codes '2588 2580 2580 20 2588 20 20 20 2588 2580 2580 20 2588 2580 2580 20 2588 20 2588')
+            (ConvertFrom-Codes '2588 2580 20 20 2588 20 20 20 2588 2580 20 20 2580 2580 2588 20 2588 2580 2588')
+            (ConvertFrom-Codes '2580 20 20 20 2580 2580 2580 20 2580 2580 2580 20 2580 2580 2580 20 2580 20 2580')
+        )
+        if ($RichGlyphs) {
+            $drop = @('20 20 28F0 28C6 20 20', '20 28E0 28FF 28FF 28C4 20', '28B8 285F 28FF 28FF 28FF 2847', '2818 28BF 28FE 28FF 287F 2803')
+        } else {
+            $drop = @('20 20 2592 20 20 20', '20 2591 2593 2591 20 20', '2591 2593 2593 2593 2591 20', '20 2592 2593 2592 20 20')
+        }
+        $drop = @($drop | ForEach-Object { ConvertFrom-Codes $_ })
+        $bone = $C.Bold + $C.Bone
+        Write-Host ''
+        Write-Host " $($C.Bone)$($drop[0])$($C.Reset)"
+        Write-Host " $($C.Pale)$($drop[1])$($C.Reset)    $bone$($wordmark[0])$($C.Reset)"
+        Write-Host " $($C.Hot)$($drop[2])$($C.Reset)    $bone$($wordmark[1])$($C.Reset)   $Tagline"
+        Write-Host " $($C.Vein)$($drop[3])$($C.Reset)    $bone$($wordmark[2])$($C.Reset)   $($C.Ash)$Detail$($C.Reset)"
+        Write-Host ''
+    } else {
+        Write-Host "FLESH  $Tagline ($Detail)"
+    }
+    Write-Dither
+}
+
+# Draws one spinner frame, with a filling bar when the total size is known.
+function Write-SpinFrame([string]$Message, [long]$Have = 0, [long]$Total = 0) {
+    if (-not $UseColor) { return }
+    $bar = ''
+    if ($Total -gt 0) {
+        $percent = [int][Math]::Min(100, [Math]::Floor($Have * 100 / $Total))
+        $filled = [int][Math]::Floor($percent * 24 / 100)
+        $bar = "  $($C.Hot)$($G.Full * $filled)"
+        if ($filled -lt 24) { $bar += "$($C.Vein)$($G.Edge)$($C.Ash)$($G.Void * (23 - $filled))" }
+        $bar += "$($C.Reset) $percent%"
+    }
+    $frame = $G.Spin[$G.Frame++ % $G.Spin.Count]
+    Write-Host "`r$([char]27)[K$([char]27)[?25l$($C.Hot)$frame$($C.Reset) $Message$bar" -NoNewline
+}
+function Clear-Spin {
+    if ($UseColor) { Write-Host "`r$([char]27)[K$([char]27)[?25h" -NoNewline }
+}
+
+function Write-DryHeader([string]$What) {
+    Write-Host "$(Format-Pill 'DRY-RUN') Plan for: $($C.Bold)$What$($C.Reset)"
+    Write-Note 'Preview only. Nothing is downloaded, written, stopped, or removed.'
+}
+function Write-DryFooter {
+    Write-Host "$(Format-Pill 'DRY-RUN') $(Select-Gore 'No blood spilled: nothing was changed.' 'Nothing was changed.') Run again without --dry-run to do it."
+}
+
+# The pairing token is a secret, so plans show only the host and fingerprint.
+function Get-PairTarget([string]$Uri) { return ($Uri -replace '^flesh-pair://v1/', '').Split('/')[0] }
+function Get-PairRedacted([string]$Uri) {
+    $parts = ($Uri -replace '^flesh-pair://v1/', '').Split('/')
+    if ($parts.Count -ge 3) { return "flesh-pair://v1/$($parts[0])/$($parts[1])/<token hidden>" }
+    return "flesh-pair://v1/$($parts[0])"
+}
+# <<< FLESH terminal identity
+
 function Stop-WithError([string]$Message, [int]$Code = 1) {
-    [Console]::Error.WriteLine("error: $Message")
+    Clear-Spin
+    if ($UseColor -and -not [Console]::IsErrorRedirected) {
+        [Console]::Error.WriteLine("$($C.Hot)error:$($C.Reset) $Message")
+    } else {
+        [Console]::Error.WriteLine("error: $Message")
+    }
     exit $Code
 }
 
@@ -40,16 +238,24 @@ function Test-Health([string]$Url) {
     }
 }
 
-# Returns the owner credential for $FleshUrl. Never falls back to another origin's credential.
-function Get-OwnerAuthorization {
+# Read-only commands run normally under --dry-run and say so. Goes to stderr so piped output stays clean.
+function Write-ReadOnlyNote {
+    if ($DryRun) { [Console]::Error.WriteLine('[DRY-RUN] read-only, no changes') }
+}
+
+# Where the owner credential for $FleshUrl lives. Never falls back to another origin's credential.
+function Get-OwnerHeaderPath {
     if ($FleshUrl -match '^http://(127\.0\.0\.1|localhost):(\d+)$' -and $Matches[2] -in @('8787', $FleshPort)) {
-        $path = Join-Path $ConfigDir 'mesh\owner.header'
+        return Join-Path $ConfigDir 'mesh\owner.header'
     } elseif ($FleshUrl -match '^https://([A-Za-z0-9.:-]+)$') {
         # ':' would name an NTFS alternate data stream, so host:8787 is stored as host_8787.header.
-        $path = Join-Path $ConfigDir ('owners\' + $Matches[1].Replace(':', '_') + '.header')
-    } else {
-        throw "No owner credential for $FleshUrl"
+        return Join-Path $ConfigDir ('owners\' + $Matches[1].Replace(':', '_') + '.header')
     }
+    throw "No owner credential for $FleshUrl"
+}
+
+function Get-OwnerAuthorization {
+    $path = Get-OwnerHeaderPath
     if (-not (Test-Path -LiteralPath $path)) { throw "Owner credential not found at $path" }
     $value = ([IO.File]::ReadAllText($path).Trim() -replace '^Authorization:\s*', '')
     if ($value -notmatch '^Bearer \S+$') { throw "Owner credential at $path is malformed" }
@@ -98,9 +304,38 @@ function ConvertTo-NativeArgument([string]$Value) {
     return '"' + (($Value -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
 }
 
-function Start-Daemon {
+# Mirrors Start-Daemon without starting anything.
+function Write-StartPlan([switch]$AssumeStopped) {
+    if (-not $AssumeStopped -and (Test-Health $LocalUrl)) {
+        Write-Item 'SKIPPED' "flesh-daemon is already running at $LocalUrl"
+        return
+    }
+    $daemon = Find-FirstFile @($env:FLESH_DAEMON_BIN, (Join-Path $FleshHome 'bin\flesh-daemon.exe'))
+    $web = Find-FirstFile @($env:FLESH_WEB_ROOT, (Join-Path $FleshHome 'web'))
+    if (-not $daemon) {
+        Write-Item 'SKIPPED' 'flesh-daemon.exe is not installed: this command would fail'
+        return
+    }
+    if (-not $web) {
+        Write-Item 'SKIPPED' 'web assets are missing (set FLESH_WEB_ROOT): this command would fail'
+        return
+    }
+    Write-Would "`"$daemon`" --port $FleshPort --web-root `"$web`" (hidden, log: $LogFile)"
+    Write-Would "wait up to 15s for GET $LocalUrl/api/health"
+}
+
+function Write-StopPlan([string]$Name) {
+    $running = @(Get-Process -Name $Name -ErrorAction SilentlyContinue)
+    if ($running) {
+        Write-Would "Stop-Process $Name (running now: pid $(@($running | ForEach-Object { $_.Id }) -join ' '))"
+    } else {
+        Write-Would "Stop-Process $Name (not running now)"
+    }
+}
+
+function Start-Daemon([switch]$Quiet) {
     if (Test-Health $LocalUrl) {
-        Write-Output "flesh-daemon already running at $LocalUrl"
+        if (-not $Quiet) { Write-Good "flesh-daemon already running at $LocalUrl" }
         return
     }
     if ($FleshPort -notmatch '^\d{1,5}$') { throw "Invalid FLESH_PORT: $FleshPort" }
@@ -120,8 +355,10 @@ function Start-Daemon {
 
     $deadline = (Get-Date).AddSeconds(15)
     while ((Get-Date) -lt $deadline) {
+        Write-SpinFrame (Select-Gore 'Waking the heart (flesh-daemon)' 'Starting flesh-daemon')
         if (Test-Health $LocalUrl) {
-            Write-Output "flesh-daemon online at $LocalUrl"
+            Clear-Spin
+            if (-not $Quiet) { Write-Good "flesh-daemon online at $LocalUrl$(Select-Gore ' and beating' '')" }
             return
         }
         Start-Sleep -Milliseconds 150
@@ -142,36 +379,112 @@ function Stop-FleshProcess([string]$Name) {
     }
 }
 
-function Show-Status {
-    if (-not (Test-Health $FleshUrl)) {
-        Write-Output "Status: OFFLINE ($FleshUrl)"
-        exit 1
+# Framed dashboard. Rows are @(label, value) with ASCII values, so the frame can fit the widest one.
+function Write-Card($Rows) {
+    $width = 52
+    foreach ($row in $Rows) { $width = [Math]::Max($width, $row[1].Length + 11) }
+    $rule = [string][char]0x2500 * ($width + 2)
+    $side = [string][char]0x2502
+    Write-Host "$($C.Vein)$([char]0x250C)$rule$([char]0x2510)$($C.Reset)"
+    foreach ($row in $Rows) {
+        $value = $row[1]
+        $padding = ' ' * ($width - 11 - $value.Length)
+        if ($value -match '^\[(ONLINE|OFFLINE)\](.*)$') { $value = (Format-Pill $Matches[1]) + $Matches[2] }
+        Write-Host "$($C.Vein)$side$($C.Reset) $($C.Ash)$($row[0].PadRight(11))$($C.Reset)$value$padding $($C.Vein)$side$($C.Reset)"
     }
-    Write-Output "Status: ONLINE ($FleshUrl)"
-    try {
-        Write-Output "Mesh:   $(Invoke-OwnerApi 'GET' '/api/mesh/status')"
-    } catch {
-        [Console]::Error.WriteLine("Mesh:   unavailable ($($_.Exception.Message))")
+    Write-Host "$($C.Vein)$([char]0x2514)$rule$([char]0x2518)$($C.Reset)"
+}
+
+function Show-Status {
+    Write-ReadOnlyNote
+    $up = Test-Health $FleshUrl
+    $mesh = ''
+    $meshError = ''
+    if ($up) {
+        try { $mesh = Invoke-OwnerApi 'GET' '/api/mesh/status' } catch { $meshError = $_.Exception.Message }
+    }
+
+    # Redirected output keeps the stable line format that scripts already read.
+    if (-not $IsConsole) {
+        if (-not $up) {
+            Write-Output "Status: OFFLINE ($FleshUrl)"
+            exit 1
+        }
+        Write-Output "Status: ONLINE ($FleshUrl)"
+        if ($mesh) { Write-Output "Mesh:   $mesh" } else { [Console]::Error.WriteLine("Mesh:   unavailable ($meshError)") }
+        return
+    }
+
+    $installed = Get-InstalledVersion
+    $label = 'dev build'
+    if ($installed) { $label = "v$installed" }
+    Write-Banner 'Agent orchestrator' $label
+    $rows = @(, @('Version', $label))
+    if ($up) {
+        $rows += , @('Daemon', "[ONLINE] $FleshUrl")
+        $snapshot = $null
+        try { if ($mesh) { $snapshot = $mesh | ConvertFrom-Json } } catch { $meshError = 'unreadable reply' }
+        if ($snapshot) {
+            $endpoint = [string]$snapshot.local.endpoint
+            if ($endpoint -match '^https://[^/]*\.ts\.net') {
+                $rows += , @('Tailscale', $endpoint)
+            } elseif ($endpoint) {
+                $rows += , @('Endpoint', $endpoint)
+            }
+            $peers = @($snapshot.peers | Where-Object { $_ -and -not $_.is_local })
+            if ($peers.Count -eq 0) {
+                $rows += , @('Mesh', 'no linked machines (flesh invite)')
+            } else {
+                $warm = @($peers | Where-Object { $_.status -ne 'offline' })
+                $rows += , @('Mesh', "$($warm.Count) of $($peers.Count) linked machines online")
+            }
+        } else {
+            $rows += , @('Mesh', 'unavailable (no owner access to this daemon)')
+        }
+    } else {
+        $rows += , @('Daemon', "[OFFLINE] $FleshUrl")
+    }
+    Write-Card $rows
+    if (-not $up) {
+        Write-Note "$(Select-Gore 'No pulse. ' '')Start it with: flesh daemon start"
+        exit 1
     }
 }
 
 function Show-Usage {
-    Write-Output @'
-FLESH - Dynamic Multi-Device A2UI Agent Orchestrator
-
-Usage:
-  flesh [path | flesh-pair://v1/...]   Launch the native FLESH desktop app
-  flesh --server <url>                 Connect the app to a remote FLESH daemon
-  flesh daemon start|stop|restart|status|logs
-                                       Manage the local flesh-daemon
-  flesh invite                         Mint a single-use Ed25519 flesh-pair:// URI
-  flesh join <flesh-pair://v1/...>     Link this machine to an existing FLESH cluster
-  flesh status                         Show daemon & Ed25519 mesh status
-  flesh update [--check|--force|--version <v>]
-                                       Self-update FLESH to the latest (or pinned) release
-  flesh version                        Show installed FLESH version
-  flesh uninstall                      Remove FLESH binaries, shortcuts, and PATH entry
-'@
+    $installed = Get-InstalledVersion
+    $label = 'dev build'
+    if ($installed) { $label = "v$installed" }
+    Write-Banner 'Dynamic multi-device agent orchestrator' $label
+    $groups = @(
+        @('Open',
+            @('flesh [path | flesh-pair://v1/...]', 'Launch the native FLESH desktop app'),
+            @('flesh --server <url>', 'Connect the app to a remote FLESH daemon')),
+        @('Daemon',
+            @('flesh status', 'Show daemon and Ed25519 mesh status'),
+            @('flesh daemon start|stop|restart', 'Control the local flesh-daemon'),
+            @('flesh daemon status|logs', 'Inspect the local flesh-daemon')),
+        @('Mesh',
+            @('flesh invite', 'Mint a single-use Ed25519 flesh-pair:// URI'),
+            @('flesh join <flesh-pair://v1/...>', 'Link this machine to a FLESH cluster')),
+        @('Install',
+            @('flesh update [--check] [--force]', 'Update to the latest release'),
+            @('flesh update --version <v>', 'Install one specific release'),
+            @('flesh version', 'Show the installed version'),
+            @('flesh uninstall [--yes]', 'Remove FLESH, keep projects and settings'),
+            @('flesh uninstall --purge [--yes]', 'Remove FLESH and all of its data')),
+        @('Any command',
+            @('-n, --dry-run', 'Show what it would do, change nothing'))
+    )
+    foreach ($group in $groups) {
+        Write-Host ''
+        Write-Host "$($C.Bold)$($C.Hot)$($group[0])$($C.Reset)"
+        foreach ($line in $group[1..($group.Count - 1)]) {
+            Write-Host "  $($C.Bone)$($line[0].PadRight(37))$($C.Reset) $($line[1])"
+        }
+    }
+    Write-Host ''
+    Write-Host "$($C.Ash)Set FLESH_NO_GORE=1 for the blue theme, NO_COLOR=1 for plain text.$($C.Reset)"
 }
 
 function Get-InstalledVersion {
@@ -180,8 +493,45 @@ function Get-InstalledVersion {
     return ([IO.File]::ReadAllText($file).Trim() -replace '^v', '')
 }
 
+# Downloads the installer and hands over to it. The child gets this console, so its menus and
+# animation work; redirected output is passed through as text instead.
+function Invoke-Installer([string[]]$Flags) {
+    $installer = Join-Path ([IO.Path]::GetTempPath()) ('flesh-installer-' + [Guid]::NewGuid().ToString('N') + '.ps1')
+    try {
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $FleshInstallUrl -OutFile $installer
+        } catch {
+            throw "Failed to download installer from ${FleshInstallUrl} (nothing was changed): $($_.Exception.Message)"
+        }
+        if ($DryRun) {
+            # Never pass -DryRun to an installer too old to honour it.
+            if ([IO.File]::ReadAllText($installer) -notmatch 'FLESH_DRY_RUN') {
+                throw "The installer at $FleshInstallUrl does not support --dry-run (nothing was changed)."
+            }
+            $Flags += '-DryRun'
+        }
+        # This process must not hold the install folder open while it is replaced or deleted.
+        Set-Location -LiteralPath $HOME
+        [Environment]::CurrentDirectory = $HOME
+        $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installer) + $Flags
+        if ($IsConsole) {
+            $line = @($arguments | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
+            $child = Start-Process -FilePath $PowerShellExe -ArgumentList $line -NoNewWindow -PassThru
+            $null = $child.Handle # Without this, Windows PowerShell 5.1 loses the exit code.
+            $child.WaitForExit()
+            $code = $child.ExitCode
+        } else {
+            & $PowerShellExe @arguments | Out-Host
+            $code = $LASTEXITCODE
+        }
+        if ($code -ne 0) { exit $code }
+    } finally {
+        Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Update-Flesh([string[]]$Options) {
-    $usage = 'Usage: flesh update [--check] [--force] [--version <ver>]'
+    $usage = 'Usage: flesh update [--check] [--force] [--version <ver>] [--dry-run]'
     $check = $false
     $force = $false
     $target = ''
@@ -211,113 +561,82 @@ function Update-Flesh([string[]]$Options) {
     $target = "$target" -replace '^v', ''
     if ($target -notmatch '^\d+\.\d+\.\d+([-+.][0-9A-Za-z.-]+)?$') { Stop-WithError "Invalid release version: '$target'" 2 }
 
+    if ($check) { Write-ReadOnlyNote }
     $current = Get-InstalledVersion
-    if ($current -eq $target -and -not $force) {
+    if ($current -eq $target -and ($check -or -not $force)) {
         if ($check) {
-            Write-Output "FLESH v$current is up to date."
+            Write-Good "FLESH v$current is up to date."
+        } elseif ($DryRun) {
+            Write-Host "$(Format-Pill 'DRY-RUN') FLESH v$current is already the latest release: flesh update would change nothing."
+            Write-Note 'To preview a reinstall: flesh update --force --dry-run'
         } else {
-            Write-Output "FLESH v$current is already up to date. (Run 'flesh update --force' to reinstall.)"
+            Write-Good "FLESH v$current is already up to date. (Run 'flesh update --force' to reinstall.)"
         }
         return
     }
     if ($check) {
-        if ($current -eq $target) {
-            Write-Output "FLESH v$current is up to date."
-        } elseif ($current) {
-            Write-Output "Update available: FLESH v$current -> v$target (run 'flesh update')"
+        if ($current) {
+            Write-Step "Update available: FLESH v$current -> v$target (run 'flesh update')"
         } else {
-            Write-Output "Latest release: FLESH v$target (run 'flesh update' to install)"
+            Write-Step "Latest release: FLESH v$target (run 'flesh update' to install)"
         }
         return
     }
 
-    if ($current -eq $target) {
-        Write-Output "Reinstalling FLESH v$target..."
-    } elseif ($current) {
-        Write-Output "Updating FLESH v$current -> v$target..."
-    } else {
-        Write-Output "Installing FLESH v$target..."
+    if (-not $DryRun) {
+        if ($current -eq $target) {
+            Write-Step "Reinstalling FLESH v$target..."
+        } elseif ($current) {
+            Write-Step "Updating FLESH v$current -> v$target..."
+        } else {
+            Write-Step "Installing FLESH v$target..."
+        }
     }
     $action = '-Update'
     if ($current -eq $target) { $action = '-Reinstall' }
-
-    $installer = Join-Path ([IO.Path]::GetTempPath()) ('flesh-update-' + [Guid]::NewGuid().ToString('N') + '.ps1')
-    try {
-        try {
-            Invoke-WebRequest -UseBasicParsing -Uri $FleshInstallUrl -OutFile $installer
-        } catch {
-            throw "Failed to download installer from ${FleshInstallUrl}: $($_.Exception.Message)"
-        }
-        & $PowerShellExe -NoProfile -ExecutionPolicy Bypass -File $installer $action -Version $target -Port $FleshPort | Out-Host
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    } finally {
-        Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
-    }
+    Invoke-Installer @($action, '-Version', $target, '-Port', $FleshPort)
 }
 
-# Edits the raw registry value: [Environment]::GetEnvironmentVariable expands %VARS%, and writing
-# that back would permanently flatten the user's other PATH entries.
-function Remove-UserPathEntry([string]$Directory) {
-    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-    try {
-        $raw = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-        $kept = @($raw -split ';' | Where-Object {
-                [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ine $Directory.TrimEnd('\')
-            }) -join ';'
-        if ($kept -ceq $raw) { return }
-        $key.SetValue('Path', $kept, $key.GetValueKind('Path'))
-    } finally {
-        $key.Close()
-    }
-    # Setting any user variable broadcasts WM_SETTINGCHANGE, so new terminals see the change.
-    [Environment]::SetEnvironmentVariable('FLESH_PATH_REFRESH', '1', 'User')
-    [Environment]::SetEnvironmentVariable('FLESH_PATH_REFRESH', $null, 'User')
-}
-
-# FLESH_HOME is user-supplied, so prove it is a FLESH install before deleting it recursively.
-function Assert-RemovableHome {
-    $full = [IO.Path]::GetFullPath($FleshHome).TrimEnd('\', '/')
-    $userHome = [IO.Path]::GetFullPath($HOME).TrimEnd('\', '/')
-    $isInstall = (Test-Path -LiteralPath (Join-Path $full '.version')) -or
-        (Test-Path -LiteralPath (Join-Path $full 'bin\flesh-daemon.exe'))
-    if (-not $isInstall -or "$userHome\".StartsWith("$full\", [StringComparison]::OrdinalIgnoreCase)) {
-        throw "Refusing to delete $full - it does not look like a FLESH install."
-    }
-}
-
-function Uninstall-Flesh {
-    $present = Test-Path -LiteralPath $FleshHome
-    if ($present) { Assert-RemovableHome }
-    Stop-FleshProcess 'flesh-desktop'
-    Stop-FleshProcess 'flesh-daemon'
-
-    $programs = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
-    foreach ($shortcut in @('FLESH.lnk', 'Startup\FLESH Daemon.lnk')) {
-        Remove-Item -LiteralPath (Join-Path $programs $shortcut) -Force -ErrorAction SilentlyContinue
-    }
-    try {
-        Remove-UserPathEntry (Join-Path $FleshHome 'bin')
-    } catch {
-        [Console]::Error.WriteLine("warn: could not update your user PATH: $($_.Exception.Message)")
-    }
-
-    if ($present) {
-        Set-Location -LiteralPath $HOME
-        $wrapper = Join-Path $FleshHome 'bin\flesh.cmd'
-        if ($env:FLESH_CMD_WRAPPER -and $env:FLESH_CMD_WRAPPER -ieq $wrapper) {
-            # cmd.exe is still reading flesh.cmd, so remove everything else now and the wrapper once it exits.
-            Get-ChildItem -LiteralPath $FleshHome -Force | Where-Object { $_.Name -ne 'bin' } | Remove-Item -Recurse -Force
-            Get-ChildItem -LiteralPath (Join-Path $FleshHome 'bin') -Force | Where-Object { $_.Name -ne 'flesh.cmd' } |
-                Remove-Item -Recurse -Force
-            $cleanup = '/d /s /c "ping -n 3 127.0.0.1 >nul & del /q "{0}" & rd "{1}" & rd "{2}""' -f `
-                $wrapper, (Join-Path $FleshHome 'bin'), $FleshHome
-            Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList $cleanup `
-                -WindowStyle Hidden -WorkingDirectory $env:SystemRoot
-        } else {
-            Remove-Item -LiteralPath $FleshHome -Recurse -Force
+# The installer owns the removal checklist and the prompts. User data is kept unless --purge is passed.
+function Uninstall-Flesh([string[]]$Options) {
+    $usage = 'Usage: flesh uninstall [--purge] [--yes] [--keep-config] [--dry-run]'
+    $flags = @('-Uninstall')
+    foreach ($option in $Options) {
+        switch -Regex ($option) {
+            '^(-y|--?yes)$' { $flags += '-Yes'; break }
+            '^(--keep-config|-KeepConfig)$' { $flags += '-KeepConfig'; break }
+            '^--?(purge|complete)$' { $flags += '-Purge'; break }
+            '^(-h|--help)$' { Write-Output $usage; return }
+            default { Stop-WithError "Unknown uninstall option: $option`n$usage" 2 }
         }
     }
-    Write-Output "FLESH uninstalled cleanly. (Config in $ConfigDir preserved.)"
+    $flags = @($flags | Select-Object -Unique)
+
+    Invoke-Installer $flags
+}
+
+# Mirrors the launch path in Start-App without starting anything.
+function Write-OpenPlan([string[]]$Launch, [string]$Desktop) {
+    $shown = @($Launch | Where-Object { $_ } | ForEach-Object { if ($_ -like 'flesh-pair://*') { Get-PairRedacted $_ } else { $_ } })
+    Write-DryHeader ((@('flesh') + $shown) -join ' ')
+    if (Test-LocalUrl $FleshUrl) { Write-StartPlan }
+    if ($Desktop) {
+        Write-Would ((@($Desktop) + $shown) -join ' ')
+    } else {
+        Write-Item 'SKIPPED' 'flesh-desktop.exe is not installed: falls back to the browser'
+        for ($i = 0; $i -lt $Launch.Count; $i++) {
+            if ($Launch[$i] -eq '--server') { $i++; continue }
+            if ($Launch[$i] -like 'flesh-pair://*') {
+                Write-Would "POST $FleshUrl/api/mesh/join"
+                Write-More "pairs this machine with: $(Get-PairTarget $Launch[$i])"
+            } elseif ($Launch[$i] -and $Launch[$i] -notlike '-*') {
+                Write-Would "POST $FleshUrl/api/projects/open"
+                Write-More "project: $($Launch[$i])"
+            }
+        }
+        Write-Would "open $FleshUrl in the default browser"
+    }
+    Write-DryFooter
 }
 
 function Start-App([string[]]$Arguments) {
@@ -340,9 +659,13 @@ function Start-App([string[]]$Arguments) {
     }
     if ($server) { $script:FleshUrl = $server }
     if ($FleshUrl -notmatch '^https?://[^\s"]+$') { Stop-WithError "Invalid server URL: $FleshUrl" 2 }
-    if (Test-LocalUrl $FleshUrl) { $null = Start-Daemon }
-
     $desktop = Find-DesktopBin
+    if ($DryRun) {
+        Write-OpenPlan $launch $desktop
+        return
+    }
+    if (Test-LocalUrl $FleshUrl) { Start-Daemon -Quiet }
+
     if ($desktop) {
         $process = @{ FilePath = $desktop; WorkingDirectory = $HOME }
         if ($launch) { $process.ArgumentList = (@($launch | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' ') }
@@ -366,10 +689,82 @@ function Start-App([string[]]$Arguments) {
     Start-Process $FleshUrl
 }
 
+function Invoke-DaemonCommand([string]$Action) {
+    if ($DryRun -and $Action -in @('start', 'stop', 'restart', 'logs')) {
+        Write-DryHeader "flesh daemon $Action"
+        switch ($Action) {
+            'start' { Write-StartPlan }
+            'stop' { Write-StopPlan 'flesh-daemon' }
+            'restart' { Write-StopPlan 'flesh-daemon'; Write-StartPlan -AssumeStopped }
+            'logs' { Write-Would "Get-Content $LogFile -Tail 80 -Wait (read-only, follows until Ctrl-C)" }
+        }
+        Write-DryFooter
+        return
+    }
+    switch ($Action) {
+        'start' { Start-Daemon }
+        'stop' { Stop-FleshProcess 'flesh-daemon'; Write-Good "flesh-daemon stopped$(Select-Gore ': the heart is still' '')" }
+        'restart' { Stop-FleshProcess 'flesh-daemon'; Start-Daemon }
+        'status' { Show-Status }
+        'logs' {
+            if (-not (Test-Path -LiteralPath $LogFile)) { throw "No daemon log yet at $LogFile" }
+            Get-Content -LiteralPath $LogFile -Tail 80 -Wait
+        }
+        default { Stop-WithError "Unknown daemon command: $Action" 2 }
+    }
+}
+
+function New-Invite {
+    if ($DryRun) {
+        Write-DryHeader 'flesh invite'
+        if (Test-LocalUrl $FleshUrl) { Write-StartPlan }
+        Write-Would "POST $FleshUrl/api/mesh/invite"
+        $credential = 'no credential: this origin is not supported'
+        try { $credential = Get-OwnerHeaderPath } catch { }
+        Write-More "as owner, with $credential"
+        Write-More 'mints one single-use flesh-pair://v1/... URI that expires'
+        Write-DryFooter
+        return
+    }
+    if (Test-LocalUrl $FleshUrl) { Start-Daemon -Quiet }
+    $reply = Invoke-OwnerApi 'POST' '/api/mesh/invite'
+    # Scripts read the raw JSON; only a person at a console gets the pretty version.
+    if (-not $IsConsole -or $reply -notmatch '"(flesh-pair://v1/[^"]*)"') {
+        Write-Output $reply
+        return
+    }
+    Write-Step "$(Select-Gore 'Fresh graft ready. ' '')Run this on the other machine (single use, expires soon):"
+    Write-Host ''
+    Write-Host "  $($C.Bone)flesh join '$($Matches[1])'$($C.Reset)"
+    Write-Host ''
+}
+
+function Join-Cluster([string]$Uri) {
+    if ($Uri -notlike 'flesh-pair://*') { Stop-WithError "Usage: flesh join 'flesh-pair://v1/...' [--dry-run]" 2 }
+    if ($DryRun) {
+        Write-DryHeader 'flesh join'
+        if (Test-LocalUrl $FleshUrl) { Write-StartPlan }
+        Write-Would "POST $FleshUrl/api/mesh/join"
+        Write-More "body: {`"uri`":`"$(Get-PairRedacted $Uri)`"}"
+        Write-More "pairs this machine with: $(Get-PairTarget $Uri)"
+        Write-More 'the invite stays unused'
+        Write-DryFooter
+        return
+    }
+    if (Test-LocalUrl $FleshUrl) { Start-Daemon -Quiet }
+    if ($IsConsole) { Write-Step "$(Select-Gore 'Suturing this machine to' 'Linking this machine to') $(Get-PairTarget $Uri)..." }
+    $reply = Invoke-OwnerApi 'POST' '/api/mesh/join' @{ uri = $Uri }
+    if ($IsConsole) {
+        Write-Good "Linked with $(Get-PairTarget $Uri)$(Select-Gore '. One flesh.' '.')"
+    } else {
+        Write-Output $reply
+    }
+}
+
 $command = ''
 $rest = @()
-if ($args.Count -gt 0) { $command = [string]$args[0] }
-if ($args.Count -gt 1) { $rest = @($args[1..($args.Count - 1)] | ForEach-Object { [string]$_ }) }
+if ($CliArgs.Count -gt 0) { $command = $CliArgs[0] }
+if ($CliArgs.Count -gt 1) { $rest = @($CliArgs[1..($CliArgs.Count - 1)]) }
 
 try {
     switch ($command) {
@@ -377,41 +772,26 @@ try {
         'daemon' {
             $sub = 'status'
             if ($rest.Count -gt 0) { $sub = $rest[0] }
-            switch ($sub) {
-                'start' { Start-Daemon }
-                'stop' { Stop-FleshProcess 'flesh-daemon'; Write-Output 'flesh-daemon stopped' }
-                'restart' { Stop-FleshProcess 'flesh-daemon'; Start-Daemon }
-                'status' { Show-Status }
-                'logs' {
-                    if (-not (Test-Path -LiteralPath $LogFile)) { throw "No daemon log yet at $LogFile" }
-                    Get-Content -LiteralPath $LogFile -Tail 80 -Wait
-                }
-                default { Stop-WithError "Unknown daemon command: $sub" 2 }
-            }
+            Invoke-DaemonCommand $sub
             break
         }
         'status' { Show-Status; break }
-        'invite' {
-            if (Test-LocalUrl $FleshUrl) { $null = Start-Daemon }
-            Write-Output (Invoke-OwnerApi 'POST' '/api/mesh/invite')
-            break
-        }
+        'invite' { New-Invite; break }
         'join' {
-            if ($rest.Count -eq 0 -or $rest[0] -notlike 'flesh-pair://*') {
-                Stop-WithError "Usage: flesh join 'flesh-pair://v1/...'" 2
-            }
-            if (Test-LocalUrl $FleshUrl) { $null = Start-Daemon }
-            Write-Output (Invoke-OwnerApi 'POST' '/api/mesh/join' @{ uri = $rest[0] })
+            $uri = ''
+            if ($rest.Count -gt 0) { $uri = $rest[0] }
+            Join-Cluster $uri
             break
         }
         { $_ -in @('version', '-v', '--version') } {
+            Write-ReadOnlyNote
             $installed = Get-InstalledVersion
             if ($installed) { Write-Output "flesh v$installed" } else { Write-Output 'flesh (dev / unknown version)' }
             break
         }
         { $_ -in @('update', 'upgrade') } { Update-Flesh $rest; break }
-        'uninstall' { Uninstall-Flesh; break }
-        default { Start-App @($args | ForEach-Object { [string]$_ }) }
+        'uninstall' { Uninstall-Flesh $rest; break }
+        default { Start-App $CliArgs }
     }
 } catch {
     Stop-WithError $_.Exception.Message

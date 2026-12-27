@@ -56,6 +56,15 @@ fn approval_pattern_matches(pattern: str, command: str) -> bool {
     cmd.starts_with("$pat ")
 }
 
+/// An "Always allow" rule is a prefix, which chained or substituted shell code could hide behind.
+/// ACP commands run as soon as they are allowed, so those must match a rule exactly.
+fn has_shell_operator(command: str) -> bool {
+    for op in [";", "&", "|", "`", "$$(", "<", ">", "\n"] {
+        if command.contains(op) { return true }
+    }
+    false
+}
+
 pub fn orchestrator_check_approval_rule(o: Orchestrator, project_id: str, command: str) -> Option<ApprovalRule> {
     for i in 0..o.approval_rules.len() {
         if (o.approval_rules[i].project_id == project_id || o.approval_rules[i].project_id == "*") && approval_pattern_matches(o.approval_rules[i].pattern, command) {
@@ -82,7 +91,63 @@ pub fn orchestrator_create_approval_prompt(
     mut o: Orchestrator,
     spec: ApprovalPromptSpec,
 ) -> (UserPromptItem, bool) {
+    create_approval_prompt_in(mut o, orchestrator_active_profile(o), spec, "mcp")
+}
+
+/// Like `orchestrator_create_approval_prompt`, for a turn that may belong to a project other than the
+/// open one: rules are matched against and saved to `project_id`.
+/// With `source` "acp" the decision is only recorded, because the running agent waits for it.
+pub fn orchestrator_create_approval_prompt_for_project(
+    mut o: Orchestrator,
+    project_id: str,
+    title: str,
+    command: str,
+    reason: str,
+    risk: str,
+    source: str,
+    agent_id: str = "",
+) -> (UserPromptItem, bool) {
     let prof = orchestrator_active_profile(o)
+    if prof.id != project_id {
+        prof.id = project_id.clone()
+        prof.path = ""
+        for i in 0..o.projects.len() {
+            if o.projects[i].id == project_id { prof = o.projects[i].clone() }
+        }
+    }
+    let spec = ApprovalPromptSpec {
+        title: title.clone()
+        command: command.clone()
+        reason: reason.clone()
+        risk: risk.clone()
+        agent_id: agent_id.clone()
+    }
+    create_approval_prompt_in(mut o, prof, spec, source)
+}
+
+/// "" while the user has not answered; anything not approved, or no longer there, is "denied".
+fn orchestrator_approval_decision(o: Orchestrator, prompt_id: str) -> str {
+    let .Some(p) = orchestrator_get_prompt(o, prompt_id) else { return "denied" }
+    if p.status == "pending" { return "" }
+    if p.status == "answered" && !p.decision.is_empty() { p.decision } else { "denied" }
+}
+
+/// Takes back a question whose agent stopped waiting.
+fn orchestrator_expire_approval(mut o: Orchestrator, prompt_id: str) {
+    for i in 0..o.user_prompts.len() {
+        if o.user_prompts[i].id == prompt_id && o.user_prompts[i].status == "pending" {
+            o.user_prompts[i].status = "expired"
+            o.store.revision += 1u64
+        }
+    }
+}
+
+fn create_approval_prompt_in(
+    mut o: Orchestrator,
+    prof: flesh.project.Profile,
+    spec: ApprovalPromptSpec,
+    source: str,
+) -> (UserPromptItem, bool) {
     let id = "apr-${o.next_prompt_seq}"
     o.next_prompt_seq += 1u64
     let eff_cmd = spec.command.trim()
@@ -107,11 +172,17 @@ pub fn orchestrator_create_approval_prompt(
         "workspace"
     }
 
-    if orchestrator_check_approval_rule(o, prof.id, eff_cmd) is .Some(rule) {
+    let matched = orchestrator_check_approval_rule(o, prof.id, eff_cmd)
+    if source == "acp" && has_shell_operator(eff_cmd) {
+        if matched is .Some(r) {
+            if r.pattern != "*" && r.pattern != normalize_approval_pattern(eff_cmd) { matched = .None }
+        }
+    }
+    if matched is .Some(rule) {
         let auto_item = UserPromptItem {
             id: id.clone()
-            project_id: prof.id
-            project_path: prof.path
+            project_id: prof.id.clone()
+            project_path: prof.path.clone()
             agent_id: spec.agent_id.trim()
             agent_handle: handle
             kind: "approval"
@@ -123,7 +194,7 @@ pub fn orchestrator_create_approval_prompt(
             delivery: "inline"
             ttl_hours: 0u64
             blocking: false
-            source: "mcp"
+            source: source.clone()
             questions: []
             status: "answered"
             answers: []
@@ -137,8 +208,8 @@ pub fn orchestrator_create_approval_prompt(
 
     let item = UserPromptItem {
         id: id.clone()
-        project_id: prof.id
-        project_path: prof.path
+        project_id: prof.id.clone()
+        project_path: prof.path.clone()
         agent_id: spec.agent_id.trim()
         agent_handle: handle
         kind: "approval"
@@ -150,7 +221,7 @@ pub fn orchestrator_create_approval_prompt(
         delivery: "inline"
         ttl_hours: 0u64
         blocking: true
-        source: "mcp"
+        source: source.clone()
         questions: []
         status: "pending"
         answers: []
@@ -178,6 +249,10 @@ pub fn orchestrator_resolve_approval(
         }
     }
     let .Some(idx) = idx_opt else { return (.None, false) }
+    // The agent stopped waiting or already has its answer: a late click must not save a rule
+    if o.user_prompts[idx].source == "acp" && o.user_prompts[idx].status != "pending" {
+        return (.Some(o.user_prompts[idx].clone()), false)
+    }
 
     let dl = req.decision.trim().lower()
     let (status, dec_val, label) = if dl == "approve_once" || dl == "approved_once" || dl == "once" {
@@ -219,6 +294,9 @@ pub fn orchestrator_resolve_approval(
 
     o.logs.push("🛡 $label: ${item.title} (${item.command})")
     o.store.revision += 1u64
+
+    // The runner is polling for this decision and answers the agent itself
+    if item.source == "acp" { return (.Some(move item), false) }
 
     let notice = if dec_val == "approved_once" {
         "[Approval GRANTED (once) for '${item.title}' (${item.id}): `${item.command}` — you may execute this command now.]"

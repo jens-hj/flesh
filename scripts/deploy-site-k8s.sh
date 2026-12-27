@@ -127,7 +127,7 @@ data:
 
     server {{
         listen 8080 default_server;
-        server_name flesh.sh _;
+        server_name flesh.sh business.flesh.sh _;
         server_tokens off;
         root /srv/www;
         index index.html;
@@ -319,6 +319,7 @@ spec:
   tls:
     - hosts:
         - flesh.sh
+        - business.flesh.sh
         - www.flesh.sh
       secretName: flesh-sh-tls
     - hosts:
@@ -326,6 +327,16 @@ spec:
       secretName: flesh-panastra-tls
   rules:
     - host: flesh.sh
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: flesh-site
+                port:
+                  number: 80
+    - host: business.flesh.sh
       http:
         paths:
           - path: /

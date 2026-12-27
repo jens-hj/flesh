@@ -462,6 +462,13 @@ pub struct AgentRequest {
     pub timeout_ms: u64 = 0
     pub attachments: Vec<AttachmentRef> = []
     pub session_id: str = ""
+    /// Registry id. Empty means `kind` alone names the harness; when set it wins over `kind`.
+    pub provider_id: str = ""
+    pub acp_command: str = ""
+    pub acp_args: Vec<str> = []
+    /// Holds real secret values: never log or serialize
+    pub acp_env: Vec<AcpEnvVar> = []
+    pub acp_auth_method_id: str = ""
 }
 
 @derive(std.Json, Eq)
@@ -614,7 +621,7 @@ pub struct UserPromptItem {
     pub delivery: str = "file"
     pub ttl_hours: u64 = 24
     pub blocking: bool = true
-    /// "mcp" | "native_plan"
+    /// "mcp" | "native_plan" | "acp" (the running agent waits for the answer itself)
     pub source: str = "mcp"
     pub questions: Vec<QuestionItem> = []
     /// "pending" | "answered" | "declined" | "expired"
@@ -762,6 +769,17 @@ pub shareable service AgentRunner {
         agent_id: str,
     ) -> AgentRunResult
     fn probe(kind: AgentKind) -> bool
+    /// True when `cmd` is an executable on `PATH` (or an existing path). Never runs it.
+    fn probe_binary(cmd: str) -> bool
+    /// Starts an ACP agent, reads what it offers and stops it again (about 15 s at most).
+    /// `env` holds real secret values.
+    fn probe_acp(
+        command: str,
+        args: Vec<str>,
+        env: Vec<AcpEnvVar>,
+        cwd: str,
+        auth_method_id: str,
+    ) -> ProviderProbeResp
     fn list_models(kind: AgentKind) -> Vec<ModelOption>
     fn create_worktree(repo_hint: str, wt_path: str, branch: str) -> Result<str, str>
 }
@@ -771,7 +789,7 @@ fn stub_run_result(req: AgentRequest) -> AgentRunResult {
     let a2ui_block = """
 ```a2ui
 {"createSurface":{"surfaceId":"agent-proposal","title":"Agent Workspace Proposal","root":"p_root"}}
-{"updateComponents":{"surfaceId":"agent-proposal","components":[{"id":"p_root","component":"Card","label":"Dynamic A2UI Panel from ${agent_label(req.kind)} ($model_tag)","subtext":"Prompt: ${req.prompt}","children":["p_status","p_btn"]},{"id":"p_status","component":"Badge","text":"Synthesized live via A2UI","variant":"ok"},{"id":"p_btn","component":"Button","label":"Run Verification","variant":"primary","action":{"name":"run_command","context":[{"key":"command","value":"blood test"}]}}]}}
+{"updateComponents":{"surfaceId":"agent-proposal","components":[{"id":"p_root","component":"Card","label":"Dynamic A2UI Panel from ${request_label(req)} ($model_tag)","subtext":"Prompt: ${req.prompt}","children":["p_status","p_btn"]},{"id":"p_status","component":"Badge","text":"Synthesized live via A2UI","variant":"ok"},{"id":"p_btn","component":"Button","label":"Run Verification","variant":"primary","action":{"name":"run_command","context":[{"key":"command","value":"blood test"}]}}]}}
 {"beginRendering":{"surfaceId":"agent-proposal","root":"p_root"}}
 ```
 """
@@ -782,7 +800,7 @@ fn stub_run_result(req: AgentRequest) -> AgentRunResult {
         stdout: a2ui_block
         stderr: ""
         extracted_a2ui: move lines
-        summary: "${agent_label(req.kind)} ($model_tag) generated 1 adaptive A2UI surface"
+        summary: "${request_label(req)} ($model_tag) generated 1 adaptive A2UI surface"
         interrupted: false
     }
 }
@@ -800,7 +818,7 @@ fn stub_run_cancelable(
             stdout: ""
             stderr: ""
             extracted_a2ui: []
-            summary: "${agent_label(req.kind)} interrupted for steering"
+            summary: "${request_label(req)} interrupted for steering"
             interrupted: true
         }
     }
@@ -839,6 +857,30 @@ pub layer AgentRunner.Stub: AgentRunner {
     }
 
     fn probe(_kind: AgentKind) -> bool { true }
+    fn probe_binary(cmd: str) -> bool {
+        let all = builtin_provider_catalog()
+        for i in 0..all.len() {
+            if all[i].command == cmd { return true }
+        }
+        false
+    }
+    fn probe_acp(
+        _command: str,
+        _args: Vec<str>,
+        _env: Vec<AcpEnvVar>,
+        _cwd: str,
+        _auth_method_id: str,
+    ) -> ProviderProbeResp {
+        ProviderProbeResp {
+            ok: true
+            protocol_version: 1
+            agent_name: "Stub ACP"
+            agent_version: "1.0.0"
+            models: [ModelOption { id: "stub-model", label: "Stub Model" }]
+            modes: ["default", "plan"]
+            commands: ["help"]
+        }
+    }
     fn list_models(kind: AgentKind) -> Vec<ModelOption> { models_for_agent(kind) }
     fn create_worktree(_repo_hint: str, wt_path: str, _branch: str) -> Result<str, str> { .Ok(wt_path.clone()) }
 }

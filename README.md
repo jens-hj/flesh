@@ -118,10 +118,11 @@ flesh invite              # Generate a single-use flesh-pair://v1/... invite URI
 flesh join <uri>          # Pair this machine with another FLESH node
 flesh daemon logs         # Tail background daemon logs
 flesh update              # Update to the latest release (--check only looks, --version <ver> pins)
-flesh uninstall           # Cleanly remove FLESH binaries and service units
+flesh uninstall           # Remove FLESH but keep ~/.flesh/projects and ~/.config/flesh
+flesh uninstall --purge   # Remove everything, including projects, settings, and mesh keys
 ```
 
-The commands are the same in PowerShell, Windows Terminal, and Command Prompt. On Windows, FLESH installs into `%USERPROFILE%\.flesh` without administrator rights, and `flesh uninstall` keeps your settings and mesh keys in `%USERPROFILE%\.config\flesh`.
+The commands are the same in PowerShell, Windows Terminal, and Command Prompt. On Windows, FLESH installs into `%USERPROFILE%\.flesh` without administrator rights, and settings and mesh keys live in `%USERPROFILE%\.config\flesh`.
 
 <p align="center">
   <img src="assets/readme-divider.svg" alt="" width="100%" />

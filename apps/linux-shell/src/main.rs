@@ -137,6 +137,7 @@ fn main() -> Result<()> {
         .height_request(480)
         .child(&view)
         .build();
+    install_mouse_navigation(&window, &view);
     install_theme_sync(&window, &view)?;
     let icon = gdk::Texture::from_bytes(&glib::Bytes::from_static(ICON))?;
     window.connect_realize(move |window| {
@@ -254,6 +255,30 @@ fn theme_messages() {
     ] {
         assert_eq!(Theme::parse(msg), None);
     }
+}
+
+// Capture both halves before WebKit can navigate or synthesize DOM clicks.
+fn install_mouse_navigation(window: &gtk4::Window, view: &WebView) {
+    let events = gtk4::EventControllerLegacy::new();
+    events.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let view = view.downgrade();
+    events.connect_event(move |_, event| {
+        let Some(button) = event.downcast_ref::<gdk::ButtonEvent>() else {
+            return glib::Propagation::Proceed;
+        };
+        let script = match button.button() {
+            8 => "window.__fleshNav?.(-1)",
+            9 => "window.__fleshNav?.(1)",
+            _ => return glib::Propagation::Proceed,
+        };
+        if event.event_type() == gdk::EventType::ButtonPress
+            && let Some(view) = view.upgrade()
+        {
+            view.evaluate_javascript(script, None, None, None::<&gtk4::gio::Cancellable>, |_| {});
+        }
+        glib::Propagation::Stop
+    });
+    window.add_controller(events);
 }
 
 fn install_navigation_policy(view: &WebView, origin: Origin) {

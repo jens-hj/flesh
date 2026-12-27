@@ -27,6 +27,21 @@ pub struct StreamParserState {
     pub has_usage_delta: bool = false
     pub detected_questions: Vec<QuestionItem> = []
     pub dirty: bool = false
+    pub driver: ProviderDriver = ProviderDriver.ClaudeCli
+    /// Failure the harness reported in its stream; some (`pi --mode json`) still exit 0
+    pub run_error: str = ""
+    /// Message being streamed, and where its text starts in `stream_text`
+    pub block_id: str = ""
+    pub block_start: u64 = 0
+    pub thinking_id: str = ""
+}
+
+/// Parser for the harness `req` actually launches.
+pub fn stream_parser_for(req: AgentRequest) -> StreamParserState {
+    let p = stream_parser_new(req.kind)
+    p.driver = request_driver(req)
+    if !req.provider_id.is_empty() { p.usage_delta.provider = req.provider_id.clone() }
+    p
 }
 
 pub fn stream_parser_new(kind: AgentKind) -> StreamParserState {
@@ -756,8 +771,247 @@ fn handle_agy_event(mut p: StreamParserState, ev_name: str, obj: flesh.a2ui.Json
     }
 }
 
+// ---- Pi (`pi -p --mode json`) ----
+
+fn begin_text_block(mut p: StreamParserState) {
+    if p.stream_text.is_empty() || p.stream_text.ends_with("\n\n") { return }
+    p.stream_text.push(if p.stream_text.ends_with("\n") { "\n" } else { "\n\n" })
+}
+
+fn finish_all_activities(mut p: StreamParserState) {
+    finish_running_thinking(mut p)
+    for i in 0..p.activities.len() {
+        if p.activities[i].status == "running" { p.activities[i].status = "done" }
+    }
+    p.dirty = true
+}
+
+fn record_run_error(mut p: StreamParserState, msg: str) {
+    let text = if msg.trim().is_empty() { "The harness reported an error" } else { msg.trim() }
+    p.run_error = text.clone()
+    let _ = upsert_activity(mut p, ActivityItem { id: "err-final", kind: "error", title: truncate_str_safe(text, 96u64), detail: text, status: "error" })
+}
+
+fn handle_pi_event(mut p: StreamParserState, ev: flesh.a2ui.JsonVal) {
+    match jv_obj_str(ev, "type") {
+        "session" => p.session_id = jv_obj_str(ev, "id")
+        "message_start" => {
+            if jv_obj_str(jv_obj_get(ev, "message") ?? flesh.a2ui.JsonVal.Null, "role") == "assistant" {
+                begin_text_block(mut p)
+                p.block_start = p.stream_text.len()
+            }
+        }
+        "message_update" => {
+            let inner = jv_obj_get(ev, "assistantMessageEvent") ?? flesh.a2ui.JsonVal.Null
+            match jv_obj_str(inner, "type") {
+                "text_delta" => append_stream_text(mut p, jv_obj_str(inner, "delta"))
+                "thinking_start" => p.thinking_text = ""
+                "thinking_delta" => append_thinking_chunk(mut p, jv_obj_str(inner, "delta"))
+                "thinking_end" => finish_running_thinking(mut p)
+                _ => {}
+            }
+        }
+        "message_end" => {
+            let msg = jv_obj_get(ev, "message") ?? flesh.a2ui.JsonVal.Null
+            if jv_obj_str(msg, "role") != "assistant" { return }
+            finish_running_thinking(mut p)
+            if p.stream_text.len() <= p.block_start && jv_obj_get(msg, "content") is .Some(content) {
+                append_stream_text(mut p, extract_tool_result_text(content))
+            }
+            if jv_obj_get(msg, "usage") is .Some(u) {
+                p.usage_delta.input_tokens += jv_obj_u64(u, "input")
+                p.usage_delta.output_tokens += jv_obj_u64(u, "output")
+                p.usage_delta.cache_read_tokens += jv_obj_u64(u, "cacheRead")
+                if jv_obj_get(u, "cost") is .Some(cost) { p.usage_delta.cost_usd += jv_obj_f64(cost, "total") }
+                p.has_usage_delta = true
+            }
+            // Pi retries on its own, so only the last message decides the outcome
+            let stop = jv_obj_str(msg, "stopReason")
+            if stop == "error" || stop == "aborted" {
+                record_run_error(mut p, jv_obj_str(msg, "errorMessage"))
+            } else {
+                p.run_error = ""
+            }
+        }
+        "tool_execution_start" => {
+            finish_running_thinking(mut p)
+            let name = jv_obj_str(ev, "toolName")
+            let kind = classify_tool_kind(name)
+            p.active_phase = phase_for_tool_kind(kind)
+            let (title, detail) = summarize_tool_call(name, kind, jv_obj_get(ev, "args") ?? flesh.a2ui.JsonVal.Null)
+            let _ = upsert_activity(mut p, ActivityItem { id: jv_obj_str(ev, "toolCallId"), kind, title, detail, status: "running" })
+        }
+        "tool_execution_end" => {
+            let result = jv_obj_get(ev, "result") ?? flesh.a2ui.JsonVal.Null
+            let out = extract_tool_result_text(jv_obj_get(result, "content") ?? result)
+            mark_tool_done(mut p, jv_obj_str(ev, "toolCallId"), out, jv_obj_bool(ev, "isError"))
+        }
+        "agent_end" => finish_all_activities(mut p)
+        _ => {}
+    }
+}
+
+// ---- Roo (`roo --print --output-format stream-json`) ----
+// Partial events carry only new text; the closing `done` event repeats the whole message.
+// `taskId` is deliberately not kept as a session: Roo cannot resume one with a new prompt, and a
+// stored session would make FLESH leave the earlier conversation out of the next turn.
+
+fn handle_roo_event(mut p: StreamParserState, ev: flesh.a2ui.JsonVal) {
+    let id = match jv_obj_get(ev, "id") { .Some(v) => flesh.a2ui.json_val_display(v), .None => "" }
+    let content = jv_obj_str(ev, "content")
+    let done = jv_obj_bool(ev, "done")
+    match jv_obj_str(ev, "type") {
+        "assistant" => {
+            if p.block_id != id {
+                begin_text_block(mut p)
+                p.block_id = id
+                p.block_start = p.stream_text.len()
+            } else if done && !content.is_empty() && p.block_start <= p.stream_text.len() {
+                p.stream_text = p.stream_text[0u64..p.block_start].clone()
+            }
+            append_stream_text(mut p, content)
+        }
+        "thinking" => {
+            if p.thinking_id != id {
+                p.thinking_id = id
+                p.thinking_text = ""
+                append_thinking_chunk(mut p, content)
+            } else if !done {
+                append_thinking_chunk(mut p, content)
+            }
+            if done { finish_running_thinking(mut p) }
+        }
+        "tool_use" => {
+            finish_running_thinking(mut p)
+            let sub = jv_obj_str(ev, "subtype")
+            let tool = jv_obj_get(ev, "tool_use") ?? flesh.a2ui.JsonVal.Null
+            let name = jv_obj_str(tool, "name")
+            let kind = if sub == "command" { "command" } else { classify_tool_kind(name) }
+            p.active_phase = phase_for_tool_kind(kind)
+            // Partial tool input is a fragment, so wait for the full call before showing details
+            let input = if done { jv_obj_get(tool, "input") ?? flesh.a2ui.JsonVal.Null } else { flesh.a2ui.JsonVal.Null }
+            let (title, detail) = summarize_tool_call(name, kind, input)
+            // Only commands and MCP calls send a separate `tool_result`
+            let status = if done && sub == "tool" { "done" } else { "running" }
+            let idx = upsert_activity(mut p, ActivityItem { id: "roo-$id", kind: kind.clone(), title, detail, status })
+            p.activities[idx].kind = kind
+        }
+        "tool_result" => {
+            let result = jv_obj_get(ev, "tool_result") ?? flesh.a2ui.JsonVal.Null
+            let out = jv_obj_str(result, "output")
+            let failed = match jv_obj_get(result, "exitCode") { .Some(flesh.a2ui.JsonVal.Int(n)) => n != 0i64, _ => false }
+            let key = if id.is_empty() { "" } else { "roo-$id" }
+            if done || id.is_empty() {
+                mark_tool_done(mut p, key, out, failed)
+            } else if find_activity_idx(p.activities, key) is .Some(idx) {
+                p.activities[idx].detail = truncate_str_safe("${p.activities[idx].detail}\n$out", 2400u64)
+                p.dirty = true
+            }
+        }
+        "error" => record_run_error(mut p, content)
+        "result" => {
+            finish_all_activities(mut p)
+            p.final_result_text = content.clone()
+            if !content.is_empty() && !p.stream_text.contains(content) {
+                begin_text_block(mut p)
+                append_stream_text(mut p, content)
+            }
+            if jv_obj_get(ev, "cost") is .Some(cost) {
+                p.usage_delta.input_tokens = jv_obj_u64(cost, "inputTokens")
+                p.usage_delta.output_tokens = jv_obj_u64(cost, "outputTokens")
+                p.usage_delta.cache_read_tokens = jv_obj_u64(cost, "cacheReads")
+                p.usage_delta.cost_usd = jv_obj_f64(cost, "totalCost")
+                p.has_usage_delta = true
+            }
+            // An API error Roo recovered from is not a failed turn
+            if jv_obj_bool(ev, "success") {
+                p.run_error = ""
+            } else if p.run_error.is_empty() {
+                record_run_error(mut p, content)
+            }
+        }
+        // "user" echoes the prompt; "system", "control" and "queue" are bookkeeping
+        _ => {}
+    }
+}
+
+// ---- Aider (`aider --message ... --no-stream --no-pretty`): plain text ----
+
+/// "2.3k" -> 2300
+fn parse_token_count(raw: str) -> u64 {
+    let t = raw.trim().lower().replace(",", "")
+    let scale = if t.ends_with("k") { 1000.0 } else if t.ends_with("m") { 1000000.0 } else { 1.0 }
+    let digits = if scale > 1.0 { t[0u64..t.len() - 1u64].clone() } else { t }
+    let n = std.num.parse_f64(digits) ?? 0.0
+    if n > 0.0 { (n * scale + 0.5).to_u64() } else { 0u64 }
+}
+
+/// Reads "Tokens: 2.3k sent, 1.1k cache hit, 120 received. Cost: $0.01 message, $0.02 session."
+fn record_aider_usage(mut p: StreamParserState, line: str) {
+    let cost_at = line.find("Cost:") ?? line.len()
+    for part in line["Tokens:".len()..cost_at].clone().split(",") {
+        let (count, what) = split_first_word(part.trim())
+        if what.starts_with("sent") {
+            p.usage_delta.input_tokens += parse_token_count(count)
+        } else if what.starts_with("received") {
+            p.usage_delta.output_tokens += parse_token_count(count)
+        } else if what.starts_with("cache hit") {
+            p.usage_delta.cache_read_tokens += parse_token_count(count)
+        }
+    }
+    if cost_at < line.len() {
+        let (amount, _) = split_first_word(line[cost_at + 5u64..line.len()].trim())
+        p.usage_delta.cost_usd += std.num.parse_f64(amount.replace("$$", "")) ?? 0.0
+    }
+    p.has_usage_delta = true
+}
+
+fn handle_aider_line(mut p: StreamParserState, raw_line: str) {
+    let t = raw_line.trim()
+    if t.starts_with("Tokens:") {
+        record_aider_usage(mut p, t)
+        return
+    }
+    if t.starts_with("Applied edit to ") {
+        let path = t[16u64..t.len()].trim()
+        let _ = upsert_activity(mut p, ActivityItem { id: "", kind: "edit", title: "Edit ${short_path_label(path)}", detail: path, status: "done" })
+        return
+    }
+    // Startup banner, printed before any reply text
+    if p.stream_text.is_empty() {
+        if t.is_empty() { return }
+        for prefix in ["Aider v", "Main model:", "Model:", "Weak model:", "Editor model:", "Git repo:", "Repo-map:"] {
+            if t.starts_with(prefix) { return }
+        }
+    } else {
+        append_stream_text(mut p, "\n")
+    }
+    append_stream_text(mut p, raw_line)
+}
+
+/// Amp speaks Claude's message format but reports usage per assistant message, not in `result`.
+fn note_amp_extras(mut p: StreamParserState, ev: flesh.a2ui.JsonVal) {
+    let etype = jv_obj_str(ev, "type")
+    if etype == "assistant" {
+        let msg = jv_obj_get(ev, "message") ?? flesh.a2ui.JsonVal.Null
+        if jv_obj_get(msg, "usage") is .Some(u) {
+            p.usage_delta.input_tokens += jv_obj_u64(u, "input_tokens")
+            p.usage_delta.output_tokens += jv_obj_u64(u, "output_tokens")
+            p.usage_delta.cache_read_tokens += jv_obj_u64(u, "cache_read_input_tokens")
+            p.has_usage_delta = true
+        }
+    } else if etype == "result" && jv_obj_bool(ev, "is_error") {
+        let err = jv_obj_str(ev, "error")
+        record_run_error(mut p, if err.is_empty() { jv_obj_str(ev, "result") } else { err })
+    }
+}
+
 /// Feeds one newline-delimited stdout line into the streaming parser.
 pub fn stream_parser_feed_line(mut p: StreamParserState, raw_line: str) {
+    if p.driver == ProviderDriver.AiderCli {
+        handle_aider_line(mut p, raw_line)
+        return
+    }
     let trimmed = raw_line.trim()
     if trimmed.is_empty() {
         return
@@ -793,6 +1047,19 @@ pub fn stream_parser_feed_line(mut p: StreamParserState, raw_line: str) {
             append_stream_text(mut p, raw_line)
             return
         }
+    }
+
+    match p.driver {
+        ProviderDriver.PiCli => {
+            handle_pi_event(mut p, parsed)
+            return
+        }
+        ProviderDriver.RooCli => {
+            handle_roo_event(mut p, parsed)
+            return
+        }
+        ProviderDriver.AmpCli => note_amp_extras(mut p, parsed)
+        _ => {}
     }
 
     // Capture native harness session/conversation/thread ID from any event frame

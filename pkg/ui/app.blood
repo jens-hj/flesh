@@ -67,7 +67,22 @@ pub enum Msg {
     ToggleModelPicker
     CloseModelPicker
     GlobalEscape
-    SelectPickerTab(u64)
+    PickerTop
+    SelectProvider(str)
+    SelectProviderModel { id: str, model: str }
+    ToggleProvider { id: str, enabled: bool }
+    EditAcp(str)
+    CloseAcp
+    AcpInput { field: str, index: u64, value: str }
+    AddAcpArg
+    RemoveAcpArg(u64)
+    AddAcpEnv
+    RemoveAcpEnv(u64)
+    ToggleAcpSensitive(u64)
+    ProbeAcp
+    SaveAcp
+    DeleteAcp
+    ToggleAvailableProviders
     PickerSearchInput(ui.FieldChange)
     SetEffortLevel(str)
     CyclePermissionMode
@@ -78,6 +93,7 @@ pub enum Msg {
     OpenUsage
     CloseUsage
     SelectUsageTab(u64)
+    ToggleUsageProviderMenu
     SetUsageProviderFilter(str)
     ToggleUsageDirection
     ToggleAgentUsageAccess
@@ -287,6 +303,7 @@ pub struct FleshState {
     pub show_usage: bool = false
     pub usage_tab: u64 = 0
     pub usage_provider_filter: str = "all"
+    pub usage_provider_menu: bool = false
     pub show_project_settings: bool = false
     pub proj_settings_idx: u64 = 0
     pub proj_settings_show_adv: bool = false
@@ -317,7 +334,14 @@ pub struct FleshState {
     pub expanded_agent_msgs: Vec<str> = []
     pub show_agent_picker: bool = false
     pub show_model_picker: bool = false
-    pub picker_tab: u64 = 0
+    pub picker_top: bool = true
+    pub show_available_providers: bool = false
+    pub acp_open: bool = false
+    pub acp: flesh.agents.AcpProviderConfig = flesh.agents.AcpProviderConfig { id: "", name: "", command: "" }
+    pub provider_pending: str = ""
+    pub provider_error: str = ""
+    pub acp_probe_result: str = ""
+    pub acp_probe_current: bool = false
     pub picker_search_field: ui.TextField = ui.TextField {}
     pub edit_mode: bool = false
     pub pending_confirm_tpl: str = ""
@@ -1665,6 +1689,233 @@ fn draw_theme_card(s: FleshState, mut v: ui.View<Msg>, th: Theme, act: flesh.age
     }
 }
 
+// A remote client has only the redacted registry. Never infer a provider from
+// the legacy AgentKind placeholder when the snapshot supplies a registry id.
+fn provider_index(o: flesh.agents.Orchestrator, id: str) -> Option<u64> {
+    for i in 0..o.provider_states.len() {
+        if o.provider_states[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn provider_name(o: flesh.agents.Orchestrator, id: str, short: bool) -> str {
+    if provider_index(o, id) is .Some(i) {
+        if short && !o.provider_states[i].short_label.is_empty() { return o.provider_states[i].short_label.clone() }
+        return o.provider_states[i].label.clone()
+    }
+    if flesh.agents.resolve_provider(id, o.custom_providers) is .Some(p) {
+        return if short { p.short_label } else { p.label }
+    }
+    id.clone()
+}
+
+pub fn active_provider_name(o: flesh.agents.Orchestrator) -> str {
+    provider_name(o, flesh.agents.orchestrator_active_provider_id(o), false)
+}
+
+pub fn active_model_name(o: flesh.agents.Orchestrator, model: str) -> str {
+    let id = flesh.agents.orchestrator_active_provider_id(o)
+    if flesh.agents.is_core_provider(id) {
+        return flesh.agents.settings_model_label(o.settings, o.active_agent, model)
+    }
+    if provider_index(o, id) is .Some(i) {
+        return flesh.agents.model_display_label_in(o.provider_states[i].models, model)
+    }
+    if model.is_empty() { "Default" } else { model.clone() }
+}
+
+fn pick_provider(mut s: FleshState, id: str, model: str) {
+    s.orch.active_provider_id = id.clone()
+    s.orch.active_agent = flesh.agents.provider_legacy_kind(id)
+    if !model.is_empty() {
+        if flesh.agents.is_core_provider(id) {
+            flesh.agents.settings_set_model(mut s.orch.settings, s.orch.active_agent, model)
+        } else if provider_index(s.orch, id) is .Some(i) {
+            s.orch.provider_states[i].default_model = model.clone()
+        }
+    }
+    s.picker_top = false
+    s.picker_search_field.set("")
+    s.show_agent_picker = false
+    s.status_banner = "${active_provider_name(s.orch)} · ${active_model_name(s.orch, flesh.agents.orchestrator_active_model(s.orch))}"
+}
+
+fn reset_acp(mut s: FleshState) {
+    s.acp_open = false
+    s.acp = flesh.agents.AcpProviderConfig { id: "", name: "", command: "" }
+    s.acp_probe_current = false
+    s.acp_probe_result = ""
+    s.provider_error = ""
+}
+
+fn edit_acp(mut s: FleshState, id: str) {
+    if !s.provider_pending.is_empty() { return }
+    reset_acp(mut s)
+    if !id.is_empty() {
+        let .Some(i) = provider_index(s.orch, id) else { return }
+        let p = s.orch.provider_states[i].clone()
+        if p.category != "custom_acp" { return }
+        s.acp = flesh.agents.AcpProviderConfig {
+            id: p.id
+            name: p.label
+            command: p.command
+            args: p.args
+            env: p.env_redacted
+            enabled: p.enabled
+            default_model: p.default_model
+            models: p.models
+            auth_method_id: p.auth_method_id
+            accent_color: p.accent_color
+        }
+    }
+    s.acp_open = true
+}
+
+fn provider_notice(mut v: ui.View<Msg>, th: Theme, message: str, failed: bool) {
+    if message.is_empty() { return }
+    let st = v.style(ui.Style {
+        bg: .Some(if failed { th.danger_bg } else { th.vital_bg })
+        pad: ui.Insets.all(8.0)
+        radius: 8.0
+    })
+    let w = v.width()
+    let content_w = if w < 780.0f32 { w - 76.0f32 } else { w - 332.0f32 }
+    v.col("notice", ui.Box { style: st }) { mut v =>
+        flesh_wrapped_text(mut v, "text", message, content_w, ui.Font.sized(12.0, FACE_BODY_MED), if failed { th.danger_text } else { th.vital }, .Start)
+    }
+}
+
+fn acp_field(mut v: ui.View<Msg>, th: Theme, field: str, index: u64, hint: str, value: str) {
+    flesh_plain_field(mut v, th, field, hint, value, { move txt =>
+        Msg.AcpInput { field: field.clone(), index, value: move txt }
+    })
+}
+
+fn draw_acp_editor(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
+    let title = if s.acp.id.is_empty() { "Add Custom ACP" } else { "Edit Custom ACP" }
+    let body = style_body(mut v, th)
+    let muted = style_muted(mut v, th)
+    let line = style_hairline(mut v, th)
+    flesh_card(mut v, th, "acp_editor", title, "Runs on this daemon with your account’s permissions.") { mut v =>
+        if s.provider_pending == "save" || s.provider_pending == "delete" {
+            v.text("pending", if s.provider_pending == "save" { "Saving provider…" } else { "Deleting provider…" }, muted)
+        } else {
+            v.row("identity", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                v.text_box("label", "Display Name", .Fill, .Hug, body)
+                if !s.acp.id.is_empty() {
+                    flesh_icon_button(mut v, th, "delete", "remove", "Delete provider", false, "ghost", 30.0, Msg.DeleteAcp)
+                }
+                flesh_icon_button(mut v, th, "cancel", "close", "Cancel changes", false, "ghost", 30.0, Msg.CloseAcp)
+            }
+            acp_field(mut v, th, "name", 0u64, "My Local ACP", s.acp.name)
+            v.text("command_label", "Command", body)
+            acp_field(mut v, th, "command", 0u64, "Executable path or name, e.g. npx", s.acp.command)
+            v.rect("args_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
+            v.row("args_header", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("title", "Arguments", body)
+                flesh_icon_button(mut v, th, "add", "plus", "Add argument", false, "ghost", 30.0, Msg.AddAcpArg)
+            }
+            for i in 0..s.acp.args.len() {
+                v.row("arg_$i", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    acp_field(mut v, th, "arg", i, "One literal argument", s.acp.args[i])
+                    flesh_icon_button(mut v, th, "remove", "remove", "Remove argument ${i + 1u64}", false, "ghost", 30.0, Msg.RemoveAcpArg(i))
+                }
+            }
+            v.rect("env_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
+            v.row("env_header", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text_box("title", "Environment Variables", .Fill, .Hug, body)
+                flesh_icon_button(mut v, th, "add", "plus", "Add environment variable", false, "ghost", 30.0, Msg.AddAcpEnv)
+            }
+            for i in 0..s.acp.env.len() {
+                let e = s.acp.env[i].clone()
+                let saved = false
+                if e.sensitive && provider_index(s.orch, s.acp.id) is .Some(pi) {
+                    let redacted = s.orch.provider_states[pi].env_redacted.clone()
+                    for j in 0..redacted.len() {
+                        if redacted[j].name == e.name && redacted[j].sensitive { saved = true }
+                    }
+                }
+                v.col("env_$i", ui.Box { gap: 5.0 }) { mut v =>
+                    v.row("key_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                        acp_field(mut v, th, "key", i, "NAME", e.name)
+                        v.text("sensitive", "Sensitive", muted)
+                        flesh_mini_toggle(mut v, th, "mask", "Sensitive value", e.sensitive, Msg.ToggleAcpSensitive(i))
+                        flesh_icon_button(mut v, th, "remove", "remove", "Remove variable ${i + 1u64}", false, "ghost", 30.0, Msg.RemoveAcpEnv(i))
+                    }
+                    acp_field(mut v, th, "value", i, if saved { "•••• (saved)" } else { "Value" }, e.value)
+                }
+            }
+            v.rect("options_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
+            v.text("model_label", "Default Model", body)
+            acp_field(mut v, th, "model", 0u64, "Optional · use the agent default", s.acp.default_model)
+            v.text("auth_label", "Auth Method ID", body)
+            acp_field(mut v, th, "auth", 0u64, "Optional · authentication method", s.acp.auth_method_id)
+            if !s.provider_error.is_empty() {
+                provider_notice(mut v, th, s.provider_error, true)
+            } else if !s.acp_probe_result.is_empty() {
+                provider_notice(mut v, th, s.acp_probe_result, false)
+            }
+            if s.provider_pending == "probe" {
+                v.text("testing", "Testing connection…", muted)
+            } else {
+                v.row("actions", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                    flesh_button(mut v, th, "test", "Test Connection", "secondary", Msg.ProbeAcp)
+                    flesh_button(mut v, th, "save", "Save Provider", "primary", Msg.SaveAcp)
+                }
+            }
+        }
+    }
+}
+
+fn draw_provider_catalog(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
+    if s.acp_open {
+        draw_acp_editor(s, mut v, th)
+        return
+    }
+    let body = style_body(mut v, th)
+    let muted = style_muted(mut v, th)
+    let line = style_hairline(mut v, th)
+    let active = flesh.agents.orchestrator_active_provider_id(s.orch)
+    flesh_card(mut v, th, "harnesses", "Harnesses", "Availability and commands on this daemon") { mut v =>
+        flesh_button(mut v, th, "add_acp", "+ Add ACP Provider", "secondary", Msg.EditAcp(""))
+        provider_notice(mut v, th, s.provider_error, true)
+        for group in 0..2u64 {
+            let count = 0u64
+            for i in 0..s.orch.provider_states.len() {
+                let p = s.orch.provider_states[i].clone()
+                let custom = p.category == "custom_acp"
+                let available = p.installed || custom || p.id == active
+                if available != (group == 0u64) { continue }
+                if !available {
+                    count += 1u64
+                    if !s.show_available_providers { continue }
+                }
+                let badge = if custom { "Custom ACP" } else if p.driver == "acp" { "ACP" } else { "CLI" }
+                let hint = if custom { p.command.clone() } else { "${p.command} ${std.text.join(p.args, " ")}" }
+                v.row("h_${p.id}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    usage_provider_glyph(s, mut v, th, "glyph", p.id)
+                    v.col("info", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        v.row("title", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                            v.text_box("name", p.label, .Fill, .Hug, if available { body } else { muted })
+                            flesh_badge(mut v, th, "type", badge, "muted")
+                        }
+                        let status = if p.id == active { "Active · " } else if p.installed { "Installed · " } else { "" }
+                        v.text_box("hint", "$status$hint", .Fill, .Hug, muted)
+                    }
+                    if custom {
+                        flesh_icon_button(mut v, th, "edit", "pen", "Edit ${p.label}", false, "ghost", 30.0, Msg.EditAcp(p.id.clone()))
+                    }
+                    flesh_mini_toggle(mut v, th, "enabled", "Enable ${p.label}", p.enabled, Msg.ToggleProvider { id: p.id.clone(), enabled: !p.enabled })
+                }
+            }
+            if count > 0u64 {
+                v.rect("presets_line", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
+                flesh_button(mut v, th, "more", if s.show_available_providers { "Hide unavailable presets" } else { "Show $count unavailable presets" }, "ghost", Msg.ToggleAvailableProviders)
+            }
+        }
+    }
+}
+
 fn draw_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
     let sec_st = style_section_label(mut v, th)
     let title_st = style_title(mut v, th)
@@ -1757,7 +2008,10 @@ fn draw_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                 if stab == 0u64 {
                     draw_environments_tab(s, mut v, th)
                 } else if stab == 1u64 {
-                    // Tab 1: Providers & Priority-Ordered Models (T3 Code style)
+                    // Registry changes apply only to the daemon serving this workspace.
+                    if !settings_is_remote(s) && !settings_is_project_scoped(s) {
+                        draw_provider_catalog(s, mut v, th)
+                    }
                     let harnesses: Vec<flesh.agents.AgentKind> = [
                         flesh.agents.AgentKind.Claude,
                         flesh.agents.AgentKind.Antigravity,
@@ -1783,7 +2037,7 @@ fn draw_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                     let total_hidden = all_models.len() - total_enabled
 
                     // Provider selector card
-                    flesh_card(mut v, th, "card_providers", "Providers", "Choose a provider to manage its model catalog, priority order, and visibility") { mut v =>
+                    flesh_card(mut v, th, "card_providers", "Model catalogs", "Choose a harness to manage model priority and visibility") { mut v =>
                         let p_cols: Vec<ui.GridTrack> = if is_mobile {
                             [ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0)]
                         } else {
@@ -3154,6 +3408,86 @@ fn draw_picker_mobile_controls(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
     }
 }
 
+fn picker_providers(o: flesh.agents.Orchestrator, active: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in 0..o.provider_states.len() {
+        let p = o.provider_states[i].clone()
+        if p.id == active || (p.enabled && (p.installed || p.category == "custom_acp" || p.id == "shell")) {
+            ids.push(p.id.clone())
+        }
+    }
+    // Before the first daemon snapshot (and on legacy peers), use PATH detection.
+    if o.provider_states.is_empty() {
+        ids = o.available_agents.clone()
+        if !ids.contains("shell") { ids.push("shell") }
+    }
+    if !ids.contains(active) { ids.push(active.clone()) }
+    ids
+}
+
+fn picker_models(o: flesh.agents.Orchestrator, id: str) -> Vec<flesh.agents.ModelOption> {
+    if flesh.agents.is_core_provider(id) {
+        return flesh.agents.settings_enabled_models_for(o.settings, flesh.agents.provider_legacy_kind(id))
+    }
+    let opts: Vec<flesh.agents.ModelOption> = []
+    if provider_index(o, id) is .Some(i) {
+        opts = o.provider_states[i].models.filter { m => m.enabled }
+        let model = o.provider_states[i].default_model.clone()
+        let found = false
+        for j in 0..opts.len() {
+            if opts[j].id == model { found = true }
+        }
+        if !found && !model.is_empty() { opts.push(flesh.agents.ModelOption { id: model.clone(), label: model }) }
+    }
+    opts
+}
+
+fn draw_provider_grid(s: FleshState, mut v: ui.View<Msg>, th: Theme, ids: Vec<str>, active: str, selected: ui.StyleId, idle: ui.StyleId) {
+    v.grid("up_grid", ui.Box { w: .Fill, gap: 3.0 }, [ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0)]) { mut v =>
+        draw_provider_choices(s, mut v, th, ids, active, selected, idle)
+    }
+}
+
+fn draw_provider_choices(s: FleshState, mut v: ui.View<Msg>, th: Theme, ids: Vec<str>, active: str, selected: ui.StyleId, idle: ui.StyleId) {
+    let body = style_body(mut v, th)
+    let muted = style_muted(mut v, th)
+    v.row("top", ui.Box { align: .Center, style: if s.picker_top { selected } else { idle } }) { mut v =>
+        v.on_click(Msg.PickerTop)
+        v.text_box("label", "★ Top", .Fill, .Hug, body)
+    }
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        let current = id == active
+        v.row("provider_$id", ui.Box { align: .Center, gap: 5.0, style: if current && !s.picker_top { selected } else { idle } }) { mut v =>
+            v.on_click(Msg.SelectProvider(id.clone()))
+            v.describe(0u8, provider_name(s.orch, id, false))
+            v.text_box("label", settings_truncate_label(provider_name(s.orch, id, true), 16u64), .Fill, .Hug, if current { body } else { muted })
+            if current { flesh_check_icon(mut v, th, "active") }
+        }
+    }
+}
+
+fn draw_picker_rows(
+    s: FleshState, mut v: ui.View<Msg>, th: Theme, rows: Vec<(str, flesh.agents.ModelOption)>,
+    active: str, model: str, show_source: bool, selected: ui.StyleId, idle: ui.StyleId,
+) {
+    let body = style_body(mut v, th)
+    let muted = style_muted(mut v, th)
+    if rows.is_empty() { v.text_box("empty", "No matching models", .Fill, .Hug, muted) }
+    for i in 0..rows.len() {
+        let (id, opt) = rows[i].clone()
+        let current = id == active && opt.id == model
+        v.row_ix(i, ui.Box { align: .Center, gap: 6.0, style: if current { selected } else { idle } }) { mut v =>
+            v.on_click(Msg.SelectProviderModel { id: id.clone(), model: opt.id.clone() })
+            v.text_box("name", opt.label, .Fill, .Hug, body)
+            if current { flesh_check_icon(mut v, th, "check") }
+            if show_source {
+                v.text_box("source", settings_truncate_label(provider_name(s.orch, id, true), 16u64), .Fixed(88.0), .Hug, muted)
+            }
+        }
+    }
+}
+
 fn draw_unified_model_dialog(
     s: FleshState,
     mut v: ui.View<Msg>,
@@ -3173,6 +3507,9 @@ fn draw_unified_model_dialog(
         border: .Some(ui.Color.with_alpha(th.border_strong, reveal_alpha))
         border_w: 1.0
         radius: 15.0
+        shadow_blur: 0.0
+        shadow_dy: 4.0
+        shadow_alpha: theme_shadow(th, 0.38f32) * reveal_alpha
     })
     let row_idle_st = v.style(ui.Style {
         bg: .None
@@ -3187,25 +3524,15 @@ fn draw_unified_model_dialog(
         radius: 7.0
         pad: ui.Insets.xy(10.0, 7.0)
     })
-    let chk_st = v.style(ui.Style {
-        color: .Some(th.fg_primary)
-        font: ui.Font.sized(12.5, FACE_BODY_SEMI)
-    })
     let tag_st = v.style(ui.Style {
         color: .Some(th.fg_muted)
         font: ui.Font.sized(11.0, FACE_BODY_REG)
     })
 
     let q = s.picker_search_field.value.trim().lower()
-    let tab_labels: Vec<str> = ["★ Top", "Claude", "Codex", "Antigravity", "OpenCode", "Shell"]
-    let tab_short: Vec<str> = ["★", "Claude", "Codex", "AGY", "OC", "Sh"]
-    let all_kinds: Vec<flesh.agents.AgentKind> = [
-        flesh.agents.AgentKind.Claude,
-        flesh.agents.AgentKind.Codex,
-        flesh.agents.AgentKind.Antigravity,
-        flesh.agents.AgentKind.OpenCode,
-        flesh.agents.AgentKind.Shell,
-    ]
+    let active = flesh.agents.orchestrator_active_provider_id(s.orch)
+    let ids = picker_providers(s.orch, active)
+    let show_source = s.picker_top || !q.is_empty()
     let efforts: Vec<(str, str)> = [
         ("low", "Low"),
         ("medium", "Medium"),
@@ -3213,43 +3540,20 @@ fn draw_unified_model_dialog(
         ("xhigh", "Extra"),
     ]
 
-    // Collect matching (AgentKind, ModelOption) pairs for the active tab or search query
-    let shown_rows: Vec<(flesh.agents.AgentKind, flesh.agents.ModelOption)> = []
-    if !q.is_empty() {
-        for ki in 0..all_kinds.len() {
-            let k = all_kinds[ki]
-            let klbl = flesh.agents.agent_label(k).lower()
-            let opts = flesh.agents.settings_enabled_models_for(s.orch.settings, k)
-            for oi in 0..opts.len() {
-                let opt = opts[oi].clone()
-                if opt.label.lower().contains(q)
-                    || opt.id.lower().contains(q)
-                    || klbl.contains(q)
-                {
-                    if shown_rows.len() < 16u64 {
-                        shown_rows.push((k, move opt))
-                    }
-                }
-            }
+    // Keep an explicit default row for harnesses that choose their own model.
+    let shown_rows: Vec<(str, flesh.agents.ModelOption)> = []
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        if !show_source && id != active { continue }
+        let opts = picker_models(s.orch, id)
+        if opts.is_empty() {
+            opts.push(flesh.agents.ModelOption { id: "", label: "Harness default" })
         }
-    } else if s.picker_tab == 0u64 {
-        // ★ Top: priority #1 (and #2 for major harnesses) across ALL providers — one click switches both harness & model
-        for ki in 0..all_kinds.len() {
-            let k = all_kinds[ki]
-            let opts = flesh.agents.settings_enabled_models_for(s.orch.settings, k)
-            let take = if k == flesh.agents.AgentKind.Shell { 1u64 } else if opts.len() > 2u64 { 2u64 } else { opts.len() }
-            for oi in 0..take {
-                shown_rows.push((k, opts[oi].clone()))
-            }
-        }
-    } else {
-        let ki = s.picker_tab - 1u64
-        if ki < all_kinds.len() {
-            let k = all_kinds[ki]
-            let opts = flesh.agents.settings_enabled_models_for(s.orch.settings, k)
-            let lim = if opts.len() > 16u64 { 16u64 } else { opts.len() }
-            for oi in 0..lim {
-                shown_rows.push((k, opts[oi].clone()))
+        let matches = q.is_empty() || id.contains(q) || provider_name(s.orch, id, false).lower().contains(q)
+        for j in 0..opts.len() {
+            if q.is_empty() && s.picker_top && j >= 2u64 { break }
+            if matches || opts[j].label.lower().contains(q) || opts[j].id.lower().contains(q) {
+                shown_rows.push((id.clone(), opts[j].clone()))
             }
         }
     }
@@ -3271,45 +3575,26 @@ fn draw_unified_model_dialog(
 
     v.col("unified_picker", ui.Box { w: .Fill, style: dlg_st }) { mut v =>
         if is_mobile {
-            // Compact stacked layout on phone screens
-            v.col("up_mob", ui.Box { gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
-                v.row("up_mtabs", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-                    for ti in 0..tab_short.len() {
-                        flesh_flat_button(mut v, th, "upmt_${ti}", tab_short[ti].clone(), s.picker_tab == ti && q.is_empty(), Msg.SelectPickerTab(ti))
-                    }
-                }
-                v.text_field("up_msearch", "Search models...", s.picker_search_field, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: search_st }, { move ch => Msg.PickerSearchInput(move ch) })
-                v.rect("up_msep1", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
-                // Tabs and search stay pinned. With enough height only the models scroll; on short
-                // viewports effort and permissions scroll along with them.
-                let split = max_h >= 330.0f32
-                v.scroll("up_mbody", ui.Box { w: .Fill, h: .Hug, gap: 8.0, max_h: if split { max_h - 200.0f32 } else { max_h - 88.0f32 } }) { mut v =>
-                    v.col("up_mlist", ui.Box { gap: 2.0 }) { mut v =>
-                        for ri in 0..shown_rows.len() {
-                            let (rk, ropt) = shown_rows[ri].clone()
-                            let is_cur = rk == s.orch.active_agent && ropt.id == active_model_id
-                            let rst = if is_cur { row_sel_st } else { row_idle_st }
-                            v.row_ix(ri, ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0, style: rst }) { mut v =>
-                                v.on_click(Msg.SelectModel { agent: rk, model: ropt.id.clone() })
-                                v.text("ml", ropt.label, body_st)
-                                v.row("mr", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                                    if s.picker_tab == 0u64 || !q.is_empty() {
-                                        v.text("mp", flesh.agents.agent_slug(rk), tag_st)
-                                    }
-                                    if is_cur {
-                                        v.text("mc", "✓", chk_st)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !split {
-                        draw_picker_mobile_controls(s, mut v, th)
-                    }
-                }
+            v.col("up_mob", ui.Box { gap: 6.0, pad: ui.Insets.all(8.0) }) { mut v =>
+                v.text_field("up_msearch", "Search harnesses and models…", s.picker_search_field, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: search_st }, { move ch => Msg.PickerSearchInput(move ch) })
+                let split = max_h >= 310.0f32
+                // In landscape the entire panel can scroll, including permissions.
                 if split {
-                    draw_picker_mobile_controls(s, mut v, th)
+                    v.scroll("up_mrail", ui.Box { w: .Fill, h: .Fixed(76.0) }) { mut v =>
+                        draw_provider_grid(s, mut v, th, ids, active, row_sel_st, row_idle_st)
+                    }
                 }
+                v.rect("up_msep1", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                v.scroll("up_mbody", ui.Box { w: .Fill, h: .Hug, gap: 8.0, max_h: if split { max_h - 232.0f32 } else { max_h - 66.0f32 } }) { mut v =>
+                    if !split {
+                        draw_provider_grid(s, mut v, th, ids, active, row_sel_st, row_idle_st)
+                    }
+                    v.col("up_mlist", ui.Box { gap: 2.0 }) { mut v =>
+                        draw_picker_rows(s, mut v, th, shown_rows, active, active_model_id, show_source, row_sel_st, row_idle_st)
+                    }
+                    if !split { draw_picker_mobile_controls(s, mut v, th) }
+                }
+                if split { draw_picker_mobile_controls(s, mut v, th) }
             }
         } else {
             // Desktop 3-column T3-style atomic picker: Harnesses | Search + Models | Effort Level
@@ -3317,18 +3602,7 @@ fn draw_unified_model_dialog(
             v.row("up_cols", ui.Box { w: .Fill, h: .Fixed(cols_h) }) { mut v =>
                 // Col 1: Harness rail
                 v.scroll("up_rail", ui.Box { w: .Fixed(122.0), h: .Fill, gap: 3.0, pad: ui.Insets.all(8.0) }) { mut v =>
-                    for ti in 0..tab_labels.len() {
-                        let is_t = s.picker_tab == ti && q.is_empty()
-                        let tst = if is_t { row_sel_st } else { row_idle_st }
-                        v.row_ix(ti, ui.Box { align: .Center, gap: 6.0, style: tst }) { mut v =>
-                            v.on_click(Msg.SelectPickerTab(ti))
-                            if is_t {
-                                let bar_st = v.style(ui.Style { bg: .Some(th.fg_primary), radius: 2.0 })
-                                v.rect("tb", ui.Box { w: .Fixed(2.5), h: .Fixed(13.0), style: bar_st })
-                            }
-                            v.text_box("tl", tab_labels[ti].clone(), .Fill, .Hug, if is_t { body_st } else { muted_st })
-                        }
-                    }
+                    draw_provider_choices(s, mut v, th, ids, active, row_sel_st, row_idle_st)
                 }
                 v.rect("up_vsep1", ui.Box { w: .Fixed(1.0), h: .Fill, style: sep_st })
 
@@ -3345,29 +3619,7 @@ fn draw_unified_model_dialog(
                     }
                     v.rect("up_ssep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
                     v.scroll("up_list", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets.all(6.0) }) { mut v =>
-                        if shown_rows.is_empty() {
-                            v.text_box("up_empty", "No matching models", .Fill, .Hug, muted_st)
-                        } else {
-                            for ri in 0..shown_rows.len() {
-                                let (rk, ropt) = shown_rows[ri].clone()
-                                let is_cur = rk == s.orch.active_agent && ropt.id == active_model_id
-                                let rst = if is_cur { row_sel_st } else { row_idle_st }
-                                v.row_ix(ri, ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0, style: rst }) { mut v =>
-                                    v.on_click(Msg.SelectModel { agent: rk, model: ropt.id.clone() })
-                                    v.row("ml", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                                        v.text("mn", ropt.label, body_st)
-                                        if is_cur {
-                                            flesh_check_icon(mut v, th, "mc")
-                                        }
-                                    }
-                                    if s.picker_tab == 0u64 || !q.is_empty() {
-                                        v.row("mp_col", ui.Box { w: .Fixed(84.0), align: .Center, justify: .Start }) { mut v =>
-                                            v.text_box("mp", flesh.agents.agent_label(rk), .Fill, .Hug, tag_st)
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        draw_picker_rows(s, mut v, th, shown_rows, active, active_model_id, show_source, row_sel_st, row_idle_st)
                     }
                 }
                 v.rect("up_vsep2", ui.Box { w: .Fixed(1.0), h: .Fill, style: sep_st })
@@ -3376,7 +3628,7 @@ fn draw_unified_model_dialog(
                 v.col("up_eff", ui.Box { w: .Fixed(186.0), h: .Fill }) { mut v =>
                     v.row("up_ehdr", ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                         v.text("et", "Effort Level", muted_st)
-                        v.text("em", active_model_lbl, tag_st)
+                        v.text_box("em", active_model_lbl, .Fill, .Hug, tag_st)
                     }
                     v.rect("up_esep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
                     v.scroll("up_elist", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets.all(6.0) }) { mut v =>
@@ -3615,7 +3867,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
     let dot_on = style_pulse_dot(mut v, th, true)
 
     let active_model_id = flesh.agents.orchestrator_active_model(s.orch)
-    let active_model_lbl = flesh.agents.settings_model_label(s.orch.settings, s.orch.active_agent, active_model_id)
+    let active_model_lbl = active_model_name(s.orch, active_model_id)
     let is_mobile = v.width() > 1.0f32 && v.width() < 780.0f32
 
     v.stack("app_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -3833,9 +4085,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     if !found_lbl.is_empty() {
                         found_lbl
                     } else if s.orch.is_running {
-                        "Running ${flesh.agents.agent_label(s.orch.active_agent)} (${s.orch.message_queue.len()} queued)"
+                        "Running ${active_provider_name(s.orch)} (${s.orch.message_queue.len()} queued)"
                     } else {
-                        "${flesh.agents.agent_label(s.orch.active_agent)} · Ready"
+                        "${active_provider_name(s.orch)} · Ready"
                     }
                 } else {
                     ""
@@ -4040,7 +4292,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                     let status_label = if is_run && !is_mobile { subagent_phase(ag) } else { ag.status.upper() }
                                                     flesh_badge(mut v, th, "sub_st", status_label, if is_run { "accent" } else if is_arch { "muted" } else { "ok" })
                                                     v.text("sub_hdl", "@${ag.handle}", body_st)
-                                                    v.text("sub_meta", "${ag.harness} · ${ag.model} · ${ag.effort}", muted_st)
+                                                    v.text("sub_meta", "${provider_name(s.orch, ag.harness, false)} · ${ag.model} · ${ag.effort}", muted_st)
                                                 }
                                                 v.row("sub_tr", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                                                     if is_arch {
@@ -4532,7 +4784,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     if s.show_model_picker || s.model_picker_t > 0.006f32 {
                         let mp_t = if s.show_model_picker && s.model_picker_t < 0.04f32 { 0.04f32 } else { s.model_picker_t }
                         flesh_anim_reveal(mut v, "model_picker_rev", mp_t, s.show_model_picker, picker_h, true) { mut v, alpha =>
-                            draw_unified_model_dialog(s, mut v, th, is_mobile, active_model_id.clone(), active_model_lbl.clone(), alpha, popup_h)
+                            draw_unified_model_dialog(s, mut v, th, is_mobile, active_model_id.clone(), active_model_lbl.clone(), alpha, picker_h)
                         }
                     }
 
@@ -4542,7 +4794,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                         let empty_ac: Vec<flesh.agents.AutocompleteItem> = []
                         empty_ac
                     } else {
-                        flesh.agents.compute_autocomplete_full(
+                        flesh.agents.compute_autocomplete_with_providers(
                             prompt_current_text(s),
                             s.orch.active_agent,
                             s.orch.settings,
@@ -4550,6 +4802,8 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             s.orch.store,
                             s.orch.subagents,
                             active_proj_path,
+                            s.orch.provider_states,
+                            s.orch.active_provider_id,
                         )
                     }
                     let ac_sel = if ac_items.is_empty() {
@@ -4729,7 +4983,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
 
                         // Borderless multiline live-Markdown prompt area
                         let ph = if s.orch.is_running {
-                            "Steer ${flesh.agents.agent_label(s.orch.active_agent)} (Enter) · Shift+Enter newline · Ctrl+Enter queue"
+                            "Steer ${active_provider_name(s.orch)} (Enter) · Shift+Enter newline · Ctrl+Enter queue"
                         } else {
                             "Ask anything · Markdown, @agents, $$skills, /commands · Shift+Enter newline"
                         }
@@ -4805,13 +5059,20 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             // Right: singular atomic selector (Model · Effort) + Edit Workspace pen + morphing Steer/Queue icon
                             v.row("ct_right", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                                 let eff_lbl = flesh.agents.effort_label(s.orch.settings.effort_level)
-                                let is_sh = s.orch.active_agent == flesh.agents.AgentKind.Shell
+                                let provider_id = flesh.agents.orchestrator_active_provider_id(s.orch)
+                                let is_sh = provider_id == "shell"
+                                let provider = provider_name(s.orch, provider_id, true)
+                                let title = if is_sh || active_model_id.is_empty() || is_mobile {
+                                    provider
+                                } else {
+                                    "$provider · $active_model_lbl"
+                                }
                                 flesh_dropdown_trigger(
                                     mut v,
                                     th,
                                     "model_sel",
-                                    if is_sh { "Shell" } else { active_model_lbl.clone() },
-                                    if is_sh { "" } else { eff_lbl },
+                                    settings_truncate_label(title, if is_mobile { 13u64 } else { 34u64 }),
+                                    if is_sh || is_mobile || !flesh.agents.is_core_provider(provider_id) { "" } else { eff_lbl },
                                     s.show_model_picker,
                                     false,
                                     Msg.ToggleModelPicker,
@@ -5472,6 +5733,17 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         Msg.NavBack | Msg.NavForward => true
         _ => false
     }
+    // A reply to a previously tested command must never populate a changed form.
+    let launch_changed = match msg {
+        Msg.AcpInput { field, .. } => field != "model" && field != "name"
+        Msg.AddAcpArg | Msg.RemoveAcpArg(_) | Msg.AddAcpEnv | Msg.RemoveAcpEnv(_) | Msg.ToggleAcpSensitive(_) => true
+        _ => false
+    }
+    if launch_changed {
+        s.acp_probe_current = false
+        s.acp_probe_result = ""
+        s.provider_error = ""
+    }
     let keep_tip = match msg {
         Msg.TooltipShow { .. }
         | Msg.ToggleSettingsProjectMenu
@@ -5664,18 +5936,10 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             }
         }
         Msg.NavBack => {
-            if nav_can_back(s) {
-                s.nav_cursor -= 1i64
-                let r = s.nav_history[s.nav_cursor.to_u64()].clone()
-                nav_apply_route(mut s, r)
-            }
+            let _ = nav_step(mut s, -1i32)
         }
         Msg.NavForward => {
-            if nav_can_forward(s) {
-                s.nav_cursor += 1i64
-                let r = s.nav_history[s.nav_cursor.to_u64()].clone()
-                nav_apply_route(mut s, r)
-            }
+            let _ = nav_step(mut s, 1i32)
         }
         Msg.SidebarResizeHover(hovered) => {
             s.sidebar_resize_hover = hovered
@@ -5973,6 +6237,47 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.show_settings = false
             s.status_banner = "${if s.orch.settings.no_gore { "Created" } else { "Grafted" }} & adapted ${flesh.project.project_kind_label(kind)} workspace"
         }
+        Msg.SelectProvider(id) => pick_provider(mut s, id, "")
+        Msg.SelectProviderModel { id, model } => {
+            pick_provider(mut s, id, model)
+            s.show_model_picker = false
+        }
+        Msg.ToggleAvailableProviders => { s.show_available_providers = !s.show_available_providers }
+        Msg.EditAcp(id) => edit_acp(mut s, id)
+        Msg.CloseAcp => reset_acp(mut s)
+        // The daemon-backed frontends handle these through provider_rpc.
+        Msg.ToggleProvider { .. } | Msg.ProbeAcp | Msg.SaveAcp | Msg.DeleteAcp => {}
+        Msg.AcpInput { field, index, value } => {
+            match field {
+                "name" => { s.acp.name = value }
+                "command" => { s.acp.command = value }
+                "model" => { s.acp.default_model = value }
+                "auth" => { s.acp.auth_method_id = value }
+                "arg" => { if index < s.acp.args.len() { s.acp.args[index] = value } }
+                "key" => { if index < s.acp.env.len() { s.acp.env[index].name = value } }
+                "value" => { if index < s.acp.env.len() { s.acp.env[index].value = value } }
+                _ => {}
+            }
+        }
+        Msg.AddAcpArg => { s.acp.args.push("") }
+        Msg.RemoveAcpArg(i) => {
+            let args: Vec<str> = []
+            for j in 0..s.acp.args.len() {
+                if j != i { args.push(s.acp.args[j].clone()) }
+            }
+            s.acp.args = move args
+        }
+        Msg.AddAcpEnv => { s.acp.env.push(flesh.agents.AcpEnvVar { name: "" }) }
+        Msg.RemoveAcpEnv(i) => {
+            let env: Vec<flesh.agents.AcpEnvVar> = []
+            for j in 0..s.acp.env.len() {
+                if j != i { env.push(s.acp.env[j].clone()) }
+            }
+            s.acp.env = move env
+        }
+        Msg.ToggleAcpSensitive(i) => {
+            if i < s.acp.env.len() { s.acp.env[i].sensitive = !s.acp.env[i].sensitive }
+        }
         Msg.SelectAgent(kind) => {
             flesh.agents.orchestrator_select_agent(mut s.orch, kind)
             s.show_agent_picker = false
@@ -6040,6 +6345,10 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                 s.show_settings_project_menu = false
             } else if s.show_settings_machine_menu {
                 s.show_settings_machine_menu = false
+            } else if s.show_usage && s.usage_provider_menu {
+                s.usage_provider_menu = false
+            } else if s.show_settings && s.acp_open && s.settings_tab == 1u64 {
+                reset_acp(mut s)
             } else if is_any_radial_open(s) {
                 s.ctx_menu_open = false
                 s.sub_ctx_open = false
@@ -6054,7 +6363,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                     let e: Vec<flesh.agents.AutocompleteItem> = []
                     e
                 } else {
-                    flesh.agents.compute_autocomplete_full(
+                    flesh.agents.compute_autocomplete_with_providers(
                         prompt_current_text(s),
                         s.orch.active_agent,
                         s.orch.settings,
@@ -6062,6 +6371,8 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                         s.orch.store,
                         s.orch.subagents,
                         ap,
+                        s.orch.provider_states,
+                        s.orch.active_provider_id,
                     )
                 }
                 if !ac.is_empty() {
@@ -6100,8 +6411,8 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                 }
             }
         }
-        Msg.SelectPickerTab(tab) => {
-            s.picker_tab = tab
+        Msg.PickerTop => {
+            s.picker_top = true
             s.picker_search_field.set("")
         }
         Msg.PickerSearchInput(ch) => {
@@ -6129,6 +6440,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.show_mobile_drawer = false
         }
         Msg.CloseSettings => {
+            reset_acp(mut s)
             s.show_settings = false
             s.show_project_settings = false
             s.show_mobile_drawer = false
@@ -6146,13 +6458,16 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.sub_ctx_open = false
         }
         Msg.CloseUsage => {
+            s.usage_provider_menu = false
             s.show_usage = false
             s.show_mobile_drawer = false
         }
         Msg.SelectUsageTab(tab) => {
             s.usage_tab = tab
         }
+        Msg.ToggleUsageProviderMenu => { s.usage_provider_menu = !s.usage_provider_menu }
         Msg.SetUsageProviderFilter(pf) => {
+            s.usage_provider_menu = false
             s.usage_provider_filter = pf
         }
         Msg.ToggleUsageDirection => {
@@ -6445,7 +6760,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                 } else {
                     let out = flesh.agents.orchestrator_submit_message(mut s.orch, flesh.agents.PromptReq {
                         prompt: prompt.clone()
-                        agent: flesh.agents.agent_slug(s.orch.active_agent)
+                        agent: flesh.agents.orchestrator_active_provider_id(s.orch)
                         model: flesh.agents.orchestrator_active_model(s.orch)
                         mode: "steer"
                         attachments: move atts
@@ -6484,7 +6799,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                 } else {
                     let out = flesh.agents.orchestrator_submit_message(mut s.orch, flesh.agents.PromptReq {
                         prompt: prompt.clone()
-                        agent: flesh.agents.agent_slug(s.orch.active_agent)
+                        agent: flesh.agents.orchestrator_active_provider_id(s.orch)
                         model: flesh.agents.orchestrator_active_model(s.orch)
                         mode: "queue"
                         attachments: move atts
@@ -6885,7 +7200,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         }
         Msg.AutocompleteNext => {
             let ap = flesh.agents.orchestrator_active_profile(s.orch).path
-            let items = flesh.agents.compute_autocomplete_full(
+            let items = flesh.agents.compute_autocomplete_with_providers(
                 prompt_current_text(s),
                 s.orch.active_agent,
                 s.orch.settings,
@@ -6893,6 +7208,8 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                 s.orch.store,
                 s.orch.subagents,
                 ap,
+                s.orch.provider_states,
+                s.orch.active_provider_id,
             )
             if !items.is_empty() {
                 s.ac_selected = (s.ac_selected + 1u64) % items.len()
@@ -6900,7 +7217,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         }
         Msg.AutocompletePrev => {
             let ap = flesh.agents.orchestrator_active_profile(s.orch).path
-            let items = flesh.agents.compute_autocomplete_full(
+            let items = flesh.agents.compute_autocomplete_with_providers(
                 prompt_current_text(s),
                 s.orch.active_agent,
                 s.orch.settings,
@@ -6908,6 +7225,8 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                 s.orch.store,
                 s.orch.subagents,
                 ap,
+                s.orch.provider_states,
+                s.orch.active_provider_id,
             )
             if !items.is_empty() {
                 s.ac_selected = if s.ac_selected == 0u64 { items.len() - 1u64 } else { s.ac_selected - 1u64 }
@@ -6915,7 +7234,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         }
         Msg.AutocompleteAccept(idx) => {
             let ap = flesh.agents.orchestrator_active_profile(s.orch).path
-            let items = flesh.agents.compute_autocomplete_full(
+            let items = flesh.agents.compute_autocomplete_with_providers(
                 prompt_current_text(s),
                 s.orch.active_agent,
                 s.orch.settings,
@@ -6923,6 +7242,8 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                 s.orch.store,
                 s.orch.subagents,
                 ap,
+                s.orch.provider_states,
+                s.orch.active_provider_id,
             )
             if idx < items.len() {
                 let ins = items[idx].insert_text.clone()

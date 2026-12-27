@@ -50,6 +50,9 @@ pub struct WorkspaceSnapshot {
     pub notifications: Vec<UserNotification> = []
     pub attachment_dir: str = ".flesh-attachments"
     pub next_attachment_id: u64 = 1
+    pub providers: Vec<ProviderStateDto> = []
+    /// Registry id of the active provider; `active_agent` keeps its label for older clients
+    pub active_provider_id: str = ""
 }
 
 @derive(std.Json, Eq)
@@ -227,6 +230,16 @@ pub struct Orchestrator {
     pub next_notify_seq: u64 = 1
     pub attachment_dir: str = ".flesh-attachments"
     pub next_attachment_id: u64 = 1
+    /// Read through `orchestrator_active_provider_id`
+    pub active_provider_id: str = ""
+    /// Custom ACP configs with every sensitive env value blanked
+    pub custom_providers: Vec<AcpProviderConfig> = []
+    pub provider_prefs: Vec<ProviderPref> = []
+    /// Never copied into a snapshot or log
+    pub provider_secrets: Vec<ProviderSecret> = []
+    pub provider_probes: Vec<ProviderProbe> = []
+    /// Remote clients only: provider views from the last daemon snapshot
+    pub provider_states: Vec<ProviderStateDto> = []
 }
 
 fn probe_agents() -> Vec<str> needs { AgentRunner } {
@@ -249,8 +262,9 @@ fn sync_console_logs(mut o: Orchestrator, label: str) {
 }
 
 fn sync_agent_badges(mut o: Orchestrator) {
-    let m = model_display_label(o.active_agent, settings_model_for(o.settings, o.active_agent))
-    let a = agent_label(o.active_agent)
+    let def = provider_or_placeholder(o, "")
+    let m = provider_model_label(o, def.id, orchestrator_active_model(o))
+    let a = provider_label(def)
     flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/name", flesh.a2ui.json_str("$a · $m"))
     flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/badge", flesh.a2ui.json_str("$a ($m) · Ready"))
 }
@@ -1187,14 +1201,15 @@ pub fn orchestrator_set_goal(mut o: Orchestrator, raw_text: str) -> SubmitOutcom
 
     // If idle and nothing is queued, immediately dispatch Round 1 to pursue the goal
     if !o.is_running && o.message_queue.is_empty() {
-        let kind = if o.active_agent == AgentKind.Shell { AgentKind.Claude } else { o.active_agent }
-        let model = settings_model_for(o.settings, kind)
+        let active_id = orchestrator_active_provider_id(o)
+        let provider_id = if active_id == "shell" { "claude" } else { active_id }
+        let model = orchestrator_provider_model(o, o.settings, provider_id)
         let qid = o.next_queue_id
         o.next_queue_id += 1u64
         o.message_queue.push(QueuedMessage {
             id: qid
             prompt: "Pursue this persistent goal end-to-end and do not stop until it is 100% achieved and verified:\n$txt"
-            agent: agent_slug(kind)
+            agent: provider_id
             model
             mode: "queue"
         })
@@ -1336,6 +1351,7 @@ pub fn discover_and_merge_models(mut s: HarnessSettings, home_dir: str) needs { 
 pub fn orchestrator_refresh_models(mut o: Orchestrator) needs { std.sys.Fs, AgentRunner } {
     discover_and_merge_models(mut o.settings, o.home_dir.clone())
     save_settings_disk(o.home_dir, o.settings)
+    orchestrator_refresh_providers(mut o)
     let total = o.settings.claude_models.len() + o.settings.agy_models.len() + o.settings.codex_models.len() + o.settings.opencode_models.len()
     o.logs.push("Refreshed provider model catalogs ($total models across 4 providers)")
     sync_agent_badges(mut o)
@@ -1881,6 +1897,8 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orc
     let saved_goals = load_saved_goals(home_dir)
     let saved_rules = load_saved_approval_rules(home_dir)
     let next_rule_seq = saved_rules.len() + 1u64
+    let (custom_providers, provider_prefs, provider_secrets) = load_saved_providers(home_dir)
+    let provider_probes = probe_providers(custom_providers)
     let saved_scheds = load_saved_schedules(home_dir)
     let next_sched_seq = saved_scheds.len() + 1u64
     Orchestrator {
@@ -1911,6 +1929,11 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orc
         schedules: move saved_scheds
         next_schedule_seq: next_sched_seq
         attachment_dir: move att_dir
+        active_provider_id: agent_slug(active_agent)
+        custom_providers: move custom_providers
+        provider_prefs: move provider_prefs
+        provider_secrets: move provider_secrets
+        provider_probes: move provider_probes
     }
 }
 
@@ -1927,7 +1950,7 @@ pub fn orchestrator_active_profile(o: Orchestrator) -> flesh.project.Profile {
 }
 
 pub fn orchestrator_active_model(o: Orchestrator) -> str {
-    settings_model_for(o.settings, o.active_agent)
+    orchestrator_provider_model(o, o.settings, orchestrator_active_provider_id(o))
 }
 
 pub fn orchestrator_locked_keys(o: Orchestrator) -> Vec<str> {
@@ -2273,33 +2296,28 @@ pub fn orchestrator_select_project(mut o: Orchestrator, idx: u64) {
 }
 
 pub fn orchestrator_select_agent(mut o: Orchestrator, kind: AgentKind) {
-    o.active_agent = kind
-    let m = model_display_label(kind, orchestrator_active_model(o))
-    o.logs.push("Active vessel -> ${agent_label(kind)} ($m)")
-    sync_agent_badges(mut o)
-    sync_console_logs(mut o, "${agent_label(kind)} ($m) · Ready")
+    if orchestrator_select_provider(mut o, agent_slug(kind)) is .Err(e) { reject_provider(mut o, e) }
 }
 
 pub fn orchestrator_select_model(mut o: Orchestrator, agent_override: str, model: str) needs { std.sys.Fs } {
-    let kind = if agent_override.is_empty() { o.active_agent } else { parse_agent_kind(agent_override) }
-    if !agent_override.is_empty() {
-        o.active_agent = kind
-    }
-    if !model.is_empty() {
-        settings_set_model(mut o.settings, kind, model)
-    }
-    save_settings_disk(o.home_dir, o.settings)
-    let eff_model = settings_model_for(o.settings, kind)
-    let m_lbl = settings_model_label(o.settings, kind, eff_model)
-    o.logs.push("Active agent -> ${agent_label(kind)} · $m_lbl (${effort_label(o.settings.effort_level)})")
-    sync_agent_badges(mut o)
-    sync_console_logs(mut o, "${agent_label(o.active_agent)} ($m_lbl) · Ready")
+    if orchestrator_select_provider_model(mut o, agent_override, model) is .Err(e) { reject_provider(mut o, e) }
+}
+
+/// Makes a refused provider visible in the console, for callers that cannot return an error.
+fn reject_provider(mut o: Orchestrator, reason: str) {
+    o.logs.push("✕ $reason")
+    sync_console_logs(mut o, reason)
+}
+
+fn failed_directive(mut o: Orchestrator, reason: str) -> AgentRunResult {
+    reject_provider(mut o, reason)
+    AgentRunResult { ok: false, exit_code: -1i32, stdout: "", stderr: reason.clone(), extracted_a2ui: [], summary: reason.clone() }
 }
 
 pub fn orchestrator_set_effort(mut o: Orchestrator, effort: str) needs { std.sys.Fs } {
     o.settings.effort_level = effort.clone()
     save_settings_disk(o.home_dir, o.settings)
-    let m_lbl = settings_model_label(o.settings, o.active_agent, orchestrator_active_model(o))
+    let m_lbl = provider_model_label(o, orchestrator_active_provider_id(o), orchestrator_active_model(o))
     o.logs.push("Effort level -> ${effort_label(effort)} ($m_lbl)")
     sync_agent_badges(mut o)
 }
@@ -2341,33 +2359,44 @@ fn build_skill_context(skills: Vec<SkillInfo>, names: Vec<str>) -> (str, Vec<str
 }
 
 pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override: str) -> AgentRunResult needs { std.sys.Fs, AgentRunner } {
-    let kind = if agent_override.is_empty() { o.active_agent } else { parse_agent_kind(agent_override) }
-    o.active_agent = kind
-    let prof = orchestrator_active_profile(o)
-    let model = settings_model_for(o.settings, kind)
     let directive = parse_prompt_directive(prompt)
+    // `/agent` must work even when the active provider can no longer run
+    if directive is PromptDirective.Agent { arg } {
+        return match orchestrator_select_provider(mut o, arg) {
+            .Ok(next) => {
+                let msg = "Switched active vessel -> $next"
+                AgentRunResult { ok: true, exit_code: 0i32, stdout: msg.clone(), stderr: "", extracted_a2ui: [], summary: msg }
+            }
+            .Err(e) => failed_directive(mut o, e)
+        }
+    }
+    let def = match orchestrator_resolve_provider(o, agent_override) {
+        .Ok(d) => d
+        .Err(e) => return failed_directive(mut o, e)
+    }
+    let kind = provider_legacy_kind(def.id)
+    let vessel = provider_label(def)
+    set_active_provider(mut o, def.id)
+    let prof = orchestrator_active_profile(o)
+    let model = orchestrator_provider_model(o, o.settings, def.id)
+    let model_lbl = provider_model_label(o, def.id, model)
 
     match move directive {
         PromptDirective.Model { arg } => {
             if arg.is_empty() {
-                let ms = models_for_agent(kind)
+                let ms = provider_models(o, o.settings, def.id)
                 let names: Vec<str> = []
                 for i in 0..ms.len() { names.push("${ms[i].label} (${ms[i].id})") }
-                let msg = "Models for ${agent_label(kind)}: ${std.text.join(names, ", ")}"
+                let msg = "Models for $vessel: ${std.text.join(names, ", ")}"
                 o.logs.push(msg.clone())
                 sync_console_logs(mut o, msg)
                 return AgentRunResult { ok: true, exit_code: 0i32, stdout: msg.clone(), stderr: "", extracted_a2ui: [], summary: msg }
             }
-            orchestrator_select_model(mut o, agent_slug(kind), arg)
-            let msg = "Switched ${agent_label(kind)} model -> ${model_display_label(kind, arg)}"
+            if orchestrator_select_provider_model(mut o, def.id, arg) is .Err(e) { return failed_directive(mut o, e) }
+            let msg = "Switched $vessel model -> ${provider_model_label(o, def.id, arg)}"
             return AgentRunResult { ok: true, exit_code: 0i32, stdout: msg.clone(), stderr: "", extracted_a2ui: [], summary: msg }
         }
-        PromptDirective.Agent { arg } => {
-            let next_kind = parse_agent_kind(arg)
-            orchestrator_select_agent(mut o, next_kind)
-            let msg = "Switched active vessel -> ${agent_label(next_kind)}"
-            return AgentRunResult { ok: true, exit_code: 0i32, stdout: msg.clone(), stderr: "", extracted_a2ui: [], summary: msg }
-        }
+        PromptDirective.Agent { .. } => return failed_directive(mut o, "unreachable agent directive")
         PromptDirective.ListSkills => {
             let names: Vec<str> = []
             for i in 0..o.skills.len() {
@@ -2411,8 +2440,8 @@ pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override:
             let sys = if skill_ctx.is_empty() { base_sys } else if base_sys.is_empty() { skill_ctx } else { "$base_sys\n\n$skill_ctx" }
             let eff_prompt = if rest.is_empty() { "Apply skill '$name' to this workspace." } else { expand_bare_ui_ref_prompt(rest) }
             let tag = if loaded.is_empty() { "(unmatched skill '$name')" } else { "skill:$name" }
-            o.logs.push("> [${agent_label(kind)} · ${model_display_label(kind, model)} · $tag] $eff_prompt")
-            let req = AgentRequest {
+            o.logs.push("> [$vessel · $model_lbl · $tag] $eff_prompt")
+            let req = with_provider(o, def, AgentRequest {
                 kind
                 cwd: prof.path.clone()
                 prompt: eff_prompt
@@ -2421,17 +2450,17 @@ pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override:
                 permission_mode: o.settings.permission_mode.clone()
                 pipe_slash_commands: false
                 timeout_ms: orchestrator_effective_timeout_ms(o)
-            }
+            })
             let res = AgentRunner.run(req)
             let locked = orchestrator_locked_keys(o)
             let liked = orchestrator_liked_keys(o)
-            let _ = apply_agent_result_with_curation(mut o.store, agent_label(kind), res, mut o.logs, locked, liked)
+            let _ = apply_agent_result_with_curation(mut o.store, vessel, res, mut o.logs, locked, liked)
             orchestrator_persist_active_workspace(mut o)
             return res
         }
         PromptDirective.HarnessSlash { raw } => {
-            o.logs.push("> [${agent_label(kind)} · slash passthrough] $raw")
-            let req = AgentRequest {
+            o.logs.push("> [$vessel · slash passthrough] $raw")
+            let req = with_provider(o, def, AgentRequest {
                 kind
                 cwd: prof.path.clone()
                 prompt: raw
@@ -2440,11 +2469,11 @@ pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override:
                 permission_mode: o.settings.permission_mode.clone()
                 pipe_slash_commands: true
                 timeout_ms: orchestrator_effective_timeout_ms(o)
-            }
+            })
             let res = AgentRunner.run(req)
             let locked = orchestrator_locked_keys(o)
             let liked = orchestrator_liked_keys(o)
-            let _ = apply_agent_result_with_curation(mut o.store, agent_label(kind), res, mut o.logs, locked, liked)
+            let _ = apply_agent_result_with_curation(mut o.store, vessel, res, mut o.logs, locked, liked)
             orchestrator_persist_active_workspace(mut o)
             return res
         }
@@ -2458,8 +2487,8 @@ pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override:
             let base_sys = if kind == AgentKind.Shell || !o.settings.inject_a2ui_prompt { "" } else { flesh.project.a2ui_system_prompt_with_state(prof, o.store, o.ui_prefs, o.removed_ui_ids) }
             let sys = if skill_ctx.is_empty() { base_sys } else if base_sys.is_empty() { skill_ctx } else { "$base_sys\n\n$skill_ctx" }
             let skill_note = if loaded.is_empty() { "" } else { " +skills:${std.text.join(loaded, ",")}" }
-            o.logs.push("> [${agent_label(kind)} · ${model_display_label(kind, model)}$skill_note] $text")
-            let req = AgentRequest {
+            o.logs.push("> [$vessel · $model_lbl$skill_note] $text")
+            let req = with_provider(o, def, AgentRequest {
                 kind
                 cwd: prof.path.clone()
                 prompt: expand_bare_ui_ref_prompt(text)
@@ -2468,11 +2497,11 @@ pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override:
                 permission_mode: o.settings.permission_mode.clone()
                 pipe_slash_commands: o.settings.pipe_slash_commands
                 timeout_ms: orchestrator_effective_timeout_ms(o)
-            }
+            })
             let res = AgentRunner.run(req)
             let locked = orchestrator_locked_keys(o)
             let liked = orchestrator_liked_keys(o)
-            let _ = apply_agent_result_with_curation(mut o.store, agent_label(kind), res, mut o.logs, locked, liked)
+            let _ = apply_agent_result_with_curation(mut o.store, vessel, res, mut o.logs, locked, liked)
             orchestrator_persist_active_workspace(mut o)
             return res
         }
@@ -2667,8 +2696,8 @@ pub fn orchestrator_submit_message(mut o: Orchestrator, req: PromptReq) -> Submi
 // A restricted prompt cannot redirect into an existing agent, switch settings,
 // issue a raw harness command, or run a harness without a permission flag.
 pub fn restricted_prompt_allowed(o: Orchestrator, req: PromptReq) -> bool {
-    let kind = if req.agent.is_empty() { o.active_agent } else { parse_agent_kind(req.agent) }
-    if kind == AgentKind.Shell || kind == AgentKind.OpenCode { return false }
+    let .Ok(def) = orchestrator_resolve_provider(o, req.agent) else { return false }
+    if !def.enforces_permissions { return false }
     let text = req.prompt.trim()
     if text.starts_with("@") && !text.starts_with("@ui[") { return false }
     if text.starts_with("-") || req.model.starts_with("-") { return false }
@@ -2694,11 +2723,28 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
     } else {
         trimmed.clone()
     }
-    let kind = if req.agent.is_empty() { o.active_agent } else { parse_agent_kind(req.agent) }
-    if !restricted && !req.model.is_empty() {
-        settings_set_model(mut o.settings, kind, req.model.clone())
+    let is_agent_switch = req.attachments.is_empty() && parse_prompt_directive(effective_text) is PromptDirective.Agent { .. }
+    let def = if is_agent_switch {
+        provider_or_placeholder(o, "")
+    } else {
+        match orchestrator_resolve_provider(o, req.agent) {
+            .Ok(d) => d
+            .Err(e) => {
+                reject_provider(mut o, e)
+                return SubmitOutcome { handled_sync: true }
+            }
+        }
     }
-    let model = if restricted && !req.model.is_empty() { req.model.clone() } else { settings_model_for(o.settings, kind) }
+    let vessel = provider_label(def)
+    if !restricted && !req.model.is_empty() && is_core_provider(def.id) {
+        settings_set_model(mut o.settings, parse_agent_kind(def.id), req.model.clone())
+    }
+    let model = if !req.model.is_empty() && (restricted || !is_core_provider(def.id)) {
+        req.model.clone()
+    } else {
+        orchestrator_provider_model(o, o.settings, def.id)
+    }
+    let model_lbl = provider_model_label(o, def.id, model)
 
     // Direct `@handle <message>` routing to any subagent across any project (auto-unarchives if archived)
     if effective_text.starts_with("@") && !effective_text.starts_with("@ui[") {
@@ -2758,7 +2804,7 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
         permission_ceiling: ceiling.clone()
         id: qid
         prompt: effective_text.clone()
-        agent: agent_slug(kind)
+        agent: def.id.clone()
         model: model.clone()
         mode: if is_queue { "queue" } else { "steer" }
         prev_prompt: if !is_queue && o.is_running { o.active_prompt.clone() } else { "" }
@@ -2769,7 +2815,7 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
     if is_queue {
         o.message_queue.push(move item)
         let pos = o.message_queue.len()
-        o.logs.push("+ QUEUED (#$pos · ${agent_label(kind)} · ${model_display_label(kind, model)}) $effective_text$att_note")
+        o.logs.push("+ QUEUED (#$pos · $vessel · $model_lbl) $effective_text$att_note")
         let label = if o.is_running {
             "Running · ${o.message_queue.len()} queued"
         } else {
@@ -2784,7 +2830,7 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
     }
 
     // Default mode: STEER — interrupt active turn if running and jump straight to the front.
-    o.active_agent = kind
+    set_active_provider(mut o, def.id)
     o.queue_paused = false
     let next_q: Vec<QueuedMessage> = [move item]
     for i in 0..o.message_queue.len() {
@@ -2794,14 +2840,14 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
 
     if o.is_running {
         o.active_run_id += 1u64
-        o.logs.push(">> STEER [${agent_label(kind)} · ${model_display_label(kind, model)}] interrupting active turn -> $effective_text$att_note")
+        o.logs.push(">> STEER [$vessel · $model_lbl] interrupting active turn -> $effective_text$att_note")
         flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/status", flesh.a2ui.json_str("Steering..."))
         sync_console_logs(mut o, "Steering active run...")
         return SubmitOutcome { handled_sync: false, interrupt_active: true, wake_worker: true, job_id: qid }
     }
 
-    o.logs.push(">> DISPATCH [${agent_label(kind)} · ${model_display_label(kind, model)}] $effective_text$att_note")
-    sync_console_logs(mut o, "Starting ${agent_label(kind)}...")
+    o.logs.push(">> DISPATCH [$vessel · $model_lbl] $effective_text$att_note")
+    sync_console_logs(mut o, "Starting $vessel...")
     SubmitOutcome { handled_sync: false, interrupt_active: false, wake_worker: true, job_id: qid }
 }
 
@@ -2977,7 +3023,7 @@ pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: 
     }
     let merged_id = o.next_queue_id
     o.next_queue_id += 1u64
-    if ceiling != "full-access" && (parse_agent_kind(base.agent) == AgentKind.Shell || parse_agent_kind(base.agent) == AgentKind.OpenCode) { return .None }
+    if !provider_allowed_under_ceiling(provider_or_placeholder(o, base.agent), ceiling) { return .None }
     let merged = QueuedMessage {
         permission_ceiling: ceiling
         id: merged_id
@@ -3075,28 +3121,39 @@ fn build_orch_tools_prompt(kind: AgentKind, allow_usage: bool) -> str {
 }
 
 pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> needs { std.sys.Fs } {
-    if o.queue_paused || o.message_queue.is_empty() {
+    let next_opt: Option<(QueuedMessage, ProviderDef)> = .None
+    while !o.queue_paused && !o.message_queue.is_empty() {
+        let head = o.message_queue[0].clone()
+        o.message_queue = o.message_queue.slice(1u64, o.message_queue.len())
+        // The provider may have been deleted or disabled while this message waited
+        match orchestrator_resolve_provider(o, head.agent) {
+            .Ok(d) => {
+                if provider_allowed_under_ceiling(d, head.permission_ceiling) {
+                    next_opt = .Some((head, d))
+                    break
+                }
+                reject_provider(mut o, "Dropped message #${head.id}: ${d.label} cannot enforce the '${head.permission_ceiling}' permission limit")
+            }
+            .Err(e) => reject_provider(mut o, "Dropped message #${head.id}: $e")
+        }
+    }
+    let .Some((job, def)) = move next_opt else {
         o.is_running = false
         o.active_prompt = ""
         return .None
     }
 
-    let job = o.message_queue[0].clone()
-    let rest: Vec<QueuedMessage> = []
-    for i in 1..o.message_queue.len() {
-        rest.push(o.message_queue[i].clone())
-    }
-    o.message_queue = move rest
-
-    let kind = if job.agent.is_empty() { o.active_agent } else { parse_agent_kind(job.agent) }
-    o.active_agent = kind
+    let kind = provider_legacy_kind(def.id)
+    let vessel = provider_label(def)
+    set_active_provider(mut o, def.id)
     let prof = orchestrator_active_profile(o)
     let eff_s = orchestrator_effective_settings(o, prof.id)
     // The subagent helper interprets an empty request as inheritance. Empty or
     // unknown host settings must retain the CLI runner's safe plan default.
     if permission_rank(eff_s.permission_mode) == 0 { eff_s.permission_mode = "plan" }
     eff_s.permission_mode = clamp_permission_mode(eff_s.permission_mode, job.permission_ceiling)
-    let model = if job.model.is_empty() { settings_model_for(eff_s, kind) } else { job.model.clone() }
+    let model = if job.model.is_empty() { orchestrator_provider_model(o, eff_s, def.id) } else { job.model.clone() }
+    let model_lbl = provider_model_label(o, def.id, model)
     let directive = parse_prompt_directive(job.prompt)
 
     let eff_prompt = job.prompt.clone()
@@ -3175,11 +3232,11 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     let meta = if !tag.is_empty() { " · $tag" } else { "" }
     let prefix = if !mode_tag.is_empty() { "[$mode_tag] " } else { "" }
     let cit_log = format_citations_log_prefix(job.citations)
-    o.logs.push("> $prefix[${agent_label(kind)} · ${model_display_label(kind, model)}$meta] $cit_log${job.prompt}")
+    o.logs.push("> $prefix[$vessel · $model_lbl$meta] $cit_log${job.prompt}")
     flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/status", flesh.a2ui.json_str("Running"))
-    flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/badge", flesh.a2ui.json_str("${agent_label(kind)} · Running"))
+    flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/badge", flesh.a2ui.json_str("$vessel · Running"))
     flesh.a2ui.store_set_data_path(mut o.store, "agent-console", "/agent/progress", flesh.a2ui.json_float(0.35))
-    sync_console_logs(mut o, "Running ${agent_label(kind)} (${o.message_queue.len()} queued)")
+    sync_console_logs(mut o, "Running $vessel (${o.message_queue.len()} queued)")
 
     // Ensure abstracted managed root + worktrees dir exist and inject Project Links context for the agent
     let p_cfg = orchestrator_project_config_for(o, prof)
@@ -3212,7 +3269,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     // - Otherwise inject `<conversation_history>` with prior turns from this project's chat!
     let resume_sid = ""
     if kind != AgentKind.Shell && !is_raw_slash {
-        let hslug = agent_slug(kind)
+        let hslug = def.id.clone()
         if find_harness_session(o.harness_sessions, prof.id, hslug) is .Some(hs) {
             if job.permission_ceiling == "full-access" { resume_sid = hs.session_id.clone() }
             let delta_ctx = format_chat_history_block(o.chat_history, prof.id, hs.synced_turn_count, true)
@@ -3237,7 +3294,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
         }
     }
 
-    let req = AgentRequest {
+    let req = with_provider(o, def, AgentRequest {
         kind
         cwd: run_cwd
         prompt: eff_prompt
@@ -3249,16 +3306,18 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
         timeout_ms: orchestrator_effective_timeout_ms(o)
         attachments: job.attachments.clone()
         session_id: resume_sid
-    }
+    })
     .Some(PreparedJob { job, req, run_id })
 }
 
 pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResult) needs { std.sys.Fs } {
-    let kind = if job.agent.is_empty() { o.active_agent } else { parse_agent_kind(job.agent) }
+    let def = provider_or_placeholder(o, job.agent)
+    let kind = provider_legacy_kind(def.id)
+    let vessel = provider_label(def)
     let prof = orchestrator_active_profile(o)
     let target_pid = if o.active_job_project_id.is_empty() { prof.id.clone() } else { o.active_job_project_id.clone() }
     o.active_job_project_id = ""
-    let hslug = agent_slug(kind)
+    let hslug = def.id.clone()
     if res.interrupted {
         o.is_thinking = false
         o.active_phase = ""
@@ -3267,7 +3326,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
                 o.live_activities[i].status = "done"
             }
         }
-        o.logs.push("[${agent_label(kind)}] Interrupted (${if o.queue_paused { "stopped" } else { "steered" }})")
+        o.logs.push("[$vessel] Interrupted (${if o.queue_paused { "stopped" } else { "steered" }})")
         if o.queue_paused || o.message_queue.is_empty() {
             o.is_running = false
             o.active_prompt = ""
@@ -3294,7 +3353,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
         o.chat_history.push(ChatTurn {
             project_id: target_pid.clone()
             role: "user"
-            agent: agent_label(kind)
+            agent: vessel.clone()
             model: job.model.clone()
             text: user_txt
         })
@@ -3310,7 +3369,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
         o.chat_history.push(ChatTurn {
             project_id: target_pid.clone()
             role: if kind == AgentKind.Shell { "shell" } else { "assistant" }
-            agent: agent_label(kind)
+            agent: vessel.clone()
             model: job.model.clone()
             text: reply_txt
         })
@@ -3332,7 +3391,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
     if target_pid == prof.id {
         let locked = orchestrator_locked_keys(o)
         let liked = orchestrator_liked_keys(o)
-        let _ = apply_agent_result_with_curation(mut o.store, agent_label(kind), res, mut o.logs, locked, liked)
+        let _ = apply_agent_result_with_curation(mut o.store, vessel, res, mut o.logs, locked, liked)
         orchestrator_persist_active_workspace(mut o)
     } else {
         // User switched projects while this job was running: apply A2UI updates directly
@@ -3358,7 +3417,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
                 target_liked.push("${p.surface_id}:${p.component_id}")
             }
         }
-        let _ = apply_agent_result_with_curation(mut target_store, agent_label(kind), res, mut o.logs, target_locked, target_liked)
+        let _ = apply_agent_result_with_curation(mut target_store, vessel, res, mut o.logs, target_locked, target_liked)
         let updated_ws = ProjectWorkspaceState {
             project_id: target_pid.clone()
             a2ui_jsonl: flesh.a2ui.store_export_jsonl(target_store)
@@ -3374,10 +3433,10 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
     // surface it automatically as an interactive FLESH questionnaire card!
     if !detected_qs.is_empty() {
         let _ = orchestrator_create_question_prompt(mut o, QuestionPromptSpec {
-            title: "${agent_label(kind)} Questions"
+            title: "$vessel Questions"
             reason: "Answer below to continue the plan."
             agent_id: "workspace"
-            agent_handle: agent_label(kind)
+            agent_handle: vessel.clone()
             blocking: false
             source: "native_plan"
             questions: move detected_qs
@@ -3409,7 +3468,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
                             permission_ceiling: job.permission_ceiling.clone()
                             id: qid
                             prompt: "[Goal Mode · Round #$next_iter] Do not settle yet — continue pursuing the active goal until it is 100% complete and verified:\n${g.text}\n\nAudit what remains, test/verify thoroughly, fix any remaining issues, and keep driving forward. Only call `flesh_complete_goal(summary)` or emit `<goal_achieved>summary</goal_achieved>` once fully reached."
-                            agent: agent_slug(kind)
+                            agent: def.id.clone()
                             model: job.model.clone()
                             mode: "queue"
                         })
@@ -3459,7 +3518,7 @@ pub fn orchestrator_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
         project_name: prof.name
         project_path: prof.path
         stack: flesh.project.project_kind_label(prof.kind)
-        active_agent: agent_label(o.active_agent)
+        active_agent: provider_label(provider_or_placeholder(o, ""))
         active_model: orchestrator_active_model(o)
         settings: o.settings.clone()
         skills: o.skills.clone()
@@ -3488,6 +3547,8 @@ pub fn orchestrator_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
         approval_rules: o.approval_rules.clone()
         schedules: o.schedules.clone()
         notifications: o.notifications.clone()
+        providers: orchestrator_provider_states(o)
+        active_provider_id: orchestrator_active_provider_id(o)
         usage: {
             let u = o.usage.clone()
             u.allow_agent_access = o.settings.allow_agent_usage_access

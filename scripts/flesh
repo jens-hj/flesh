@@ -1,5 +1,7 @@
 #!/usr/bin/env sh
 # FLESH CLI — launch native FLESH GPU app, manage local daemon, and pair Ed25519 mesh nodes.
+# Every command accepts --dry-run (or -n), before or after the command name: it prints what would
+# happen and changes nothing.
 set -eu
 
 FLESH_HOME="${FLESH_HOME:-$HOME/.flesh}"
@@ -8,16 +10,254 @@ FLESH_URL="${FLESH_SERVER_URL:-http://127.0.0.1:${FLESH_PORT}}"
 FLESH_REPO="${FLESH_REPO:-jens-hj/flesh}"
 FLESH_INSTALL_URL="${FLESH_INSTALL_URL:-https://flesh.sh/install.sh}"
 OS_NAME="$(uname -s)"
+LOG_FILE="$HOME/.cache/flesh/daemon.log"
+AGENT_PLIST="$HOME/Library/LaunchAgents/sh.flesh.daemon.plist"
 
-owner_curl() {
+# Take --dry-run out of the arguments, wherever it was written.
+DRY_RUN=0
+if [ "${FLESH_DRY_RUN:-0}" = "1" ]; then DRY_RUN=1; fi
+_left=$#
+while [ "$_left" -gt 0 ]; do
+  _arg="$1"
+  shift
+  case "$_arg" in
+    -n|--dry-run) DRY_RUN=1 ;;
+    *) set -- "$@" "$_arg" ;;
+  esac
+  _left=$((_left - 1))
+done
+
+# >>> FLESH terminal identity (keep identical in scripts/flesh and site/install.sh)
+# Colour and animation appear only on a terminal, and never with NO_COLOR or TERM=dumb.
+NO_GORE=0
+case "${FLESH_NO_GORE:-}" in
+  1|true|yes) NO_GORE=1 ;;
+  0|false|no) ;;
+  *)
+    if grep -Eq '"no_gore"[[:space:]]*:[[:space:]]*true' "$HOME/.config/flesh/settings.json" 2>/dev/null; then
+      NO_GORE=1
+    fi
+    ;;
+esac
+
+UTF8=0
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+  *[Uu][Tt][Ff]*) UTF8=1 ;;
+  "") if [ "$(uname -s)" = "Darwin" ]; then UTF8=1; fi ;;
+esac
+
+COLOR=0
+if [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != "dumb" ]; then
+  case "${COLORTERM:-}:${TERM}" in
+    truecolor:*|24bit:*|*:*-direct) COLOR=2 ;;
+    *) COLOR=1 ;;
+  esac
+fi
+
+# Usage: tone <38|48> <r;g;b> <256-colour index>
+tone() {
+  if [ "$COLOR" = "2" ]; then printf '\033[%s;2;%sm' "$1" "$2"; else printf '\033[%s;5;%sm' "$1" "$3"; fi
+}
+
+if [ "$NO_GORE" = "1" ]; then
+  T_HOT="96;165;250 75"; T_BLOOD="59;130;246 69"; T_VEIN="29;78;216 26"; T_CLOT="23;37;84 17"; T_PALE="191;219;254 153"
+else
+  T_HOT="224;58;82 197"; T_BLOOD="196;44;68 161"; T_VEIN="142;20;40 88"; T_CLOT="90;13;24 52"; T_PALE="214;145;155 174"
+fi
+# Bone is unreadable on a light terminal, so use dried ink there.
+case "${COLORFGBG:-}" in
+  *";7"|*";15") T_BONE="42;32;30 235"; T_ASH="110;98;94 242" ;;
+  *)            T_BONE="239;232;223 254"; T_ASH="154;142;138 245" ;;
+esac
+
+C_HOT=""; C_BLOOD=""; C_VEIN=""; C_CLOT=""; C_PALE=""; C_BONE=""; C_ASH=""; C_OK=""; C_BOLD=""; C_0=""; B_VEIN=""; C_ONRED=""
+E_HOT=""; E_WARN=""; E_0=""
+ANIM=0
+TTY_OUT=0
+if [ -t 1 ]; then TTY_OUT=1; fi
+# shellcheck disable=SC2086
+if [ "$COLOR" != "0" ] && [ "$TTY_OUT" = "1" ]; then
+  C_HOT="$(tone 38 $T_HOT)"; C_BLOOD="$(tone 38 $T_BLOOD)"; C_VEIN="$(tone 38 $T_VEIN)"; C_CLOT="$(tone 38 $T_CLOT)"
+  C_PALE="$(tone 38 $T_PALE)"; C_BONE="$(tone 38 $T_BONE)"; C_ASH="$(tone 38 $T_ASH)"; C_OK="$(tone 38 "92;184;138" 72)"
+  B_VEIN="$(tone 48 $T_VEIN)"; C_ONRED="$(tone 38 "239;232;223" 254)"
+  C_BOLD="$(printf '\033[1m')"; C_0="$(printf '\033[0m')"
+  ANIM=1
+fi
+# shellcheck disable=SC2086
+if [ "$COLOR" != "0" ] && [ -t 2 ]; then
+  E_HOT="$(tone 38 $T_HOT)"; E_WARN="$(tone 38 "214;158;80" 179)"; E_0="$(printf '\033[0m')"
+fi
+
+if [ "$UTF8" = "1" ]; then
+  G_STEP="◆"; G_OK="✓"; G_SUB="▸"; G_ERR="✕"; G_KEEP="◇"
+else
+  G_STEP="*"; G_OK="+"; G_SUB=">"; G_ERR="x"; G_KEEP="-"
+fi
+
+# Usage: gore <visceral wording> <plain wording>
+gore() { if [ "$NO_GORE" = "1" ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
+
+step()   { printf '%s%s%s %s\n' "$C_HOT" "$G_STEP" "$C_0" "$*"; }
+good()   { printf '%s%s%s %s\n' "$C_OK" "$G_OK" "$C_0" "$*"; }
+detail() { printf '  %s%s %s%s\n' "$C_ASH" "$G_SUB" "$*" "$C_0"; }
+warn()   { spin_stop; printf '%swarn:%s %s\n' "$E_WARN" "$E_0" "$*" >&2; }
+die()    { spin_stop; printf '%s%s error:%s %s\n' "$E_HOT" "$G_ERR" "$E_0" "$*" >&2; exit 1; }
+
+# Usage: pill <NAME>. Prints a coloured [NAME].
+pill() {
+  case "$1" in
+    ONLINE|DONE)     _c="${C_BOLD}${C_OK}" ;;
+    OFFLINE|KEPT|SKIPPED) _c="$C_ASH" ;;
+    DRY-RUN|PURGE)   _c="${C_BOLD}${B_VEIN}${C_ONRED}" ;;
+    REMOVE|REMOVED|MISSING) _c="${C_BOLD}${C_HOT}" ;;
+    RUN)             _c="$C_PALE" ;;
+    *)               _c="${C_BOLD}${C_BONE}" ;;
+  esac
+  printf '%s[%s]%s' "$_c" "$1" "$C_0"
+}
+
+# Usage: item <PILL> <text>. One line of a plan or a removal report.
+item() {
+  _name="$1"
+  shift
+  case "$_name" in KEPT|SKIPPED) _mark="${C_ASH}${G_KEEP}" ;; *) _mark="${C_HOT}${G_SUB}" ;; esac
+  _gap="$(printf '%*s' "$((10 - ${#_name}))" "")"
+  printf '  %s%s %s%s%s\n' "$_mark" "$C_0" "$(pill "$_name")" "$_gap" "$*"
+}
+
+# Usage: more <text>. Explains the item above it, in line with its text.
+more() { printf '                %s%s%s\n' "$C_ASH" "$*" "$C_0"; }
+
+# Bayer-dithered divider that bleeds out from arterial to ash.
+dither() {
+  if [ "$UTF8" = "1" ]; then
+    printf '%s· ░ %s▒ ▓ %s▓ ▓ ▓ ▓ ▓ %s▓ ▒ ▓ ▓ ▒ ▓ %s▒ ▒ ░ ▒ ▒ ░ %s░ · ░ ░ · ░ %s· · ░ · · ·%s\n' \
+      "$C_VEIN" "$C_BLOOD" "$C_HOT" "$C_BLOOD" "$C_VEIN" "$C_CLOT" "$C_ASH" "$C_0"
+  else
+    printf '%s. : %s= # %s# # # # # %s# = # # = # %s= = : = = : %s: . : : . : %s. . : . . .%s\n' \
+      "$C_VEIN" "$C_BLOOD" "$C_HOT" "$C_BLOOD" "$C_VEIN" "$C_CLOT" "$C_ASH" "$C_0"
+  fi
+}
+
+# Usage: banner <tagline> <detail>. Emblem and wordmark on a terminal, one plain line in a pipe.
+banner() {
+  if [ "$TTY_OUT" = "1" ] && [ "$UTF8" = "1" ]; then
+    printf '\n'
+    printf '   %s⣰⣆%s\n' "$C_BONE" "$C_0"
+    printf '  %s⣠⣿⣿⣄%s     %s█▀▀ █   █▀▀ █▀▀ █ █%s\n' "$C_PALE" "$C_0" "${C_BOLD}${C_BONE}" "$C_0"
+    printf ' %s⢸⡟⣿⣿⣿⡇%s    %s█▀  █   █▀  ▀▀█ █▀█%s   %s\n' "$C_HOT" "$C_0" "${C_BOLD}${C_BONE}" "$C_0" "$1"
+    printf ' %s⠘⢿⣾⣿⡿⠃%s    %s▀   ▀▀▀ ▀▀▀ ▀▀▀ ▀ ▀%s   %s%s%s\n' "$C_VEIN" "$C_0" "${C_BOLD}${C_BONE}" "$C_0" "$C_ASH" "$2" "$C_0"
+    printf '\n'
+  else
+    printf '%sFLESH%s  %s (%s)\n' "${C_BOLD}${C_BONE}" "$C_0" "$1" "$2"
+  fi
+  dither
+}
+
+# Usage: spin_start <message> [file] [expected bytes]. With a file it draws a filling bar.
+# Prints a plain step line when there is no terminal to animate on.
+SPIN_PID=""
+spin_start() {
+  spin_stop
+  if [ "$ANIM" != "1" ]; then
+    step "$1..."
+    return 0
+  fi
+  printf '\033[?25l'
+  (
+    trap 'exit 0' INT TERM
+    if [ "$UTF8" = "1" ]; then
+      _frames="⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏"; _full="▓"; _edge="▒"; _void="·"
+    else
+      _frames="| / - \\"; _full="#"; _edge="="; _void="."
+    fi
+    # Stop if the script itself was killed.
+    while kill -0 "$$" 2>/dev/null; do
+      for _f in $_frames; do
+        _bar=""
+        if [ -n "${2:-}" ] && [ "${3:-0}" -gt 0 ]; then
+          _have=0
+          if [ -f "$2" ]; then _have="$(wc -c < "$2" 2>/dev/null | tr -d ' ')"; fi
+          _pct=$((${_have:-0} * 100 / $3))
+          if [ "$_pct" -gt 100 ]; then _pct=100; fi
+          _n=0
+          _bar="  $C_HOT"
+          while [ "$_n" -lt 24 ]; do
+            if [ "$_n" -lt "$((_pct * 24 / 100))" ]; then _bar="${_bar}${_full}"
+            elif [ "$_n" -eq "$((_pct * 24 / 100))" ]; then _bar="${_bar}${C_VEIN}${_edge}${C_ASH}"
+            else _bar="${_bar}${_void}"; fi
+            _n=$((_n + 1))
+          done
+          _bar="${_bar}${C_0} ${_pct}%"
+        fi
+        printf '\r\033[K%s%s%s %s%s' "$C_HOT" "$_f" "$C_0" "$1" "$_bar"
+        sleep 0.09 2>/dev/null || sleep 1
+      done
+    done
+  ) &
+  SPIN_PID=$!
+}
+spin_stop() {
+  [ -n "$SPIN_PID" ] || return 0
+  kill "$SPIN_PID" 2>/dev/null || true
+  wait "$SPIN_PID" 2>/dev/null || true
+  SPIN_PID=""
+  printf '\r\033[K\033[?25h'
+}
+
+TMP_PATH=""
+on_exit() {
+  spin_stop
+  if [ -n "$TMP_PATH" ]; then rm -rf "$TMP_PATH"; fi
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+dry_header() {
+  printf '%s %s\n' "$(pill DRY-RUN)" "Plan for: ${C_BOLD}$1${C_0}"
+  detail "Preview only. Nothing is downloaded, written, stopped, or removed."
+}
+dry_footer() {
+  printf '%s %s\n' "$(pill DRY-RUN)" "$(gore 'No blood spilled: nothing was changed.' 'Nothing was changed.') Run again without --dry-run to do it."
+}
+# Usage: pair_target <flesh-pair://v1/host:port/fingerprint/token>. Prints host:port, never the token.
+pair_target() {
+  _t="${1#flesh-pair://v1/}"
+  printf '%s' "${_t%%/*}"
+}
+pair_redacted() {
+  _t="${1#flesh-pair://v1/}"
+  case "$_t" in
+    */*/*) _r="${_t#*/}"; printf 'flesh-pair://v1/%s/%s/<token hidden>' "${_t%%/*}" "${_r%%/*}" ;;
+    *) printf 'flesh-pair://v1/%s' "${_t%%/*}" ;;
+  esac
+}
+# <<< FLESH terminal identity
+
+is_dry() { [ "$DRY_RUN" = "1" ]; }
+would()  { item RUN "$*"; }
+
+# Read-only commands run normally under --dry-run and say so. Goes to stderr so piped output stays clean.
+note_read_only() {
+  if is_dry; then printf '[DRY-RUN] read-only, no changes\n' >&2; fi
+}
+
+online() { curl -sf "${FLESH_URL}/api/health" >/dev/null 2>&1; }
+
+owner_header_path() {
   case "$FLESH_URL" in
-    http://127.0.0.1:8787|http://localhost:8787) header="$HOME/.config/flesh/mesh/owner.header" ;;
+    http://127.0.0.1:8787|http://localhost:8787) printf '%s\n' "$HOME/.config/flesh/mesh/owner.header" ;;
     https://*)
       authority=${FLESH_URL#https://}
       case "$authority" in *[!A-Za-z0-9.:-]*|'') return 1 ;; esac
-      header="$HOME/.config/flesh/owners/$authority.header" ;;
+      printf '%s\n' "$HOME/.config/flesh/owners/$authority.header" ;;
     *) echo "No owner credential for that origin" >&2; return 1 ;;
   esac
+}
+
+owner_curl() {
+  header="$(owner_header_path)" || return 1
   curl -q -H "@$header" "$@"
 }
 
@@ -66,80 +306,209 @@ find_desktop_bin() {
   return 1
 }
 
-daemon_start() {
-  if curl -sf "${FLESH_URL}/api/health" >/dev/null 2>&1; then
-    echo "flesh-daemon already running at ${FLESH_URL}"
+# Prints how this machine runs the daemon: launchd, systemd, or direct.
+daemon_manager() {
+  if [ "$OS_NAME" = "Darwin" ] && [ -f "$AGENT_PLIST" ]; then
+    echo launchd
+  elif [ "$OS_NAME" = "Linux" ] && command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files flesh-daemon.service >/dev/null 2>&1; then
+    echo systemd
+  else
+    echo direct
+  fi
+}
+
+# Usage: daemon_start_plan [assume-stopped]
+daemon_start_plan() {
+  if [ "${1:-}" != "assume-stopped" ] && online; then
+    item SKIPPED "flesh-daemon is already running at ${FLESH_URL}"
     return 0
   fi
-  if [ "$OS_NAME" = "Darwin" ] && [ -f "$HOME/Library/LaunchAgents/sh.flesh.daemon.plist" ]; then
-    launchctl kickstart -k "gui/$(id -u)/sh.flesh.daemon" >/dev/null 2>&1 || \
-      launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/sh.flesh.daemon.plist" >/dev/null 2>&1 || true
-  elif [ "$OS_NAME" = "Linux" ] && command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files flesh-daemon.service >/dev/null 2>&1; then
-    systemctl --user start flesh-daemon.service || true
+  case "$(daemon_manager)" in
+    launchd)
+      would "launchctl kickstart -k gui/$(id -u)/sh.flesh.daemon"
+      more "if that fails: launchctl bootstrap gui/$(id -u) $AGENT_PLIST"
+      ;;
+    systemd) would "systemctl --user start flesh-daemon.service" ;;
+    *)
+      DBIN="$(find_daemon_bin || true)"
+      WROOT="$(find_web_root || true)"
+      if [ -z "$DBIN" ]; then
+        item SKIPPED "flesh-daemon is not installed: this command would fail"
+        return 0
+      elif [ -z "$WROOT" ]; then
+        item SKIPPED "web assets are missing (set FLESH_WEB_ROOT): this command would fail"
+        return 0
+      fi
+      would "nohup $DBIN --port $FLESH_PORT --web-root $WROOT >$LOG_FILE &"
+      ;;
+  esac
+  would "wait up to 8s for GET ${FLESH_URL}/api/health"
+}
+
+daemon_stop_plan() {
+  case "$OS_NAME" in
+    Darwin) if [ -f "$AGENT_PLIST" ]; then would "launchctl bootout gui/$(id -u)/sh.flesh.daemon"; fi ;;
+    Linux) if command -v systemctl >/dev/null 2>&1; then would "systemctl --user stop flesh-daemon.service"; fi ;;
+  esac
+  _pids="$(pgrep -x flesh-daemon 2>/dev/null | tr '\n' ' ' || true)"
+  if [ -n "$_pids" ]; then
+    would "pkill -x flesh-daemon (running now: pid ${_pids% })"
   else
-    DBIN="$(find_daemon_bin || true)"
-    if [ -z "$DBIN" ]; then
-      echo "error: flesh-daemon not found. Re-run: curl -fsSL https://flesh.sh/install.sh | sh" >&2
-      exit 1
-    fi
-    WROOT="$(find_web_root || true)"
-    mkdir -p "$HOME/.cache/flesh"
-    if [ -n "$WROOT" ]; then
-      nohup "$DBIN" --port "$FLESH_PORT" --web-root "$WROOT" >"$HOME/.cache/flesh/daemon.log" 2>&1 </dev/null &
-    else
-      echo "Missing installed web assets. Set FLESH_WEB_ROOT." >&2
-      return 1
-    fi
+    would "pkill -x flesh-daemon (not running now)"
   fi
+}
+
+daemon_start() {
+  if online; then
+    good "flesh-daemon already running at ${FLESH_URL}"
+    return 0
+  fi
+  case "$(daemon_manager)" in
+    launchd)
+      launchctl kickstart -k "gui/$(id -u)/sh.flesh.daemon" >/dev/null 2>&1 || \
+        launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST" >/dev/null 2>&1 || true
+      ;;
+    systemd) systemctl --user start flesh-daemon.service || true ;;
+    *)
+      DBIN="$(find_daemon_bin || true)"
+      if [ -z "$DBIN" ]; then
+        die "flesh-daemon not found. Re-run: curl -fsSL https://flesh.sh/install.sh | sh"
+      fi
+      WROOT="$(find_web_root || true)"
+      mkdir -p "$HOME/.cache/flesh"
+      if [ -n "$WROOT" ]; then
+        nohup "$DBIN" --port "$FLESH_PORT" --web-root "$WROOT" >"$LOG_FILE" 2>&1 </dev/null &
+      else
+        echo "Missing installed web assets. Set FLESH_WEB_ROOT." >&2
+        return 1
+      fi
+      ;;
+  esac
+  spin_start "$(gore 'Waking the heart (flesh-daemon)' 'Starting flesh-daemon')"
   i=0
   while [ "$i" -lt 40 ]; do
-    if curl -sf "${FLESH_URL}/api/health" >/dev/null 2>&1; then
-      echo "flesh-daemon online at ${FLESH_URL}"
+    if online; then
+      spin_stop
+      good "flesh-daemon online at ${FLESH_URL}$(gore ' and beating' '')"
       return 0
     fi
     sleep 0.2
     i=$((i + 1))
   done
-  echo "warning: flesh-daemon starting slowly — check: flesh daemon logs" >&2
+  spin_stop
+  warn "flesh-daemon starting slowly — check: flesh daemon logs"
 }
 
 daemon_stop() {
-  if [ "$OS_NAME" = "Darwin" ] && [ -f "$HOME/Library/LaunchAgents/sh.flesh.daemon.plist" ]; then
+  if [ "$OS_NAME" = "Darwin" ] && [ -f "$AGENT_PLIST" ]; then
     launchctl bootout "gui/$(id -u)/sh.flesh.daemon" >/dev/null 2>&1 || true
   elif [ "$OS_NAME" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
     systemctl --user stop flesh-daemon.service >/dev/null 2>&1 || true
   fi
   pkill -x flesh-daemon >/dev/null 2>&1 || true
-  echo "flesh-daemon stopped"
+  good "flesh-daemon stopped$(gore ': the heart is still' '')"
+}
+
+# Dashboard rows are collected first so the frame can fit the widest one. Values must be ASCII.
+CARD=""
+CARD_W=52
+card_row() {
+  CARD="${CARD}$1|$2
+"
+  if [ "${#2}" -gt "$((CARD_W - 11))" ]; then CARD_W=$((${#2} + 11)); fi
+}
+card_print() {
+  if [ "$UTF8" = "1" ]; then _h="─"; _v="│"; _a="╭"; _b="╮"; _d="╰"; _e="╯"; else _h="-"; _v="|"; _a="+"; _b="+"; _d="+"; _e="+"; fi
+  _rule=""
+  _n=0
+  while [ "$_n" -lt "$((CARD_W + 2))" ]; do _rule="${_rule}${_h}"; _n=$((_n + 1)); done
+  printf '%s%s%s%s%s\n' "$C_VEIN" "$_a" "$_rule" "$_b" "$C_0"
+  printf '%s' "$CARD" | while IFS='|' read -r _label _value; do
+    _pad="$(printf '%*s' "$((CARD_W - 11 - ${#_value}))" "")"
+    case "$_value" in
+      "[ONLINE]"*)  _value="$(pill ONLINE)${_value#"[ONLINE]"}" ;;
+      "[OFFLINE]"*) _value="$(pill OFFLINE)${_value#"[OFFLINE]"}" ;;
+    esac
+    printf '%s%s%s %s%-11s%s%s%s %s%s%s\n' "$C_VEIN" "$_v" "$C_0" "$C_ASH" "$_label" "$C_0" "$_value" "$_pad" "$C_VEIN" "$_v" "$C_0"
+  done
+  printf '%s%s%s%s%s\n' "$C_VEIN" "$_d" "$_rule" "$_e" "$C_0"
 }
 
 daemon_status() {
-  if curl -sf "${FLESH_URL}/api/health" >/dev/null 2>&1; then
-    echo "Status: ONLINE (${FLESH_URL})"
-    owner_curl -sf "${FLESH_URL}/api/mesh/status" | sed 's/^/Mesh:   /' || true
-    echo ""
-  else
+  note_read_only
+  up=0
+  mesh=""
+  if online; then
+    up=1
+    mesh="$(owner_curl -sf --max-time 5 "${FLESH_URL}/api/mesh/status" 2>/dev/null || true)"
+  fi
+
+  # Pipes keep the stable line format that scripts already read.
+  if [ "$TTY_OUT" != "1" ]; then
+    if [ "$up" = "1" ]; then
+      echo "Status: ONLINE (${FLESH_URL})"
+      if [ -n "$mesh" ]; then printf '%s\n' "$mesh" | sed 's/^/Mesh:   /'; fi
+      echo ""
+      return 0
+    fi
     echo "Status: OFFLINE (${FLESH_URL})"
     exit 1
   fi
+
+  cur="$(installed_version || true)"
+  banner "Agent orchestrator" "${cur:+v}${cur:-dev build}"
+  card_row "Version" "${cur:+v}${cur:-dev / unknown}"
+  if [ "$up" = "1" ]; then
+    card_row "Daemon" "[ONLINE] ${FLESH_URL}"
+    if [ -n "$mesh" ]; then
+      endpoint="$(printf '%s' "$mesh" | sed -n 's/^{"local":{[^}]*"endpoint":"\([^"]*\)".*/\1/p' | head -n 1)"
+      case "$endpoint" in
+        https://*.ts.net*) card_row "Tailscale" "$endpoint" ;;
+        ?*) card_row "Endpoint" "$endpoint" ;;
+      esac
+      peers="$(printf '%s' "$mesh" | grep -o '"is_local":false' | wc -l | tr -d ' ')"
+      cold="$(printf '%s' "$mesh" | grep -o '"status":"offline","is_local":false' | wc -l | tr -d ' ')"
+      if [ "$peers" = "0" ]; then
+        card_row "Mesh" "no linked machines (flesh invite)"
+      else
+        card_row "Mesh" "$((peers - cold)) of ${peers} linked machines online"
+      fi
+    else
+      card_row "Mesh" "unavailable (no owner access to this daemon)"
+    fi
+  else
+    card_row "Daemon" "[OFFLINE] ${FLESH_URL}"
+  fi
+  card_print
+  if [ "$up" = "1" ]; then return 0; fi
+  detail "$(gore 'No pulse. ' '')Start it with: flesh daemon start"
+  exit 1
 }
 
+usage_group() { printf '\n%s%s%s\n' "${C_BOLD}${C_HOT}" "$1" "$C_0"; }
+usage_line()  { printf '  %s%-37s%s %s\n' "$C_BONE" "$1" "$C_0" "$2"; }
 cmd_usage() {
-  cat <<'EOF'
-FLESH — Dynamic Multi-Device A2UI Agent Orchestrator
-
-Usage:
-  flesh [path | flesh-pair://v1/...]   Launch native FLESH GPU desktop app
-  flesh --server <url>                 Connect native app to a remote FLESH daemon
-  flesh daemon start|stop|status|logs  Manage local flesh-daemon service
-  flesh invite                         Mint a single-use Ed25519 flesh-pair:// URI
-  flesh join <flesh-pair://v1/...>     Link this machine to an existing FLESH cluster
-  flesh status                         Show daemon & Ed25519 mesh status
-  flesh update [--check|--force|--version <v>]
-                                       Self-update FLESH to the latest (or pinned) release
-  flesh version                        Show installed FLESH version
-  flesh uninstall                      Remove FLESH binaries, app bundle, and services
-EOF
+  cur="$(installed_version || true)"
+  banner "Dynamic multi-device agent orchestrator" "${cur:+v}${cur:-dev build}"
+  usage_group "Open"
+  usage_line "flesh [path | flesh-pair://v1/...]" "Launch the native FLESH desktop app"
+  usage_line "flesh --server <url>" "Connect the app to a remote FLESH daemon"
+  usage_group "Daemon"
+  usage_line "flesh status" "Show daemon and Ed25519 mesh status"
+  usage_line "flesh daemon start|stop|restart" "Control the local flesh-daemon service"
+  usage_line "flesh daemon status|logs" "Inspect the local flesh-daemon service"
+  usage_group "Mesh"
+  usage_line "flesh invite" "Mint a single-use Ed25519 flesh-pair:// URI"
+  usage_line "flesh join <flesh-pair://v1/...>" "Link this machine to a FLESH cluster"
+  usage_group "Install"
+  usage_line "flesh update [--check] [--force]" "Update to the latest release"
+  usage_line "flesh update --version <v>" "Install one specific release"
+  usage_line "flesh version" "Show the installed version"
+  usage_line "flesh uninstall [--yes]" "Remove FLESH, keep projects and settings"
+  usage_line "flesh uninstall --purge [--yes]" "Remove FLESH and all of its data"
+  usage_group "Any command"
+  usage_line "-n, --dry-run" "Show what it would do, change nothing"
+  printf '\n%sFLESH_NO_GORE=1 for the blue theme, NO_COLOR=1 for plain text.%s\n' "$C_ASH" "$C_0"
 }
 
 installed_version() {
@@ -167,6 +536,7 @@ installed_version() {
 }
 
 cmd_version() {
+  note_read_only
   cur="$(installed_version || true)"
   if [ -n "$cur" ]; then
     echo "flesh v${cur}"
@@ -175,10 +545,33 @@ cmd_version() {
   fi
 }
 
+# Usage: run_installer <installer arguments...>. Fetches the installer and hands over to it.
+run_installer() {
+  if is_dry; then
+    # Keep the preview off the disk, and never pass --dry-run to an installer too old to honour it.
+    _script="$(curl -fsSL "$FLESH_INSTALL_URL" || true)"
+    [ -n "$_script" ] || die "failed to fetch installer from ${FLESH_INSTALL_URL} (nothing was changed)"
+    case "$_script" in
+      *FLESH_DRY_RUN*) ;;
+      *) die "the installer at ${FLESH_INSTALL_URL} does not support --dry-run (nothing was changed)" ;;
+    esac
+    printf '%s\n' "$_script" | sh -s -- "$@" --dry-run
+    return 0
+  fi
+  TMP_PATH="$(mktemp "${TMPDIR:-/tmp}/flesh-installer.XXXXXX")"
+  spin_start "Fetching installer from ${FLESH_INSTALL_URL}"
+  if ! curl -fsSL "$FLESH_INSTALL_URL" -o "$TMP_PATH" || [ ! -s "$TMP_PATH" ]; then
+    die "failed to download installer from ${FLESH_INSTALL_URL} (nothing was changed)"
+  fi
+  spin_stop
+  sh "$TMP_PATH" "$@"
+}
+
 cmd_update() {
   check_only=0
   force_update=0
   target_ver=""
+  usage="Usage: flesh update [--check] [--force] [--version <ver>] [--dry-run]"
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --check)
@@ -198,7 +591,7 @@ cmd_update() {
         shift 2
         ;;
       -h|--help)
-        echo "Usage: flesh update [--check] [--force] [--version <ver>]"
+        echo "$usage"
         exit 0
         ;;
       v[0-9]*|[0-9]*)
@@ -207,7 +600,7 @@ cmd_update() {
         ;;
       *)
         echo "Unknown update option: $1" >&2
-        echo "Usage: flesh update [--check] [--force] [--version <ver>]" >&2
+        echo "$usage" >&2
         exit 2
         ;;
     esac
@@ -215,68 +608,226 @@ cmd_update() {
 
   cur="$(installed_version || true)"
   if [ -z "$target_ver" ]; then
+    if [ "$ANIM" = "1" ]; then spin_start "Looking up the latest release"; fi
     tag="$(curl -fsSL "https://api.github.com/repos/${FLESH_REPO}/releases/latest" \
       | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
       | head -n 1 || true)"
+    spin_stop
     if [ -z "$tag" ]; then
-      echo "error: could not resolve latest FLESH release from github.com/${FLESH_REPO}" >&2
-      exit 1
+      die "could not resolve latest FLESH release from github.com/${FLESH_REPO}"
     fi
     target_ver="${tag#v}"
   fi
 
+  if [ "$check_only" = "1" ]; then note_read_only; fi
   if [ -n "$cur" ] && [ "$cur" = "$target_ver" ] && [ "$force_update" = "0" ]; then
     if [ "$check_only" = "1" ]; then
-      echo "FLESH v${cur} is up to date."
+      good "FLESH v${cur} is up to date."
+    elif is_dry; then
+      printf '%s FLESH v%s is already the latest release: flesh update would change nothing.\n' "$(pill DRY-RUN)" "$cur"
+      detail "To preview a reinstall: flesh update --force --dry-run"
     else
-      echo "FLESH v${cur} is already up to date. (Run 'flesh update --force' to reinstall.)"
+      good "FLESH v${cur} is already up to date. (Run 'flesh update --force' to reinstall.)"
     fi
     exit 0
   fi
 
   if [ "$check_only" = "1" ]; then
     if [ -n "$cur" ]; then
-      echo "Update available: FLESH v${cur} -> v${target_ver} (run 'flesh update')"
+      step "Update available: FLESH v${cur} -> v${target_ver} (run 'flesh update')"
     else
-      echo "Latest release: FLESH v${target_ver} (run 'flesh update' to install)"
+      step "Latest release: FLESH v${target_ver} (run 'flesh update' to install)"
     fi
     exit 0
   fi
 
-  if [ -n "$cur" ]; then
-    echo "Updating FLESH v${cur} -> v${target_ver}..."
-  else
-    echo "Installing FLESH v${target_ver}..."
-  fi
-
-  tmp_script="$(mktemp "${TMPDIR:-/tmp}/flesh-update.XXXXXX")"
-  trap 'rm -f "$tmp_script"' EXIT INT TERM
-  if ! curl -fsSL "$FLESH_INSTALL_URL" -o "$tmp_script" || [ ! -s "$tmp_script" ]; then
-    echo "error: failed to download installer from ${FLESH_INSTALL_URL}" >&2
-    exit 1
+  if ! is_dry; then
+    if [ "$cur" = "$target_ver" ]; then
+      step "Reinstalling FLESH v${target_ver}..."
+    elif [ -n "$cur" ]; then
+      step "Updating FLESH v${cur} -> v${target_ver}..."
+    else
+      step "Installing FLESH v${target_ver}..."
+    fi
   fi
 
   action_flag="--update"
   if [ "$force_update" = "1" ] && [ "$cur" = "$target_ver" ]; then
     action_flag="--reinstall"
   fi
-  sh "$tmp_script" "$action_flag" --version "$target_ver"
+  run_installer "$action_flag" --version "$target_ver"
 }
 
+# The installer owns the removal checklist and the prompts. User data is kept unless --purge is passed.
 cmd_uninstall() {
-  daemon_stop >/dev/null 2>&1 || true
-  if [ "$OS_NAME" = "Darwin" ]; then
-    rm -f "$HOME/Library/LaunchAgents/sh.flesh.daemon.plist"
-    rm -rf "/Applications/FLESH.app" "$HOME/Applications/FLESH.app"
-  else
-    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/flesh-daemon.service"
-    rm -f "$HOME/.local/share/applications/flesh.desktop"
-    rm -f "$HOME/.local/share/icons/hicolor/scalable/apps/flesh.svg" "$HOME/.local/share/icons/hicolor/512x512/apps/flesh.png"
-    command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1 || true
+  usage="Usage: flesh uninstall [--purge] [--yes] [--keep-config] [--dry-run]"
+  for arg in "$@"; do
+    case "$arg" in
+      -y|--yes|--keep-config|--purge|--complete) ;;
+      -h|--help)
+        echo "$usage"
+        exit 0
+        ;;
+      *)
+        echo "Unknown uninstall option: $arg" >&2
+        echo "$usage" >&2
+        exit 2
+        ;;
+    esac
+  done
+  run_installer --uninstall "$@"
+}
+
+cmd_daemon() {
+  case "$1" in
+    start|stop|restart)
+      if is_dry; then
+        dry_header "flesh daemon $1"
+        case "$1" in
+          start) daemon_start_plan ;;
+          stop) daemon_stop_plan ;;
+          restart) daemon_stop_plan; daemon_start_plan assume-stopped ;;
+        esac
+        dry_footer
+        return 0
+      fi
+      case "$1" in
+        start) daemon_start ;;
+        stop) daemon_stop ;;
+        restart) daemon_stop; daemon_start ;;
+      esac
+      ;;
+    status) daemon_status ;;
+    logs)
+      if is_dry; then
+        dry_header "flesh daemon logs"
+        would "tail -n 80 -f $LOG_FILE (read-only, follows until Ctrl-C)"
+        dry_footer
+        return 0
+      fi
+      tail -n 80 -f "$LOG_FILE"
+      ;;
+    *) echo "Unknown daemon command: $1" >&2; exit 2 ;;
+  esac
+}
+
+cmd_invite() {
+  if is_dry; then
+    dry_header "flesh invite"
+    daemon_start_plan
+    would "POST ${FLESH_URL}/api/mesh/invite"
+    more "as owner, with $(owner_header_path 2>/dev/null || echo 'no credential: this origin is not supported')"
+    more "mints one single-use flesh-pair://v1/... URI that expires"
+    dry_footer
+    return 0
   fi
-  rm -rf "$FLESH_HOME" "$HOME/.local/share/flesh"
-  rm -f "$HOME/.local/bin/flesh" "$HOME/.local/bin/flesh-daemon" "$HOME/.local/bin/flesh-desktop"
-  echo "FLESH uninstalled cleanly. (Config in ~/.config/flesh preserved.)"
+  daemon_start >/dev/null
+  reply="$(owner_curl -sfX POST "${FLESH_URL}/api/mesh/invite")" || die "the daemon at ${FLESH_URL} refused to mint an invite"
+  uri="$(printf '%s' "$reply" | sed -n 's/.*"\(flesh-pair:\/\/v1\/[^"]*\)".*/\1/p' | head -n 1)"
+  # Scripts read the raw JSON; only a person at a terminal gets the pretty version.
+  if [ "$TTY_OUT" != "1" ] || [ -z "$uri" ]; then
+    printf '%s\n\n' "$reply"
+    return 0
+  fi
+  step "$(gore 'Fresh graft ready. ' '')Run this on the other machine (single use, expires soon):"
+  printf "\n  %sflesh join '%s'%s\n\n" "$C_BONE" "$uri" "$C_0"
+}
+
+cmd_join() {
+  URI="${1:-}"
+  if [ -z "$URI" ]; then
+    echo "Usage: flesh join 'flesh-pair://v1/...' [--dry-run]" >&2
+    exit 2
+  fi
+  if is_dry; then
+    dry_header "flesh join"
+    case "$URI" in
+      flesh-pair://v1/?*) ;;
+      *) die "not a pairing URI: expected flesh-pair://v1/<host:port>/<fingerprint>/<token>" ;;
+    esac
+    daemon_start_plan
+    would "POST ${FLESH_URL}/api/mesh/join"
+    more "body: {\"uri\":\"$(pair_redacted "$URI")\"}"
+    more "pairs this machine with: $(pair_target "$URI")"
+    more "the invite stays unused"
+    dry_footer
+    return 0
+  fi
+  daemon_start >/dev/null
+  if [ "$TTY_OUT" = "1" ]; then
+    spin_start "$(gore 'Suturing this machine to' 'Linking this machine to') $(pair_target "$URI")"
+  fi
+  reply="$(owner_curl -sfX POST "${FLESH_URL}/api/mesh/join" \
+    -H 'Content-Type: application/json' \
+    -d "{\"uri\":\"${URI}\"}")" || die "could not join: the invite may be used, expired, or unreachable"
+  spin_stop
+  if [ "$TTY_OUT" = "1" ]; then
+    good "Linked with $(pair_target "$URI")$(gore '. One flesh.' '.')"
+  else
+    printf '%s\n\n' "$reply"
+  fi
+}
+
+# Starts the daemon for the app launch. Shows the wait on a terminal, stays silent otherwise.
+wake_daemon() {
+  if [ "$TTY_OUT" = "1" ] && ! online; then
+    daemon_start || true
+  else
+    daemon_start >/dev/null 2>&1 || true
+  fi
+}
+
+first_browser() {
+  for b in chromium chromium-browser google-chrome brave vivaldi microsoft-edge; do
+    if command -v "$b" >/dev/null 2>&1; then printf '%s\n' "$b"; return 0; fi
+  done
+  return 1
+}
+
+# Mirrors the launch path below without starting anything.
+cmd_open_plan() {
+  dry_header "flesh${*:+ $(case "${1:-}" in flesh-pair://*) pair_redacted "$1" ;; *) printf '%s' "$*" ;; esac)}"
+  daemon_start_plan
+  if [ "$OS_NAME" = "Darwin" ] && [ "$#" -eq 0 ]; then
+    for app in "/Applications/FLESH.app" "$HOME/Applications/FLESH.app"; do
+      if [ -d "$app" ]; then would "open -a $app"; dry_footer; return 0; fi
+    done
+  fi
+  DESKTOP_BIN="$(find_desktop_bin || true)"
+  if [ -n "$DESKTOP_BIN" ]; then
+    if [ "$OS_NAME" != "Linux" ] || "$DESKTOP_BIN" --version >/dev/null 2>&1; then
+      case "${1:-}" in
+        flesh-pair://*) would "exec $DESKTOP_BIN $(pair_redacted "$1")" ;;
+        *) would "exec $DESKTOP_BIN${*:+ $*}" ;;
+      esac
+      dry_footer
+      return 0
+    fi
+    item SKIPPED "$DESKTOP_BIN cannot run here (missing GTK4/WebKitGTK6): falls back to the browser"
+  else
+    item SKIPPED "no native flesh-desktop installed: falls back to the browser"
+  fi
+  case "${1:-}" in
+    flesh-pair://*)
+      would "POST ${FLESH_URL}/api/mesh/join"
+      more "pairs this machine with: $(pair_target "$1")"
+      ;;
+    ""|--*) ;;
+    *)
+      would "POST ${FLESH_URL}/api/projects/open"
+      more "project: $(cd "$1" 2>/dev/null && pwd || printf '%s' "$1")"
+      ;;
+  esac
+  if [ "$OS_NAME" = "Darwin" ]; then
+    would "open ${FLESH_URL}"
+  elif b="$(first_browser)"; then
+    would "$b --app=${FLESH_URL}"
+  elif command -v xdg-open >/dev/null 2>&1; then
+    would "xdg-open ${FLESH_URL}"
+  else
+    item SKIPPED "no browser launcher found: open ${FLESH_URL} yourself"
+  fi
+  dry_footer
 }
 
 case "${1:-}" in
@@ -285,15 +836,7 @@ case "${1:-}" in
     exit 0
     ;;
   daemon)
-    sub="${2:-status}"
-    case "$sub" in
-      start) daemon_start ;;
-      stop) daemon_stop ;;
-      restart) daemon_stop; daemon_start ;;
-      status) daemon_status ;;
-      logs) tail -n 80 -f "$HOME/.cache/flesh/daemon.log" ;;
-      *) echo "Unknown daemon command: $sub" >&2; exit 2 ;;
-    esac
+    cmd_daemon "${2:-status}"
     exit 0
     ;;
   status)
@@ -301,22 +844,11 @@ case "${1:-}" in
     exit 0
     ;;
   invite)
-    daemon_start >/dev/null
-    owner_curl -sfX POST "${FLESH_URL}/api/mesh/invite"
-    echo ""
+    cmd_invite
     exit 0
     ;;
   join)
-    URI="${2:-}"
-    if [ -z "$URI" ]; then
-      echo "Usage: flesh join 'flesh-pair://v1/...'" >&2
-      exit 2
-    fi
-    daemon_start >/dev/null
-    owner_curl -sfX POST "${FLESH_URL}/api/mesh/join" \
-      -H 'Content-Type: application/json' \
-      -d "{\"uri\":\"${URI}\"}"
-    echo ""
+    cmd_join "${2:-}"
     exit 0
     ;;
   version|-v|--version)
@@ -329,19 +861,25 @@ case "${1:-}" in
     exit 0
     ;;
   uninstall)
-    cmd_uninstall
+    shift
+    cmd_uninstall "$@"
     exit 0
     ;;
 esac
 
+if is_dry; then
+  cmd_open_plan "$@"
+  exit 0
+fi
+
 # Default: launch native GPU desktop app
 if [ "$OS_NAME" = "Darwin" ]; then
   if [ "$#" -eq 0 ] && [ -d "/Applications/FLESH.app" ]; then
-    daemon_start >/dev/null 2>&1 || true
+    wake_daemon
     open -a "/Applications/FLESH.app"
     exit 0
   elif [ "$#" -eq 0 ] && [ -d "$HOME/Applications/FLESH.app" ]; then
-    daemon_start >/dev/null 2>&1 || true
+    wake_daemon
     open -a "$HOME/Applications/FLESH.app"
     exit 0
   fi
@@ -350,7 +888,7 @@ fi
 DESKTOP_BIN="$(find_desktop_bin || true)"
 if [ -n "$DESKTOP_BIN" ]; then
   if [ "$OS_NAME" != "Linux" ] || "$DESKTOP_BIN" --version >/dev/null 2>&1; then
-    daemon_start >/dev/null 2>&1 || true
+    wake_daemon
     exec "$DESKTOP_BIN" "$@"
   else
     echo "note: native flesh-desktop cannot run on this system (missing GTK4/WebKitGTK6 shared libraries); falling back to browser/PWA app." >&2
@@ -379,13 +917,9 @@ if [ "$OS_NAME" = "Darwin" ]; then
   open "${FLESH_URL}"
 else
   # Prefer standalone Chromium/Chrome/Brave PWA app window if installed, else default browser (Zen, Firefox, etc.)
-  for b in chromium chromium-browser google-chrome brave vivaldi microsoft-edge; do
-    if command -v "$b" >/dev/null 2>&1; then
-      nohup "$b" --app="${FLESH_URL}" >/dev/null 2>&1 </dev/null &
-      exit 0
-    fi
-  done
-  if command -v xdg-open >/dev/null 2>&1; then
+  if b="$(first_browser)"; then
+    nohup "$b" --app="${FLESH_URL}" >/dev/null 2>&1 </dev/null &
+  elif command -v xdg-open >/dev/null 2>&1; then
     nohup xdg-open "${FLESH_URL}" >/dev/null 2>&1 </dev/null &
   fi
 fi

@@ -61,6 +61,80 @@ fn cli_effort_flag(level: str) -> str {
     }
 }
 
+/// Keeps a prompt from being read as a flag (`-x`) or, by `pi`, as a file to attach (`@path`).
+fn positional_prompt(prompt: str) -> str {
+    if prompt.starts_with("-") || prompt.starts_with("@") { " $prompt" } else { prompt.clone() }
+}
+
+/// Program and argument vector of the direct CLIs that need no shell-built flag string.
+/// None of them has a sandbox flag, so `ProviderDef.enforces_permissions` is false for all.
+fn direct_cli_argv(req: AgentRequest, driver: ProviderDriver) -> (str, Vec<str>) {
+    let prompt = positional_prompt(compose_prompt(req))
+    let sess = req.session_id.trim()
+    let args: Vec<str> = []
+    match driver {
+        ProviderDriver.PiCli => {
+            args = ["-p", "--mode", "json"]
+            if req.effort_level == "low" || req.effort_level == "medium" || req.effort_level == "high" || req.effort_level == "xhigh" {
+                args.push("--thinking")
+                args.push(req.effort_level.clone())
+            }
+            if !req.model.is_empty() {
+                args.push("--model")
+                args.push(req.model.clone())
+            }
+            if !sess.is_empty() {
+                args.push("--session")
+                args.push(sess)
+            }
+            args.push(prompt)
+            ("pi", move args)
+        }
+        ProviderDriver.AmpCli => {
+            if !sess.is_empty() { args = ["threads", "continue", sess] }
+            args.push("-x")
+            args.push(prompt)
+            args.push("--stream-json")
+            ("amp", move args)
+        }
+        ProviderDriver.RooCli => {
+            // No resume: `--session-id` refuses to be combined with a new prompt
+            args = ["--print", "--output-format", "stream-json"]
+            if !req.model.is_empty() {
+                args.push("--model")
+                args.push(req.model.clone())
+            }
+            args.push(prompt)
+            ("roo", move args)
+        }
+        ProviderDriver.AiderCli => {
+            args = ["--message", prompt, "--no-stream", "--no-pretty", "--no-check-update"]
+            if !req.model.is_empty() {
+                args.push("--model")
+                args.push(req.model.clone())
+            }
+            if req.permission_mode == "auto" || req.permission_mode == "full-access" { args.push("--yes-always") }
+            ("aider", move args)
+        }
+        _ => ("", move args)
+    }
+}
+
+const ACP_NO_CLI: str = "ACP agents have no one-shot command line"
+
+/// A provider id outside the catalog whose request names no command to launch.
+fn undrivable_result(req: AgentRequest) -> Option<AgentRunResult> {
+    if request_driver(req) != ProviderDriver.Acp || !req.acp_command.is_empty() { return .None }
+    .Some(AgentRunResult {
+        ok: false
+        exit_code: -1i32
+        stdout: ""
+        stderr: ""
+        extracted_a2ui: []
+        summary: "Unknown provider '${request_label(req)}'"
+    })
+}
+
 pub fn build_command(req: AgentRequest) -> std.sys.Command {
     let full = compose_prompt(req)
     let timeout_ns = req.timeout_ms * 1_000_000u64
@@ -73,8 +147,9 @@ pub fn build_command(req: AgentRequest) -> std.sys.Command {
     // Wrap via `sh -c 'exec ... "$1" ... </dev/null'` so child CLIs never inherit
     // an open stdin pipe (which makes `claude -p` block waiting for EOF) and
     // never suffer shell-interpolation injection.
-    let cmd = match req.kind {
-        AgentKind.Claude => {
+    let driver = request_driver(req)
+    let cmd = match driver {
+        ProviderDriver.ClaudeCli => {
             let c = std.sys.command("sh")
             let perm = claude_perm_flag(req.permission_mode)
             let danger_flag = if is_full { " --dangerously-skip-permissions" } else { "" }
@@ -118,7 +193,7 @@ pub fn build_command(req: AgentRequest) -> std.sys.Command {
             }
             c
         }
-        AgentKind.Antigravity => {
+        ProviderDriver.AgyCli => {
             let c = std.sys.command("sh")
             let mode = agy_mode_flag(req.permission_mode)
             let slash_flag = if is_slash || req.pipe_slash_commands { "" } else { " --disable-slash-commands" }
@@ -163,7 +238,7 @@ pub fn build_command(req: AgentRequest) -> std.sys.Command {
             }
             c
         }
-        AgentKind.OpenCode => {
+        ProviderDriver.OpenCodeCli => {
             let c = std.sys.command("sh")
             if !req.model.is_empty() && has_sess {
                 c.args = [
@@ -200,7 +275,7 @@ pub fn build_command(req: AgentRequest) -> std.sys.Command {
             }
             c
         }
-        AgentKind.Codex => {
+        ProviderDriver.CodexCli => {
             let c = std.sys.command("sh")
             let sandbox = codex_sandbox_flag(req.permission_mode)
             let eff_flag = cli_effort_flag(req.effort_level)
@@ -261,9 +336,22 @@ pub fn build_command(req: AgentRequest) -> std.sys.Command {
             }
             c
         }
-        AgentKind.Shell => {
+        ProviderDriver.Shell => {
             let c = std.sys.command("sh")
             c.args = ["-c", "${req.prompt} </dev/null"]
+            c
+        }
+        ProviderDriver.PiCli | ProviderDriver.AmpCli | ProviderDriver.RooCli | ProviderDriver.AiderCli => {
+            let c = std.sys.command("sh")
+            let (prog, argv) = direct_cli_argv(req, driver)
+            c.args = ["-c", "exec $prog \"$$@\" </dev/null", "flesh-$prog"]
+            for a in argv { c.args.push(a.clone()) }
+            c
+        }
+        // `acp_runner.blood` drives these; fails instead of launching some other harness
+        ProviderDriver.Acp => {
+            let c = std.sys.command("sh")
+            c.args = ["-c", "echo '$ACP_NO_CLI' >&2; exit 78"]
             c
         }
     }
@@ -340,8 +428,9 @@ pub fn build_windows_command(req: AgentRequest) -> std.sys.Command {
     let has_sess = !sess_id.is_empty()
     let is_full = req.permission_mode == "full-access"
 
-    let script = match req.kind {
-        AgentKind.Claude => {
+    let driver = request_driver(req)
+    let script = match driver {
+        ProviderDriver.ClaudeCli => {
             let perm = ps_native_arg(claude_perm_flag(req.permission_mode))
             let c = "claude -p $prompt"
             if has_model { c.push(" --model $model") }
@@ -351,7 +440,7 @@ pub fn build_windows_command(req: AgentRequest) -> std.sys.Command {
             c.push(claude_effort_flag(req.effort_level))
             ps_cli_script(c)
         }
-        AgentKind.Antigravity => {
+        ProviderDriver.AgyCli => {
             let mode = ps_native_arg(agy_mode_flag(req.permission_mode))
             let c = "agy -p $prompt"
             if has_model { c.push(" --model $model") }
@@ -362,14 +451,14 @@ pub fn build_windows_command(req: AgentRequest) -> std.sys.Command {
             if !req.pipe_slash_commands { c.push(" --disable-slash-commands") }
             ps_cli_script(c)
         }
-        AgentKind.OpenCode => {
+        ProviderDriver.OpenCodeCli => {
             let c = "opencode run --format json"
             if has_model { c.push(" -m $model") }
             if has_sess { c.push(" --session $sess") }
             c.push(" $prompt")
             ps_cli_script(c)
         }
-        AgentKind.Codex => {
+        ProviderDriver.CodexCli => {
             let sandbox = ps_native_arg(codex_sandbox_flag(req.permission_mode))
             let c = if has_sess { "codex exec resume --json" } else { "codex exec --json" }
             if has_model { c.push(" --model $model") }
@@ -384,7 +473,14 @@ pub fn build_windows_command(req: AgentRequest) -> std.sys.Command {
             c.push(" $prompt")
             ps_cli_script(c)
         }
-        AgentKind.Shell => req.prompt.clone()
+        ProviderDriver.Shell => req.prompt.clone()
+        ProviderDriver.PiCli | ProviderDriver.AmpCli | ProviderDriver.RooCli | ProviderDriver.AiderCli => {
+            let (prog, argv) = direct_cli_argv(req, driver)
+            let c = prog
+            for a in argv { c.push(" ${ps_native_arg(a)}") }
+            ps_cli_script(c)
+        }
+        ProviderDriver.Acp => "[Console]::Error.WriteLine('$ACP_NO_CLI'); exit 78"
     }
     let cmd = ps_command(script, req.timeout_ms * 1_000_000u64)
     cmd.cwd = req.cwd.clone()
@@ -499,6 +595,21 @@ fn subagent_superseded(orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>, agen
     })
 }
 
+fn run_streaming_turn(
+    req: AgentRequest,
+    base_env: Vec<(str, str)>,
+    orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>,
+    agent_id: str,
+    superseded: || -> bool,
+) -> AgentRunResult needs { std.sys.Process, std.sys.Clock } {
+    if undrivable_result(req) is .Some(res) { return res }
+    if request_driver(req) == ProviderDriver.Acp {
+        run_acp_streaming(req, base_env, orch, agent_id, superseded)
+    } else {
+        run_cli_streaming(req, orch, agent_id, superseded)
+    }
+}
+
 fn run_cli_streaming(
     req: AgentRequest,
     orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>,
@@ -512,7 +623,7 @@ fn run_cli_streaming(
             stdout: ""
             stderr: ""
             extracted_a2ui: []
-            summary: "${agent_label(req.kind)} superseded before launch"
+            summary: "${request_label(req)} superseded before launch"
             interrupted: true
         }
     }
@@ -536,13 +647,13 @@ fn run_cli_streaming(
                 stdout: ""
                 stderr: "spawn failed: $e"
                 extracted_a2ui: []
-                summary: "${agent_label(req.kind)} failed to launch"
+                summary: "${request_label(req)} failed to launch"
                 interrupted: false
             }
         }
     }
 
-    let parser = stream_parser_new(req.kind)
+    let parser = stream_parser_for(req)
     let line_buf = std.bytes.Bytes.with_capacity(4096u64)
     let raw_acc = std.bytes.Bytes.with_capacity(8192u64)
     let chunk = std.bytes.Bytes.with_capacity(4096u64)
@@ -622,7 +733,7 @@ fn run_cli_streaming(
         }
     })
 
-    let model_tag = model_display_label(req.kind, req.model)
+    let model_tag = request_model_label(req)
     if interrupted {
         std.sys.ReadPipeChild.abort(move child)
         let partial = if !final_txt_live.is_empty() { final_txt_live } else { raw_acc.into_str_lossy() }
@@ -632,7 +743,7 @@ fn run_cli_streaming(
             stdout: move partial
             stderr: ""
             extracted_a2ui: []
-            summary: "${agent_label(req.kind)} ($model_tag) interrupted for steering"
+            summary: "${request_label(req)} ($model_tag) interrupted for steering"
             interrupted: true
         }
     }
@@ -645,7 +756,7 @@ fn run_cli_streaming(
             stdout: move partial
             stderr: "timed out after ${req.timeout_ms} ms"
             extracted_a2ui: []
-            summary: "${agent_label(req.kind)} ($model_tag) timed out"
+            summary: "${request_label(req)} ($model_tag) timed out"
             interrupted: false
         }
     }
@@ -657,18 +768,20 @@ fn run_cli_streaming(
     }
     let code = exit_code_of(exit_st)
     let stdout_s = if !final_txt_live.is_empty() { final_txt_live } else { raw_acc.into_str_lossy() }
-    let ok = code == 0i32
+    let ok = code == 0i32 && parser.run_error.is_empty()
     let a2ui_lines = flesh.a2ui.extract_a2ui_lines(stdout_s)
     let summary = if ok {
-        "${agent_label(req.kind)} ($model_tag) finished (${a2ui_lines.len()} A2UI updates)"
+        "${request_label(req)} ($model_tag) finished (${a2ui_lines.len()} A2UI updates)"
+    } else if code == 0i32 {
+        "${request_label(req)} ($model_tag) failed: ${truncate_str_safe(parser.run_error, 160u64)}"
     } else {
-        "${agent_label(req.kind)} ($model_tag) exited with code $code"
+        "${request_label(req)} ($model_tag) exited with code $code"
     }
     AgentRunResult {
         ok
         exit_code: code
         stdout: move stdout_s
-        stderr: ""
+        stderr: parser.run_error.clone()
         extracted_a2ui: move a2ui_lines
         summary
         interrupted: false
@@ -677,8 +790,12 @@ fn run_cli_streaming(
     }
 }
 
-pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
+/// `base_env` is the daemon's environment, read once at startup: a child that gets extra variables
+/// needs the full list, and a `shareable` layer cannot need `std.sys.Env`.
+pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.sys.Process, std.sys.Clock } {
     fn run(req: AgentRequest) -> AgentRunResult {
+        if undrivable_result(req) is .Some(res) { return res }
+        if request_driver(req) == ProviderDriver.Acp { return run_acp_detached(req, base_env, { => false }) }
         let cmd = build_host_command(req)
         let out = try {
             std.sys.run_bytes(cmd, 4u64 * 1024u64 * 1024u64)?
@@ -690,13 +807,13 @@ pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
                     stdout: ""
                     stderr: "spawn failed: $e"
                     extracted_a2ui: []
-                    summary: "${agent_label(req.kind)} failed to launch"
+                    summary: "${request_label(req)} failed to launch"
                     interrupted: false
                 }
             }
         }
         let raw_stdout = std.text.from_utf8(out.stdout) ?? ""
-        let parser = stream_parser_new(req.kind)
+        let parser = stream_parser_for(req)
         let raw_lines = raw_stdout.lines()
         for i in 0..raw_lines.len() {
             stream_parser_feed_line(mut parser, raw_lines[i])
@@ -705,15 +822,17 @@ pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
         let stdout_s = if parsed_txt.is_empty() { raw_stdout } else { parsed_txt }
         let stderr_s = std.text.from_utf8(out.stderr) ?? ""
         let code = exit_code_of(out.status)
-        let ok = code == 0i32 && !out.timed_out
+        let ok = code == 0i32 && parser.run_error.is_empty() && !out.timed_out
         let a2ui_lines = flesh.a2ui.extract_a2ui_lines(stdout_s)
-        let model_tag = model_display_label(req.kind, req.model)
+        let model_tag = request_model_label(req)
         let summary = if out.timed_out {
-            "${agent_label(req.kind)} ($model_tag) timed out after ${out.elapsed_ms} ms"
+            "${request_label(req)} ($model_tag) timed out after ${out.elapsed_ms} ms"
         } else if ok {
-            "${agent_label(req.kind)} ($model_tag) finished in ${out.elapsed_ms} ms (${a2ui_lines.len()} A2UI updates)"
+            "${request_label(req)} ($model_tag) finished in ${out.elapsed_ms} ms (${a2ui_lines.len()} A2UI updates)"
+        } else if code == 0i32 {
+            "${request_label(req)} ($model_tag) failed: ${truncate_str_safe(parser.run_error, 160u64)}"
         } else {
-            "${agent_label(req.kind)} ($model_tag) exited with code $code"
+            "${request_label(req)} ($model_tag) exited with code $code"
         }
         AgentRunResult {
             ok
@@ -741,11 +860,15 @@ pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
                 stdout: ""
                 stderr: ""
                 extracted_a2ui: []
-                summary: "${agent_label(req.kind)} superseded before launch"
+                summary: "${request_label(req)} superseded before launch"
                 interrupted: true
             }
         }
 
+        if undrivable_result(req) is .Some(res) { return res }
+        if request_driver(req) == ProviderDriver.Acp {
+            return run_acp_detached(req, base_env, { => std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) }) != my_gen })
+        }
         let raw = build_raw_command(req)
         let opts = std.sys.SpawnOptions {
             stdin: std.sys.StdinMode.Null
@@ -765,7 +888,7 @@ pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
                     stdout: ""
                     stderr: "spawn failed: $e"
                     extracted_a2ui: []
-                    summary: "${agent_label(req.kind)} failed to launch"
+                    summary: "${request_label(req)} failed to launch"
                     interrupted: false
                 }
             }
@@ -817,7 +940,7 @@ pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
             }
         }
 
-        let model_tag = model_display_label(req.kind, req.model)
+        let model_tag = request_model_label(req)
         if interrupted {
             std.sys.ReadPipeChild.abort(move child)
             let partial = acc.into_str_lossy()
@@ -827,7 +950,7 @@ pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
                 stdout: move partial
                 stderr: ""
                 extracted_a2ui: []
-                summary: "${agent_label(req.kind)} ($model_tag) interrupted for steering"
+                summary: "${request_label(req)} ($model_tag) interrupted for steering"
                 interrupted: true
             }
         }
@@ -840,7 +963,7 @@ pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
                 stdout: move partial
                 stderr: "timed out after ${req.timeout_ms} ms"
                 extracted_a2ui: []
-                summary: "${agent_label(req.kind)} ($model_tag) timed out"
+                summary: "${request_label(req)} ($model_tag) timed out"
                 interrupted: false
             }
         }
@@ -852,25 +975,27 @@ pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
         }
         let code = exit_code_of(exit_st)
         let raw_stdout = acc.into_str_lossy()
-        let parser = stream_parser_new(req.kind)
+        let parser = stream_parser_for(req)
         let raw_lines = raw_stdout.lines()
         for i in 0..raw_lines.len() {
             stream_parser_feed_line(mut parser, raw_lines[i])
         }
         let parsed_txt = stream_parser_final_text(parser)
         let stdout_s = if parsed_txt.is_empty() { raw_stdout } else { parsed_txt }
-        let ok = code == 0i32
+        let ok = code == 0i32 && parser.run_error.is_empty()
         let a2ui_lines = flesh.a2ui.extract_a2ui_lines(stdout_s)
         let summary = if ok {
-            "${agent_label(req.kind)} ($model_tag) finished (${a2ui_lines.len()} A2UI updates)"
+            "${request_label(req)} ($model_tag) finished (${a2ui_lines.len()} A2UI updates)"
+        } else if code == 0i32 {
+            "${request_label(req)} ($model_tag) failed: ${truncate_str_safe(parser.run_error, 160u64)}"
         } else {
-            "${agent_label(req.kind)} ($model_tag) exited with code $code"
+            "${request_label(req)} ($model_tag) exited with code $code"
         }
         AgentRunResult {
             ok
             exit_code: code
             stdout: move stdout_s
-            stderr: ""
+            stderr: parser.run_error.clone()
             extracted_a2ui: move a2ui_lines
             summary
             interrupted: false
@@ -885,7 +1010,7 @@ pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
         my_gen: u64,
         orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>,
     ) -> AgentRunResult {
-        run_cli_streaming(req, orch, "", { => std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) }) != my_gen })
+        run_streaming_turn(req, base_env, orch, "", { => std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) }) != my_gen })
     }
 
     fn run_subagent_streaming(
@@ -894,7 +1019,7 @@ pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
         orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>,
         agent_id: str,
     ) -> AgentRunResult {
-        run_cli_streaming(req, orch, agent_id, { => subagent_superseded(orch, agent_id, my_gen) })
+        run_streaming_turn(req, base_env, orch, agent_id, { => subagent_superseded(orch, agent_id, my_gen) })
     }
 
     fn probe(kind: AgentKind) -> bool {
@@ -918,6 +1043,38 @@ pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
         cmd.timeout_ns = 3_000_000_000u64
         let res = try { std.sys.run_bytes(cmd, 4096u64)? } catch { std.sys.IoError { .. } => return false }
         exit_code_of(res.status) == 0i32
+    }
+
+    fn probe_binary(cmd: str) -> bool {
+        if cmd.is_empty() || cmd.starts_with("-") { return false }
+        let look = if is_windows() {
+            // `where.exe` starts much faster than PowerShell but rejects paths
+            if cmd.contains("\\") || cmd.contains("/") || cmd.contains(":") {
+                ps_command("if (Get-Command -ErrorAction SilentlyContinue ${ps_quote(cmd)}) { exit 0 }\nexit 1", 5_000_000_000u64)
+            } else {
+                let w = std.sys.command("where.exe")
+                w.args = [cmd.clone()]
+                w.timeout_ns = 5_000_000_000u64
+                w
+            }
+        } else {
+            let sh = std.sys.command("sh")
+            sh.args = ["-c", "command -v \"$$1\" >/dev/null 2>&1", "flesh-probe", cmd.clone()]
+            sh.timeout_ns = 3_000_000_000u64
+            sh
+        }
+        let res = try { std.sys.run_bytes(look, 4096u64)? } catch { std.sys.IoError { .. } => return false }
+        exit_code_of(res.status) == 0i32
+    }
+
+    fn probe_acp(
+        command: str,
+        args: Vec<str>,
+        env: Vec<AcpEnvVar>,
+        cwd: str,
+        auth_method_id: str,
+    ) -> ProviderProbeResp {
+        probe_acp_agent(command, args, env, cwd, auth_method_id, base_env)
     }
 
     fn list_models(kind: AgentKind) -> Vec<ModelOption> {

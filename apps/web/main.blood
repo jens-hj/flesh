@@ -147,6 +147,9 @@ fn draw_web_app(app: WebApp, mut v: ui.View<flesh.ui.Msg>) {
 }
 
 fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<flesh.ui.Msg>) -> ui.Cmds<flesh.ui.Msg> {
+    if flesh.ui.provider_rpc(mut app.state, msg) is .Some(rpc) {
+        push_outbound(mut app, rpc.endpoint, rpc.body_json)
+    }
     match move msg {
         flesh.ui.Msg.NavBack => {
             let prev_idx = app.state.orch.active_idx
@@ -717,15 +720,15 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                     app.state.status_banner = "Opened Settings"
                 } else {
                     let m = flesh.agents.orchestrator_active_model(app.state.orch)
-                    let m_lbl = flesh.agents.model_display_label(app.state.orch.active_agent, m)
+                    let m_lbl = flesh.ui.active_model_name(app.state.orch, m)
                     app.state.status_banner = if app.state.orch.is_running {
-                        "Steering ${flesh.agents.agent_label(app.state.orch.active_agent)} ($m_lbl)..."
+                        "Steering ${flesh.ui.active_provider_name(app.state.orch)} ($m_lbl)..."
                     } else {
-                        "Running ${flesh.agents.agent_label(app.state.orch.active_agent)} ($m_lbl)..."
+                        "Running ${flesh.ui.active_provider_name(app.state.orch)} ($m_lbl)..."
                     }
                     push_outbound(mut app, "/api/agent/prompt", std.json.encode(flesh.agents.PromptReq {
                         prompt
-                        agent: flesh.agents.agent_slug(app.state.orch.active_agent)
+                        agent: flesh.agents.orchestrator_active_provider_id(app.state.orch)
                         model: m
                         mode: "steer"
                         attachments: move atts
@@ -774,10 +777,10 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                     app.state.status_banner = "Opened Settings"
                 } else {
                     let m = flesh.agents.orchestrator_active_model(app.state.orch)
-                    app.state.status_banner = "Queued follow-up for ${flesh.agents.agent_label(app.state.orch.active_agent)}..."
+                    app.state.status_banner = "Queued follow-up for ${flesh.ui.active_provider_name(app.state.orch)}..."
                     push_outbound(mut app, "/api/agent/prompt", std.json.encode(flesh.agents.PromptReq {
                         prompt
-                        agent: flesh.agents.agent_slug(app.state.orch.active_agent)
+                        agent: flesh.agents.orchestrator_active_provider_id(app.state.orch)
                         model: m
                         mode: "queue"
                         attachments: move atts
@@ -959,7 +962,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
             }
         }
         flesh.ui.Msg.AdaptWorkspaceNow => {
-            app.state.status_banner = "Asking ${flesh.agents.agent_label(app.state.orch.active_agent)} to adapt workspace with A2UI..."
+            app.state.status_banner = "Asking ${flesh.ui.active_provider_name(app.state.orch)} to adapt workspace with A2UI..."
             push_outbound(mut app, "/api/a2ui/action", std.json.encode(flesh.agents.ActionReq {
                 surface_id: "workspace"
                 component_id: "btn_adapt_ui"
@@ -1505,7 +1508,13 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
         // Never let an older snapshot undo a settings edit the daemon has not confirmed yet
         let hold = sess.app.state.settings_sync_hold
         if !hold {
-            sess.app.state.orch.active_agent = flesh.agents.parse_agent_kind(snap.active_agent)
+            sess.app.state.orch.provider_states = snap.providers.clone()
+            sess.app.state.orch.active_agent = if snap.active_provider_id.is_empty() {
+                flesh.agents.parse_agent_kind(snap.active_agent)
+            } else {
+                flesh.agents.provider_legacy_kind(snap.active_provider_id)
+            }
+            sess.app.state.orch.active_provider_id = snap.active_provider_id.clone()
             sess.app.state.orch.settings = snap.settings.clone()
             sess.app.state.orch.project_configs = snap.project_configs.clone()
         }
@@ -1556,7 +1565,7 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
         }
         sess.app.state.orch.projects = move projs
         sess.app.state.orch.active_idx = active_idx
-        let m_lbl = flesh.agents.model_display_label(sess.app.state.orch.active_agent, snap.active_model)
+        let m_lbl = flesh.ui.active_model_name(sess.app.state.orch, if hold { flesh.agents.orchestrator_active_model(sess.app.state.orch) } else { snap.active_model.clone() })
         let run_note = if snap.is_running {
             " · RUNNING (${snap.queue.len()} queued)"
         } else if !snap.queue.is_empty() {
@@ -1564,7 +1573,7 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
         } else {
             ""
         }
-        sess.app.state.status_banner = "${snap.project_name} · ${snap.active_agent} ($m_lbl)$run_note"
+        sess.app.state.status_banner = "${snap.project_name} · ${flesh.ui.active_provider_name(sess.app.state.orch)} ($m_lbl)$run_note"
         if !sess.app.state.tip_text.is_empty()
             && (snap.queue.len() != prev_q_len
                 || snap.subagents.len() != prev_sub_len
@@ -1580,6 +1589,26 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
     } catch { std.json.Bad { .. } => 0u32 }
     std.hot.box_put(handle, move sess)
     ok
+}
+
+@export("flesh_apply_provider_probe")
+pub fn flesh_apply_provider_probe(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let raw = std.text.from_utf8_slice(data) ?? ""
+    flesh.ui.remote_apply_provider_probe(mut sess.app.state, raw)
+    sess.app.dirty = true
+    std.hot.box_put(handle, move sess)
+    1u32
+}
+
+@export("flesh_provider_done")
+pub fn flesh_provider_done(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let error = std.json.decode_bytes<str>(data) ?? "Invalid provider response"
+    flesh.ui.remote_provider_done(mut sess.app.state, error)
+    sess.app.dirty = true
+    std.hot.box_put(handle, move sess)
+    1u32
 }
 
 @export("flesh_apply_discover_resp")
@@ -1783,7 +1812,7 @@ pub fn flesh_has_autocomplete(handle: u64) -> u32 {
         0u32
     } else {
         let ap = flesh.agents.orchestrator_active_profile(sess.app.state.orch).path
-        let items = flesh.agents.compute_autocomplete_full(
+        let items = flesh.agents.compute_autocomplete_with_providers(
             flesh.ui.prompt_current_text(sess.app.state),
             sess.app.state.orch.active_agent,
             sess.app.state.orch.settings,
@@ -1791,6 +1820,8 @@ pub fn flesh_has_autocomplete(handle: u64) -> u32 {
             sess.app.state.orch.store,
             sess.app.state.orch.subagents,
             ap,
+            sess.app.state.orch.provider_states,
+            sess.app.state.orch.active_provider_id,
         )
         if items.is_empty() { 0u32 } else { 1u32 }
     }
@@ -1899,7 +1930,7 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
         let e: Vec<flesh.agents.AutocompleteItem> = []
         e
     } else {
-        flesh.agents.compute_autocomplete_full(
+        flesh.agents.compute_autocomplete_with_providers(
             flesh.ui.prompt_current_text(sess.app.state),
             sess.app.state.orch.active_agent,
             sess.app.state.orch.settings,
@@ -1907,6 +1938,8 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
             sess.app.state.orch.store,
             sess.app.state.orch.subagents,
             ap_path,
+            sess.app.state.orch.provider_states,
+            sess.app.state.orch.active_provider_id,
         )
     }
     let ac_open = !ac_now.is_empty()
@@ -2027,8 +2060,7 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
     // 2b. Unified 60fps Boney White pill glide for Usage Tabs, Direction, Provider Filter, Environments Map/List & Effort
     let ut_t = sess.app.state.usage_tab.to_f32()
     let ud_t = if sess.app.state.orch.settings.usage_show_remaining { 0.0f32 } else { 1.0f32 }
-    let up_s = sess.app.state.usage_provider_filter.clone()
-    let up_t = if up_s == "claude" { 1.0f32 } else if up_s == "antigravity" { 2.0f32 } else if up_s == "codex" { 3.0f32 } else if up_s == "opencode" { 4.0f32 } else { 0.0f32 }
+    let up_t = flesh.ui.usage_provider_index(sess.app.state).to_f32()
     let ev_t = if sess.app.state.mesh_list_view { 1.0f32 } else { 0.0f32 }
     let ef_s = sess.app.state.orch.settings.effort_level.clone()
     let ef_t = if ef_s == "low" { 0.0f32 } else if ef_s == "medium" { 1.0f32 } else if ef_s == "xhigh" { 3.0f32 } else { 2.0f32 }
@@ -2420,12 +2452,11 @@ pub fn flesh_get_radial_state(handle: u64, mut out: [u8]) -> u32 {
 @export("flesh_nav_step")
 pub fn flesh_nav_step(handle: u64, dir: i32) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
-    let prev_idx = sess.app.state.orch.active_idx
-    let moved = if flesh.ui.nav_step(mut sess.app.state, dir) {
-        if sess.app.state.orch.active_idx != prev_idx && sess.app.state.orch.active_idx < sess.app.state.orch.projects.len() {
-            let path = sess.app.state.orch.projects[sess.app.state.orch.active_idx].path.clone()
-            push_outbound(mut sess.app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
-        }
+    let moved = if (dir < 0i32 && flesh.ui.nav_can_back(sess.app.state)) ||
+        (dir > 0i32 && flesh.ui.nav_can_forward(sess.app.state)) {
+        let msg = if dir < 0i32 { flesh.ui.Msg.NavBack } else { flesh.ui.Msg.NavForward }
+        let cmds = ui.Cmds.new<flesh.ui.Msg>()
+        let _ = handle_web_msg(mut sess.app, move msg, move cmds)
         sess.app.dirty = true
         1u32
     } else {

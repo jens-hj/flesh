@@ -1410,6 +1410,11 @@ function paintImages(ink, frame, scale, layer = 'all', wantBand = -1) {
       }
       ink.imageSmoothingEnabled = true
       ink.imageSmoothingQuality = 'high'
+      // The bundled OpenCode mark is bone on transparent. Keep its silhouette
+      // legible against light cards without changing other brand colors.
+      if (slot === 4 && globalThis.document?.documentElement?.dataset.theme === 'light') {
+        ink.filter = 'brightness(0.18)'
+      }
       ink.drawImage(img, x, y, w, h)
     } finally {
       ink.restore()
