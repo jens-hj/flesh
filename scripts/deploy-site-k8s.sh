@@ -150,9 +150,10 @@ data:
         add_header Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=()" always;
         add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'; connect-src 'none'" always;
 
-        # Always revalidate. Without this Cloudflare keeps scripts for 4h, including an old copy
-        # fetched under a new ?v= while a rollout is still in progress.
-        add_header Cache-Control "no-cache" always;
+        # Always revalidate. Otherwise Cloudflare keeps scripts for 4h, including an old copy
+        # fetched under a new ?v= while a rollout is still in progress. "private" keeps it from
+        # caching them and from rewriting this header to max-age=14400 for browsers.
+        add_header Cache-Control "private, no-cache" always;
 
         location /fonts/ {{
             alias /srv/www/fonts/;
