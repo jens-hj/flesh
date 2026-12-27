@@ -369,6 +369,39 @@ document.addEventListener('flesh-theme-change', syncTheme)
 syncTheme()
 
 // ---------------------------------------------------------------------------
+// "Link another machine": <details> that slides open and shut
+// ---------------------------------------------------------------------------
+const linkCard = document.querySelector('details.card-steps')
+if (linkCard && !prefersReducedMotion) {
+  const clip = linkCard.querySelector('.steps-clip')
+  let slide = null
+
+  linkCard.querySelector('summary').addEventListener('click', (e) => {
+    e.preventDefault()
+    const opening = !linkCard.open || linkCard.classList.contains('is-closing')
+    // Start from wherever the card is now, so a click mid-slide reverses smoothly
+    const from = linkCard.open ? clip.offsetHeight : 0
+    const fromOpacity = linkCard.open ? Number(getComputedStyle(clip).opacity) : 0
+    slide?.cancel()
+    linkCard.open = true
+    linkCard.classList.toggle('is-closing', !opening)
+    const to = opening ? clip.scrollHeight : 0
+    slide = clip.animate(
+      { height: [`${from}px`, `${to}px`], opacity: [fromOpacity, opening ? 1 : 0] },
+      { duration: 320, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'forwards' },
+    )
+    slide.onfinish = () => {
+      if (!opening) {
+        linkCard.open = false
+        linkCard.classList.remove('is-closing')
+      }
+      slide.cancel()
+      slide = null
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------
 // 3. Sleek Boney White Sliding Pill Selector ("For Humans" | "For Agents")
 // ---------------------------------------------------------------------------
 const modeToggle = document.getElementById('mode-toggle')
