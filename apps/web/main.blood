@@ -10,6 +10,9 @@ struct WebApp {
     state: flesh.ui.FleshState
     outbound: Vec<str>
     dirty: bool = false
+    /// Settings RPCs still in `outbound`, and whether the page is sending one right now
+    settings_queued: u64 = 0
+    settings_inflight: bool = false
 }
 
 struct WebSession {
@@ -22,6 +25,10 @@ struct WebSession {
 fn push_outbound(mut app: WebApp, endpoint: str, body_json: str) {
     let rpc = OutboundRpc { endpoint: endpoint.clone(), body_json: body_json.clone() }
     app.outbound.push(std.json.encode(rpc))
+    if flesh.ui.remote_is_settings_rpc(endpoint) {
+        app.settings_queued += 1u64
+        app.state.settings_sync_hold = true
+    }
 }
 
 fn push_active_settings_outbound(mut app: WebApp) {
@@ -491,6 +498,10 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetUiScale { pct, dragging, commit }, mut cmds)
             }
             if commit {
+                if !flesh.ui.settings_is_remote(app.state) {
+                    let clamped = app.state.ui_scale_preview
+                    push_outbound(mut app, "__local__:set_ui_scale", "${clamped}")
+                }
                 push_active_settings_outbound(mut app)
             }
         }
@@ -1284,12 +1295,15 @@ fn sync_chat_scroll_after_step(mut sess: WebSession, now_ns: u64) -> Option<ui.w
         }
     }
     if need_restep {
+        // Rebuild via invalidate + EV_TICK, not a synthetic key: any EV_KEY clears `pointer_focus`,
+        // which paints the last-clicked row as keyboard-focused (a stuck hover highlight).
+        sess.surface.win.invalidate()
         let h2 = sess.surface.step_with(
             mut sess.app,
             now_ns,
-            7u32,
-            13u32,
-            30i32,
+            ui.engine.EV_TICK,
+            0u32,
+            0i32,
             0i32,
             draw_web_app,
             handle_web_msg,
@@ -1312,12 +1326,15 @@ pub fn step_surface(
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     if sess.app.dirty {
         sess.app.dirty = false
+        // Rebuild via invalidate + EV_TICK, not a synthetic key: any EV_KEY clears `pointer_focus`,
+        // which paints the last-clicked row as keyboard-focused (a stuck hover highlight).
+        sess.surface.win.invalidate()
         let _ = sess.surface.step_with(
             mut sess.app,
             now_ns,
-            7u32,
-            13u32,
-            30i32,
+            ui.engine.EV_TICK,
+            0u32,
+            0i32,
             0i32,
             draw_web_app,
             handle_web_msg,
@@ -1466,16 +1483,32 @@ pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 
     n
 }
 
+/// Returns 1 when applied, 2 when applied except for settings (a newer local edit is not saved yet), 0 on bad JSON.
 @export("flesh_apply_snapshot")
 pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     let ok = try {
         let snap = std.json.decode_bytes<flesh.agents.WorkspaceSnapshot>(data)?
+        let prev_q_len = sess.app.state.orch.message_queue.len()
+        let prev_sub_len = sess.app.state.orch.subagents.len()
+        let prev_running = sess.app.state.orch.is_running
+        let prev_prompts_len = sess.app.state.orch.user_prompts.len()
+        let prev_goals_len = sess.app.state.orch.project_goals.len()
+        let prev_pid = if sess.app.state.orch.active_idx < sess.app.state.orch.projects.len() {
+            sess.app.state.orch.projects[sess.app.state.orch.active_idx].id.clone()
+        } else {
+            ""
+        }
         let st = flesh.a2ui.store_new()
         let _ = flesh.a2ui.store_apply_jsonl(mut st, snap.a2ui_jsonl)
         sess.app.state.orch.store = move st
-        sess.app.state.orch.active_agent = flesh.agents.parse_agent_kind(snap.active_agent)
-        sess.app.state.orch.settings = snap.settings.clone()
+        // Never let an older snapshot undo a settings edit the daemon has not confirmed yet
+        let hold = sess.app.state.settings_sync_hold
+        if !hold {
+            sess.app.state.orch.active_agent = flesh.agents.parse_agent_kind(snap.active_agent)
+            sess.app.state.orch.settings = snap.settings.clone()
+            sess.app.state.orch.project_configs = snap.project_configs.clone()
+        }
         sess.app.state.orch.skills = snap.skills.clone()
         sess.app.state.orch.available_agents = snap.available_agents.clone()
         sess.app.state.orch.is_running = snap.is_running
@@ -1493,7 +1526,6 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
         sess.app.state.orch.ui_prefs = snap.ui_prefs.clone()
         sess.app.state.orch.removed_ui_ids = snap.removed_ui_ids.clone()
         sess.app.state.orch.archived_paths = snap.archived_paths.clone()
-        sess.app.state.orch.project_configs = snap.project_configs.clone()
         sess.app.state.orch.subagents = snap.subagents.clone()
         sess.app.state.orch.project_goals = snap.goals.clone()
         sess.app.state.orch.user_prompts = snap.user_prompts.clone()
@@ -1533,8 +1565,18 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
             ""
         }
         sess.app.state.status_banner = "${snap.project_name} · ${snap.active_agent} ($m_lbl)$run_note"
+        if !sess.app.state.tip_text.is_empty()
+            && (snap.queue.len() != prev_q_len
+                || snap.subagents.len() != prev_sub_len
+                || snap.is_running != prev_running
+                || snap.user_prompts.len() != prev_prompts_len
+                || snap.goals.len() != prev_goals_len
+                || snap.project_id != prev_pid)
+        {
+            sess.app.state.tip_text = ""
+        }
         sess.app.dirty = true
-        1u32
+        if hold { 2u32 } else { 1u32 }
     } catch { std.json.Bad { .. } => 0u32 }
     std.hot.box_put(handle, move sess)
     ok
@@ -1582,8 +1624,11 @@ pub fn flesh_apply_peer_settings(handle: u64, data: [u8]) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     let ok = try {
         let pv = std.json.decode_bytes<flesh.mesh.PeerSettingsView>(data)?
-        sess.app.state.remote_settings_loading = false
-        if pv.ok {
+        let stale = pv.ok && (pv.machine_id != sess.app.state.settings_target_machine || (sess.app.state.settings_sync_hold && sess.app.state.remote_settings_loaded))
+        if !pv.ok || pv.machine_id == sess.app.state.settings_target_machine { sess.app.state.remote_settings_loading = false }
+        if stale {
+            // Another machine was picked, or a newer local edit is still on its way
+        } else if pv.ok {
             sess.app.state.remote_settings_error = ""
             sess.app.state.remote_settings_hostname = pv.hostname.clone()
             sess.app.state.remote_settings_os_arch = pv.os_arch.clone()
@@ -1615,7 +1660,7 @@ pub fn flesh_apply_settings_push(handle: u64, data: [u8]) -> u32 {
     let ok = try {
         let resp = std.json.decode_bytes<flesh.mesh.SettingsPushResp>(data)?
         if resp.ok {
-            if resp.peer_view is .Some(pv) && pv.ok {
+            if resp.peer_view is .Some(pv) && pv.ok && !sess.app.state.settings_sync_hold && resp.target_machine_id == sess.app.state.settings_target_machine {
                 sess.app.state.remote_settings_override = pv.settings_override
                 sess.app.state.remote_settings_agents = pv.available_agents.clone()
                 let _ = try {
@@ -2390,9 +2435,21 @@ pub fn flesh_nav_step(handle: u64, dir: i32) -> u32 {
     moved
 }
 
+/// The page calls this once the daemon answered the popped RPC, before it applies the reply.
+@export("flesh_rpc_done")
+pub fn flesh_rpc_done(handle: u64) {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return }
+    sess.app.settings_inflight = false
+    sess.app.state.settings_sync_hold = sess.app.settings_queued > 0u64
+    std.hot.box_put(handle, move sess)
+}
+
 @export("flesh_pop_outbound")
 pub fn flesh_pop_outbound(handle: u64, mut out: [u8]) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    // The page sends one RPC at a time, so asking for the next one means the last one ended
+    sess.app.settings_inflight = false
+    sess.app.state.settings_sync_hold = sess.app.settings_queued > 0u64
     if sess.app.outbound.is_empty() {
         std.hot.box_put(handle, move sess)
         return 0u32
@@ -2403,6 +2460,14 @@ pub fn flesh_pop_outbound(handle: u64, mut out: [u8]) -> u32 {
         next.push(sess.app.outbound[i].clone())
     }
     sess.app.outbound = move next
+    let is_settings = try {
+        flesh.ui.remote_is_settings_rpc(std.json.decode<OutboundRpc>(first)?.endpoint)
+    } catch { std.json.Bad { .. } => false }
+    if is_settings && sess.app.settings_queued > 0u64 {
+        sess.app.settings_queued -= 1u64
+        sess.app.settings_inflight = true
+        sess.app.state.settings_sync_hold = true
+    }
     let bs = std.bytes.of_str(first)
     if out.len() >= bs.len() && bs.len() > 0 {
         let _ = std.slice.copy_from<u8>(mut out, bs.view_of())

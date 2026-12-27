@@ -218,6 +218,8 @@ fn send_signed_mesh_request(
     let sig = flesh.mesh.mesh_sign_request(sp.shared_secret, ts, method_str, path, body_s)
     if !flesh.mesh.valid_hex(sig, 64u64) { return .None }
     let url = "${sp.peer.endpoint}$path"
+    // Settings saves wait for every peer in turn, so a peer that just timed out gets a short retry only
+    let total_ms = if sp.peer.status == "offline" && path.starts_with("/api/mesh/settings/") { 2_000u64 } else { 8_000u64 }
     try {
         let base_req = if method_str == "GET" {
             http.ClientRequest.get(url)
@@ -230,7 +232,7 @@ fn send_signed_mesh_request(
             .with_header("X-Flesh-Peer", local_id)?
             .with_header("X-Flesh-Ts", "$ts")?
             .with_header("X-Flesh-Sig", sig)?
-            .with_timeout(http.ClientTimeout { total_ms: 8_000 })
+            .with_timeout(http.ClientTimeout { total_ms })
         .Some(http.Client.execute(req)?)
     } catch {
         http.ClientError.Request { .. } | http.ClientError.Response { .. } => .None
@@ -271,27 +273,29 @@ fn sync_link_to_peers(
     }
 }
 
+/// Sends the current settings to every peer. They are read again for each peer: an offline peer can hold
+/// this loop for seconds, and a newer edit saved meanwhile must not be overwritten with an older copy.
 fn fanout_cluster_settings(
+    state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
     mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
-    settings_json: str,
     reset_to_cluster: bool,
 ) -> (u64, Vec<str>) needs { std.sys.Fs, flesh.mesh.Crypto, http.Client } {
     let (local_id, peers, rev) = std.sync.Shared.with_mutex(mesh, { mut m =>
         m.settings_rev += 1u64
         (m.local.machine_id.clone(), m.stored_peers.clone(), m.settings_rev)
     })
-    let sync_req = flesh.mesh.SettingsSyncReq {
-        scope: "cluster"
-        settings_json: settings_json.clone()
-        rev
-        origin_id: local_id.clone()
-        reset_to_cluster
-    }
-    let body_s = std.json.encode(sync_req)
     let ok_cnt: u64 = 0u64
     let failed: Vec<str> = []
     for i in 0..peers.len() {
         let sp = peers[i].clone()
+        let settings_json = std.sync.Shared.with_mutex(state, { o => std.json.encode(o.settings.clone()) })
+        let body_s = std.json.encode(flesh.mesh.SettingsSyncReq {
+            scope: "cluster"
+            settings_json: move settings_json
+            rev
+            origin_id: local_id.clone()
+            reset_to_cluster
+        })
         match send_signed_mesh_post(local_id, sp, "/api/mesh/settings/sync", body_s) {
             .Some(resp) if resp.status == 200u16 => {
                 ok_cnt += 1u64
@@ -302,6 +306,12 @@ fn fanout_cluster_settings(
                         flesh.mesh.mesh_update_peer_meta(mut m, sp.peer.machine_id.clone(), pv.os_arch, pv.available_agents, pv.settings_override)
                     })
                 }
+            }
+            .None => {
+                std.sync.Shared.with_mutex(mesh, { mut m =>
+                    flesh.mesh.mesh_mark_status(mut m, sp.peer.machine_id.clone(), "offline", 0u64)
+                })
+                failed.push(sp.peer.hostname.clone())
             }
             _ => {
                 failed.push(sp.peer.hostname.clone())
@@ -390,12 +400,11 @@ fn push_peer_settings(
         let parsed = try { std.json.decode<flesh.agents.HarnessSettings>(req.settings_json)? } catch {
             std.json.Bad { .. } => return flesh.mesh.SettingsPushResp { ok: false, error: "Invalid HarnessSettings JSON" }
         }
-        let clean_json = std.sync.Shared.with_mutex(state, { mut o =>
+        std.sync.Shared.with_mutex(state, { mut o =>
             flesh.agents.orchestrator_update_settings(mut o, parsed)
-            std.json.encode(o.settings.clone())
         })
         std.sync.Shared.with_mutex(mesh, { mut m => m.local_settings_override = false })
-        let (ok_cnt, failed) = fanout_cluster_settings(mesh, clean_json, req.reset_to_cluster)
+        let (ok_cnt, failed) = fanout_cluster_settings(state, mesh, req.reset_to_cluster)
         return flesh.mesh.SettingsPushResp {
             ok: true
             target_machine_id: "all"
@@ -710,7 +719,7 @@ fn perform_remote_ping(
     std.sync.Shared.with_mutex(mesh, { m => flesh.mesh.mesh_snapshot(m) })
 }
 
-pub fn run_one_worker_job(
+pub fn run_one_main_job(
     state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
     cancel_gen: std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> bool needs { std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto } {
@@ -733,18 +742,63 @@ pub fn run_one_worker_job(
         })
         return true
     }
+    false
+}
 
-    // No main project job pending — check if any spawned/messaged subagent has pending work
+pub fn run_one_subagent_job(
+    state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
+) -> bool needs { std.sys.Fs, flesh.agents.AgentRunner } {
     let sub_picked: Option<(str, flesh.agents.AgentRequest, u64)> = std.sync.Shared.with_mutex(state, { mut o =>
         flesh.agents.orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787")
     })
-    let .Some((sub_id, sub_req, _sub_gen)) = move sub_picked else { return false }
-    let sub_gen_now = std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) })
-    let sub_res = flesh.agents.AgentRunner.run_cancelable(sub_req, cancel_gen, sub_gen_now)
+    let .Some((sub_id, sub_req, sub_gen)) = move sub_picked else { return false }
+    let sub_res = flesh.agents.AgentRunner.run_subagent_streaming(sub_req, sub_gen, state, sub_id.clone())
     std.sync.Shared.with_mutex(state, { mut o =>
         flesh.agents.orchestrator_finish_subagent_job(mut o, sub_id, sub_res)
     })
     true
+}
+
+pub fn run_one_worker_job(
+    state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
+    cancel_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> bool needs { std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto } {
+    if run_one_main_job(state, cancel_gen) {
+        return true
+    }
+    run_one_subagent_job(state)
+}
+
+/// One slot of the subagent pool. Each finished job wakes the router, since its result may start a parent turn.
+fn run_subagent_worker(
+    state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
+    jobs: std.sync.Channel<u64>,
+    wakeup: std.sync.Sink<u64>,
+) needs { std.sys.Fs, flesh.agents.AgentRunner } {
+    loop {
+        let open = try { let _ = jobs.recv()?
+                        true } catch { std.sync.ChannelClosed { .. } => false }
+        if !open { break }
+        while run_one_subagent_job(state) {
+            let _ = wakeup.try_send(1u64)
+        }
+    }
+}
+
+/// Spawns a subagent and, for `isolation: "worktree"`, creates its git worktree without holding the state mutex.
+pub fn spawn_subagent(
+    state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
+    req: flesh.agents.SpawnAgentReq,
+) -> Result<flesh.agents.AgentNode, str> needs { std.sys.Fs, flesh.agents.AgentRunner } {
+    let spawned = std.sync.Shared.with_mutex(state, { mut o => flesh.agents.orchestrator_spawn_agent(mut o, req) })
+    let node = match move spawned {
+        .Ok(n) => n
+        .Err(e) => return Result.Err(e)
+    }
+    let planned = std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_plan_subagent_worktree(o, node.id) })
+    let .Some(plan) = move planned else { return Result.Ok(move node) }
+    let made = flesh.agents.create_subagent_worktree(plan)
+    std.sync.Shared.with_mutex(state, { mut o => flesh.agents.orchestrator_finish_subagent_worktree(mut o, node.id, made) })
 }
 
 pub layer DaemonApp(
@@ -1087,14 +1141,11 @@ pub layer DaemonApp(
             let body = try { req.json<flesh.agents.SpawnAgentReq>()? } catch {
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"task\": \"...\"}"))
             }
-            let res = std.sync.Shared.with_mutex(state, { mut o =>
-                let r = flesh.agents.orchestrator_spawn_agent(mut o, body.clone())
-                (move r, flesh.agents.orchestrator_snapshot(o))
-            })
-            let (r, snap) = move res
+            let r = spawn_subagent(state, body)
+            let snap = std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_snapshot(o) })
             return match move r {
                 .Ok(_) => {
-                    let _ = wakeup.try_send(1u64)
+                    let _ = wakeup.try_send(2u64)
                     json_ok(snap)
                 }
                 .Err(e) => protected_response(http.Response.error_json(400u16, "spawn_failed", e))
@@ -1110,11 +1161,13 @@ pub layer DaemonApp(
             })
             let (r, snap) = move res
             return match move r {
-                .Ok((_, should_interrupt)) => {
-                    if should_interrupt {
-                        bump_cancel_gen(cancel_gen)
+                .Ok((node, should_interrupt)) => {
+                    if node.id == "workspace" {
+                        if should_interrupt { bump_cancel_gen(cancel_gen) }
+                        let _ = wakeup.try_send(1u64)
+                    } else {
+                        let _ = wakeup.try_send(2u64)
                     }
-                    let _ = wakeup.try_send(1u64)
                     json_ok(snap)
                 }
                 .Err(e) => protected_response(http.Response.error_json(404u16, "message_failed", e))
@@ -1180,10 +1233,7 @@ pub layer DaemonApp(
             })
             let (r, snap) = move res
             return match move r {
-                .Ok(_) => {
-                    bump_cancel_gen(cancel_gen)
-                    json_ok(snap)
-                }
+                .Ok(_) => json_ok(snap)
                 .Err(e) => protected_response(http.Response.error_json(404u16, "cancel_failed", e))
             }
         }
@@ -1287,11 +1337,11 @@ pub layer DaemonApp(
             let body = try { req.json<flesh.agents.HarnessSettings>()? } catch {
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid settings payload"))
             }
-            let (snap, clean_json) = std.sync.Shared.with_mutex(state, { mut o =>
+            let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 flesh.agents.orchestrator_update_settings(mut o, body.clone())
-                (flesh.agents.orchestrator_snapshot(o), std.json.encode(o.settings.clone()))
+                flesh.agents.orchestrator_snapshot(o)
             })
-            if !is_peer { let _ = fanout_cluster_settings(mesh, clean_json, false) }
+            if !is_peer { let _ = fanout_cluster_settings(state, mesh, false) }
             return json_ok(snap)
         }
         if rid == ROUTE_PROMPT {
@@ -1425,7 +1475,8 @@ pub layer DaemonApp(
                 let r = flesh.agents.orchestrator_force_send_agent_queue(mut o, body.target.clone(), body.ids)
                 let wake = match move r {
                     .Ok((_, should_interrupt)) => {
-                        if should_interrupt {
+                        // Subagents stop through their own `cancel_gen`
+                        if should_interrupt && flesh.agents.is_workspace_target(body.target) {
                             bump_cancel_gen(cancel_gen)
                         }
                         true
@@ -1932,6 +1983,16 @@ pub fn main() -> u8 {
         let wakeup_sink = wakeup_ch.sink()
         defer std.sync.Sink.release(move wakeup_sink)
 
+        let main_wakeup_ch = std.sync.Channel.new<u64>(64u64)
+        defer std.sync.Channel.release(move main_wakeup_ch)
+        let main_wakeup_sink = main_wakeup_ch.sink()
+        defer std.sync.Sink.release(move main_wakeup_sink)
+
+        let sub_wakeup_ch = std.sync.Channel.new<u64>(64u64)
+        defer std.sync.Channel.release(move sub_wakeup_ch)
+        let sub_wakeup_sink = sub_wakeup_ch.sink()
+        defer std.sync.Sink.release(move sub_wakeup_sink)
+
         if !pair_uri.is_empty() {
             match perform_remote_join(shared_mesh, pair_uri) {
                 .Ok(snap) => {
@@ -1947,22 +2008,47 @@ pub fn main() -> u8 {
         let _ = try_write_stdout("flesh-daemon listening on http://127.0.0.1:$port (mesh: ${local_info.hostname} · fp:${local_info.fingerprint} · ${local_info.endpoint})\n")
 
         scope {
-            let worker = fork {
+            // Wakeup router + 1s scheduler tick (routes tag 1 -> main+sub, 2 -> sub)
+            let router = fork {
                 loop {
                     match wakeup_ch.recv_timeout(1_000_000_000u64) {
-                        .Ok(_) => {}
+                        .Ok(tag) => {
+                            if tag != 2u64 {
+                                let _ = main_wakeup_sink.try_send(1u64)
+                            }
+                            let _ = sub_wakeup_sink.try_send(1u64)
+                        }
                         .Err(std.sync.RecvTimeoutError.Timeout) => {
                             let now_u = flesh.mesh.Crypto.now_unix_sec()
                             std.sync.Shared.with_mutex(shared, { mut o =>
                                 let _ = flesh.agents.orchestrator_cleanup_expired_secrets(mut o, now_u)
                                 let _ = flesh.agents.orchestrator_tick_schedules(mut o, now_u)
                             })
+                            let _ = main_wakeup_sink.try_send(1u64)
+                            let _ = sub_wakeup_sink.try_send(1u64)
                         }
                         .Err(std.sync.RecvTimeoutError.Closed) => break
                     }
-                    while run_one_worker_job(shared, cancel_gen) {}
+                }
+                std.sync.Sink.close(main_wakeup_sink)
+                std.sync.Sink.close(sub_wakeup_sink)
+            }
+
+            // Main workspace worker (never blocked by concurrent subagents)
+            let main_worker = fork {
+                loop {
+                    let open = try { let _ = main_wakeup_ch.recv()?
+                        true } catch { std.sync.ChannelClosed { .. } => false }
+                    if !open { break }
+                    while run_one_main_job(shared, cancel_gen) {}
                 }
             }
+
+            // Concurrent subagent worker pool (4 parallel slots running alongside main chat)
+            let sub_w1 = fork { run_subagent_worker(shared, sub_wakeup_ch, wakeup_sink) }
+            let sub_w2 = fork { run_subagent_worker(shared, sub_wakeup_ch, wakeup_sink) }
+            let sub_w3 = fork { run_subagent_worker(shared, sub_wakeup_ch, wakeup_sink) }
+            let sub_w4 = fork { run_subagent_worker(shared, sub_wakeup_ch, wakeup_sink) }
 
             let code = provide { DaemonApp(shared, shared_mesh, cancel_gen, wakeup_sink, web_root, auth) } {
                 try {
@@ -1983,7 +2069,12 @@ pub fn main() -> u8 {
             }
 
             std.sync.Sink.close(wakeup_sink)
-            std.tasks.Task.join_ok(move worker)
+            std.tasks.Task.join_ok(move router)
+            std.tasks.Task.join_ok(move main_worker)
+            std.tasks.Task.join_ok(move sub_w1)
+            std.tasks.Task.join_ok(move sub_w2)
+            std.tasks.Task.join_ok(move sub_w3)
+            std.tasks.Task.join_ok(move sub_w4)
             code
         }
     }

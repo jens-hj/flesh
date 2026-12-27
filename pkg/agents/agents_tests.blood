@@ -1348,3 +1348,54 @@ test "dynamic A2UI workspaces persist per project across switches, mid-run switc
         assert flesh.a2ui.store_get_surface(o4.store, "agent-proposal").is_none()
     }
 }
+
+test "interrupting one subagent leaves its concurrent peers running" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/repo"], "/home/tester")
+        let .Ok(a) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "Audit", name: "alpha" }) else { assert false }
+        let .Ok(b) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "Build", name: "beta" }) else { assert false }
+        let .Some((ida, _, gen_a)) = orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787") else { assert false }
+        let .Some((idb, _, gen_b)) = orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787") else { assert false }
+        assert ida == a.id && idb == b.id
+
+        // Steering from the composer stops only that agent, never the workspace turn or a peer
+        o.is_running = true
+        let out = orchestrator_submit_message(mut o, PromptReq { prompt: "@alpha look here instead" })
+        assert !out.interrupt_active && out.wake_worker
+        assert o.subagents[0].cancel_gen != gen_a
+        assert o.subagents[1].cancel_gen == gen_b
+
+        // Stopped while its process is still exiting: a new message waits for that process
+        let .Ok(_) = orchestrator_cancel_subagent(mut o, b.id) else { assert false }
+        assert o.subagents[1].cancel_gen != gen_b
+        let .Ok(_) = orchestrator_message_agent(mut o, MessageAgentReq { target: "@beta", message: "Try again" }) else { assert false }
+        assert orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787").is_none()
+        orchestrator_finish_subagent_job(mut o, b.id, AgentRunResult {
+            ok: false, exit_code: -2i32, stdout: "", stderr: "", extracted_a2ui: [], summary: "interrupted", interrupted: true
+        })
+        let .Some((again, req, _)) = orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787") else { assert false }
+        assert again == b.id && req.prompt.contains("Try again")
+    }
+}
+
+test "worktree subagent starts only once its worktree exists and is dropped when git fails" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/repo"], "/home/tester")
+        let .Ok(n) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "Refactor", name: "iso", isolation: "worktree" }) else { assert false }
+        assert orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787").is_none()
+
+        let .Some(plan) = orchestrator_plan_subagent_worktree(o, n.id) else { assert false }
+        assert plan.candidates[0] == "/repo"
+        let .Ok(ready) = orchestrator_finish_subagent_worktree(mut o, n.id, create_subagent_worktree(plan)) else { assert false }
+        assert ready.worktree_path.ends_with("/worktrees/iso")
+        assert orchestrator_plan_subagent_worktree(o, n.id).is_none()
+        let .Some((_, req, _)) = orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787") else { assert false }
+        assert req.cwd == ready.worktree_path
+        assert req.system_prompt.contains("isolated git worktree")
+
+        let .Ok(bad) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "Refactor", name: "broken", isolation: "worktree" }) else { assert false }
+        let .Err(msg) = orchestrator_finish_subagent_worktree(mut o, bad.id, .Err("not a git repository")) else { assert false }
+        assert msg.contains("@broken") && msg.contains("not a git repository")
+        assert find_agent_idx(o.subagents, bad.id).is_none()
+    }
+}

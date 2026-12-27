@@ -78,10 +78,10 @@
       --cite-hover: #2b141c;
       --cite-border: rgba(239, 232, 223, 0.26);
       --cite-border-hover: rgba(239, 232, 223, 0.55);
-      --cite-shadow: 0 8px 22px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(158, 38, 56, 0.28) inset;
+      --cite-shadow: 0 4px 0 2px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(158, 38, 56, 0.28) inset;
       --toast-bg: rgba(21, 18, 21, 0.94);
       --toast-border: #2e282b;
-      --toast-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+      --toast-shadow: 0 6px 0 3px rgba(0, 0, 0, 0.42);
       --ctl-bg: rgba(239, 232, 223, 0.08);
       --ctl-bg-hover: rgba(239, 232, 223, 0.15);
       --ctl-border: rgba(239, 232, 223, 0.16);
@@ -132,10 +132,10 @@
       --cite-hover: #f4e3e6;
       --cite-border: rgba(23, 19, 20, 0.22);
       --cite-border-hover: rgba(23, 19, 20, 0.45);
-      --cite-shadow: 0 6px 18px rgba(23, 19, 20, 0.16);
+      --cite-shadow: 0 4px 0 2px rgba(23, 19, 20, 0.12);
       --toast-bg: rgba(252, 249, 244, 0.96);
       --toast-border: #d4c8ba;
-      --toast-shadow: 0 10px 28px rgba(23, 19, 20, 0.14);
+      --toast-shadow: 0 6px 0 3px rgba(23, 19, 20, 0.11);
       --ctl-bg: rgba(23, 19, 20, 0.06);
       --ctl-bg-hover: rgba(23, 19, 20, 0.12);
       --ctl-border: rgba(23, 19, 20, 0.18);
@@ -186,10 +186,10 @@
       --cite-hover: #1d2b42;
       --cite-border: #333e4e;
       --cite-border-hover: #60a5fa;
-      --cite-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+      --cite-shadow: 0 4px 0 2px rgba(0, 0, 0, 0.36);
       --toast-bg: rgba(22, 27, 34, 0.97);
       --toast-border: #2c3543;
-      --toast-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      --toast-shadow: 0 6px 0 3px rgba(0, 0, 0, 0.36);
       --ctl-bg: rgba(240, 244, 248, 0.08);
       --ctl-bg-hover: rgba(240, 244, 248, 0.15);
       --ctl-border: rgba(240, 244, 248, 0.16);
@@ -240,10 +240,10 @@
       --cite-hover: #ebf2fe;
       --cite-border: #cbd5e1;
       --cite-border-hover: #2563eb;
-      --cite-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
+      --cite-shadow: 0 4px 0 2px rgba(15, 23, 42, 0.11);
       --toast-bg: rgba(255, 255, 255, 0.98);
       --toast-border: #dce2eb;
-      --toast-shadow: 0 10px 28px rgba(15, 23, 42, 0.12);
+      --toast-shadow: 0 6px 0 3px rgba(15, 23, 42, 0.10);
       --ctl-bg: rgba(17, 24, 39, 0.05);
       --ctl-bg-hover: rgba(17, 24, 39, 0.10);
       --ctl-border: rgba(17, 24, 39, 0.15);
@@ -761,6 +761,8 @@
     const decoder = new TextDecoder();
     let syncInFlight = false;
     let syncStartedMs = 0;
+    // Bumped when an RPC starts and when it ends; a poll that spans a bump may hold pre-edit state
+    let rpcSeq = 0;
 
     /** Keeps the app inside the part of the screen an open iOS keyboard leaves visible. */
     function trackVisualViewport() {
@@ -786,9 +788,10 @@
       const bytes = encoder.encode(jsonStr);
       const ptr = bridge.exports.blood_alloc(bytes.length, 16) >>> 0;
       if (!ptr) return;
+      let result;
       try {
         new Uint8Array(bridge.exports.memory.buffer, ptr, bytes.length).set(bytes);
-        bridge.exports[exportName](bridge.handle, ptr, bytes.length);
+        result = bridge.exports[exportName](bridge.handle, ptr, bytes.length);
       } finally {
         bridge.exports.blood_free(ptr, bytes.length);
       }
@@ -798,6 +801,7 @@
         window.dispatchEvent(new Event('resize'));
       }
       syncTheme();
+      return result;
     }
 
     const THEME_CHROME = {
@@ -989,24 +993,28 @@
     function applyWorkspaceSnapshotText(text) {
       // Before WASM is up nothing can take the snapshot, so do not record it as applied
       if (text === lastWorkspaceSnapText || !window.__fleshWasm) return;
-      lastWorkspaceSnapText = text;
-      pushJsonToWasm('flesh_apply_snapshot', text);
-      updatePollingFromSnapshotText(text);
+      // 2: WASM kept its own settings because an edit is still being saved, so this text must stay
+      // eligible for a full apply later
+      const settingsHeld = pushJsonToWasm('flesh_apply_snapshot', text) === 2;
+      lastWorkspaceSnapText = settingsHeld ? '' : text;
+      updatePollingFromSnapshotText(text, settingsHeld);
     }
-    function updatePollingFromSnapshotText(jsonText) {
+    function updatePollingFromSnapshotText(jsonText, settingsHeld) {
       try {
         const snap = JSON.parse(jsonText);
-        if (snap.settings && typeof window.__fleshSetFonts === 'function') {
+        if (!settingsHeld && snap.settings && typeof window.__fleshSetFonts === 'function') {
           window.__fleshSetFonts(snap.settings.body_font || 'ibm-plex-sans', snap.settings.mono_font || 'jetbrains-mono');
         }
-        if (snap.settings && typeof window.__fleshSetUiScale === 'function') {
+        if (!settingsHeld && snap.settings && typeof window.__fleshSetUiScale === 'function') {
           window.__fleshSetUiScale(snap.settings.ui_scale_pct || 100);
         }
         syncNotificationsFromSnap(snap);
         const hasPending = Array.isArray(snap.user_prompts) && snap.user_prompts.some(p => p.status === 'pending');
         const hasSched = Array.isArray(snap.schedules) && snap.schedules.some(s => s.status === 'active');
+        const subagentRunning = Array.isArray(snap.subagents) && snap.subagents.some(agent => agent.status === 'running');
         const wantMs = snap.is_running
           ? 140
+          : subagentRunning ? 300
           : (!snap.queue_paused && Array.isArray(snap.queue) && snap.queue.length > 0)
             ? 480
             : (hasPending || hasSched)
@@ -1039,6 +1047,8 @@
       }
       const ctl = new AbortController();
       pollCtl = ctl;
+      const seq = rpcSeq;
+      let overtaken = false;
       const guard = setTimeout(() => ctl.abort(), 12000);
       const getText = async url => {
         const res = await apiFetch(url, { signal: ctl.signal });
@@ -1054,16 +1064,22 @@
           wantMesh ? getText('/api/mesh/status').catch(() => '') : '',
         ]);
         if (pollCtl !== ctl) return; // superseded by a resume or a newer reply
+        pollFails = 0;
+        // An RPC started or ended meanwhile, so this may be the state from before it: fetch again
+        overtaken = seq !== rpcSeq;
+        if (overtaken) {
+          if (wantMesh) lastMeshPollMs = 0;
+          return;
+        }
         applyWorkspaceSnapshotText(wsText);
         applyMeshSnapshotText(meshText);
-        pollFails = 0;
       } catch (err) {
         if (pollCtl === ctl && pollFails++ === 0) console.warn('flesh-daemon unreachable; retrying', err);
       } finally {
         clearTimeout(guard);
         if (pollCtl === ctl) {
           pollCtl = null;
-          schedulePoll(pollFails ? Math.max(pollMs, Math.min(15000, 1000 * 2 ** Math.min(pollFails, 4))) : pollMs);
+          schedulePoll(pollFails ? Math.max(pollMs, Math.min(15000, 1000 * 2 ** Math.min(pollFails, 4))) : overtaken ? 0 : pollMs);
         }
       }
     }
@@ -1116,6 +1132,39 @@
       }
     }
 
+    /** Reads every machine's settings. An offline peer makes this take seconds, so it must not delay saves. */
+    let clusterBusy = false;
+    let clusterAgain = false;
+    async function refreshClusterSettings(rpc) {
+      if (clusterBusy) {
+        clusterAgain = true;
+        return;
+      }
+      clusterBusy = true;
+      do {
+        clusterAgain = false;
+        const ctl = new AbortController();
+        const guard = setTimeout(() => ctl.abort(), 60000);
+        try {
+          const res = await apiFetch(rpc.endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: rpc.body_json,
+            signal: ctl.signal,
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const text = await res.text();
+          // Settings changed while this was read: drop it and read again
+          if (!clusterAgain) pushJsonToWasm('flesh_apply_cluster_settings', text);
+        } catch (err) {
+          console.warn('Could not read cluster settings:', err);
+        } finally {
+          clearTimeout(guard);
+        }
+      } while (clusterAgain);
+      clusterBusy = false;
+    }
+
     // Reused for every pop: WASM drops a message larger than the buffer, and an import of a few
     // hundred projects does not fit in 64 KB.
     const OUTBOUND_CAP = 1 << 20;
@@ -1141,7 +1190,11 @@
 
       syncInFlight = true;
       syncStartedMs = Date.now();
+      rpcSeq++;
       let guard = 0;
+      let saved = false;
+      // Lets WASM accept the daemon's settings again, unless a newer edit is already queued
+      const rpcDone = () => bridge.exports.flesh_rpc_done?.(bridge.handle);
       try {
         const rpc = JSON.parse(msg);
         if (rpc.endpoint === '__local__:open_file_picker') {
@@ -1149,6 +1202,14 @@
           if (inp) {
             inp.value = '';
             inp.click();
+          }
+          return;
+        }
+        if (rpc.endpoint === '__local__:set_ui_scale') {
+          // Nothing to save: keep the last snapshot applied so a poll cannot undo the live preview
+          saved = true;
+          if (typeof window.__fleshSetUiScale === 'function') {
+            window.__fleshSetUiScale(Number(rpc.body_json) || 100);
           }
           return;
         }
@@ -1173,6 +1234,12 @@
         }
         if (rpc.endpoint === '/api/projects/discover' || rpc.endpoint === '/api/projects/import') {
           runImportRpc(rpc);
+          saved = true;
+          return;
+        }
+        if (rpc.endpoint === '/api/mesh/settings/all') {
+          refreshClusterSettings(rpc);
+          saved = true;
           return;
         }
         // A request that dies during a phone suspend may never settle; time it out so the queue moves on
@@ -1186,11 +1253,12 @@
         });
         if (res.ok) {
           const text = await res.text();
+          saved = true;
+          rpcDone();
           if (rpc.endpoint === '/api/mesh/settings/fetch') {
             pushJsonToWasm('flesh_apply_peer_settings', text);
-          } else if (rpc.endpoint === '/api/mesh/settings/all') {
-            pushJsonToWasm('flesh_apply_cluster_settings', text);
           } else if (rpc.endpoint === '/api/mesh/settings/sync-field') {
+            if (clusterBusy) clusterAgain = true;
             pushJsonToWasm('flesh_apply_sync_field', text);
             try {
               const ws = await apiFetch('/api/workspace');
@@ -1226,6 +1294,10 @@
         console.error('flesh-daemon RPC failed:', err);
       } finally {
         clearTimeout(guard);
+        rpcDone();
+        // A failed save leaves the UI ahead of the daemon; let the next poll put the real state back
+        if (!saved) lastWorkspaceSnapText = '';
+        rpcSeq++;
         syncInFlight = false;
         setTimeout(drainOutbound, 0);
       }

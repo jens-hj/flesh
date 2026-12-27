@@ -6,6 +6,18 @@ namespace flesh.ui
 pub struct RemoteRpc {
     pub endpoint: str
     pub body_json: str
+    /// Edit number of a settings RPC (0 = not a settings RPC), echoed back once the daemon answered
+    pub settings_seq: u64 = 0
+}
+
+/// RPCs that save a settings edit the UI has already applied optimistically.
+pub fn remote_is_settings_rpc(endpoint: str) -> bool {
+    endpoint == "/api/settings"
+        || endpoint == "/api/agent/select"
+        || endpoint == "/api/model/select"
+        || endpoint == "/api/projects/settings-override"
+        || endpoint == "/api/mesh/settings/push"
+        || endpoint == "/api/mesh/settings/sync-field"
 }
 
 /// Shared daemon-backed UI state wrapper that emits non-blocking `RemoteRpc` commands
@@ -1168,11 +1180,26 @@ pub fn remote_apply_snapshot(mut state: FleshState, json_text: str) -> bool {
 
 /// Applies an already decoded `WorkspaceSnapshot` onto `FleshState`.
 pub fn remote_apply_snapshot_value(mut state: FleshState, snap: flesh.agents.WorkspaceSnapshot) {
+    let prev_q_len = state.orch.message_queue.len()
+    let prev_sub_len = state.orch.subagents.len()
+    let prev_running = state.orch.is_running
+    let prev_prompts_len = state.orch.user_prompts.len()
+    let prev_goals_len = state.orch.project_goals.len()
+    let prev_pid = if state.orch.active_idx < state.orch.projects.len() {
+        state.orch.projects[state.orch.active_idx].id.clone()
+    } else {
+        ""
+    }
     let st = flesh.a2ui.store_new()
     let _ = flesh.a2ui.store_apply_jsonl(mut st, snap.a2ui_jsonl)
     state.orch.store = move st
-    state.orch.active_agent = flesh.agents.parse_agent_kind(snap.active_agent)
-    state.orch.settings = snap.settings.clone()
+    // Never let an older snapshot undo a settings edit the daemon has not confirmed yet
+    let hold = state.settings_sync_hold
+    if !hold {
+        state.orch.active_agent = flesh.agents.parse_agent_kind(snap.active_agent)
+        state.orch.settings = snap.settings.clone()
+        state.orch.project_configs = snap.project_configs.clone()
+    }
     state.orch.skills = snap.skills.clone()
     state.orch.available_agents = snap.available_agents.clone()
     state.orch.is_running = snap.is_running
@@ -1190,7 +1217,6 @@ pub fn remote_apply_snapshot_value(mut state: FleshState, snap: flesh.agents.Wor
     state.orch.ui_prefs = snap.ui_prefs.clone()
     state.orch.removed_ui_ids = snap.removed_ui_ids.clone()
     state.orch.archived_paths = snap.archived_paths.clone()
-    state.orch.project_configs = snap.project_configs.clone()
     state.orch.subagents = snap.subagents.clone()
     state.orch.project_goals = snap.goals.clone()
     state.orch.user_prompts = snap.user_prompts.clone()
@@ -1230,6 +1256,16 @@ pub fn remote_apply_snapshot_value(mut state: FleshState, snap: flesh.agents.Wor
         ""
     }
     state.status_banner = "${snap.project_name} · ${snap.active_agent} ($m_lbl)$run_note"
+    if !state.tip_text.is_empty()
+        && (snap.queue.len() != prev_q_len
+            || snap.subagents.len() != prev_sub_len
+            || snap.is_running != prev_running
+            || snap.user_prompts.len() != prev_prompts_len
+            || snap.goals.len() != prev_goals_len
+            || snap.project_id != prev_pid)
+    {
+        state.tip_text = ""
+    }
 }
 
 /// Applies a daemon `mesh.Snapshot` JSON payload onto `FleshState`.
@@ -1248,8 +1284,11 @@ pub fn remote_apply_mesh_snapshot(mut state: FleshState, json_text: str) -> bool
 pub fn remote_apply_peer_settings(mut state: FleshState, json_text: str) -> bool {
     try {
         let pv = std.json.decode<flesh.mesh.PeerSettingsView>(json_text)?
-        state.remote_settings_loading = false
-        if pv.ok {
+        let stale = pv.ok && (pv.machine_id != state.settings_target_machine || (state.settings_sync_hold && state.remote_settings_loaded))
+        if !pv.ok || pv.machine_id == state.settings_target_machine { state.remote_settings_loading = false }
+        if stale {
+            // Another machine was picked, or a newer local edit is still on its way
+        } else if pv.ok {
             state.remote_settings_error = ""
             state.remote_settings_hostname = pv.hostname.clone()
             state.remote_settings_os_arch = pv.os_arch.clone()
@@ -1276,7 +1315,7 @@ pub fn remote_apply_settings_push(mut state: FleshState, json_text: str) -> bool
     try {
         let resp = std.json.decode<flesh.mesh.SettingsPushResp>(json_text)?
         if resp.ok {
-            if resp.peer_view is .Some(pv) && pv.ok {
+            if resp.peer_view is .Some(pv) && pv.ok && !state.settings_sync_hold && resp.target_machine_id == state.settings_target_machine {
                 state.remote_settings_override = pv.settings_override
                 state.remote_settings_agents = pv.available_agents.clone()
                 let _ = try {

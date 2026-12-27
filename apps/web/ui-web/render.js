@@ -1467,8 +1467,8 @@ function paintRun(ink, r, scale) {
     const avail = Math.max(0, Math.max(w, boundsAvail) - 0.5)
     if (measured > avail && avail > 4) {
       const ratio = avail / measured
-      if (ratio >= 0.72) {
-        drawSize = Math.max(8, Math.floor(size * ratio * 100) / 100)
+      if (ratio >= 0.72 || face === 26) {
+        drawSize = Math.max(face === 26 ? 1 : 8, Math.floor(size * ratio * 100) / 100)
         fontStr = tpl.replace('{s}', String(drawSize))
         ink.font = fontStr
         measured = measureTextCached(ink, fontStr, drawText)

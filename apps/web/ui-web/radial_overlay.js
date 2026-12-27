@@ -376,7 +376,7 @@ function hitTestRadial(slices, cx, cy, px, py, scale, openParent) {
 const RADIAL_PALETTES = {
   'dark-flesh': {
     scrim: 'rgba(8, 6, 8, 0.34)',
-    glow: ['rgba(6, 4, 6, 0.58)', 'rgba(6, 4, 6, 0.34)', 'rgba(6, 4, 6, 0)'],
+    shadow: 'rgba(6, 4, 6, 0.42)',
     idle: ['rgba(24, 19, 22, 0.90)', 'rgba(15, 11, 14, 0.95)'],
     hot: ['rgba(78, 20, 34, 0.94)', 'rgba(130, 26, 48, 0.96)'],
     danger: ['rgba(98, 17, 33, 0.95)', 'rgba(176, 33, 58, 0.98)'],
@@ -404,7 +404,7 @@ const RADIAL_PALETTES = {
   },
   'light-flesh': {
     scrim: 'rgba(23, 19, 20, 0.16)',
-    glow: ['rgba(60, 40, 36, 0.20)', 'rgba(60, 40, 36, 0.11)', 'rgba(60, 40, 36, 0)'],
+    shadow: 'rgba(60, 40, 36, 0.14)',
     idle: ['rgba(252, 249, 244, 0.95)', 'rgba(250, 247, 242, 0.94)'],
     hot: ['rgba(246, 230, 231, 0.97)', 'rgba(237, 211, 214, 0.97)'],
     danger: ['rgba(155, 27, 48, 0.96)', 'rgba(184, 35, 60, 0.98)'],
@@ -432,7 +432,7 @@ const RADIAL_PALETTES = {
   },
   'dark-business': {
     scrim: 'rgba(5, 8, 12, 0.40)',
-    glow: ['rgba(2, 4, 8, 0.52)', 'rgba(2, 4, 8, 0.30)', 'rgba(2, 4, 8, 0)'],
+    shadow: 'rgba(2, 4, 8, 0.38)',
     idle: ['rgba(27, 34, 44, 0.94)', 'rgba(22, 27, 34, 0.94)'],
     hot: ['rgba(27, 48, 88, 0.97)', 'rgba(30, 58, 118, 0.97)'],
     danger: ['rgba(127, 29, 29, 0.96)', 'rgba(185, 28, 28, 0.98)'],
@@ -460,7 +460,7 @@ const RADIAL_PALETTES = {
   },
   'light-business': {
     scrim: 'rgba(15, 23, 42, 0.14)',
-    glow: ['rgba(15, 23, 42, 0.18)', 'rgba(15, 23, 42, 0.09)', 'rgba(15, 23, 42, 0)'],
+    shadow: 'rgba(15, 23, 42, 0.12)',
     idle: ['rgba(255, 255, 255, 0.97)', 'rgba(255, 255, 255, 0.95)'],
     hot: ['rgba(235, 242, 254, 0.98)', 'rgba(215, 229, 253, 0.98)'],
     danger: ['rgba(185, 28, 28, 0.97)', 'rgba(220, 38, 38, 0.98)'],
@@ -626,15 +626,23 @@ export function createRadialOverlay(surface, getUiScale = () => 1) {
     const slices = menuSpec.slices || []
     const isCancel = inCenter || outside
 
-    // Soft radial shadow glow behind wheel (cheap single radial gradient, zero filter lag!)
-    const glowR = (activeSlice >= 0 && slices[activeSlice]?.subs?.length > 0 ? rSubOut : rMid) + 46 * s
-    const glow = ctx.createRadialGradient(cx, cy, rIn * 0.5, cx, cy, glowR)
-    glow.addColorStop(0, pal.glow[0])
-    glow.addColorStop(0.68, pal.glow[1])
-    glow.addColorStop(1, pal.glow[2])
-    ctx.fillStyle = glow
+    // Cel-shaded shadow: flat, hard-edged plates offset below the wheel and open sub-ring (never blurred)
+    const plateDy = 6 * s
+    const plateGrow = 3 * s
+    ctx.fillStyle = pal.shadow
     ctx.beginPath()
-    ctx.arc(cx, cy, glowR, 0, Math.PI * 2)
+    ctx.arc(cx, cy + plateDy, rMid + plateGrow, 0, Math.PI * 2)
+    const plateSubs = activeSlice >= 0 ? slices[activeSlice]?.subs?.length || 0 : 0
+    if (plateSubs > 0 && se > 0.04 && rSubOut > rSubIn + 4) {
+      // Same path as the disc so the two plates never double up; starts at the disc edge
+      const mid = sliceCenterAngle(activeSlice)
+      const half = subArcSpan(plateSubs) * 0.5
+      const r0 = rMid + plateGrow
+      ctx.moveTo(cx + r0 * Math.cos(mid - half), cy + plateDy + r0 * Math.sin(mid - half))
+      ctx.arc(cx, cy + plateDy, rSubOut + plateGrow, mid - half, mid + half, false)
+      ctx.arc(cx, cy + plateDy, r0, mid + half, mid - half, true)
+      ctx.closePath()
+    }
     ctx.fill()
 
     // Reusable radial fill gradients centered on (cx, cy)

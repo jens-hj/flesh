@@ -462,6 +462,221 @@ pub fn sanitize_effort_variants(list: Vec<ModelOption>) -> Vec<ModelOption> {
     out
 }
 
+// Only the workspace runner uses an empty target. A removed child must never
+// redirect its remaining output to the parent or to a reused handle.
+fn publish_cli_stream(mut o: Orchestrator, agent_id: str, parser: StreamParserState, text: str, final_frame: bool) {
+    if agent_id.is_empty() {
+        o.live_activities = parser.activities.clone()
+        if !final_frame || !text.is_empty() {
+            o.live_stream_text = text.clone()
+        }
+        o.is_thinking = !final_frame && parser.is_thinking
+        if !final_frame {
+            o.active_phase = parser.active_phase.clone()
+        }
+    } else {
+        for idx in 0..o.subagents.len() {
+            if o.subagents[idx].id == agent_id && o.subagents[idx].status == "running" {
+                o.subagents[idx].live_activities = parser.activities.clone()
+                o.subagents[idx].live_stream_text = text.clone()
+                o.subagents[idx].is_thinking = !final_frame && parser.is_thinking
+                o.subagents[idx].active_phase = parser.active_phase.clone()
+                break
+            }
+        }
+    }
+    o.store.revision += 1u64
+}
+
+/// True once this subagent was steered, cancelled, archived, or removed since the turn began.
+/// The generation is per agent, so interrupting one subagent never stops the others.
+fn subagent_superseded(orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>, agent_id: str, my_gen: u64) -> bool {
+    std.sync.Shared.with_mutex(orch, { o =>
+        match find_agent_idx(o.subagents, agent_id) {
+            .Some(idx) => o.subagents[idx].cancel_gen != my_gen
+            .None => true
+        }
+    })
+}
+
+fn run_cli_streaming(
+    req: AgentRequest,
+    orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>,
+    agent_id: str,
+    superseded: || -> bool,
+) -> AgentRunResult needs { std.sys.Process } {
+    if superseded() {
+        return AgentRunResult {
+            ok: false
+            exit_code: -2i32
+            stdout: ""
+            stderr: ""
+            extracted_a2ui: []
+            summary: "${agent_label(req.kind)} superseded before launch"
+            interrupted: true
+        }
+    }
+
+    let raw = build_raw_command(req)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Inherit
+        stderr: std.sys.Stream.MergeStdout
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let child = try {
+        std.sys.spawn_stdout_raw(raw, opts)?
+    } catch {
+        e => {
+            return AgentRunResult {
+                ok: false
+                exit_code: -1i32
+                stdout: ""
+                stderr: "spawn failed: $e"
+                extracted_a2ui: []
+                summary: "${agent_label(req.kind)} failed to launch"
+                interrupted: false
+            }
+        }
+    }
+
+    let parser = stream_parser_new(req.kind)
+    let line_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let raw_acc = std.bytes.Bytes.with_capacity(8192u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let max_bytes: u64 = 4u64 * 1024u64 * 1024u64
+    let poll_ms: u64 = 50u64
+    let poll_ns: u64 = poll_ms * 1_000_000u64
+    let waited_ms: u64 = 0u64
+    let interrupted = false
+    let timed_out = false
+    let eof = false
+
+    while !eof && !interrupted && !timed_out {
+        if superseded() {
+            interrupted = true
+            break
+        }
+        if req.timeout_ms > 0u64 && waited_ms >= req.timeout_ms {
+            timed_out = true
+            break
+        }
+        chunk.clear()
+        let read_res: Result<u64, bool> = try {
+            let n = child.read_within(mut chunk, poll_ns)?
+            Result.Ok(n)
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => Result.Err(true)
+            std.sys.IoError { .. } => Result.Err(false)
+        }
+        match read_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    eof = true
+                } else {
+                    let cv = chunk.view_of()
+                    if raw_acc.len() < max_bytes {
+                        raw_acc.push_bytes(cv)
+                    }
+                    // Split incoming bytes into complete newline-delimited frames
+                    for bi in 0..cv.len() {
+                        let b = cv[bi]
+                        if b == 10u8 {
+                            let line_s = std.text.from_utf8_lossy(line_buf.view_of())
+                            line_buf.clear()
+                            stream_parser_feed_line(mut parser, line_s)
+                        } else if b != 13u8 && line_buf.len() < 512u64 * 1024u64 {
+                            line_buf.push_byte(b)
+                        }
+                    }
+                    if parser.dirty {
+                        parser.dirty = false
+                        std.sync.Shared.with_mutex(orch, { mut o =>
+                            publish_cli_stream(mut o, agent_id, parser, parser.stream_text, false)
+                        })
+                    }
+                }
+            }
+            .Err(is_timeout) => {
+                if is_timeout {
+                    waited_ms += poll_ms
+                } else {
+                    eof = true
+                }
+            }
+        }
+    }
+
+    if !line_buf.is_empty() {
+        let tail = std.text.from_utf8_lossy(line_buf.view_of())
+        stream_parser_feed_line(mut parser, tail)
+    }
+    // Push final parsed activities & live usage telemetry snapshot before closing
+    let final_txt_live = stream_parser_final_text(parser)
+    std.sync.Shared.with_mutex(orch, { mut o =>
+        publish_cli_stream(mut o, agent_id, parser, final_txt_live, true)
+        if parser.has_usage_delta {
+            usage_record_delta(mut o.usage, parser.usage_delta, 0u64)
+        }
+    })
+
+    let model_tag = model_display_label(req.kind, req.model)
+    if interrupted {
+        std.sys.ReadPipeChild.abort(move child)
+        let partial = if !final_txt_live.is_empty() { final_txt_live } else { raw_acc.into_str_lossy() }
+        return AgentRunResult {
+            ok: false
+            exit_code: -2i32
+            stdout: move partial
+            stderr: ""
+            extracted_a2ui: []
+            summary: "${agent_label(req.kind)} ($model_tag) interrupted for steering"
+            interrupted: true
+        }
+    }
+    if timed_out {
+        std.sys.ReadPipeChild.abort(move child)
+        let partial = if !final_txt_live.is_empty() { final_txt_live } else { raw_acc.into_str_lossy() }
+        return AgentRunResult {
+            ok: false
+            exit_code: -1i32
+            stdout: move partial
+            stderr: "timed out after ${req.timeout_ms} ms"
+            extracted_a2ui: []
+            summary: "${agent_label(req.kind)} ($model_tag) timed out"
+            interrupted: false
+        }
+    }
+
+    let exit_st = try {
+        std.sys.ReadPipeChild.close(move child)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Exit.Unknown
+    }
+    let code = exit_code_of(exit_st)
+    let stdout_s = if !final_txt_live.is_empty() { final_txt_live } else { raw_acc.into_str_lossy() }
+    let ok = code == 0i32
+    let a2ui_lines = flesh.a2ui.extract_a2ui_lines(stdout_s)
+    let summary = if ok {
+        "${agent_label(req.kind)} ($model_tag) finished (${a2ui_lines.len()} A2UI updates)"
+    } else {
+        "${agent_label(req.kind)} ($model_tag) exited with code $code"
+    }
+    AgentRunResult {
+        ok
+        exit_code: code
+        stdout: move stdout_s
+        stderr: ""
+        extracted_a2ui: move a2ui_lines
+        summary
+        interrupted: false
+        session_id: parser.session_id.clone()
+        detected_questions: parser.detected_questions.clone()
+    }
+}
+
 pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
     fn run(req: AgentRequest) -> AgentRunResult {
         let cmd = build_host_command(req)
@@ -670,187 +885,16 @@ pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
         my_gen: u64,
         orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>,
     ) -> AgentRunResult {
-        let pre_gen = std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) })
-        if pre_gen != my_gen {
-            return AgentRunResult {
-                ok: false
-                exit_code: -2i32
-                stdout: ""
-                stderr: ""
-                extracted_a2ui: []
-                summary: "${agent_label(req.kind)} superseded before launch"
-                interrupted: true
-            }
-        }
+        run_cli_streaming(req, orch, "", { => std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) }) != my_gen })
+    }
 
-        let raw = build_raw_command(req)
-        let opts = std.sys.SpawnOptions {
-            stdin: std.sys.StdinMode.Null
-            stdout: std.sys.Stream.Inherit
-            stderr: std.sys.Stream.MergeStdout
-            own_group: true
-            reset_sigpipe: true
-            detached: false
-        }
-        let child = try {
-            std.sys.spawn_stdout_raw(raw, opts)?
-        } catch {
-            e => {
-                return AgentRunResult {
-                    ok: false
-                    exit_code: -1i32
-                    stdout: ""
-                    stderr: "spawn failed: $e"
-                    extracted_a2ui: []
-                    summary: "${agent_label(req.kind)} failed to launch"
-                    interrupted: false
-                }
-            }
-        }
-
-        let parser = stream_parser_new(req.kind)
-        let line_buf = std.bytes.Bytes.with_capacity(4096u64)
-        let raw_acc = std.bytes.Bytes.with_capacity(8192u64)
-        let chunk = std.bytes.Bytes.with_capacity(4096u64)
-        let max_bytes: u64 = 4u64 * 1024u64 * 1024u64
-        let poll_ms: u64 = 50u64
-        let poll_ns: u64 = poll_ms * 1_000_000u64
-        let waited_ms: u64 = 0u64
-        let interrupted = false
-        let timed_out = false
-        let eof = false
-
-        while !eof && !interrupted && !timed_out {
-            let cur_gen = std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) })
-            if cur_gen != my_gen {
-                interrupted = true
-                break
-            }
-            if req.timeout_ms > 0u64 && waited_ms >= req.timeout_ms {
-                timed_out = true
-                break
-            }
-            chunk.clear()
-            let read_res: Result<u64, bool> = try {
-                let n = child.read_within(mut chunk, poll_ns)?
-                Result.Ok(n)
-            } catch {
-                std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => Result.Err(true)
-                std.sys.IoError { .. } => Result.Err(false)
-            }
-            match read_res {
-                .Ok(n) => {
-                    if n == 0u64 {
-                        eof = true
-                    } else {
-                        let cv = chunk.view_of()
-                        if raw_acc.len() < max_bytes {
-                            raw_acc.push_bytes(cv)
-                        }
-                        // Split incoming bytes into complete newline-delimited frames
-                        for bi in 0..cv.len() {
-                            let b = cv[bi]
-                            if b == 10u8 {
-                                let line_s = std.text.from_utf8_lossy(line_buf.view_of())
-                                line_buf.clear()
-                                stream_parser_feed_line(mut parser, line_s)
-                            } else if b != 13u8 && line_buf.len() < 512u64 * 1024u64 {
-                                line_buf.push_byte(b)
-                            }
-                        }
-                        if parser.dirty {
-                            parser.dirty = false
-                            std.sync.Shared.with_mutex(orch, { mut o =>
-                                o.live_activities = parser.activities.clone()
-                                o.live_stream_text = parser.stream_text.clone()
-                                o.is_thinking = parser.is_thinking
-                                o.active_phase = parser.active_phase.clone()
-                                o.store.revision += 1u64
-                            })
-                        }
-                    }
-                }
-                .Err(is_timeout) => {
-                    if is_timeout {
-                        waited_ms += poll_ms
-                    } else {
-                        eof = true
-                    }
-                }
-            }
-        }
-
-        if !line_buf.is_empty() {
-            let tail = std.text.from_utf8_lossy(line_buf.view_of())
-            stream_parser_feed_line(mut parser, tail)
-        }
-        // Push final parsed activities & live usage telemetry snapshot before closing
-        let final_txt_live = stream_parser_final_text(parser)
-        std.sync.Shared.with_mutex(orch, { mut o =>
-            o.live_activities = parser.activities.clone()
-            if !final_txt_live.is_empty() {
-                o.live_stream_text = final_txt_live.clone()
-            }
-            if parser.has_usage_delta {
-                usage_record_delta(mut o.usage, parser.usage_delta, 0u64)
-            }
-            o.is_thinking = false
-            o.store.revision += 1u64
-        })
-
-        let model_tag = model_display_label(req.kind, req.model)
-        if interrupted {
-            std.sys.ReadPipeChild.abort(move child)
-            let partial = if !final_txt_live.is_empty() { final_txt_live } else { raw_acc.into_str_lossy() }
-            return AgentRunResult {
-                ok: false
-                exit_code: -2i32
-                stdout: move partial
-                stderr: ""
-                extracted_a2ui: []
-                summary: "${agent_label(req.kind)} ($model_tag) interrupted for steering"
-                interrupted: true
-            }
-        }
-        if timed_out {
-            std.sys.ReadPipeChild.abort(move child)
-            let partial = if !final_txt_live.is_empty() { final_txt_live } else { raw_acc.into_str_lossy() }
-            return AgentRunResult {
-                ok: false
-                exit_code: -1i32
-                stdout: move partial
-                stderr: "timed out after ${req.timeout_ms} ms"
-                extracted_a2ui: []
-                summary: "${agent_label(req.kind)} ($model_tag) timed out"
-                interrupted: false
-            }
-        }
-
-        let exit_st = try {
-            std.sys.ReadPipeChild.close(move child)?
-        } catch {
-            std.sys.IoError { .. } => std.sys.Exit.Unknown
-        }
-        let code = exit_code_of(exit_st)
-        let stdout_s = if !final_txt_live.is_empty() { final_txt_live } else { raw_acc.into_str_lossy() }
-        let ok = code == 0i32
-        let a2ui_lines = flesh.a2ui.extract_a2ui_lines(stdout_s)
-        let summary = if ok {
-            "${agent_label(req.kind)} ($model_tag) finished (${a2ui_lines.len()} A2UI updates)"
-        } else {
-            "${agent_label(req.kind)} ($model_tag) exited with code $code"
-        }
-        AgentRunResult {
-            ok
-            exit_code: code
-            stdout: move stdout_s
-            stderr: ""
-            extracted_a2ui: move a2ui_lines
-            summary
-            interrupted: false
-            session_id: parser.session_id.clone()
-            detected_questions: parser.detected_questions.clone()
-        }
+    fn run_subagent_streaming(
+        req: AgentRequest,
+        my_gen: u64,
+        orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>,
+        agent_id: str,
+    ) -> AgentRunResult {
+        run_cli_streaming(req, orch, agent_id, { => subagent_superseded(orch, agent_id, my_gen) })
     }
 
     fn probe(kind: AgentKind) -> bool {
@@ -969,6 +1013,39 @@ pub layer AgentRunner.Live: AgentRunner needs { std.sys.Process } {
             }
             _ => models_for_agent(kind)
         }
+    }
+
+    fn create_worktree(repo_hint: str, wt_path: str, branch: str) -> Result<str, str> {
+        let rev = std.sys.command("git")
+        rev.args = ["-C", repo_hint.clone(), "rev-parse", "--show-toplevel"]
+        rev.timeout_ns = 10_000_000_000u64
+        let rev_out = try {
+            std.sys.run_bytes(rev, 4096u64)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("git unavailable")
+        }
+        if rev_out.status != (std.sys.Exit.Code { code: 0u8 }) {
+            return .Err("not a git repository: $repo_hint")
+        }
+        let repo_root = (std.text.from_utf8(rev_out.stdout) ?? "").trim()
+        if repo_root.is_empty() {
+            return .Err("empty git toplevel for $repo_hint")
+        }
+
+        let add = std.sys.command("git")
+        add.args = ["-C", repo_root.clone(), "worktree", "add", "-b", branch.clone(), wt_path.clone(), "HEAD"]
+        add.timeout_ns = 30_000_000_000u64
+        let add_out = try {
+            std.sys.run_bytes(add, 16384u64)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("failed to launch git worktree add")
+        }
+        if add_out.status == (std.sys.Exit.Code { code: 0u8 }) {
+            return .Ok(wt_path.clone())
+        }
+        let err_s = (std.text.from_utf8(add_out.stderr) ?? "").trim()
+        let out_s = (std.text.from_utf8(add_out.stdout) ?? "").trim()
+        .Err(if !err_s.is_empty() { err_s } else if !out_s.is_empty() { out_s } else { "git worktree add failed" })
     }
 }
 

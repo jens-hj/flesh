@@ -16,6 +16,8 @@ enum SyncEvent {
     ImportJson(str)
     Status(str)
     Connected(bool)
+    /// The daemon answered settings edit number N; every later event reflects it
+    SettingsDone(u64)
 }
 
 struct DesktopApp {
@@ -34,6 +36,9 @@ struct DesktopApp {
     last_ui_scale_pct: u64 = 100u64
     server_url: str = "http://127.0.0.1:8787"
     connected: bool = false
+    /// Settings edits sent to the worker, and the newest one the daemon answered
+    settings_sent: u64 = 0u64
+    settings_done: u64 = 0u64
 }
 
 /// Elapsed ms between two fx ticks, clamped so a stall never makes animations jump.
@@ -236,7 +241,8 @@ fn dispatch_rpc_on_worker(
     let url = "$base_url$ep"
     let timeout_ms = if ep == "/api/mesh/join" || ep == "/api/mesh/check" || ep == "/api/mesh/settings/fetch" || ep == "/api/mesh/settings/push" || ep == "/api/mesh/settings/all" || ep == "/api/mesh/settings/sync-field" {
         10_000u64
-    } else if ep == "/api/models/refresh" || ep == "/api/usage/refresh" {
+    } else if ep == "/api/models/refresh" || ep == "/api/usage/refresh" || ep == "/api/settings" {
+        // `/api/settings` also waits for the fan-out to every peer, offline ones included
         15_000u64
     } else if ep == "/api/projects/discover" || ep == "/api/projects/import" {
         60_000u64
@@ -244,7 +250,12 @@ fn dispatch_rpc_on_worker(
         6_000u64
     }
 
-    if http_post_json(credential, url, rpc.body_json, timeout_ms) is .Some(resp_txt) {
+    let reply = http_post_json(credential, url, rpc.body_json, timeout_ms)
+    // Sent before the reply so the UI knows which of its edits the reply includes
+    if rpc.settings_seq > 0u64 {
+        let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.SettingsDone(rpc.settings_seq))
+    }
+    if move reply is .Some(resp_txt) {
         let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.Connected(true))
         if ep == "/api/mesh/settings/fetch" {
             let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.PeerSettingsJson(resp_txt))
@@ -274,6 +285,26 @@ fn dispatch_rpc_on_worker(
     }
 }
 
+@derive(std.Json)
+struct PollAgent {
+    status: str = ""
+}
+
+@derive(std.Json)
+struct PollWorkspace {
+    is_running: bool = false
+    subagents: Vec<PollAgent> = []
+}
+
+fn workspace_running(raw: str) -> bool {
+    let snap = try { std.json.decode<PollWorkspace>(raw)? } catch { std.json.Bad { .. } => return false }
+    if snap.is_running { return true }
+    for i in 0..snap.subagents.len() {
+        if snap.subagents[i].status == "running" { return true }
+    }
+    false
+}
+
 fn run_sync_worker(
     credential: str,
     base_url: str,
@@ -293,7 +324,7 @@ fn run_sync_worker(
 
     // Initial full sync
     if http_get_text(credential, "$base_url/api/workspace", 3_000u64) is .Some(st_txt) {
-        was_running = st_txt.contains("\"is_running\":true")
+        was_running = workspace_running(st_txt)
         last_state_json = st_txt.clone()
         let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.Connected(true))
         let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.WorkspaceJson(st_txt))
@@ -310,17 +341,21 @@ fn run_sync_worker(
         let wait_ns: u64 = if was_running { 450_000_000u64 } else { 1_600_000_000u64 }
         match std.sync.Channel.recv_timeout(rpc_ch, wait_ns) {
             .Ok(rpc) => {
+                let saved_settings = rpc.settings_seq > 0u64
                 dispatch_rpc_on_worker(credential, base_url, rpc, ev_sink)
                 // Drain any additional queued RPCs back-to-back
                 let burst: Vec<flesh.ui.RemoteRpc> = []
                 let _ = std.sync.Channel.drain(rpc_ch, mut burst)
                 for bi in 0..burst.len() {
+                    if burst[bi].settings_seq > 0u64 { saved_settings = true }
                     dispatch_rpc_on_worker(credential, base_url, burst[bi].clone(), ev_sink)
                 }
+                // Resend the state even if unchanged: the UI may have skipped its settings, or the save failed
+                if saved_settings { last_state_json = "" }
                 // Immediately refresh workspace state after mutations
                 if http_get_text(credential, "$base_url/api/workspace", 3_000u64) is .Some(st_txt) {
-                    was_running = st_txt.contains("\"is_running\":true")
                     if st_txt != last_state_json {
+                        was_running = workspace_running(st_txt)
                         last_state_json = st_txt.clone()
                         let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.WorkspaceJson(st_txt))
                     }
@@ -332,9 +367,9 @@ fn run_sync_worker(
                     std.sync.RecvTimeoutError.Timeout => {
                         poll_tick += 1u64
                         if http_get_text(credential, "$base_url/api/workspace", 2_500u64) is .Some(st_txt) {
-                            was_running = st_txt.contains("\"is_running\":true")
                             let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.Connected(true))
                             if st_txt != last_state_json {
+                                was_running = workspace_running(st_txt)
                                 last_state_json = st_txt.clone()
                                 let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.WorkspaceJson(st_txt))
                             }
@@ -605,6 +640,10 @@ pub fn main() -> u8 {
                                         a.client.state.status_banner = st_msg
                                         a.client.dirty = true
                                     }
+                                    SyncEvent.SettingsDone(seq) => {
+                                        if seq > a.settings_done { a.settings_done = seq }
+                                        a.client.state.settings_sync_hold = a.settings_done < a.settings_sent
+                                    }
                                     SyncEvent.Connected(ok) => {
                                         if a.connected != ok {
                                             a.connected = ok
@@ -673,6 +712,11 @@ pub fn main() -> u8 {
                                     } else if rpc.endpoint == "__local__:open_file_picker" {
                                         a.pending_file_pick = true
                                     } else {
+                                        if flesh.ui.remote_is_settings_rpc(rpc.endpoint) {
+                                            a.settings_sent += 1u64
+                                            rpc.settings_seq = a.settings_sent
+                                            a.client.state.settings_sync_hold = true
+                                        }
                                         let _ = std.sync.Sink.try_send(rpc_sink, move rpc)
                                     }
                                 }

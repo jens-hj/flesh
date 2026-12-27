@@ -449,6 +449,8 @@ pub struct FleshState {
     /// Center x of the scope trigger that opened a menu (0 = unknown, e.g. touch)
     pub settings_menu_x: f32 = 0.0
     pub cluster_peer_settings: Vec<flesh.mesh.PeerSettingsView> = []
+    /// A local settings edit is queued or in flight, so daemon replies may still carry the old values
+    pub settings_sync_hold: bool = false
     pub remote_settings: flesh.agents.HarnessSettings = flesh.agents.settings_default()
     pub remote_settings_loaded: bool = false
     pub remote_settings_loading: bool = false
@@ -552,7 +554,7 @@ pub fn flesh_advanced_card(
                     let p1y = cy + (2.4f32 * sa)
                     let p2x = cx + (-2.2f32 * ca - 4.0f32 * sa)
                     let p2y = cy + (-2.2f32 * sa + 4.0f32 * ca)
-                    let st = ui.canvas.StrokeStyle { width: 1.6f32, ink: if open { th.fg_primary } else { th.fg_muted }, caps: 1u32 }
+                    let st = ui.canvas.StrokeStyle { width: 1.35f32, ink: if open { th.fg_primary } else { th.fg_muted }, caps: 1u32 }
                     ctx.line(ui.canvas.Pt.new(p0x, p0y), ui.canvas.Pt.new(p1x, p1y), st)
                     ctx.line(ui.canvas.Pt.new(p1x, p1y), ui.canvas.Pt.new(p2x, p2y), st)
                 })
@@ -898,7 +900,7 @@ fn setting_drift_for(s: FleshState, act: flesh.agents.HarnessSettings, field: st
             let glob_v = setting_field_display(s.orch.settings, field)
             return .Some(SettingDrift {
                 label: "Project override"
-                tooltip: "All Projects: $glob_v · Click sync icon to apply '$cur_v' to All Projects"
+                tooltip: "$cur_v vs global $glob_v"
                 is_project: true
             })
         }
@@ -906,6 +908,10 @@ fn setting_drift_for(s: FleshState, act: flesh.agents.HarnessSettings, field: st
     }
 
     // 2. Machine/Cluster view: compare active setting against every reachable machine in cluster_peer_settings
+    let local_host = if s.mesh.local.hostname.is_empty() { s.mesh.local.machine_id.clone() } else { s.mesh.local.hostname.clone() }
+    let active_host = if settings_is_remote(s) {
+        if s.remote_settings_hostname.is_empty() { s.settings_target_machine.clone() } else { s.remote_settings_hostname.clone() }
+    } else { local_host.clone() }
     let diffs: Vec<str> = []
     if !s.cluster_peer_settings.is_empty() {
         for i in 0..s.cluster_peer_settings.len() {
@@ -921,7 +927,7 @@ fn setting_drift_for(s: FleshState, act: flesh.agents.HarnessSettings, field: st
         }
     } else if settings_is_remote(s) && s.remote_settings_loaded {
         if !setting_field_equal(act, s.orch.settings, field) {
-            diffs.push("${s.mesh.local.hostname}: ${setting_field_display(s.orch.settings, field)}")
+            diffs.push("$local_host: ${setting_field_display(s.orch.settings, field)}")
         }
     }
 
@@ -930,7 +936,7 @@ fn setting_drift_for(s: FleshState, act: flesh.agents.HarnessSettings, field: st
     }
     let cur_v = setting_field_display(act, field)
     let lbl = if diffs.len() == 1u64 { "Differs on 1 device" } else { "Differs on ${diffs.len()} devices" }
-    let tip = "Not synced (${std.text.join(diffs, " · ")}) — click to sync '$cur_v' to all devices"
+    let tip = "$active_host: $cur_v, ${std.text.join(diffs, ", ")}"
     .Some(SettingDrift {
         label: lbl
         tooltip: tip
@@ -938,7 +944,7 @@ fn setting_drift_for(s: FleshState, act: flesh.agents.HarnessSettings, field: st
     })
 }
 
-fn list_drifted_setting_names(s: FleshState, act: flesh.agents.HarnessSettings) -> Vec<str> {
+fn list_setting_differences(s: FleshState, act: flesh.agents.HarnessSettings) -> Vec<str> {
     let specs: Vec<(str, str)> = [
         ("models_claude", "Claude models"),
         ("models_antigravity", "Antigravity models"),
@@ -962,8 +968,8 @@ fn list_drifted_setting_names(s: FleshState, act: flesh.agents.HarnessSettings) 
         let (f, name) = specs[i].clone()
         // Fluid sliders are hidden in Business mode, so do not nag about their drift there
         if s.orch.settings.no_gore && f.starts_with("blood_") { continue }
-        if setting_drift_for(s, act, f).is_some() {
-            out.push(name)
+        if setting_drift_for(s, act, f) is .Some(drift) {
+            out.push("$name — ${drift.tooltip}")
         }
     }
     out
@@ -1099,7 +1105,7 @@ fn draw_settings_header_scope(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_
     let vis_projs = settings_visible_projects(s)
     let sep_st = style_hairline(mut v, th)
     let act_s = settings_read_active(s)
-    let drifted_names = list_drifted_setting_names(s, act_s)
+    let differences = list_setting_differences(s, act_s)
     let wide = !is_mobile && v.width() >= 1040.0f32
     let all_m_bleed = !th.no_gore && peer_count > 1u64 && target_m == "all"
     let all_p_bleed = !th.no_gore && !is_proj
@@ -1307,13 +1313,17 @@ fn draw_settings_header_scope(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_
             flesh_badge(mut v, th, "sc_b_ld", "Loading...", "muted")
         } else if is_rem && !s.remote_settings_error.is_empty() {
             flesh_badge_tip(mut v, th, "sc_b_err", TipSpec { label: "Offline", variant: "danger", tip: s.remote_settings_error.clone() })
-        } else if !drifted_names.is_empty() {
-            let d_cnt = drifted_names.len()
-            let d_tip = if is_proj {
-                "Project overrides (${d_cnt}): ${std.text.join(drifted_names, ", ")}"
-            } else {
-                "Out of sync across devices (${d_cnt}): ${std.text.join(drifted_names, ", ")}"
-            }
+        } else if !differences.is_empty() {
+            let d_cnt = differences.len()
+            let details = std.text.join(differences, "\n")
+            let d_tip = if is_proj && !is_rem {
+                let project = s.settings_target_project.clone()
+                for pi in 0..vis_projs.len() {
+                    let (pid, pname, _) = vis_projs[pi].clone()
+                    if pid == s.settings_target_project { project = pname; break }
+                }
+                "Overrides on $project\n$details"
+            } else { details }
             let d_pill_st = v.style(ui.Style {
                 bg: .Some(th.drift_bg)
                 border: .Some(th.drift_border)
@@ -1383,7 +1393,7 @@ fn draw_settings_header_scope(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_
                 "refresh",
                 "Sync all settings to every connected machine now",
                 false,
-                if !drifted_names.is_empty() { "amber_round" } else { "ghost_round" },
+                if !differences.is_empty() { "amber_round" } else { "ghost_round" },
                 28.0f32,
                 Msg.SyncClusterSettingsNow,
             )
@@ -1431,7 +1441,7 @@ priv fn draw_settings_machine_menu_overlay(s: FleshState, mut v: ui.View<Msg>, t
                 let is_all = target_m == "all"
                 let row_all_st = v.style(ui.Style {
                     bg: if is_all { .Some(th.bg_selected) } else { .None }
-                    hover_bg: .Some(th.bg_elevated)
+                    hover_bg: .Some(ui.Color.over_srgb(th.bg_overlay, th.fg_primary, if th.light { 0.065f32 } else { 0.08f32 }))
                     border: if is_all { .Some(th.border_primary) } else { .None }
                     border_w: if is_all { 1.0 } else { 0.0 }
                     radius: 14.0
@@ -1451,15 +1461,15 @@ priv fn draw_settings_machine_menu_overlay(s: FleshState, mut v: ui.View<Msg>, t
                         let is_cur = target_m == p.machine_id
                         let r_st = v.style(ui.Style {
                             bg: if is_cur { .Some(th.bg_selected) } else { .None }
-                            hover_bg: .Some(th.bg_elevated)
+                            hover_bg: .Some(ui.Color.over_srgb(th.bg_overlay, th.fg_primary, if th.light { 0.065f32 } else { 0.08f32 }))
                             border: if is_cur { .Some(th.border_primary) } else { .None }
                             border_w: if is_cur { 1.0 } else { 0.0 }
                             radius: 14.0
                             pad: ui.Insets { top: 3.0, bottom: 3.0, left: 10.0, right: 3.0 }
                         })
                         v.row("mm_${i}", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0, style: r_st }) { mut v =>
+                            v.on_click(Msg.SelectSettingsMachine(p.machine_id.clone()))
                             v.row("l", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center, gap: 6.0 }) { mut v =>
-                                v.on_click(Msg.SelectSettingsMachine(p.machine_id.clone()))
                                 let sd = v.style(ui.Style { bg: .Some(if is_off { th.fg_dim } else { th.fg_primary }), radius: 99.0 })
                                 v.rect("sd", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: sd })
                                 if has_ov {
@@ -1535,7 +1545,7 @@ priv fn draw_settings_project_menu_overlay(s: FleshState, mut v: ui.View<Msg>, t
                 let is_all = !settings_is_project_scoped(s)
                 let row_all_st = v.style(ui.Style {
                     bg: if is_all { .Some(th.bg_selected) } else { .None }
-                    hover_bg: .Some(th.bg_elevated)
+                    hover_bg: .Some(ui.Color.over_srgb(th.bg_overlay, th.fg_primary, if th.light { 0.065f32 } else { 0.08f32 }))
                     border: if is_all { .Some(th.border_primary) } else { .None }
                     border_w: if is_all { 1.0 } else { 0.0 }
                     radius: 14.0
@@ -1553,15 +1563,15 @@ priv fn draw_settings_project_menu_overlay(s: FleshState, mut v: ui.View<Msg>, t
                         let is_cur = s.settings_target_project == pid
                         let r_st = v.style(ui.Style {
                             bg: if is_cur { .Some(th.bg_selected) } else { .None }
-                            hover_bg: .Some(th.bg_elevated)
+                            hover_bg: .Some(ui.Color.over_srgb(th.bg_overlay, th.fg_primary, if th.light { 0.065f32 } else { 0.08f32 }))
                             border: if is_cur { .Some(th.border_primary) } else { .None }
                             border_w: if is_cur { 1.0 } else { 0.0 }
                             radius: 14.0
                             pad: ui.Insets { top: 3.0, bottom: 3.0, left: 10.0, right: 3.0 }
                         })
                         v.row("pm_${i}", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0, style: r_st }) { mut v =>
+                            v.on_click(Msg.SelectSettingsProject(pid.clone()))
                             v.row("l", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center, gap: 6.0 }) { mut v =>
-                                v.on_click(Msg.SelectSettingsProject(pid.clone()))
                                 if has_ov {
                                     let od = v.style(ui.Style { bg: .Some(th.drift_dot), radius: 99.0 })
                                     v.rect("od", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: od })
@@ -2151,7 +2161,7 @@ fn draw_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                         th,
                         "card_scale",
                         "Interface Scale · ${shown_scale}%",
-                        "Crisp vector scaling across macOS Metal, Linux desktop, and Web surfaces (applies on release)",
+                        "Release the slider to apply the new scale.",
                         { mut v =>
                             flesh_setting_drift_pill(mut v, th, "dr_scale", "ui_scale_pct", scale_drift.clone())
                         },
@@ -2492,6 +2502,39 @@ fn draw_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
 
 fn is_tree_expanded(keys: Vec<str>, key: str) -> bool {
     keys.contains(key)
+}
+
+fn subagent_phase(ag: flesh.agents.AgentNode) -> str {
+    if !ag.active_phase.is_empty() { return ag.active_phase.clone() }
+    if ag.is_thinking { "Thinking" } else { "Running" }
+}
+
+fn draw_subagent_activity(
+    mut v: ui.View<Msg>,
+    th: Theme,
+    ag: flesh.agents.AgentNode,
+    expanded_ids: Vec<str>,
+    max_w: f32,
+) {
+    let running = ag.status == "running"
+    if !running && ag.live_activities.is_empty() && ag.live_stream_text.trim().is_empty() { return }
+    v.col("sub_activity_${ag.id}", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        for i in 0..ag.live_activities.len() {
+            let item = ag.live_activities[i].clone()
+            // Parser IDs restart for each agent. Keep expansion local to this transcript.
+            item.id = "sub:${ag.id}:${item.id}"
+            let expanded = act_is_expanded(expanded_ids, item.id)
+            render_single_activity_row(mut v, th, "sub_act_$i", item, expanded, max_w)
+        }
+        let (md, saw_a2ui) = clean_live_stream_markdown(ag.live_stream_text)
+        if !md.is_empty() {
+            flesh_render_markdown(mut v, th, "sub_stream", md, max_w)
+        }
+        if running {
+            let phase = if saw_a2ui && md.is_empty() { "Updating workspace" } else { subagent_phase(ag) }
+            flesh_badge(mut v, th, "sub_phase", "●  $phase", "accent")
+        }
+    }
 }
 
 fn draw_subagent_tree_children(
@@ -3593,10 +3636,10 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
         // Mobile slide-over navigation drawer (replaces fixed sidebar on narrow phone screens)
         if is_mobile && s.show_mobile_drawer {
             v.col("mob_drawer", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: rail_st }) { mut v =>
-                v.row("md_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.row("md_bl", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                v.row("md_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.row("md_bl", ui.Box { w: .Fill, align: .Center, gap: 9.0 }) { mut v =>
                         flesh_logo_on(mut v, th, "md_logo", 20.0f32, s.orch.settings.blood_seep_speed_pct > 0u64)
-                        v.text("brand_name", "FLESH", brand_st)
+                        v.text_box("brand_name", "FLESH", .Fill, .Hug, brand_st)
                     }
                     v.row("md_act", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                         let can_b = nav_can_back(s)
@@ -3648,9 +3691,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     v.scroll("rail_top", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
                         v.col("rail_inner", ui.Box { w: .Fixed(inner_fixed_w), gap: 14.0 }) { mut v =>
                             v.row("brand", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
-                                v.row("brand_l", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                                v.row("brand_l", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
                                     flesh_logo_on(mut v, th, "brand_logo", 22.0f32, s.orch.settings.blood_seep_speed_pct > 0u64)
-                                    v.text("brand_name", "FLESH", brand_st)
+                                    v.text_box("brand_name", "FLESH", .Fill, .Hug, brand_st)
                                 }
                                 v.row("brand_nav", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
                                     flesh_nav_chevron(mut v, th, "nav_back", true, nav_can_back(s), Msg.NavBack)
@@ -3758,58 +3801,13 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 }
             })
 
-            // Draggable sidebar resize splitter (5px hit area housing a crisp 1px hairline)
-            let split_bg_st = v.style(ui.Style {
-                bg: .None
-                hover_bg: .Some(ui.Color.with_alpha(th.fg_primary, 0.08f32))
-            })
+            // Flush 1px hairline: rail and main fills touch it directly. Its grab strip floats above (see rail_grab_layer).
             let split_line_st = if s.sidebar_resizing || s.sidebar_resize_hover {
                 v.style(ui.Style { bg: .Some(th.border_primary) })
             } else {
                 sep_st
             }
-            v.row("rail_splitter", ui.Box { w: .Fixed(5.0), h: .Fill, justify: .Center, style: split_bg_st }) { mut v =>
-                v.rect("rail_sep", ui.Box { w: .Fixed(1.0), h: .Fill, style: split_line_st })
-            }
-            let splitter_hov = s.sidebar_resize_hover
-            let splitter_drag = s.sidebar_resizing
-            v.on_input({ move ev =>
-                match ev.kind {
-                    ui.InputKind.Down { button: ui.Button.Left, .. } => ui.Reply.Send(Msg.SidebarResizeStart)
-                    ui.InputKind.Move => {
-                        if splitter_drag {
-                            ui.Reply.Send(Msg.SidebarResizeMove((ev.rect.x + ev.x).to_i64()))
-                        } else if !splitter_hov {
-                            ui.Reply.Send(Msg.SidebarResizeHover(true))
-                        } else {
-                            ui.Reply.Pass
-                        }
-                    }
-                    ui.InputKind.Leave => {
-                        if splitter_hov {
-                            ui.Reply.Send(Msg.SidebarResizeHover(false))
-                        } else {
-                            ui.Reply.Pass
-                        }
-                    }
-                    ui.InputKind.Up { .. } => {
-                        if splitter_drag {
-                            let still_over = ev.x >= 0.0f32 && ev.x <= ev.rect.w && ev.y >= 0.0f32 && ev.y <= ev.rect.h
-                            ui.Reply.Send(Msg.SidebarResizeEnd(still_over))
-                        } else {
-                            ui.Reply.Pass
-                        }
-                    }
-                    ui.InputKind.Cancel => {
-                        if splitter_drag {
-                            ui.Reply.Send(Msg.SidebarResizeEnd(false))
-                        } else {
-                            ui.Reply.Pass
-                        }
-                    }
-                    _ => ui.Reply.Pass
-                }
-            })
+            v.rect("rail_sep", ui.Box { w: .Fixed(1.0), h: .Fill, style: split_line_st })
         }
 
         // Right main area: Usage Tracker, Global Settings, per-project Settings, OR live A2UI Workspace / Raw Chat
@@ -4039,7 +4037,8 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                             let is_run = ag.status == "running"
                                             v.row("sub_top", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                                                 v.row("sub_tl", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                                                    flesh_badge(mut v, th, "sub_st", ag.status.upper(), if is_run { "accent" } else if is_arch { "muted" } else { "ok" })
+                                                    let status_label = if is_run && !is_mobile { subagent_phase(ag) } else { ag.status.upper() }
+                                                    flesh_badge(mut v, th, "sub_st", status_label, if is_run { "accent" } else if is_arch { "muted" } else { "ok" })
                                                     v.text("sub_hdl", "@${ag.handle}", body_st)
                                                     v.text("sub_meta", "${ag.harness} · ${ag.model} · ${ag.effort}", muted_st)
                                                 }
@@ -4100,8 +4099,10 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                                     v.text_box("sq_txt", sm.body.clone(), .Fill, .Hug, muted_st)
                                                                 }
                                                                 let dragging_sq = s.drag_sub_queue_id != 0u64
+                                                                let wheel_chat = chat_wheel_active(s)
                                                                 v.on_input({ move ev =>
                                                                     match ev.kind {
+                                                                        ui.InputKind.Wheel { dy, .. } => chat_wheel_reply(wheel_chat, dy)
                                                                         ui.InputKind.Down { button: ui.Button.Left, .. } => {
                                                                             ui.Reply.Send(Msg.SubQueueDragStart { id: smid, y: (ev.rect.y + ev.y).to_i64() })
                                                                         }
@@ -4140,6 +4141,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                             }
                                             flesh_card(mut v, th, "sub_log_card", "Agent Transcript (${ag.logs.len()})", "Sending a message below routes directly to @${ag.handle} and auto-unarchives if archived") { mut v =>
                                                 flesh_render_chat_stream_ex(mut v, th, "sl_md", ag.logs.clone(), sub_w, s.expanded_agent_msgs.clone())
+                                                draw_subagent_activity(mut v, th, ag, s.expanded_activity_ids, sub_w)
                                             }
                                         } else {
                                             flesh_card(mut v, th, "sub_gone", "Agent not found", "") { mut v =>
@@ -4175,8 +4177,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             }
                         }
                     }
-                    let modal_blocks_scroll = s.show_model_picker || s.ctx_menu_open || s.sub_ctx_open || s.rad_open
                     let chat_ctx_title = if !s.active_subagent_id.is_empty() { "Subagent" } else { "Raw Chat" }
+                    let modal_blocks_scroll = chat_modal_open(s)
+                    let wheel_chat = chat_wheel_active(s)
                     v.on_input({ move ev =>
                         if modal_blocks_scroll {
                             ui.Reply.Pass
@@ -4195,13 +4198,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                         queue_id: 0u64
                                     })
                                 }
-                                ui.InputKind.Wheel { dy, .. } => {
-                                    if dy > 0.01f32 || dy < -0.01f32 {
-                                        ui.Reply.Send(Msg.ChatScrollWheel(dy))
-                                    } else {
-                                        ui.Reply.Pass
-                                    }
-                                }
+                                ui.InputKind.Wheel { dy, .. } => chat_wheel_reply(wheel_chat, dy)
                                 _ => ui.Reply.Pass
                             }
                         }
@@ -4874,6 +4871,54 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
             }
         }
     })
+    // Invisible 7px sidebar resize strip centered on the 1px rail_sep. The wrapper has no input handler, so
+    // clicks outside the strip fall through; menus and modals below are drawn later and stay on top.
+    if !is_mobile {
+        let grab_w = if s.sidebar_anim_w < 56.0f32 { 56.0f32 } else if s.sidebar_anim_w > 520.0f32 { 520.0f32 } else { s.sidebar_anim_w }
+        let grab_st = v.style(ui.Style { pad: ui.Insets { top: 0.0, right: 0.0, bottom: 0.0, left: grab_w - 3.0f32 } })
+        v.row("rail_grab_layer", ui.Box { w: .Fill, h: .Fill, style: grab_st }) { mut v =>
+            v.row("rail_splitter", ui.Box { w: .Fixed(7.0), h: .Fill }) { mut _v => }
+            let splitter_hov = s.sidebar_resize_hover
+            let splitter_drag = s.sidebar_resizing
+            v.on_input({ move ev =>
+                match ev.kind {
+                    ui.InputKind.Down { button: ui.Button.Left, .. } => ui.Reply.Send(Msg.SidebarResizeStart)
+                    ui.InputKind.Move => {
+                        if splitter_drag {
+                            ui.Reply.Send(Msg.SidebarResizeMove((ev.rect.x + ev.x).to_i64()))
+                        } else if !splitter_hov {
+                            ui.Reply.Send(Msg.SidebarResizeHover(true))
+                        } else {
+                            ui.Reply.Pass
+                        }
+                    }
+                    ui.InputKind.Leave => {
+                        if splitter_hov {
+                            ui.Reply.Send(Msg.SidebarResizeHover(false))
+                        } else {
+                            ui.Reply.Pass
+                        }
+                    }
+                    ui.InputKind.Up { .. } => {
+                        if splitter_drag {
+                            let still_over = ev.x >= 0.0f32 && ev.x <= ev.rect.w && ev.y >= 0.0f32 && ev.y <= ev.rect.h
+                            ui.Reply.Send(Msg.SidebarResizeEnd(still_over))
+                        } else {
+                            ui.Reply.Pass
+                        }
+                    }
+                    ui.InputKind.Cancel => {
+                        if splitter_drag {
+                            ui.Reply.Send(Msg.SidebarResizeEnd(false))
+                        } else {
+                            ui.Reply.Pass
+                        }
+                    }
+                    _ => ui.Reply.Pass
+                }
+            })
+        }
+    }
     draw_project_context_menu(s, mut v)
     draw_subagent_context_menu(s, mut v)
     draw_general_context_menu(s, mut v)
@@ -4933,8 +4978,38 @@ priv fn draw_mesh_link_drag_overlay(s: FleshState, mut v: ui.View<Msg>, th: Them
 priv fn draw_floating_tooltip(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
     if s.tip_text.is_empty() || s.mesh_link_drag || is_any_radial_open(s) { return }
     let vp_w = if v.width() > 1.0f32 { v.width() } else { 1280.0f32 }
-    let est_w = s.tip_text.len().to_f32() * 6.4f32 + 22.0f32
-    let tip_w = if est_w < 84.0f32 { 84.0f32 } else if est_w > 340.0f32 { 340.0f32 } else { est_w }
+    let vp_h = if v.height() > 1.0f32 { v.height() } else { 800.0f32 }
+    let font = ui.Font.sized(11.5, FACE_BODY_MED)
+    let max_w = std.num.clamp(vp_w - 42.0f32, 1.0f32, 418.0f32)
+    let lines: Vec<str> = []
+    let paragraphs = s.tip_text.split("\n")
+    for pi in 0..paragraphs.len() {
+        let words = paragraphs[pi].split(" ")
+        let line = ""
+        for wi in 0..words.len() {
+            let next = if line.is_empty() { words[wi].clone() } else { "$line ${words[wi]}" }
+            if !line.is_empty() && v.measure_text(next.clone(), font) > max_w {
+                lines.push(line.clone())
+                line = words[wi].clone()
+            } else { line = next }
+            // Break long identifiers only at UTF-8 boundaries.
+            while v.measure_text(line.clone(), font) > max_w {
+                let cut = line.floor_char_boundary(line.len() - 1u64)
+                while cut > 0u64 && v.measure_text(line[0..cut].clone(), font) > max_w {
+                    cut = line.floor_char_boundary(cut - 1u64)
+                }
+                if cut == 0u64 { break }
+                lines.push(line[0..cut].clone())
+                line = line[cut..line.len()].clone()
+            }
+        }
+        lines.push(line.clone())
+    }
+    let inner_w = std.num.min(62.0f32, max_w)
+    for i in 0..lines.len() {
+        inner_w = std.num.max(inner_w, v.measure_text(lines[i].clone(), font))
+    }
+    let tip_w = inner_w + 22.0f32
     let raw_left = s.tip_x - tip_w * 0.5f32
     let left_x = if raw_left < 10.0f32 {
         10.0f32
@@ -4944,8 +5019,9 @@ priv fn draw_floating_tooltip(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
     } else {
         raw_left
     }
-    let tip_h = 28.0f32
-    let top_y = if s.tip_y > tip_h + 14.0f32 { s.tip_y - tip_h - 8.0f32 } else { s.tip_y + 34.0f32 }
+    let tip_h = 12.0f32 + lines.len().to_f32() * 16.0f32
+    let preferred_y = if s.tip_y > tip_h + 14.0f32 { s.tip_y - tip_h - 8.0f32 } else { s.tip_y + 34.0f32 }
+    let top_y = std.num.max(6.0f32, std.num.min(preferred_y, vp_h - tip_h - 8.0f32))
     let tip_st = v.style(ui.Style {
         bg: .Some(ui.Color.with_alpha(th.bg_overlay, 1.0))
         border: .Some(th.border_strong)
@@ -4969,8 +5045,10 @@ priv fn draw_floating_tooltip(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
         style: layer_st
         pad: ui.Insets { top: top_y, bottom: 0.0, left: left_x, right: 0.0 }
     }) { mut v =>
-        v.row("flesh_tip_box", ui.Box { w: .Hug, h: .Hug, align: .Center, style: tip_st }) { mut v =>
-            v.text("t", s.tip_text.clone(), txt_st)
+        v.col("flesh_tip_box", ui.Box { w: .Fixed(tip_w), h: .Hug, gap: 0.0, style: tip_st }) { mut v =>
+            for i in 0..lines.len() {
+                v.text_box("t_$i", lines[i].clone(), .Fill, .Fixed(16.0), txt_st)
+            }
         }
     }
 }
@@ -5064,11 +5142,30 @@ fn flesh_scroll_bottom_button(mut v: ui.View<Msg>, th: Theme, key: str, has_unre
         }
         let ink = th.fg_primary
         v.canvas_static("sb_arr", ui.Size { w: 14.0f32, h: 14.0f32 }, { mut ctx =>
-            let cst = ui.canvas.StrokeStyle { width: 1.6f32, ink, caps: 1u32 }
+            let cst = ui.canvas.StrokeStyle { width: 1.35f32, ink, caps: 1u32 }
             ctx.line(ui.canvas.Pt.new(7.0f32, 2.5f32), ui.canvas.Pt.new(7.0f32, 11.2f32), cst)
             ctx.line(ui.canvas.Pt.new(3.2f32, 7.8f32), ui.canvas.Pt.new(7.0f32, 11.5f32), cst)
             ctx.line(ui.canvas.Pt.new(10.8f32, 7.8f32), ui.canvas.Pt.new(7.0f32, 11.5f32), cst)
         })
+    }
+}
+
+fn chat_modal_open(s: FleshState) -> bool {
+    s.show_model_picker || s.ctx_menu_open || s.sub_ctx_open || s.rad_open
+}
+
+// Blood sends Wheel only to the nearest on_input. Pass falls through to
+// toolkit scrolling, bypassing the ancestor that positions our chat list.
+// Handlers take the precomputed bool so none of them captures the whole state.
+fn chat_wheel_active(s: FleshState) -> bool {
+    (s.raw_chat_mode || !s.active_subagent_id.is_empty()) && !chat_modal_open(s)
+}
+
+fn chat_wheel_reply(active: bool, dy: f32) -> ui.Reply<Msg> {
+    if active && dy != 0.0f32 {
+        ui.Reply.Send(Msg.ChatScrollWheel(dy))
+    } else {
+        ui.Reply.Pass
     }
 }
 
@@ -5244,7 +5341,7 @@ priv fn flesh_nav_chevron(mut v: ui.View<Msg>, th: Theme, key: str, is_back: boo
         }
         v.describe(0u8, if is_back { "Navigate back" } else { "Navigate forward" })
         v.canvas_static("ch", ui.Size { w: 12.0f32, h: 12.0f32 }, { mut ctx =>
-            let cst = ui.canvas.StrokeStyle { width: 1.55f32, ink, caps: 1u32 }
+            let cst = ui.canvas.StrokeStyle { width: 1.25f32, ink, caps: 1u32 }
             if is_back {
                 ctx.line(ui.canvas.Pt.new(7.8f32, 2.8f32), ui.canvas.Pt.new(4.2f32, 6.0f32), cst)
                 ctx.line(ui.canvas.Pt.new(4.2f32, 6.0f32), ui.canvas.Pt.new(7.8f32, 9.2f32), cst)
@@ -5374,6 +5471,19 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
     let is_nav_step = match msg {
         Msg.NavBack | Msg.NavForward => true
         _ => false
+    }
+    let keep_tip = match msg {
+        Msg.TooltipShow { .. }
+        | Msg.ToggleSettingsProjectMenu
+        | Msg.ToggleSettingsMachineMenu
+        | Msg.ActivityPillHover(_)
+        | Msg.SidebarResizeHover(_)
+        | Msg.EditHover { .. }
+        | Msg.EditHoverLeave { .. } => true
+        _ => false
+    }
+    if !keep_tip && !s.tip_text.is_empty() {
+        s.tip_text = ""
     }
     match move msg {
         Msg.SelectProject(idx) => {
@@ -6575,7 +6685,8 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.chat_scroll_y = next_y
             s.chat_target_scroll_y = next_y
             let dist = if max_s > next_y { max_s - next_y } else { 0.0f32 }
-            if dy < -0.5f32 && dist > 16.0f32 {
+            // Unpin on the first upward trackpad delta before the web host re-pins the frame.
+            if dy < 0.0f32 && dist > 0.0f32 {
                 s.chat_pinned_bottom = false
             } else if dist <= 16.0f32 {
                 s.chat_pinned_bottom = true

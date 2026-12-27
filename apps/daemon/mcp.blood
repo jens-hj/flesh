@@ -163,7 +163,7 @@ pub fn handle_mcp_request(
     state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
     cancel_gen: std.sync.Shared<std.sync.Atomic<u64>>,
     wakeup: std.sync.Sink<u64>,
-) -> http.Response needs { std.sys.Fs, flesh.mesh.Crypto } {
+) -> http.Response needs { std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto } {
     let root = try { flesh.a2ui.parse_json_val(raw_body)? } catch {
         flesh.a2ui.ParseError { .. } => return mcp_json_rpc_err("null", -32700i64, "invalid JSON-RPC payload")
     }
@@ -213,12 +213,9 @@ pub fn handle_mcp_request(
             permission_mode: mcp_str_arg(args, "permission_mode")
             isolation: if mcp_str_arg(args, "isolation") == "worktree" { "worktree" } else { "shared" }
         }
-        let res = std.sync.Shared.with_mutex(state, { mut o =>
-            flesh.agents.orchestrator_spawn_agent(mut o, req)
-        })
-        return match move res {
+        return match spawn_subagent(state, req) {
             .Ok(node) => {
-                let _ = wakeup.try_send(1u64)
+                let _ = wakeup.try_send(2u64)
                 mcp_tool_text_result(id_json, std.json.encode(node), false)
             }
             .Err(err) => mcp_tool_text_result(id_json, err, true)
@@ -238,10 +235,12 @@ pub fn handle_mcp_request(
         })
         return match move res {
             .Ok((node, should_interrupt)) => {
-                if should_interrupt {
-                    bump_cancel_gen(cancel_gen)
+                if node.id == "workspace" {
+                    if should_interrupt { bump_cancel_gen(cancel_gen) }
+                    let _ = wakeup.try_send(1u64)
+                } else {
+                    let _ = wakeup.try_send(2u64)
                 }
-                let _ = wakeup.try_send(1u64)
                 mcp_tool_text_result(id_json, std.json.encode(node), false)
             }
             .Err(err) => mcp_tool_text_result(id_json, err, true)
@@ -277,7 +276,7 @@ pub fn handle_mcp_request(
         return match move res {
             .Ok(node) => {
                 if !req.message.trim().is_empty() {
-                    let _ = wakeup.try_send(1u64)
+                    let _ = wakeup.try_send(2u64)
                 }
                 mcp_tool_text_result(id_json, std.json.encode(node), false)
             }
@@ -326,10 +325,7 @@ pub fn handle_mcp_request(
             flesh.agents.orchestrator_cancel_subagent(mut o, target)
         })
         return match move res {
-            .Ok(node) => {
-                bump_cancel_gen(cancel_gen)
-                mcp_tool_text_result(id_json, std.json.encode(node), false)
-            }
+            .Ok(node) => mcp_tool_text_result(id_json, std.json.encode(node), false)
             .Err(err) => mcp_tool_text_result(id_json, err, true)
         }
     }
@@ -407,7 +403,8 @@ pub fn handle_mcp_request(
         })
         return match move res {
             .Ok((sent, should_interrupt)) => {
-                if should_interrupt {
+                // Subagents stop through their own `cancel_gen`
+                if should_interrupt && flesh.agents.is_workspace_target(target) {
                     bump_cancel_gen(cancel_gen)
                 }
                 let _ = wakeup.try_send(1u64)
