@@ -369,35 +369,47 @@ document.addEventListener('flesh-theme-change', syncTheme)
 syncTheme()
 
 // ---------------------------------------------------------------------------
-// "Link another machine": <details> that slides open and shut
+// Sliding cards (<details>) and the agent brief preview
 // ---------------------------------------------------------------------------
-const linkCard = document.querySelector('details.card-steps')
-if (linkCard && !prefersReducedMotion) {
-  const clip = linkCard.querySelector('.steps-clip')
-  let slide = null
+const slides = new WeakMap()
 
-  linkCard.querySelector('summary').addEventListener('click', (e) => {
+// Animate from wherever `clip` is now, so a click mid-slide reverses smoothly.
+function slide(clip, from, to, onDone) {
+  slides.get(clip)?.cancel()
+  const animation = clip.animate({ height: [`${from}px`, `${to}px`] }, {
+    duration: prefersReducedMotion ? 0 : 320,
+    easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+  })
+  slides.set(clip, animation)
+  animation.onfinish = onDone
+}
+
+for (const card of document.querySelectorAll('details.card-steps')) {
+  const clip = card.querySelector('.steps-clip')
+  card.querySelector('summary').addEventListener('click', (e) => {
     e.preventDefault()
-    const opening = !linkCard.open || linkCard.classList.contains('is-closing')
-    // Start from wherever the card is now, so a click mid-slide reverses smoothly
-    const from = linkCard.open ? clip.offsetHeight : 0
-    const fromOpacity = linkCard.open ? Number(getComputedStyle(clip).opacity) : 0
-    slide?.cancel()
-    linkCard.open = true
-    linkCard.classList.toggle('is-closing', !opening)
-    const to = opening ? clip.scrollHeight : 0
-    slide = clip.animate(
-      { height: [`${from}px`, `${to}px`], opacity: [fromOpacity, opening ? 1 : 0] },
-      { duration: 320, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'forwards' },
-    )
-    slide.onfinish = () => {
-      if (!opening) {
-        linkCard.open = false
-        linkCard.classList.remove('is-closing')
-      }
-      slide.cancel()
-      slide = null
-    }
+    const opening = !card.open || card.classList.contains('is-closing')
+    const from = card.open ? clip.offsetHeight : 0
+    card.open = true
+    card.classList.toggle('is-closing', !opening)
+    slide(clip, from, opening ? clip.scrollHeight : 0, () => {
+      if (opening) return
+      card.open = false
+      card.classList.remove('is-closing')
+    })
+  })
+}
+
+for (const toggle of document.querySelectorAll('.peek-toggle')) {
+  const box = toggle.closest('.peek')
+  const clip = box.querySelector('.peek-clip')
+  toggle.addEventListener('click', () => {
+    const from = clip.offsetHeight
+    slides.get(clip)?.cancel()
+    const open = box.classList.toggle('is-open')
+    toggle.setAttribute('aria-expanded', String(open))
+    toggle.setAttribute('aria-label', open ? 'Collapse agent brief' : 'Show full agent brief')
+    slide(clip, from, clip.offsetHeight) // resting height of the new state
   })
 }
 
