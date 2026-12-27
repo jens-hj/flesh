@@ -93,6 +93,16 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+# business.flesh.sh serves this file with the next line set to business (see scripts/deploy-site-k8s.sh).
+SITE_STYLE=flesh
+# Business mode for a machine with no saved settings. A style already chosen there always wins.
+SETTINGS_FILE="$HOME/.config/flesh/settings.json"
+PRESET_BUSINESS=0
+if [ "$SITE_STYLE" = "business" ] && [ -z "${FLESH_NO_GORE:-}" ] && [ ! -e "$SETTINGS_FILE" ]; then
+  PRESET_BUSINESS=1
+  FLESH_NO_GORE=1
+fi
+
 # >>> FLESH terminal identity (keep identical in scripts/flesh and site/install.sh)
 # Colour and animation appear only on a terminal, and never with NO_COLOR or TERM=dumb.
 NO_GORE=0
@@ -1044,6 +1054,7 @@ print_install_plan() {
     plan_write "icon" "$HOME/.local/share/icons/hicolor/512x512/apps/flesh.png"
   fi
   plan_write "version" "$FLESH_HOME/.version"
+  if [ "$PRESET_BUSINESS" = "1" ]; then plan_write "Business mode setting" "$SETTINGS_FILE"; fi
   if [ -n "$SERVER_URL" ]; then plan_write "default server ($SERVER_URL)" "$HOME/.config/flesh/desktop.json"; fi
 
   step "Services and network"
@@ -1207,6 +1218,10 @@ good "Downloaded FLESH ${TAG}"
 good "$(gore 'Blood type matches (SHA-256 verified)' 'SHA-256 verified')"
 
 mkdir -p "$TMP_DIR/extract" "$BIN_DIR" "$FLESH_HOME/bin" "$HOME/.cache/flesh" "$HOME/.config/flesh"
+# Before the daemon first starts, so the app and the flesh command open in Business mode too.
+if [ "$PRESET_BUSINESS" = "1" ] && [ ! -e "$SETTINGS_FILE" ]; then
+  printf '{"no_gore":true}\n' > "$SETTINGS_FILE"
+fi
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR/extract"
 
 # Expose over Tailscale HTTPS :8787 BEFORE starting flesh-daemon so its first-boot
@@ -1401,6 +1416,7 @@ else
 fi
 summary_line "Daemon:" "http://127.0.0.1:${PORT}"
 summary_line "Status:" "flesh status"
+if [ "$PRESET_BUSINESS" = "1" ]; then summary_line "Style:" "Business mode (change it in Settings)"; fi
 summary_line "Pair:" "flesh invite  |  flesh join 'flesh-pair://v1/...'"
 if [ -n "$PATH_NOTE" ]; then
   summary_line "Note:" "${PATH_NOTE}"

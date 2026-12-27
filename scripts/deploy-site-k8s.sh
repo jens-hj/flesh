@@ -105,6 +105,86 @@ if bin_fonts:
 with open(os.path.join(out_dir, "flesh-site-content.yml"), "w", encoding="utf-8") as f:
     f.write("\n".join(parts) + "\n")
 
+# Both hosts share one server config. On business.flesh.sh nginx also rewrites the page's install
+# commands to that host and turns on Business mode in the installers.
+SERVER = """    server {
+        listen @LISTEN@;
+        server_name @NAMES@;
+        server_tokens off;
+        root /srv/www;
+        index index.html;
+@EXTRA@
+        location = /health {
+            access_log off;
+            default_type text/plain;
+            return 200 "ok\\n";
+        }
+
+        # Block any hidden dotfiles
+        location ~ /\\. {
+            return 404;
+        }
+
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=()" always;
+        add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'; connect-src 'none'" always;
+
+        # Always revalidate. Otherwise Cloudflare keeps scripts for 4h, including an old copy
+        # fetched under a new ?v= while a rollout is still in progress. "private" keeps it from
+        # caching them and from rewriting this header to max-age=14400 for browsers.
+        add_header Cache-Control "private, no-cache" always;
+
+        location /fonts/ {
+            alias /srv/www/fonts/;
+            add_header Cache-Control "public, max-age=31536000, immutable" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            try_files $uri =404;
+        }
+
+        location = /install.sh {
+            default_type text/plain;
+            charset utf-8;
+            add_header Cache-Control "no-store" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            try_files /install.sh =404;
+        }
+
+        location = /install.ps1 {
+            default_type text/plain;
+            charset utf-8;
+            add_header Cache-Control "no-store" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            try_files /install.ps1 =404;
+        }
+
+        location / {
+            autoindex off;
+            try_files $uri $uri/ =404;
+        }
+    }"""
+
+def server(listen: str, names: str, extra: str = "") -> str:
+    return SERVER.replace("@LISTEN@", listen).replace("@NAMES@", names).replace("@EXTRA@", extra)
+
+BUSINESS_REWRITES = [
+    ("https://flesh.sh/install.", "https://business.flesh.sh/install.", ["index.html"]),
+    ("SITE_STYLE=flesh", "SITE_STYLE=business", ["install.sh"]),
+    ("SiteStyle = 'flesh'", "SiteStyle = 'business'", ["install.ps1"]),
+]
+for old, _, names in BUSINESS_REWRITES:
+    for name in names:
+        if old not in open(os.path.join(site_dir, name), encoding="utf-8").read():
+            sys.exit(f"error: {name} no longer contains {old!r}, so business.flesh.sh would not get Business mode")
+
+site_server = server("8080 default_server", "flesh.sh _") + "\n"
+business_server = server("8080", "business.flesh.sh", """
+        sub_filter_once off;
+        sub_filter_types text/plain;
+""" + "".join(f'        sub_filter "{old}" "{new}";\n' for old, new, _ in BUSINESS_REWRITES)) + "\n"
+
 # 2. Generate flesh-site.yml (nginx ConfigMap + Deployment + Service + Ingress + NetworkPolicy)
 manifest = f"""apiVersion: v1
 kind: ConfigMap
@@ -125,65 +205,8 @@ data:
         return 301 https://flesh.sh$request_uri;
     }}
 
-    server {{
-        listen 8080 default_server;
-        server_name flesh.sh business.flesh.sh _;
-        server_tokens off;
-        root /srv/www;
-        index index.html;
-
-        location = /health {{
-            access_log off;
-            default_type text/plain;
-            return 200 "ok\\n";
-        }}
-
-        # Block any hidden dotfiles
-        location ~ /\\. {{
-            return 404;
-        }}
-
-        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
-        add_header X-Content-Type-Options "nosniff" always;
-        add_header X-Frame-Options "DENY" always;
-        add_header Referrer-Policy "no-referrer" always;
-        add_header Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=()" always;
-        add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'; connect-src 'none'" always;
-
-        # Always revalidate. Otherwise Cloudflare keeps scripts for 4h, including an old copy
-        # fetched under a new ?v= while a rollout is still in progress. "private" keeps it from
-        # caching them and from rewriting this header to max-age=14400 for browsers.
-        add_header Cache-Control "private, no-cache" always;
-
-        location /fonts/ {{
-            alias /srv/www/fonts/;
-            add_header Cache-Control "public, max-age=31536000, immutable" always;
-            add_header X-Content-Type-Options "nosniff" always;
-            try_files $uri =404;
-        }}
-
-        location = /install.sh {{
-            default_type text/plain;
-            charset utf-8;
-            add_header Cache-Control "no-store" always;
-            add_header X-Content-Type-Options "nosniff" always;
-            try_files /install.sh =404;
-        }}
-
-        location = /install.ps1 {{
-            default_type text/plain;
-            charset utf-8;
-            add_header Cache-Control "no-store" always;
-            add_header X-Content-Type-Options "nosniff" always;
-            try_files /install.ps1 =404;
-        }}
-
-        location / {{
-            autoindex off;
-            try_files $uri $uri/ =404;
-        }}
-    }}
----
+{site_server}
+{business_server}---
 apiVersion: apps/v1
 kind: Deployment
 metadata:

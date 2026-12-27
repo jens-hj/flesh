@@ -41,6 +41,13 @@ $fleshInstall = {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
 
+    # business.flesh.sh serves this file with the next line set to business (see scripts/deploy-site-k8s.sh).
+    $SiteStyle = 'flesh'
+    # Business mode for a machine with no saved settings. A style already chosen there always wins.
+    $settingsFile = Join-Path $HOME '.config\flesh\settings.json'
+    $presetBusiness = $SiteStyle -eq 'business' -and -not $env:FLESH_NO_GORE -and -not (Test-Path -LiteralPath $settingsFile)
+    if ($presetBusiness) { $env:FLESH_NO_GORE = '1' }
+
     # >>> FLESH terminal identity (keep identical in scripts/flesh.ps1 and site/install.ps1)
     # Colour, glyphs, and animation appear only on a console, and never with NO_COLOR or TERM=dumb.
     # Glyphs are built from code points because this file must stay ASCII. No $script: variables here:
@@ -434,6 +441,8 @@ $fleshInstall = {
         return "flesh-pair://v1/$($parts[0])"
     }
     # <<< FLESH terminal identity
+    # Only the lines above needed it; under `irm | iex` it would stay set in the caller's session.
+    if ($presetBusiness) { Remove-Item Env:\FLESH_NO_GORE }
 
     # A mistyped flag must never turn a preview into a real install, so unknown words are errors.
     $words = @(@($PairUri) + @($Extra) | Where-Object { $_ })
@@ -1069,6 +1078,7 @@ $fleshInstall = {
         Write-PlanFile 'command' (Join-Path $binDir 'flesh.cmd')
         Write-PlanFile 'command' $cli
         Write-PlanFile 'version' $versionFile
+        if ($presetBusiness) { Write-PlanFile 'Business mode setting' $settingsFile }
         if ($Server) { Write-PlanFile "default server ($Server)" (Join-Path $configDir 'desktop.json') }
 
         Write-Step 'Shortcuts, PATH, and startup'
@@ -1233,6 +1243,10 @@ $fleshInstall = {
         # execution policy would then block `flesh`. flesh.cmd runs it with a per-process bypass instead.
         Copy-Item -LiteralPath (Join-Path $extract 'bin\flesh.ps1') -Destination $cli -Force
         [IO.File]::WriteAllText($versionFile, "$ver`n")
+        # Before the daemon first starts, so the app and the flesh command open in Business mode too.
+        if ($presetBusiness -and -not (Test-Path -LiteralPath $settingsFile)) {
+            [IO.File]::WriteAllText($settingsFile, "{`"no_gore`":true}`n")
+        }
     } finally {
         Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -1292,6 +1306,7 @@ $fleshInstall = {
     }
     Write-Host "  Launch:   flesh           (or open FLESH from the Start Menu)"
     Write-Host "  Status:   flesh status    (daemon: $daemonUrl)"
+    if ($presetBusiness) { Write-Host "  Style:    Business mode  (change it in Settings)" }
     Write-Host "  Update:   flesh update"
     Write-Host "  Pair:     flesh invite  |  flesh join 'flesh-pair://v1/...'"
     if (Get-Command tailscale -ErrorAction SilentlyContinue) {
