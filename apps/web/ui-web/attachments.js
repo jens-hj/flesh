@@ -2,6 +2,9 @@
 // of its thumbnail while the composer makes room. Blood owns the layout and the clicks; this only draws into its slots.
 import { THUMB_SLOT_BASE, ZOOM_SLOT_BASE } from './embeds.js'
 
+/** Corner of a thumbnail, as in the chip that `flesh_attachment_chip` draws; `scripts/test-corners.mjs` compares them. */
+export const THUMB_RADIUS = 9
+const ZOOM_RADIUS = 16
 const KEEP_MS = 10000
 const MIN_ZOOM = 48
 
@@ -86,7 +89,7 @@ export function createAttachmentImages({ container, apiFetch, onHeight, win = wi
       }
       for (const [n, s] of seen) {
         const item = get(n)
-        place(item.thumb, item.at = s.rect, 9, scale)
+        place(item.thumb, item.at = s.rect, THUMB_RADIUS, scale)
       }
       if (zoom) {
         const item = get(zoom.n), { naturalWidth: w, naturalHeight: h } = item.large
@@ -96,7 +99,7 @@ export function createAttachmentImages({ container, apiFetch, onHeight, win = wi
           if (need !== sentHeight) { sentHeight = need; onHeight(need) }
           const e = progress / 1000
           const full = fitRect([zoom.rect[0], zoom.rect[1], zoom.rect[2], need / 16], w, h)
-          place(item.large, mixRect(item.at ?? full, full, e), 9 + 7 * e, scale)
+          place(item.large, mixRect(item.at ?? full, full, e), THUMB_RADIUS + (ZOOM_RADIUS - THUMB_RADIUS) * e, scale)
         }
       } else zoomed = 0
       for (const [n, item] of items) {
