@@ -12,6 +12,10 @@ test "distributed routes require directional authorization and stay local" {
     }
     assert version_requested(["--version"]) && !version_requested(["--version","--port"])
     assert retry_ms(0)==2000 && retry_ms(1)==4000 && retry_ms(12)==300000
+    for status in [400u16,403,404,409,413] { assert permanent_rejection(SUBMIT_PATH,status) }
+    for status in [0u16,401,429,500,502] { assert !permanent_rejection(SUBMIT_PATH,status) && !permanent_rejection(CONTROL_PATH,status) }
+    assert !permanent_rejection(CONTROL_PATH,403) && !permanent_rejection("/api/mesh/task/event",404)
+    assert refusal(404,"{\"error\":\"unknown project\"}")=="unknown project" && refusal(502,"<html>")=="HTTP 502"
     assert task_event_status(4,4)==200 && task_event_status(4,6)==409 && task_event_status(4,5)==202
 }
 
@@ -96,7 +100,7 @@ test "delegation outbox, proxy worker exclusion, ownership, replay and handoff p
             assert db_apply(DbCommand { op: "remote_ack",revision: due[0].id },epoch,4,state)?.status==200
             let rest = std.json.decode<Vec<Delivery>>(db_apply(DbCommand { op: "remote_due" },epoch,4,state)?.json)?
             assert rest.len()==1 && rest[0].path=="/api/mesh/task/control"
-            assert db_apply(DbCommand { op: "remote_retry",revision: rest[0].id,payload: "0" },epoch,4,state)?.status==200
+            assert db_apply(DbCommand { op: "remote_retry",revision: rest[0].id,payload: "peer is unreachable" },epoch,4,state)?.status==200
             assert db_apply(DbCommand { op: "remote_due" },epoch,4,state)?.json=="[]"
             for op in ["remote_poll","remote_list","fleet","busy"] {
                 assert db_apply(DbCommand { op: op.clone() },epoch,4,state)?.status==200
@@ -131,6 +135,103 @@ test "delegation outbox, proxy worker exclusion, ownership, replay and handoff p
             assert db_apply(c,epoch,10,state)?.status==200
             assert sql.scalar_opt<i64>("SELECT count(*) FROM handoffs",[])?==.Some(0)
         }
+    }
+}
+
+fn look(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,i: u64) -> (str,str,u64) {
+    std.sync.Shared.with_mutex(state,{ o => (o.subagents[i].status.clone(),o.subagents[i].result_summary.clone(),o.message_queue.len()) })
+}
+
+fn cancel_of(id: str) -> DbCommand {
+    DbCommand { op: "remote_send",payload: std.json.encode(TaskWire { task_id: id.clone(),action: "cancel" }) }
+}
+
+test "remote delivery failures reach the agent and its parent" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("remote-failures")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        std.sys.Fs.make_dir_all("$home/demo")?
+        let o = flesh.agents.orchestrator_new(["$home/demo"])
+        let state = std.sync.Shared.new_mutex(move o)
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(home)?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let ids: Vec<str> = []
+            for x in ["a","b","c","d","e"] { ids.push("${x}123456789abcdef${x}123456789abcdef") }
+            for id in ids {
+                let w = TaskWire { task_id: id.clone(),task: "work",name: "task-${id.byte(0)}",project_id: "demo",remote_project_id: "demo" }
+                assert db_apply(DbCommand { op: "remote_new",scope_id: "peer",payload: std.json.encode(w) },epoch,2,state)?.status==200
+            }
+            let queued: Vec<i64> = []
+            for id in ids { queued.push(sql"SELECT id FROM mesh_outbox WHERE task=$id".scalar<i64>()?) }
+            assert look(state,0).0=="queued" && look(state,0).2==0
+
+            // Refused: fails at once, drops the queued cancel and tells the parent exactly once
+            enqueue(ids[0],CONTROL_PATH,"{}",3)?
+            let reject = DbCommand { op: "remote_reject",revision: queued[0],route: 404,payload: "box refused: unknown project" }
+            assert db_apply(reject,epoch,3,state)?.status==200 && db_apply(reject,epoch,3,state)?.status==200
+            assert look(state,0)==("failed","box refused: unknown project",1)
+            let a = ids[0]
+            assert sql"SELECT count(*) FROM mesh_outbox WHERE task=$a".scalar_opt<i64>()?==.Some(0)
+            assert db_apply(cancel_of(a),epoch,3,state)?.status==409
+
+            // Unreachable: stays queued with a visible reason, logged once
+            let retry = DbCommand { op: "remote_retry",revision: queued[1],payload: "box is unreachable" }
+            let logs = std.sync.Shared.with_mutex(state,{ o => o.subagents[1].logs.len() })
+            assert db_apply(retry,epoch,4,state)?.status==200 && db_apply(retry,epoch,5,state)?.status==200
+            assert look(state,1)==("queued","box is unreachable",1)
+            assert std.sync.Shared.with_mutex(state,{ o => o.subagents[1].logs.len() })==logs+1
+
+            // Cancelled before delivery: only the cancel is still sent, and a late event cannot revive it
+            let c = ids[2]
+            assert db_apply(cancel_of(c),epoch,6,state)?.status==200
+            assert sql"SELECT path FROM mesh_outbox WHERE task=$c".scalar<str>()?==CONTROL_PATH
+            let late = TaskWire { task_id: c.clone(),seq: 1,status: "running" }
+            assert db_apply(DbCommand { op: "remote_event",scope_id: "peer",payload: std.json.encode(late) },epoch,7,state)?.status==200
+            let left = sql"SELECT id FROM mesh_outbox WHERE task=$c".scalar<i64>()?
+            assert db_apply(DbCommand { op: "remote_reject",revision: left,route: 404,payload: "unknown task" },epoch,7,state)?.status==200
+            assert look(state,2)==("archived","Cancelled before it was delivered",1)
+            assert sql"SELECT count(*) FROM mesh_outbox WHERE task=$c".scalar_opt<i64>()?==.Some(0)
+
+            // A failure reported by the peer is passed on
+            let d = ids[3]
+            assert db_apply(DbCommand { op: "remote_ack",revision: queued[3] },epoch,8,state)?.status==200
+            let broke = TaskWire { task_id: d.clone(),seq: 1,status: "failed",summary: "worktree missing" }
+            assert db_apply(DbCommand { op: "remote_event",scope_id: "peer",payload: std.json.encode(broke) },epoch,8,state)?.status==200
+            assert look(state,3)==("failed","worktree missing",2)
+
+            // A refused message only leaves a note
+            let e = ids[4]
+            assert db_apply(DbCommand { op: "remote_ack",revision: queued[4] },epoch,9,state)?.status==200
+            let note = TaskWire { task_id: e.clone(),action: "message",message: "hi" }
+            assert db_apply(DbCommand { op: "remote_send",payload: std.json.encode(note) },epoch,9,state)?.status==200
+            let sent = sql"SELECT id FROM mesh_outbox WHERE task=$e".scalar<i64>()?
+            assert db_apply(DbCommand { op: "remote_reject",revision: sent,route: 409,payload: "box refused: control refused" },epoch,9,state)?.status==200
+            assert look(state,4).0=="queued" && look(state,4).2==2
+            assert std.sync.Shared.with_mutex(state,{ o => o.subagents[4].logs[o.subagents[4].logs.len()-1].clone() })=="[message not applied] box refused: control refused"
+
+            // Expiry after a week fails the agent too
+            let _ = db_apply(DbCommand { op: "remote_due" },epoch,604800003,state)?
+            assert look(state,1).0=="failed" && look(state,1).1.contains("7 days") && look(state,1).1.contains("unreachable") && look(state,1).2==3
+            assert sql.scalar_opt<i64>("SELECT count(*) FROM mesh_outbox",[])?==.Some(0)
+        }
+    }
+}
+
+test "peer project lookup names the choices and tolerates an unreachable peer" {
+    let peer = flesh.mesh.Peer { machine_id: "peer",hostname: "box",endpoint: "http://127.0.0.1:8787",
+        transport: "lan",status: "standby",fingerprint: "",pubkey_b64: "" }
+    provide { http.Client.Stub(.empty()),flesh.mesh.Crypto.Stub("dev","host",1700000000) } {
+        let sp = flesh.mesh.StoredPeer { peer,shared_secret: flesh.mesh.Crypto.random_hex(32) }
+        assert peer_projects("local",sp).is_none()
+        http.ClientStubCtrl.on_get("/api/workspace",200,r#"{"queue":[],"projects":[{"id":"demo","name":"demo","path":"/x"},{"id":"p2","name":"Two","path":"/y"}]}"#)
+        let .Some(found) = peer_projects("local",sp) else { assert false }
+        assert unknown_project("box","p2",found).is_none()
+        assert unknown_project("box","nope",found)==.Some("box has no project \"nope\". Set remote_project_id to one of: demo, p2 (Two)")
+        assert unknown_project("box","nope",[])==.Some("box has no open projects. Open one there first.")
     }
 }
 

@@ -60,16 +60,12 @@ fn task_snapshot(o: flesh.agents.Orchestrator,row: RemoteTask) -> Option<TaskWir
 fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply
     needs { sql.Db,std.sys.Random,std.sys.Fs } fails { sql.Error } {
     let op = c.op
-    if op=="remote_due" { return pending_delivery(now)? }
+    if op=="remote_due" { return pending_delivery(now,state)? }
     if op=="remote_ack" {
         let _ = sql"DELETE FROM mesh_outbox WHERE id=${c.revision}".exec()?
         return DbReply {}
     }
-    if op=="remote_retry" {
-        let due = now+retry_ms(std.num.parse_i64(c.payload) ?? 0)
-        let _ = sql"UPDATE mesh_outbox SET attempts=attempts+1,due=$due WHERE id=${c.revision}".exec()?
-        return DbReply {}
-    }
+    if op=="remote_retry" || op=="remote_reject" { return delivery_failed(c,now,state)? }
     if op=="remote_list" {
         let rows = sql"SELECT * FROM remote_tasks ORDER BY updated DESC".query_as<RemoteTask>()?
         return DbReply { json: "{\"tasks\":${std.json.encode(rows)}}" }
@@ -112,7 +108,7 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
                 o.subagents[i].remote_id = id.clone()
                 o.subagents[i].message_queue = []
                 o.subagents[i].pending_prompt = ""
-                o.subagents[i].status = "running"
+                o.subagents[i].status = "queued"
                 o.subagents[i].harness = w.harness.clone()
             } else {
                 let i = o.subagents.len()-1
@@ -123,7 +119,7 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         })
         if result.is_empty() { return db_error(409,"agent unavailable") }
         let _ = sql"INSERT INTO remote_tasks(id,peer,direction,agent,project,state,updated) VALUES($id,$peer,$dir,$result,$project,'queued',$now)".exec()?
-        if proxy { enqueue(id,"/api/mesh/task/submit",std.json.encode(w),now)? }
+        if proxy { enqueue(id,SUBMIT_PATH,std.json.encode(w),now)? }
         let _ = sync_state(DbCommand { op: "sync" },state,now)?
         return DbReply { json: "{\"task_id\":${std.json.encode(id)},\"agent_id\":${std.json.encode(result)}}" }
     }
@@ -133,13 +129,29 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         if row.direction!="out" || (!c.scope_id.is_empty() && c.scope_id!=row.project) { return db_error(403,"task outside scope") }
         if w.action=="answer" && (w.decision!="approve_once" && w.decision!="deny") { return db_error(400,"invalid decision") }
         if w.action!="answer" && w.action!="cancel" && w.action!="message" && w.action!="status" { return db_error(400,"invalid control") }
+        if row.seq==0 && (row.state=="canceled" || row.state=="failed") { return db_error(409,"This task never started on the peer. ${row.detail}".trim()) }
         w.control_id = db_uuid()?
-        enqueue(id,"/api/mesh/task/control",std.json.encode(w),now)?
+        let unsent = sql"SELECT count(*) FROM mesh_outbox WHERE task=$id AND path=$SUBMIT_PATH".scalar_opt<i64>()? ?? 0
+        if w.action=="cancel" && row.seq==0 && unsent>0 {
+            let reason = "Cancelled before it was delivered"
+            let _ = sql"DELETE FROM mesh_outbox WHERE task=$id".exec()?
+            let _ = sql"UPDATE remote_tasks SET state='canceled',detail=$reason,updated=$now WHERE id=$id".exec()?
+            std.sync.Shared.with_mutex(state,{ mut o =>
+                if flesh.agents.find_agent_idx(o.subagents,row.agent) is .Some(i) { o.subagents[i].result_summary = reason.clone() }
+                let _ = flesh.agents.orchestrator_archive_agent(mut o,row.agent)
+            })
+            // The peer may have accepted the task even though its reply was lost
+            enqueue(id,CONTROL_PATH,std.json.encode(w),now)?
+            let _ = sync_state(DbCommand { op: "sync" },state,now)?
+            return DbReply {}
+        }
+        enqueue(id,CONTROL_PATH,std.json.encode(w),now)?
         return DbReply {}
     }
     if row.peer!=c.scope_id { return db_error(403,"task owner mismatch") }
     if op=="remote_event" {
         if row.direction!="out" { return db_error(403,"wrong direction") }
+        if withdrawn(row) { return DbReply {} }
         let code = task_event_status(row.seq,w.seq)
         if code!=202 { return DbReply { status: code } }
         let statuses: Vec<str> = ["queued","running","idle","waiting","failed","settled","archived","canceled","completed","cancelled"]
@@ -150,6 +162,8 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
                 if w.status=="archived" && row.state!="archived" {
                     let _ = flesh.agents.orchestrator_return_result(mut o,flesh.agents.ReturnResultReq {
                         agent_id: row.agent.clone(),summary: w.summary.clone(),details: w.details.clone() })
+                } else if w.status=="failed" && row.state!="failed" {
+                    flesh.agents.orchestrator_fail_remote_agent(mut o,row.agent,if w.summary.is_empty() { "Failed on ${row.peer}" } else { w.summary.clone() })
                 } else {
                     o.subagents[i].status = w.status.clone()
                     o.subagents[i].result_summary = w.summary.clone()
@@ -187,6 +201,33 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
     }
     let _ = sync_state(DbCommand { op: "sync" },state,now)?
     DbReply {}
+}
+
+@derive(std.Json)
+struct PeerProject {
+    id: str = ""
+    name: str = ""
+}
+
+@derive(std.Json)
+struct PeerWorkspace { projects: Vec<PeerProject> }
+
+/// Lists the projects open on a peer, or none if it cannot be asked.
+fn peer_projects(local: str,sp: flesh.mesh.StoredPeer) -> Option<Vec<PeerProject>> needs { flesh.mesh.Crypto,http.Client } {
+    let resp = send_signed_mesh_request(local,sp,"GET","/api/workspace","") ?? return .None
+    if resp.status!=200 { return .None }
+    let view = std.json.decode<PeerWorkspace>(resp.text() ?? "") ?? return .None
+    .Some(view.projects)
+}
+
+fn unknown_project(host: str,wanted: str,projects: Vec<PeerProject>) -> Option<str> {
+    let names: Vec<str> = []
+    for p in projects {
+        if p.id==wanted { return .None }
+        names.push(if p.name.is_empty() || p.name==p.id { p.id.clone() } else { "${p.id} (${p.name})" })
+    }
+    if names.is_empty() { return .Some("$host has no open projects. Open one there first.") }
+    .Some("$host has no project \"$wanted\". Set remote_project_id to one of: ${std.text.join(names,", ")}")
 }
 
 fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
@@ -242,6 +283,10 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
         }
         if w.project_id.is_empty() { w.project_id = std.sync.Shared.with_mutex(state,{ o => flesh.agents.orchestrator_active_profile(o).id }) }
         if w.remote_project_id.is_empty() { w.remote_project_id = w.project_id.clone() }
+        // An unreachable peer still gets the task later. A reachable one can name its projects now.
+        if sp.peer.status!="offline" && peer_projects(local,sp) is .Some(projects) {
+            if unknown_project(sp.peer.hostname,w.remote_project_id,projects) is .Some(error) { return db_error(404,error) }
+        }
         return Store.call(DbCommand { op: "remote_new",scope_id: target,payload: std.json.encode(w),run: caller.agent_id.clone(),thread: caller.thread_id.clone() })
     }
     let op = if rid==173 { "remote_submit" } else if rid==174 { "remote_control" } else { "remote_event" }

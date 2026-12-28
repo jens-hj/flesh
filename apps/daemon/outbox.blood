@@ -1,5 +1,8 @@
 namespace flesh.daemon
 
+const SUBMIT_PATH: str = "/api/mesh/task/submit"
+const CONTROL_PATH: str = "/api/mesh/task/control"
+
 @derive(sql.Row,std.Json)
 struct Delivery {
     id: i64
@@ -21,11 +24,80 @@ fn enqueue(task: str,path: str,payload: str,now: i64) needs { sql.Db } fails { s
     let _ = sql"INSERT INTO mesh_outbox(task,path,payload,due,expires) VALUES($task,$path,$payload,$now,$expires)".exec()?
 }
 
-fn pending_delivery(now: i64) -> DbReply needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE remote_tasks SET state='failed' WHERE id IN (SELECT task FROM mesh_outbox WHERE expires<=$now)".exec()?
+fn pending_delivery(now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply
+    needs { sql.Db,std.sys.Fs,std.sys.Random } fails { sql.Error } {
+    let dead = sql"SELECT * FROM remote_tasks WHERE direction='out' AND id IN (SELECT task FROM mesh_outbox WHERE expires<=$now)".query_as<RemoteTask>()?
+    for row in dead { fail_task(row,"Gave up after 7 days without a delivery. ${row.detail}".trim(),now,state)? }
+    if !dead.is_empty() { let _ = sync_state(DbCommand { op: "sync" },state,now)? }
+    let _ = sql"UPDATE remote_tasks SET state='failed' WHERE direction='in' AND id IN (SELECT task FROM mesh_outbox WHERE expires<=$now)".exec()?
     let _ = sql"DELETE FROM mesh_outbox WHERE expires<=$now".exec()?
     let rows = sql"SELECT o.id,o.task,t.peer,o.path,o.payload,o.attempts FROM mesh_outbox o JOIN remote_tasks t ON o.task=t.id WHERE o.due<=$now AND o.id IN (SELECT min(id) FROM mesh_outbox GROUP BY task) ORDER BY o.due LIMIT 8".query_as<Delivery>()?
     DbReply { json: std.json.encode(rows) }
+}
+
+/// A task cancelled before its peer reported anything. Late events must not revive it.
+fn withdrawn(row: RemoteTask) -> bool { row.state=="canceled" && row.seq==0 }
+
+/// Drops everything still queued for a task and reports the failure to the agent's parent.
+fn fail_task(row: RemoteTask,reason: str,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>)
+    needs { sql.Db,std.sys.Fs } fails { sql.Error } {
+    let _ = sql"DELETE FROM mesh_outbox WHERE task=${row.id}".exec()?
+    if withdrawn(row) { return }
+    let _ = sql"UPDATE remote_tasks SET state='failed',detail=$reason,updated=$now WHERE id=${row.id}".exec()?
+    std.sync.Shared.with_mutex(state,{ mut o => flesh.agents.orchestrator_fail_remote_agent(mut o,row.agent,reason) })
+}
+
+/// Whether repeating the same request can never succeed. An event is always retried, since a gap would block later ones.
+fn permanent_rejection(path: str,status: u16) -> bool {
+    if path==SUBMIT_PATH { return status==400 || status==403 || status==404 || status==409 || status==413 }
+    path==CONTROL_PATH && (status==400 || status==404 || status==409 || status==413)
+}
+
+/// Reads the peer's own error text, falling back to the HTTP status.
+fn refusal(status: u16,body: str) -> str {
+    let error = try { std.json.Cursor.new(std.bytes.of_str(body)).field("error")?.as_str()? } catch { _ => "" }
+    if error.is_empty() { "HTTP $status" } else { flesh.agents.truncate_str_safe(error,300) }
+}
+
+/// Records a failed delivery. `route` holds the peer's status and `payload` a readable reason.
+fn delivery_failed(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply
+    needs { sql.Db,std.sys.Fs,std.sys.Random } fails { sql.Error } {
+    let found = sql"SELECT o.id,o.task,t.peer,o.path,o.payload,o.attempts FROM mesh_outbox o JOIN remote_tasks t ON o.task=t.id WHERE o.id=${c.revision}".query_as<Delivery>()?
+    if found.is_empty() { return DbReply {} }
+    let d = found[0]
+    let rows = sql"SELECT * FROM remote_tasks WHERE id=${d.task}".query_as<RemoteTask>()?
+    if rows.is_empty() { return DbReply {} }
+    let row = rows[0]
+    let submit = d.path==SUBMIT_PATH
+    let reason = c.payload
+    if c.op=="remote_reject" {
+        let action = (std.json.decode<TaskWire>(d.payload) ?? TaskWire {}).action
+        let over = action=="cancel" && (row.state=="archived" || row.state=="settled" || row.state=="failed")
+        if (submit || c.route==404) && !over { fail_task(row,reason,now,state)? }
+        else {
+            let _ = sql"DELETE FROM mesh_outbox WHERE id=${d.id}".exec()?
+            note_delivery(row,"[$action not applied] $reason",false,state)
+        }
+    } else {
+        let due = now+retry_ms(d.attempts)
+        let _ = sql"UPDATE mesh_outbox SET attempts=attempts+1,due=$due WHERE id=${d.id}".exec()?
+        if row.direction!="out" || withdrawn(row) || reason==row.detail { return DbReply {} }
+        if submit { let _ = sql"UPDATE remote_tasks SET detail=$reason,updated=$now WHERE id=${row.id}".exec()? }
+        note_delivery(row,reason,submit,state)
+    }
+    sync_state(DbCommand { op: "sync" },state,now)?
+}
+
+/// Logs a delivery problem on the agent once, and shows it as the summary while the task has not started.
+fn note_delivery(row: RemoteTask,text: str,summary: bool,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) needs { std.sys.Fs } {
+    if withdrawn(row) { return }
+    std.sync.Shared.with_mutex(state,{ mut o =>
+        let i = flesh.agents.find_agent_idx(o.subagents,row.agent) ?? return
+        let n = o.subagents[i].logs.len()
+        if n==0 || o.subagents[i].logs[n-1]!=text { o.subagents[i].logs.push(text.clone()) }
+        if summary { o.subagents[i].result_summary = text.clone() }
+        flesh.agents.save_agents_disk(o.home_dir,o.subagents)
+    })
 }
 
 fn outbox_loop(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,stop: std.sync.Channel<u64>)
@@ -37,11 +109,18 @@ fn outbox_loop(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,stop: std
         for row in rows {
             let (local,peer) = std.sync.Shared.with_mutex(mesh,{ m =>
                 (m.local.machine_id.clone(),flesh.mesh.mesh_find_stored_peer(m,row.peer)) })
-            let ok = false
+            let status = 0u16
+            let reason = "Not delivered yet, retrying: ${row.peer} is not paired"
             if peer is .Some(sp) {
-                if send_signed_mesh_post(local,sp,row.path,row.payload) is .Some(resp) { ok = resp.status>=200 && resp.status<300 }
+                let host = sp.peer.hostname
+                if send_signed_mesh_post(local,sp,row.path,row.payload) is .Some(resp) {
+                    status = resp.status
+                    let error = if status>=200 && status<300 { "" } else { refusal(status,resp.text() ?? "") }
+                    reason = if permanent_rejection(row.path,status) { "$host refused: $error" } else { "Not delivered yet, retrying: $host answered $error" }
+                } else { reason = "Not delivered yet, retrying: $host is unreachable" }
             }
-            let _ = Store.call(DbCommand { op: if ok { "remote_ack" } else { "remote_retry" },revision: row.id,payload: "${row.attempts}" })
+            let op = if status>=200 && status<300 { "remote_ack" } else if permanent_rejection(row.path,status) { "remote_reject" } else { "remote_retry" }
+            let _ = Store.call(DbCommand { op,revision: row.id,route: status.to_u32(),payload: reason })
         }
     }
 }
