@@ -1,0 +1,139 @@
+namespace flesh.daemon
+
+fn report(number: u64,author: str) -> str {
+    let r = flesh.agents.FeedbackReport { number,url: "https://github.com/jens-hj/flesh/issues/$number",title: "Tabs vanish",author: author.clone(),body: "After a reload. $${touch /tmp/x}" }
+    std.json.encode(FeedbackOpen { report: r,project_id: "demo",root: "/src/flesh" })
+}
+
+fn finished(thread: str,done: FeedbackDone) -> DbCommand { DbCommand { op: "feedback_done",thread: thread.clone(),payload: std.json.encode(done) } }
+
+test "only the owner's feedback goes on to a fix by itself" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("triage-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/demo")?
+        let o = flesh.agents.orchestrator_new(["${dir.path()}/demo"])
+        o.settings.permission_mode = "full-access"
+        let state = std.sync.Shared.new_mutex(move o)
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let day: i64 = 86400000
+            let now = 10*day
+
+            // Off until the user turns it on, then not more often than every five minutes
+            assert db_apply(DbCommand { op: "feedback_due" },epoch,now,state)?.json!="true"
+            assert db_apply(DbCommand { op: "feedback_auto",payload: "on" },epoch,now,state)?.json=="true"
+            assert db_apply(DbCommand { op: "feedback_due" },epoch,now,state)?.json=="true"
+            assert db_apply(DbCommand { op: "feedback_due" },epoch,now+1000,state)?.json!="true"
+
+            // A stranger's issue: read-only thread, plan, and then it waits
+            let open = db_apply(DbCommand { op: "feedback_open",payload: report(7,"mallory") },epoch,now,state)?
+            assert open.status==200 && open.event=="thread_update"
+            let reader = flesh.store.Thread.find(open.thread)? ?? fail sql.Error.NotFound
+            assert reader.permission_ceiling=="plan" && reader.status=="queued" && reader.harness=="claude" && !reader.worktree_pending
+            assert db_apply(DbCommand { op: "feedback_open",payload: report(7,"mallory") },epoch,now,state)?.status==409
+            assert db_apply(DbCommand { op: "feedback_due" },epoch,now+day,state)?.json!="true"
+            assert db_apply(DbCommand { op: "feedback_fix",thread: open.thread.clone() },epoch,now,state)?.status==409
+            let plan = FeedbackDone { ok: true,text: "I looked.\nDECISION: fix\n\n1. Change `tabs`" }
+            let planned = db_apply(finished(open.thread,plan),epoch,now,state)?
+            assert planned.wakes.len()==1 && planned.changed.contains(open.thread) && planned.thread.is_empty()
+            let c = find_case(open.thread)? ?? fail sql.Error.NotFound
+            assert c.stage=="planned" && !c.trusted && c.fix_thread.is_empty() && c.plan=="1. Change `tabs`"
+            assert (flesh.store.Thread.find(open.thread)? ?? fail sql.Error.NotFound).a2ui_jsonl.contains("Fix this")
+
+            // The user presses the button: a worktree from the published branch, and only the plan in its prompt
+            let pressed = db_apply(DbCommand { op: "feedback_fix",thread: open.thread.clone() },epoch,now,state)?
+            assert pressed.status==200 && pressed.thread!=open.thread
+            let fixer = flesh.store.Thread.find(pressed.thread)? ?? fail sql.Error.NotFound
+            assert fixer.worktree_pending && fixer.branch=="feedback/issue-7" && fixer.base_ref=="origin/main" && fixer.status=="queued"
+            let prompt = sql"SELECT message_json FROM queue_items WHERE thread_id=${fixer.id}".scalar<str>()?
+            assert prompt.contains("Change `tabs`") && !prompt.contains("touch /tmp/x") && !prompt.contains("Tabs vanish")
+            assert db_apply(DbCommand { op: "feedback_fix",thread: open.thread.clone() },epoch,now,state)?.status==409
+
+            // Restarted meanwhile: it says so and can be tried again on a new branch
+            let _ = sql"UPDATE threads SET status='failed' WHERE id=${fixer.id}".exec()?
+            assert db_apply(DbCommand { op: "feedback_due" },epoch,now+1000,state)?.changed.len()==2
+            let again = db_apply(DbCommand { op: "feedback_fix",thread: open.thread.clone() },epoch,now,state)?
+            assert (flesh.store.Thread.find(again.thread)? ?? fail sql.Error.NotFound).branch=="feedback/issue-7-2"
+            let url = "https://github.com/jens-hj/flesh/pull/9"
+            let made = db_apply(finished(again.thread,FeedbackDone { ok: true,pr_url: url.clone() }),epoch,now,state)?
+            assert made.wakes.len()==1 && (find_case(again.thread)? ?? fail sql.Error.NotFound).stage=="review"
+            assert db_apply(finished(again.thread,FeedbackDone { ok: true,pr_url: url }),epoch,now,state)?.wakes.is_empty()
+
+            // The owner's issue goes straight on, unless the project does not allow it
+            let mine = db_apply(DbCommand { op: "feedback_open",payload: report(8,"Jens-HJ") },epoch,now,state)?
+            let going = db_apply(finished(mine.thread,plan),epoch,now,state)?
+            assert !going.thread.is_empty() && (find_case(mine.thread)? ?? fail sql.Error.NotFound).stage=="fixing"
+            std.sync.Shared.with_mutex(state,{ mut current => current.settings.permission_mode = "plan" })
+            let held = db_apply(DbCommand { op: "feedback_open",payload: report(9,"jens-hj") },epoch,now,state)?
+            let _ = db_apply(finished(held.thread,plan),epoch,now,state)?
+            let waiting = find_case(held.thread)? ?? fail sql.Error.NotFound
+            assert waiting.stage=="planned" && waiting.fix_thread.is_empty() && waiting.note.contains("Full access")
+
+            // No decision, no fix
+            let vague = db_apply(DbCommand { op: "feedback_open",payload: report(10,"jens-hj") },epoch,now,state)?
+            let _ = db_apply(finished(vague.thread,FeedbackDone { ok: true,text: "Hard to say" }),epoch,now,state)?
+            assert (find_case(vague.thread)? ?? fail sql.Error.NotFound).stage=="failed"
+
+            // Strangers cannot spend more than the daily share
+            for n in 20..29u64 { assert db_apply(DbCommand { op: "feedback_open",payload: report(n,"mallory") },epoch,now,state)?.status==200 }
+            assert db_apply(DbCommand { op: "feedback_open",payload: report(30,"mallory") },epoch,now,state)?.status==429
+            assert db_apply(DbCommand { op: "feedback_open",payload: report(31,"jens-hj") },epoch,now,state)?.status==200
+            assert db_apply(DbCommand { op: "feedback_open",payload: report(30,"mallory") },epoch,now+day+1,state)?.status==200
+            assert db_apply(DbCommand { op: "feedback_auto",payload: "off" },epoch,now,state)?.json=="false"
+        }
+    }
+}
+
+layer FixForge: flesh.gitops.ForgeRunner {
+    fn run_in(repo: str,op: str,args: flesh.a2ui.JsonVal) -> Result<str,str> {
+        if repo=="jens-hj/flesh" && op=="pr_create" && arg(args,"draft")=="true" && arg(args,"base")=="main" && arg(args,"head")=="feedback/issue-7" {
+            return .Ok("https://github.com/jens-hj/flesh/pull/9\n")
+        }
+        .Err("unexpected $op")
+    }
+}
+
+fn sh(root: str,line: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.cwd = root.clone()
+    cmd.args = ["-ec",line.clone()]
+    let out = std.sys.run_bytes(cmd,65536) ?? return false
+    out.status==(std.sys.Exit.Code { code: 0 })
+}
+
+@timeout(ms: 60000)
+test "a fix is pushed as a draft only when nothing private or self-running is in it" {
+    assert required_rank(ROUTE_FEEDBACK_AUTO)==6 && !is_proxyable_workspace_route(ROUTE_FEEDBACK_AUTO) && !public_route(ROUTE_FEEDBACK_AUTO)
+    provide { std.sys.Host,FixForge } {
+        let dir = std.r#test.TempDir.with_prefix("triage-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = dir.path()
+        // GitHub's address, answered by a folder on this disk instead of ssh
+        assert sh(top,"git init -q --bare hub/jens-hj/flesh.git && printf '#!/bin/sh\\nfor last; do :; done\\ncd $top/hub && eval \"$$last\"\\n' > ssh && chmod +x ssh && git init -q -b main work && cd work && git config user.name t && git config user.email t@t && git config ssh.variant simple && git config core.sshCommand $top/ssh && git remote add origin git@github.com:jens-hj/flesh.git && echo a > a && git add . && git commit -qm base && git push -q origin main && git checkout -qb feedback/issue-7")
+        let repo = flesh.gitops.Repo { root: "$top/work" }
+        let env: Vec<(str,str)> = []
+        for key in ["PATH","HOME"] { if std.sys.Env.var(key) is .Some(v) { env.push((key.clone(),v)) } }
+        repo.env = env.clone()
+        assert flesh.gitops.github_origin(repo)=="jens-hj/flesh"
+        assert flesh.gitops.fetch_branch(repo,"main")
+        let c = flesh.agents.FeedbackCase { report: flesh.agents.FeedbackReport { number: 7,url: "",title: "" } }
+        let t = flesh.store.Thread { id: "f",project_id: "demo",worktree_path: "$top/work",branch: "feedback/issue-7" }
+        let facts = flesh.agents.FeedbackFacts { home: "/home/sam",hosts: ["desk-01"] }
+        let reply = "Done.\nPR-TITLE: fix: keep tabs\nTabs stay."
+        assert publish_fix(c,t,reply,facts,env).err() is .Some(none) && none.contains("changed nothing")
+        // Taken out again by a later commit, but still in what would be pushed
+        assert sh("$top/work","echo desk-01 > b && git add . && git commit -qm one && echo ok > b && git commit -qam two")
+        assert publish_fix(c,t,reply,facts,env).err() is .Some(leak) && leak.contains("machines") && !sh("$top/hub/jens-hj/flesh.git","git rev-parse -q --verify feedback/issue-7")
+        assert sh("$top/work","git reset -q --hard origin/main && mkdir .github && echo x > .github/w && git add . && git commit -qm ci")
+        assert publish_fix(c,t,reply,facts,env).err() is .Some(ci) && ci.contains(".github/w")
+        assert sh("$top/work","git reset -q --hard origin/main && echo ok > b && git add . && git commit -qm 'fix: keep tabs'")
+        assert publish_fix(c,t,reply,facts,env).ok()==.Some("https://github.com/jens-hj/flesh/pull/9")
+        assert sh("$top/hub/jens-hj/flesh.git","git rev-parse -q --verify feedback/issue-7")
+        t.branch = "main"
+        assert publish_fix(c,t,reply,facts,env).is_err()
+    }
+}

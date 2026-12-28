@@ -1,0 +1,349 @@
+namespace flesh.daemon
+
+// Works on feedback sent from FLESH, for the owner of the repository. Each issue gets a thread that may only read the
+// code and writes a plan. A second thread carries the plan out in its own worktree and ends in a draft pull request.
+// Issues by anyone but the owner stop at the plan until the user presses the button in its panel.
+
+const ROUTE_FEEDBACK_AUTO: u32 = 193
+const FEEDBACK_POLL_MS: i64 = 300000
+
+@derive(std.Json)
+struct FeedbackAutoReq {
+    on: Option<bool> = .None
+}
+
+@derive(std.Json)
+struct FeedbackAuto {
+    /// This machine has a checkout of FLESH and its GitHub account may push to it
+    allowed: bool = false
+    on: bool = false
+}
+
+@derive(sql.Row)
+struct KvValue { value: str }
+
+/// An issue to start on, with the open issues it might repeat.
+@derive(std.Json)
+struct FeedbackOpen {
+    report: flesh.agents.FeedbackReport
+    project_id: str
+    root: str
+    others: Vec<flesh.agents.FeedbackIssue> = []
+}
+
+/// How a run ended, for `feedback_done`.
+@derive(std.Json)
+struct FeedbackDone {
+    ok: bool = false
+    /// The plan, when the run read an issue
+    text: str = ""
+    pr_url: str = ""
+    note: str = ""
+}
+
+fn case_key(number: u64) -> str { "feedback/issue/$number" }
+
+fn feedback_cases() -> Vec<flesh.agents.FeedbackCase> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<flesh.agents.FeedbackCase> = []
+    for row in sql.query_as<KvValue>("SELECT value FROM kv WHERE key LIKE 'feedback/issue/%'",[])? {
+        if (try std.json.decode<flesh.agents.FeedbackCase>(row.value)).ok() is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+fn find_case(thread: str) -> Option<flesh.agents.FeedbackCase> needs { sql.Db } fails { sql.Error } {
+    if thread.is_empty() { return .None }
+    for c in feedback_cases()? {
+        if c.thread==thread || c.fix_thread==thread { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// Saves the case and redraws its panel in both threads.
+fn save_case(c: flesh.agents.FeedbackCase,mut changed: Vec<str>) needs { sql.Db } fails { sql.Error } {
+    let key = case_key(c.report.number)
+    let raw = std.json.encode(c)
+    let _ = sql"INSERT OR REPLACE INTO kv(key,value) VALUES($key,$raw)".exec()?
+    for id in [c.thread.clone(),c.fix_thread.clone()] {
+        if id.is_empty() { continue }
+        let .Some(t) = flesh.store.Thread.find(id)? else { continue }
+        let store = flesh.a2ui.store_new()
+        let _ = flesh.a2ui.store_apply_jsonl(mut store,t.a2ui_jsonl)
+        let _ = flesh.a2ui.store_apply_jsonl(mut store,flesh.agents.feedback_panel(c))
+        let meta = std.json.decode<flesh.agents.SavedWorkspaceMeta>(t.curation) ?? flesh.agents.SavedWorkspaceMeta {}
+        save_workspace(mut changed,id,flesh.a2ui.store_export_jsonl(store),meta)?
+    }
+}
+
+fn feedback_notice(c: flesh.agents.FeedbackCase,thread: str,title: str,body: str,level: str,now: i64,
+    state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> WatchWake {
+    let seq = std.sync.Shared.with_mutex(state,{ mut o =>
+        o.next_notify_seq += 1
+        o.next_notify_seq-1
+    })
+    WatchWake { thread: thread.clone(),message: flesh.agents.QueuedMessage { id: 0,prompt: "",agent: "" },
+        notification: flesh.agents.UserNotification { id: "ntf-$seq",seq,project_id: c.project_id.clone(),agent_handle: "feedback",
+            title: title.clone(),body: body.clone(),created_at_unix: now.to_u64()/1000,level: level.clone() } }
+}
+
+fn feedback_queue(thread: str,prompt: str,now: i64) needs { sql.Db,std.sys.Random } fails { sql.Error } {
+    let args = flesh.a2ui.json_obj_set(flesh.a2ui.json_obj_set(.Obj([]),"thread_id",.Str(thread.clone())),"prompt",.Str(prompt.clone()))
+    // The harness comes from the thread
+    let args = flesh.a2ui.json_obj_set(move args,"agent",.Str(""))
+    let _ = queue_thread(DbCommand { route: ROUTE_PROMPT,args },now)?
+}
+
+/// Queues the thread that carries the plan out. Err holds the reason it cannot start.
+fn start_fix(mut c: flesh.agents.FeedbackCase,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>)
+    -> Result<str,str> needs { sql.Db,std.sys.Random } fails { sql.Error } {
+    let mode = std.sync.Shared.with_mutex(state,{ o => flesh.agents.orchestrator_effective_settings(o,c.project_id).permission_mode.clone() })
+    if flesh.agents.permission_rank(mode)<flesh.agents.permission_rank("auto") {
+        return .Err("This project only allows agents \"${flesh.agents.permission_short_label(mode)}\". Set it to Auto or Full access, then press the button.")
+    }
+    let id = db_uuid()?
+    c.attempts += 1
+    let branch = "feedback/issue-${c.report.number}${if c.attempts>1 { "-${c.attempts}" } else { "" }}"
+    let _ = flesh.store.Thread.insert(flesh.store.Thread {
+        id: id.clone(),project_id: c.project_id.clone(),title: "Fix #${c.report.number}",parent_thread_id: .Some(c.thread.clone()),
+        permission_ceiling: "full-access",isolation: "worktree",worktree_pending: true,branch,
+        base_ref: "origin/${flesh.agents.FEEDBACK_BASE}",created_at: now,last_activity_at: now
+    })?
+    c.fix_thread = id.clone()
+    c.stage = "fixing"
+    c.note = ""
+    c.pr_url = ""
+    feedback_queue(id,flesh.agents.fix_prompt(c),now)?
+    .Ok(id)
+}
+
+fn feedback_command(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>)
+    -> DbReply needs { sql.Db,std.sys.Random } fails { sql.Error } {
+    let out = DbReply {}
+    match c.op {
+        "feedback_auto" => {
+            if c.payload=="on" { let _ = sql.exec("INSERT OR REPLACE INTO kv(key,value) VALUES('feedback/auto','0')",[])? }
+            if c.payload=="off" { let _ = sql.exec("DELETE FROM kv WHERE key='feedback/auto'",[])? }
+            out.json = "${sql.scalar_opt<str>("SELECT value FROM kv WHERE key='feedback/auto'",[])?.is_some()}"
+        }
+        // "true" when it is time to look for issues. The stored value is the time of the next look.
+        "feedback_due" => {
+            let busy = false
+            for item in feedback_cases()? {
+                let id = if item.stage=="reading" { item.thread.clone() } else if item.stage=="fixing" { item.fix_thread.clone() } else { "" }
+                if id.is_empty() { continue }
+                let status = sql"SELECT status FROM threads WHERE id=$id".scalar_opt<str>()? ?? ""
+                if status=="queued" || status=="running" { busy = true } else {
+                    // Cancelled while it waited, or FLESH was restarted
+                    let stopped = item.clone()
+                    stopped.stage = "failed"
+                    stopped.note = if item.plan.is_empty() { "Stopped before there was a plan. Write \"go on\" in this thread to try again." } else { "Stopped before it was done." }
+                    save_case(stopped,mut out.changed)?
+                }
+            }
+            let next = sql.scalar_opt<str>("SELECT value FROM kv WHERE key='feedback/auto'",[])? ?? return out
+            if busy || (std.num.parse_i64(next) ?? 0)>now { return out }
+            let later = "${now+FEEDBACK_POLL_MS}"
+            let _ = sql"UPDATE kv SET value=$later WHERE key='feedback/auto'".exec()?
+            out.json = "true"
+        }
+        "feedback_open" => {
+            let req = std.json.decode<FeedbackOpen>(c.payload) ?? return db_error(400,"invalid issue")
+            let recent: u64 = 0
+            for old in feedback_cases()? {
+                if old.report.number==req.report.number { return db_error(409,"known issue") }
+                if !old.trusted && old.created_at>now-86400000 { recent += 1 }
+            }
+            let trusted = flesh.agents.feedback_is_trusted(req.report.author)
+            if !trusted && recent>=flesh.agents.FEEDBACK_DAILY_MAX { return db_error(429,"enough for today") }
+            if flesh.store.Project.find(req.project_id)?.is_none() { return db_error(404,"unknown project") }
+            let id = db_uuid()?
+            let title = req.report.title.replace("\n"," ").trim()
+            let _ = flesh.store.Thread.insert(flesh.store.Thread { id: id.clone(),project_id: req.project_id.clone(),
+                title: "#${req.report.number} $title",permission_ceiling: "plan",harness: "claude",created_at: now,last_activity_at: now })?
+            let item = flesh.agents.FeedbackCase { report: req.report.clone(),trusted,project_id: req.project_id,root: req.root,
+                thread: id.clone(),created_at: now }
+            feedback_queue(id,flesh.agents.triage_prompt(item.report,req.others),now)?
+            // The plan is what counts from here on
+            item.report.body = ""
+            save_case(item,mut out.changed)?
+            out.thread = id
+            out.event = "thread_update"
+        }
+        "feedback_case" => {
+            let item = find_case(c.thread)? ?? return db_error(404,"not a feedback thread")
+            out.json = std.json.encode(item)
+        }
+        "feedback_fix" => {
+            let item = find_case(c.thread)? ?? return db_error(404,"not a feedback thread")
+            if item.plan.is_empty() || (item.stage!="planned" && item.stage!="failed") { return db_error(409,"already being worked on") }
+            match start_fix(mut item,now,state)? {
+                .Ok(id) => { out.thread = id
+                    out.event = "thread_update" }
+                .Err(why) => { item.note = why }
+            }
+            save_case(item,mut out.changed)?
+            out.json = r#"{"ok":true}"#
+        }
+        "feedback_done" => {
+            let item = find_case(c.thread)? ?? return db_error(404,"not a feedback thread")
+            let done = std.json.decode<FeedbackDone>(c.payload) ?? return db_error(400,"invalid result")
+            let number = item.report.number
+            if c.thread==item.thread {
+                // Later messages in this thread may revise the plan, but never while it is being carried out
+                if item.stage!="reading" && item.stage!="planned" && (item.stage!="failed" || !item.fix_thread.is_empty()) { return out }
+                let first = item.stage!="planned"
+                let answer: Option<flesh.agents.FeedbackPlan> = if done.ok { flesh.agents.triage_plan(done.text) } else { Option.None }
+                if answer is .Some(p) {
+                    item.stage = "planned"
+                    item.decision = p.decision.clone()
+                    item.duplicate = p.duplicate
+                    item.plan = p.plan.clone()
+                    item.note = ""
+                    if first && item.trusted && p.decision=="fix" {
+                        match start_fix(mut item,now,state)? {
+                            .Ok(id) => { out.thread = id
+                                out.event = "thread_update" }
+                            .Err(why) => { item.note = why }
+                        }
+                    }
+                    if first && item.stage=="planned" {
+                        let what = if item.decision=="fix" { "Feedback #$number has a plan" } else { "Feedback #$number: ${item.decision}" }
+                        out.wakes.push(feedback_notice(item,item.thread,what,item.report.title,"info",now,state))
+                    }
+                } else if first {
+                    item.stage = "failed"
+                    item.note = if done.note.is_empty() { "The agent gave no clear decision. Its answer is in the chat; write there to try again." } else { done.note.clone() }
+                    out.wakes.push(feedback_notice(item,item.thread,"Feedback #$number got no plan",item.note,"warning",now,state))
+                }
+            } else {
+                let known = !item.pr_url.is_empty() && item.pr_url==done.pr_url
+                if !done.pr_url.is_empty() {
+                    item.stage = "review"
+                    item.pr_url = done.pr_url.clone()
+                    item.note = ""
+                    if !known { out.wakes.push(feedback_notice(item,c.thread,"Draft pull request for feedback #$number",done.pr_url,"success",now,state)) }
+                } else {
+                    // An open pull request stays the state of things when a later message goes wrong
+                    if item.pr_url.is_empty() { item.stage = "failed" }
+                    item.note = done.note.clone()
+                    out.wakes.push(feedback_notice(item,c.thread,"Feedback #$number needs you",done.note,"warning",now,state))
+                }
+            }
+            save_case(item,mut out.changed)?
+        }
+        _ => return db_error(400,"unknown feedback operation")
+    }
+    out
+}
+
+/// The project and folder on this machine that hold FLESH's own repository.
+fn feedback_checkout(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,env: Vec<(str,str)>) -> Option<(str,str)> needs { std.sys.Process } {
+    let places = std.sync.Shared.with_mutex(state,{ o =>
+        let out: Vec<(str,str)> = []
+        for p in o.projects {
+            out.push((p.id.clone(),p.path.clone()))
+            for link in flesh.agents.orchestrator_project_config_for(o,p).links {
+                if link.kind=="dir" && link.target!=p.path { out.push((p.id.clone(),link.target.clone())) }
+            }
+        }
+        out
+    })
+    for place in places {
+        let (id,path) = place.clone()
+        if path.is_empty() { continue }
+        if flesh.gitops.github_origin(flesh.gitops.Repo { root: path.clone(),env: env.clone() })==flesh.agents.FEEDBACK_REPO { return .Some((id,path)) }
+    }
+    .None
+}
+
+/// Starts on the oldest new issue. One at a time, so the user's own threads keep their workers.
+fn feedback_look(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,env: Vec<(str,str)>) -> bool
+    needs { Store,std.sys.Process,flesh.gitops.ForgeRunner } {
+    let found = flesh.gitops.ForgeRunner.run_in(flesh.agents.FEEDBACK_REPO,"feedback_list",.Obj([])).ok() ?? return false
+    let reports = std.json.decode<Vec<flesh.agents.FeedbackReport>>(found) ?? return false
+    if reports.is_empty() { return false }
+    let (project,root) = feedback_checkout(state,env) ?? return false
+    let list = flesh.a2ui.parse_json_val(r#"{"state":"open","limit":"100"}"#) ?? .Null
+    let open = flesh.gitops.ForgeRunner.run_in(flesh.agents.FEEDBACK_REPO,"issue_list",list).ok() ?? "[]"
+    let others = std.json.decode<Vec<flesh.agents.FeedbackIssue>>(open) ?? []
+    for r in reports {
+        let req = FeedbackOpen { report: r.clone(),project_id: project.clone(),root: root.clone(),others: others.clone() }
+        if Store.call(DbCommand { op: "feedback_open",payload: std.json.encode(req) }).status==200 { return true }
+    }
+    false
+}
+
+fn feedback_loop(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,stop: std.sync.Channel<u64>,wake: std.sync.Sink<u64>,env: Vec<(str,str)>)
+    needs { Store,std.sys.Process,flesh.gitops.ForgeRunner } {
+    loop {
+        if stop.recv_timeout(15_000_000_000) is .Err(.Closed) { break }
+        if Store.call(DbCommand { op: "feedback_due" }).json!="true" { continue }
+        if feedback_look(state,env) { let _ = wake.try_send(3) }
+    }
+}
+
+fn feedback_auto(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,req: FeedbackAutoReq,env: Vec<(str,str)>) -> FeedbackAuto
+    needs { Store,std.sys.Process,flesh.gitops.ForgeRunner } {
+    if feedback_checkout(state,env).is_none() { return FeedbackAuto {} }
+    let access = flesh.gitops.ForgeRunner.run_in(flesh.agents.FEEDBACK_REPO,"repo_access",.Obj([])).ok() ?? ""
+    let allowed = access.trim()=="true"
+    let set = match req.on { .Some(on) => if on && allowed { "on" } else if on { "" } else { "off" }
+        .None => "" }
+    FeedbackAuto { allowed,on: Store.call(DbCommand { op: "feedback_auto",payload: set }).json=="true" }
+}
+
+fn feedback_case(thread: str) -> Option<flesh.agents.FeedbackCase> needs { Store } {
+    let reply = Store.call(DbCommand { op: "feedback_case",thread: thread.clone() })
+    if reply.status!=200 { return .None }
+    (try std.json.decode<flesh.agents.FeedbackCase>(reply.json)).ok()
+}
+
+/// Pushes the branch and opens the draft pull request. Err says what the user has to look at.
+fn publish_fix(c: flesh.agents.FeedbackCase,t: flesh.store.Thread,reply: str,facts: flesh.agents.FeedbackFacts,env: Vec<(str,str)>) -> Result<str,str>
+    needs { std.sys.Process,flesh.gitops.ForgeRunner } {
+    let repo = flesh.gitops.Repo { root: t.worktree_path.clone(),env: env.clone() }
+    if t.worktree_path.is_empty() || !t.branch.starts_with("feedback/") || flesh.gitops.github_origin(repo)!=flesh.agents.FEEDBACK_REPO {
+        return .Err("The worktree of this fix is gone.")
+    }
+    let .Some(change) = flesh.gitops.branch_changes(repo,flesh.agents.FEEDBACK_BASE) else { return .Err("Could not look through the change, so nothing was pushed.") }
+    if change.commits==0 { return .Err("The agent changed nothing. Its answer in \"Fix #${c.report.number}\" says why.") }
+    for file in change.files {
+        // GitHub runs these with the repository's secrets as soon as they are pushed
+        if file.starts_with(".github/") { return .Err("Not pushed: the change touches `$file`, which GitHub runs by itself. Look at it, then push the branch `${t.branch}` yourself.") }
+    }
+    let leak = flesh.agents.feedback_leak(change.patch,facts)
+    if !leak.is_empty() { return .Err("Not pushed: the change contains $leak. Ask the agent in \"Fix #${c.report.number}\" to take it out of its commits.") }
+    if !flesh.gitops.push_branch(repo,t.branch) { return .Err("Could not push the branch `${t.branch}`. The commits are in its worktree.") }
+    if !c.pr_url.is_empty() { return .Ok(c.pr_url.clone()) }
+    let (title,body) = flesh.agents.fix_pull_request(reply,c.report.number,facts)
+    let args = flesh.a2ui.json_empty_obj()
+    for pair in [("title",title),("body",body),("base",flesh.agents.FEEDBACK_BASE),("head",t.branch.clone()),("draft","true")] {
+        let (key,value) = pair.clone()
+        args = flesh.a2ui.json_obj_set(move args,key,.Str(value))
+    }
+    let made = flesh.gitops.ForgeRunner.run_in(flesh.agents.FEEDBACK_REPO,"pr_create",args).ok() ?? ""
+    for line in made.lines() {
+        if line.trim().starts_with("https://github.com/${flesh.agents.FEEDBACK_REPO}/pull/") { return .Ok(line.trim()) }
+    }
+    .Err("The branch `${t.branch}` is pushed, but GitHub did not confirm the pull request.")
+}
+
+/// Records how a run in one of the two threads ended, before the thread itself counts as finished.
+fn feedback_finish(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
+    c: flesh.agents.FeedbackCase,t: flesh.store.Thread,res: flesh.agents.AgentRunResult,env: Vec<(str,str)>)
+    needs { Store,std.sys.Process,flesh.gitops.ForgeRunner } {
+    let done = FeedbackDone { ok: res.ok && !res.interrupted }
+    if t.id==c.thread {
+        done.text = res.stdout.clone()
+        if !done.ok { done.note = "The agent stopped before there was a plan. Write \"go on\" in this thread to try again." }
+    } else if !done.ok {
+        done.note = "The agent stopped before it was done."
+    } else {
+        let (home,hosts) = (std.sync.Shared.with_mutex(state,{ o => o.home_dir.clone() }),std.sync.Shared.with_mutex(mesh,{ m => feedback_hosts(m) }))
+        match publish_fix(c,t,res.stdout,flesh.agents.FeedbackFacts { home,hosts },env) {
+            .Ok(url) => { done.pr_url = url }
+            .Err(why) => { done.note = why }
+        }
+    }
+    let _ = Store.call(DbCommand { op: "feedback_done",thread: t.id.clone(),payload: std.json.encode(done) })
+}

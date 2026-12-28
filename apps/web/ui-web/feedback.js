@@ -54,6 +54,10 @@ const HTML = `
   </section>
   <section data-step="done"><p>Thanks, your feedback is posted. <a target="_blank" rel="noopener noreferrer">View it on GitHub</a></p></section>
   <output role="status"></output>
+  <label class="fb-auto" hidden>
+    <input type="checkbox" role="switch" />
+    <span>Work on new feedback<small>Every new issue gets a plan. Yours are fixed too, up to a draft pull request. Others wait for you.</small></span>
+  </label>
   <footer>
     <button type="button" class="fb-quiet"></button>
     <button type="submit" class="fb-main"></button>
@@ -81,16 +85,21 @@ export function createFeedbackView({ container, apiFetch, onEvent, win = window 
   const quiet = $('.fb-quiet')
   const main = $('.fb-main')
 
+  const auto = $('.fb-auto')
+  const autoOn = $('.fb-auto input')
+
   let step = 'write'
   let busy = false
   let draft = null
   let posted = null
+  let maintains = false // this machine has FLESH's repository and may push to it
 
   const show = (note = '', failed = false) => {
     for (const s of root.querySelectorAll('[data-step]')) s.hidden = s.dataset.step !== step
     status.textContent = note
     status.classList.toggle('fb-failed', failed)
     text.disabled = title.disabled = body.disabled = busy
+    auto.hidden = !maintains || step !== 'write'
     quiet.hidden = step === 'done'
     quiet.disabled = busy && step === 'review'
     quiet.textContent = step === 'write' ? 'Close' : 'Back'
@@ -179,6 +188,24 @@ export function createFeedbackView({ container, apiFetch, onEvent, win = window 
     main.focus({ preventScroll: true })
   }
 
+  /** Asks for the switch's state, or changes it. It stays hidden for everyone but the maintainer. */
+  const syncAuto = async data => {
+    autoOn.disabled = true
+    try {
+      const reply = await post('/api/feedback/auto', data, 30)
+      maintains = reply.allowed
+      autoOn.checked = reply.on
+      auto.hidden = !maintains || step !== 'write'
+    } catch {
+      if ('on' in data) {
+        autoOn.checked = !data.on
+        show('Could not change this. Try again.', true)
+      }
+    }
+    autoOn.disabled = false
+  }
+  autoOn.addEventListener('change', () => syncAuto({ on: autoOn.checked }))
+
   $('form').addEventListener('submit', e => {
     e.preventDefault()
     if (busy) return
@@ -249,6 +276,7 @@ export function createFeedbackView({ container, apiFetch, onEvent, win = window 
       if (open && !wanted) {
         if (step === 'done') step = 'write'
         if (!busy) show()
+        syncAuto({})
         ;(busy ? quiet : step === 'write' ? text : main).focus({ preventScroll: true })
       } else if (!open && wanted && root.contains(doc.activeElement)) doc.activeElement.blur()
       wanted = open

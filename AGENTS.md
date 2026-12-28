@@ -91,6 +91,10 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   - Agent & Model selectors live in the composer toolbar beneath the input.
   - Keep a **single** primary submit button (`Send` / `Steer`, no separate `Adapt UI` button; agents adapt UI proactively or when asked).
   - Left of input: **Paperclip** (`Attach files`); right of input: **Pen** (`Edit Workspace`).
+- **Automatic feedback work (`apps/daemon/triage.blood`, off by default, one machine):** New GitHub issues written with the Feedback button get a thread that reads the code and writes a plan, then a `Fix #N` thread that opens a draft pull request. Keep these limits:
+  - Anyone can write an issue, so the planning agent only reads the checkout: no shell, no FLESH tools, no token (`feedback_read_only`). The fixing agent gets the plan, never the text of the issue.
+  - Issues from the repository owner go through to the draft. Everyone else's wait for **Fix this**, which only the user can press.
+  - FLESH does the push itself. It refuses changes to `.github/` and private text, and it never merges.
 - **Steer vs. Queue:**
   - `Enter` steers by default (interrupts active child process group via `cancel_gen` and jumps to front with steering context). `Ctrl+Enter` / `Cmd+Enter` queues FIFO without interrupting.
   - Never run CLI agents synchronously while holding the `Orchestrator` mutex in HTTP handlers — route through the background worker (`orchestrator_submit_message` + `wakeup` sink).

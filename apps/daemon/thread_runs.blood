@@ -80,11 +80,13 @@ fn complete_thread(c: DbCommand,now: i64) -> DbReply needs { sql.Db } fails { sq
     DbReply { changed, thread: id, run: c.run.clone(), event: "thread_update" }
 }
 
-fn execute_thread(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, run: str, work: ThreadJob, env: Vec<(str,str)>) needs { std.sys.Process, std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto, Store } {
+fn execute_thread(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>, run: str, work: ThreadJob, env: Vec<(str,str)>) needs { std.sys.Process, std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto, flesh.gitops.ForgeRunner, Store } {
     let t = work.t.clone()
     let o = std.sync.Shared.with_mutex(state,{ current => current.clone() })
     let completion = DbCommand { op: "complete", thread: t.id.clone(), run: run.clone() }
     let failure = "Project or provider unavailable"
+    let feedback = feedback_case(t.id)
+    let reading = if feedback is .Some(c) { c.thread==t.id } else { false }
     let slot = std.sync.Shared.new_atomic<u64>(0)
     defer std.sync.Shared.release_atomic(move slot)
     if flesh.agents.project_index(o,t.project_id) is .Some(idx) {
@@ -117,6 +119,11 @@ fn execute_thread(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrato
             for link in flesh.agents.orchestrator_project_config_for(o,p).links {
                 if link.kind=="dir" && link.target!=p.path { candidates.push(link.target.clone()) }
             }
+            if feedback is .Some(c) {
+                candidates = [c.root.clone()]
+                // Without it the fix would start from an old state, or not at all
+                let _ = flesh.gitops.fetch_branch(flesh.gitops.Repo { root: c.root.clone(),env: env.clone() },flesh.agents.FEEDBACK_BASE)
+            }
             for repo in candidates {
                 match flesh.agents.AgentRunner.create_worktree(repo,std.path.join(base,t.id),branch,if t.base_ref.is_empty() { "HEAD" } else { t.base_ref.clone() }) {
                     .Ok(path) => {
@@ -140,7 +147,13 @@ fn execute_thread(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrato
             req.run_id = run.clone()
             if !t.worktree_path.is_empty() { req.cwd = t.worktree_path.clone() }
             capture_run(t.id,run,"start",env)
-            let result = if start_run(state,mut req) { flesh.agents.AgentRunner.run_streaming(req,slot,0,state) } else { run_auth_failure() }
+            let result = if reading {
+                // Strangers can write what this agent reads. Without `start_run` it gets no FLESH tools and no token.
+                let root = if feedback is .Some(c) { c.root.clone() } else { "" }
+                if flesh.agents.feedback_read_only(mut req,root) { flesh.agents.AgentRunner.run_streaming(req,slot,0,state) }
+                else { run_refused("Only Claude can be held to reading, so only Claude can work in this thread.") }
+            } else if start_run(state,mut req) { flesh.agents.AgentRunner.run_streaming(req,slot,0,state) } else { run_auth_failure() }
+            if feedback is .Some(c) { feedback_finish(state,mesh,c,t,result,env) }
             if !flesh.agents.AgentRunner.session_cached(req.run_token) {
                 std.sync.Shared.with_mutex(state,{ mut current => revoke_run(mut current,req.run_token) })
             }
@@ -173,7 +186,8 @@ fn execute_thread(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrato
             }
             let locks = flesh.agents.orchestrator_locked_keys(o)
             let likes = flesh.agents.orchestrator_liked_keys(o)
-            let _ = flesh.agents.apply_agent_result_with_curation(mut o.store,req.provider_id,result,mut o.logs,locks,likes)
+            // The panel of an issue is FLESH's own: text from GitHub must not be able to redraw its button
+            if !reading { let _ = flesh.agents.apply_agent_result_with_curation(mut o.store,req.provider_id,result,mut o.logs,locks,likes) }
             t.a2ui_jsonl = flesh.a2ui.store_export_jsonl(thread_panels(flesh.a2ui.store_export_jsonl(o.store)))
             t.harness = req.provider_id
             t.model = req.model
@@ -188,13 +202,13 @@ fn execute_thread(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrato
     let _ = Store.call(move completion)
 }
 
-fn thread_worker(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, jobs: std.sync.Channel<u64>, env: Vec<(str,str)>) needs { std.sys.Process, std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto, Store } {
+fn thread_worker(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>, jobs: std.sync.Channel<u64>, env: Vec<(str,str)>) needs { std.sys.Process, std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto, flesh.gitops.ForgeRunner, Store } {
     loop {
         let _ = jobs.recv() ?? break
         while !jobs.is_closed() {
             let picked = Store.call(DbCommand { op: "claim" })
             let .Some(work) = picked.work else { break }
-            execute_thread(state,picked.run,work,env)
+            execute_thread(state,mesh,picked.run,work,env)
         }
     }
 }
