@@ -5,6 +5,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { EV, QUAD, STRIDE } from '../apps/web/ui-web/abi.js'
+import { THUMB_RADIUS } from '../apps/web/ui-web/attachments.js'
 
 const here = file => fileURLToPath(new URL(file, import.meta.url))
 const args = process.argv.slice(2), list = args.includes('--list')
@@ -41,6 +42,11 @@ export function mismatches(all) {
     const gap = [a.x - around.x, a.y - around.y, around.x + around.w - a.x - a.w, around.y + around.h - a.y - a.h]
     for (const [k, [gx, gy]] of [[gap[0], gap[1]], [gap[2], gap[1]], [gap[2], gap[3]], [gap[0], gap[3]]].entries()) {
       const R = around.r[k], r = a.r[k]
+      // Beside the curve but close to one edge, like a pill in a low strip: it may not be rounder than the strip
+      if (R >= 2 && Math.max(gx, gy) >= R && Math.min(gx, gy) < R && Math.max(gx, gy) < 3 * R && r > R + SLACK) {
+        found.push({ corner: ['top left', 'top right', 'bottom right', 'bottom left'][k], outer: around, inner: a, text: `rounder than the box around it: ${r.toFixed(1)} in ${R.toFixed(1)}` })
+        continue
+      }
       if (R < 2 || Math.max(gx, gy) >= R || Math.max(gx, gy) < .1) continue // not inside the curve
       // So far in that the shared centre asks for less than the smallest radius in use: then only "not rounder" counts
       if (R - (gx + gy) / 2 < SMALLEST - SLACK && r <= R) continue
@@ -78,6 +84,12 @@ export async function openPage(width, height) {
       if (!c) throw Error(`No button "${name}"`)
       page.tap(c.rect[0] + c.rect[2] / 2 - left, c.rect[1] + c.rect[3] / 2)
     },
+    /** Rests the pointer on a control: some buttons only have a box then. */
+    hover(name) {
+      const c = page.draw().controls.find(x => x.name === name || x.value === name)
+      if (!c) throw Error(`No button "${name}"`)
+      ui.step(now += 16, EV.move, 0, Math.round((c.rect[0] + c.rect[2] / 2) * 16), Math.round((c.rect[1] + c.rect[3] / 2) * 16))
+    },
     tap(...at) {
       const [x, y] = at.map(v => Math.round(v * 16))
       page.draw()
@@ -109,6 +121,27 @@ const screens = [
   ['open template, phone', 400, 820, openTemplate('Adaptive')],
   ['live cards, phone', 400, 2400, openTemplate('Live')],
 ]
+// Everything that can wait above the text in the composer. A strip on its own is the one in the corners.
+const quote = (id, source = 'agent') => ['flesh_add_citation', { id, source, text: 'A quoted line that is long enough to be cut off somewhere in the row, also on a wide window', context: '' }]
+const file = (n, is_image) => ['flesh_add_attachment', { id: `att-${n}`, name: is_image ? 'image.png' : 'notes.txt', size: 2048, is_image }]
+const waiting = {
+  'a quote': [quote('quote-1')],
+  'several quotes': [quote('quote-1'), quote('quote-2', 'user'), quote('quote-3')],
+  'an image': [file(1, true)],
+  'a file': [file(1, false)],
+  'a file and an image': [file(1, false), file(2, true)],
+  'an image and a file': [file(1, true), file(2, false)],
+  'two files': [file(1, false), file(2, false)],
+  'quotes, an image and a file': [quote('quote-1'), quote('quote-2'), file(1, true), file(2, false)],
+}
+for (const [what, items] of Object.entries(waiting)) {
+  const add = p => { for (const [name, value] of items) if (p.send(name, value) !== 1) throw Error(`The page refused ${what}`) }
+  screens.push([`${what} in the composer, 1300 px`, 1300, 860, add], [`${what} in the composer, phone`, 400, 820, add])
+}
+screens.push(['a quote while editing a queued message, 1300 px', 1300, 860, p => { p.press('Edit queued message'); p.send(...quote('quote-1')) }])
+for (const [what, button] of [['a quote', 'Remove citation'], ['a file', 'Remove attachment'], ['an image', 'Remove attachment'], ['two files', 'Clear (2)'], ['an image and a file', 'Clear (2)']]) {
+  screens.push([`${what} in the composer, pointer on "${button}"`, 1300, 860, p => { for (const item of waiting[what]) p.send(...item); p.hover(button) }])
+}
 let bad = 0, checked = 0
 for (const [name, w, h, act] of screens) {
   const page = await openPage(w, h)
@@ -117,6 +150,10 @@ for (const [name, w, h, act] of screens) {
   act(page, w, h)
   const frame = page.draw(), all = boxes(frame.quads, frame.count), wrong = mismatches(all)
   if (list) for (const b of all) console.log(name, b.i, [b.x, b.y, b.w, b.h].map(Math.round).join(), 'r', b.r.join())
+  // The page draws the picture itself, over a box from Blood
+  if (/image/.test(name)) for (const r of all.filter(b => b.w === 36 && b.h === 36).map(b => b.r[0]).concat(NaN).slice(0, 1)) {
+    if (r !== THUMB_RADIUS) { console.log(`✖ ${name}: thumbnail box has radius ${r}, its picture ${THUMB_RADIUS}`); bad++ }
+  }
   checked += all.length; bad += wrong.length
   for (const m of wrong) console.log(`✖ ${name}, ${m.corner}: box at ${Math.round(m.inner.x)},${Math.round(m.inner.y)} (${Math.round(m.inner.w)}×${Math.round(m.inner.h)}) in ${Math.round(m.outer.w)}×${Math.round(m.outer.h)}: ${m.text}`)
   page.close()
