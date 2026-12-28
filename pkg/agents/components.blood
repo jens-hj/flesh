@@ -1,0 +1,537 @@
+namespace flesh.agents
+
+// Custom components: workspace parts that agents write (design: apps/daemon/CUSTOM_COMPONENTS.md). Here are the format,
+// the files and the scope rules. The code itself runs only in the page's locked frame (`ui-web/embeds/component.js`).
+
+@derive(std.Json, Eq)
+pub struct ComponentInput {
+    pub name: str = ""
+    /// text | number | boolean | json
+    pub kind: str = "text"
+    pub default_json: str = ""
+    pub note: str = ""
+}
+
+@derive(Eq)
+pub struct CustomComponent {
+    /// The project it belongs to, or "" for all projects
+    pub project_id: str = ""
+    pub name: str = ""
+    pub version: u64 = 1
+    pub description: str = ""
+    pub inputs: Vec<ComponentInput> = []
+    pub height: u64 = 240
+    pub script: str = ""
+    pub style: str = ""
+}
+
+/// What a page knows about a component before it needs the code.
+@derive(std.Json, Eq)
+pub struct ComponentInfo {
+    /// Project id, "" for all projects, or "template:<id>" for the copy a template carries
+    pub owner: str = ""
+    pub name: str = ""
+    pub version: u64 = 1
+    pub description: str = ""
+    pub inputs: Vec<ComponentInput> = []
+    pub height: u64 = 240
+    pub hash: str = ""
+}
+
+/// `action`: save | delete | restore | promote | demote. When saving, empty fields keep what is there.
+@derive(std.Json, Eq)
+pub struct ComponentReq {
+    pub action: str = ""
+    /// Empty means the project on screen
+    pub project_id: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    /// A JSON array of {"name","type","default","note"}
+    pub inputs: str = ""
+    pub height: u64 = 0
+    pub script: str = ""
+    pub style: str = ""
+}
+
+/// One place that shows a component.
+@derive(std.Json, Eq)
+pub struct ComponentUse {
+    pub owner: str = ""
+    pub name: str = ""
+    pub project_id: str = ""
+    /// workspace | thread | template
+    pub place: str = ""
+    pub title: str = ""
+}
+
+/// A thread with its own panels. They are in the database, so the daemon has to bring them.
+pub struct ThreadPanels {
+    pub project_id: str
+    pub title: str
+    pub a2ui_jsonl: str
+}
+
+pub struct ComponentDone {
+    pub text: str
+    /// What the paired machines should hear: the component as JSON, or "" for nothing
+    pub send: str = ""
+    pub gone: bool = false
+}
+
+const COMPONENT_SCRIPT_BYTES: u64 = 65536
+const COMPONENT_STYLE_BYTES: u64 = 16384
+const COMPONENT_INPUTS: u64 = 16
+const COMPONENT_DEFAULT_BYTES: u64 = 4096
+const COMPONENTS_PER_PROJECT: u64 = 40
+const COMPONENTS_KEPT: u64 = 400
+const COMPONENTS_REMOVED_KEPT: u64 = 20
+
+// ---- Format -----------------------------------------------------------------------------------------------------
+
+/// Names become folder names on every system, so nothing else may get through.
+pub fn component_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 40u64 || name.byte(0u64) < 97u8 || name.byte(0u64) > 122u8 { return false }
+    for b in std.bytes.of_str(name) {
+        if !(b >= 97u8 && b <= 122u8 || b >= 48u8 && b <= 57u8 || b == 45u8) { return false }
+    }
+    if name.len() == 4u64 && (name.starts_with("com") || name.starts_with("lpt")) && name.byte(3u64) <= 57u8 && name.byte(3u64) >= 48u8 { return false }
+    !(name == "con" || name == "prn" || name == "aux" || name == "nul")
+}
+
+fn input_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 40u64 || name.starts_with("__") { return false }
+    for b in std.bytes.of_str(name) {
+        if !(b >= 97u8 && b <= 122u8 || b >= 65u8 && b <= 90u8 || b >= 48u8 && b <= 57u8 || b == 95u8) { return false }
+    }
+    !(name == "constructor" || name == "prototype")
+}
+
+fn input_fits(kind: str, v: flesh.a2ui.JsonVal) -> bool {
+    match kind {
+        "text" => v is .Str(_)
+        "number" => v is .Int(_) || v is .Float(_)
+        "boolean" => v is .Bool(_)
+        _ => true
+    }
+}
+
+fn read_component_inputs(v: flesh.a2ui.JsonVal) -> Result<Vec<ComponentInput>, str> {
+    let .Arr(items) = v else { return .Err("inputs must be a list of {name, type, default, note}") }
+    if items.len() > COMPONENT_INPUTS { return .Err("A component can have $COMPONENT_INPUTS inputs at most") }
+    let out: Vec<ComponentInput> = []
+    for item in items {
+        let name = live_text(item, "name")
+        if !input_name_ok(name) { return .Err("\"${live_short(name, 40)}\" cannot be the name of an input. Use letters, digits and _") }
+        if (out.any { i => i.name == name }) { return .Err("The input $name is there twice") }
+        let kind = live_text(item, "type")
+        if kind.is_empty() { kind = "text" }
+        let zero = match kind { "text" => "\"\"", "number" => "0", "boolean" => "false", "json" => "null", _ => return .Err("The type of $name must be text, number, boolean or json") }
+        let value = zero
+        if flesh.a2ui.json_get_path(item, "/default") is .Some(d) {
+            if !input_fits(kind, d) { return .Err("The default of $name is not of type $kind") }
+            value = flesh.a2ui.json_encode_val(d)
+        }
+        if value.len() > COMPONENT_DEFAULT_BYTES { return .Err("The default of $name is too large") }
+        out.push(ComponentInput { name, kind, default_json: value, note: live_short(live_text(item, "note"), 200) })
+    }
+    .Ok(out)
+}
+
+/// Why this component may not be kept, or "".
+fn component_problem(c: CustomComponent) -> str {
+    if !component_name_ok(c.name) { return "The name must start with a letter and hold only a-z, 0-9 and -, 40 characters at most" }
+    if c.description.trim().is_empty() { return "Say in a few words what the component shows (description)" }
+    if c.script.len() > COMPONENT_SCRIPT_BYTES { return "The script is too large (${c.script.len() / 1024u64} of ${COMPONENT_SCRIPT_BYTES / 1024u64} KB)" }
+    if c.style.len() > COMPONENT_STYLE_BYTES { return "The style is too large (${c.style.len() / 1024u64} of ${COMPONENT_STYLE_BYTES / 1024u64} KB)" }
+    if !c.script.contains("flesh.render") { return "The script must call flesh.render(({ inputs, live, theme, state }) => html`...`)" }
+    ""
+}
+
+/// The one way in for a component, whether it comes from a file, an agent, a template or another machine.
+pub fn component_from_json(raw: str) -> Result<CustomComponent, str> {
+    let v = flesh.a2ui.parse_json_val(raw) ?? return .Err("This component is not valid JSON")
+    component_checked(v, live_text(v, "script"), live_text(v, "style"))
+}
+
+fn component_checked(v: flesh.a2ui.JsonVal, script: str, style: str) -> Result<CustomComponent, str> {
+    let format = live_text(v, "format")
+    if !format.is_empty() && format != "1" { return .Err("This component needs a newer FLESH") }
+    let inputs = match read_component_inputs(flesh.a2ui.json_get_path(v, "/inputs") ?? .Arr([])) { .Ok(list) => list, .Err(why) => return .Err(why) }
+    let c = CustomComponent {
+        project_id: live_text(v, "project"), name: live_text(v, "name")
+        version: std.num.clamp(std.num.parse_u64(live_text(v, "version")) ?? 1u64, 1u64, 1_000_000_000u64)
+        description: live_short(live_text(v, "description").trim(), 300), inputs
+        height: component_height(std.num.parse_u64(live_text(v, "height")) ?? 0u64)
+        script: script.clone(), style: style.clone()
+    }
+    let why = component_problem(c)
+    if why.is_empty() { .Ok(c) } else { .Err(why) }
+}
+
+fn component_height(asked: u64) -> u64 { if asked == 0u64 { 240u64 } else { std.num.clamp(asked, 60u64, 900u64) } }
+
+fn component_manifest(c: CustomComponent) -> flesh.a2ui.JsonVal {
+    let rows: Vec<flesh.a2ui.JsonVal> = []
+    for i in c.inputs {
+        let row = flesh.a2ui.json_obj_set(flesh.a2ui.json_empty_obj(), "name", .Str(i.name.clone()))
+        row = flesh.a2ui.json_obj_set(move row, "type", .Str(i.kind.clone()))
+        row = flesh.a2ui.json_obj_set(move row, "default", flesh.a2ui.parse_json_val(i.default_json) ?? .Null)
+        if !i.note.is_empty() { row = flesh.a2ui.json_obj_set(move row, "note", .Str(i.note.clone())) }
+        rows.push(move row)
+    }
+    let v = flesh.a2ui.json_obj_set(flesh.a2ui.json_empty_obj(), "format", .Int(1))
+    v = flesh.a2ui.json_obj_set(move v, "name", .Str(c.name.clone()))
+    v = flesh.a2ui.json_obj_set(move v, "version", .Int(c.version.to_i64()))
+    v = flesh.a2ui.json_obj_set(move v, "description", .Str(c.description.clone()))
+    v = flesh.a2ui.json_obj_set(move v, "height", .Int(c.height.to_i64()))
+    v = flesh.a2ui.json_obj_set(move v, "inputs", .Arr(move rows))
+    if !c.project_id.is_empty() { v = flesh.a2ui.json_obj_set(move v, "project", .Str(c.project_id.clone())) }
+    v
+}
+
+pub fn component_to_json(c: CustomComponent) -> str {
+    // Not through the A2UI encoder: it drops control characters, and code has to arrive as it was
+    let head = flesh.a2ui.json_encode_val(component_manifest(c))
+    "${head[0u64..(head.len() - 1u64)]},\"script\":${std.json.encode(c.script)},\"style\":${std.json.encode(c.style)}}"
+}
+
+pub fn component_info(owner: str, c: CustomComponent) -> ComponentInfo {
+    ComponentInfo {
+        owner: owner.clone(), name: c.name.clone(), version: c.version, description: c.description.clone(), inputs: c.inputs.clone(), height: c.height
+        hash: std.enc.hex_32(std.hash.blake3("${c.script.len()}|${c.script}${c.style}"))[0u64..16u64].clone()
+    }
+}
+
+/// The values a placed component gets: only declared inputs, each of its own type. `{"path": "/x"}` follows the surface's data.
+pub fn component_inputs(surf: flesh.a2ui.Surface, props: flesh.a2ui.JsonVal, declared: Vec<ComponentInput>) -> flesh.a2ui.JsonVal {
+    let out = flesh.a2ui.json_empty_obj()
+    for i in declared {
+        let value = flesh.a2ui.parse_json_val(i.default_json) ?? .Null
+        let given = flesh.a2ui.json_get_path(props, "/inputs/${i.name}")
+        if given is .Some(.Obj(fields)) {
+            if fields.len() == 1u64 && fields[0u64].key == "path" { given = flesh.a2ui.json_get_path(surf.data, flesh.a2ui.json_val_display(fields[0u64].val)) }
+        }
+        if given is .Some(v) {
+            if input_fits(i.kind, v) { value = v }
+            else if i.kind == "number" { if (try std.num.parse_f64(flesh.a2ui.json_val_display(v))).ok() is .Some(n) { value = .Float(n) } }
+            else if i.kind == "text" && !(v is .Obj(_) || v is .Arr(_) || v is .Null) { value = .Str(flesh.a2ui.json_val_display(v)) }
+        }
+        out = flesh.a2ui.json_obj_set(move out, i.name, move value)
+    }
+    out
+}
+
+/// The name a `Custom` component asks for, or "" for other components.
+pub fn component_wanted(c: flesh.a2ui.Component) -> str {
+    if c.kind != flesh.a2ui.ComponentKind.Custom { return "" }
+    live_text(flesh.a2ui.parse_json_val(c.props_json) ?? flesh.a2ui.json_empty_obj(), "name")
+}
+
+fn components_in(jsonl: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !jsonl.contains("\"Custom\"") { return out }
+    let st = flesh.a2ui.store_new()
+    let _ = flesh.a2ui.store_apply_jsonl(mut st, jsonl)
+    for surf in st.surfaces { for c in surf.components {
+        let name = component_wanted(c)
+        if !name.is_empty() && !out.contains(name) { out.push(name) }
+    } }
+    out
+}
+
+// ---- Files ------------------------------------------------------------------------------------------------------
+
+fn components_dir(home_dir: str) -> str { if home_dir.is_empty() { "" } else { std.path.join(home_dir, ".config/flesh/components") } }
+
+fn component_dir(home_dir: str, project_id: str, name: str) -> str {
+    let base = components_dir(home_dir)
+    // `save` and `load` have checked the name; this keeps a mistake there from reaching other files
+    if base.is_empty() || !component_name_ok(name) { return "" }
+    std.path.join(base, if project_id.is_empty() { "all/$name" } else { "projects/${sanitize_workspace_id(project_id)}/$name" })
+}
+
+fn read_component_file(path: str, max: u64) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, max) ?? return .None
+    (try bytes.to_str()).ok()
+}
+
+fn load_component(dir: str, folder: str, project_folder: str) -> Option<CustomComponent> needs { std.sys.Fs } {
+    if !component_name_ok(folder) { return .None }
+    let head = read_component_file(std.path.join(dir, "component.json"), 131072u64) ?? return .None
+    let script = read_component_file(std.path.join(dir, "script.js"), COMPONENT_SCRIPT_BYTES) ?? return .None
+    let style = read_component_file(std.path.join(dir, "style.css"), COMPONENT_STYLE_BYTES) ?? ""
+    let v = flesh.a2ui.parse_json_val(head) ?? return .None
+    let .Ok(c) = component_checked(v, script, style) else { return .None }
+    let place = if c.project_id.is_empty() { "" } else { sanitize_workspace_id(c.project_id) }
+    if c.name != folder || place != project_folder { return .None }
+    .Some(c)
+}
+
+fn component_folders(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? return out
+    for e in entries { if e.kind == std.sys.FileKind.Dir && out.len() < COMPONENTS_KEPT { out.push(e.name.clone()) } }
+    out
+}
+
+/// All components on this machine. A folder that does not pass the checks is left out, and left alone.
+pub fn load_components(home_dir: str) -> Vec<CustomComponent> needs { std.sys.Fs } {
+    let base = components_dir(home_dir)
+    let out: Vec<CustomComponent> = []
+    if base.is_empty() { return out }
+    for name in component_folders(std.path.join(base, "all")) {
+        if load_component(std.path.join(base, "all/$name"), name, "") is .Some(c) { out.push(c) }
+    }
+    for project in component_folders(std.path.join(base, "projects")) {
+        for name in component_folders(std.path.join(base, "projects/$project")) {
+            if out.len() >= COMPONENTS_KEPT { return out }
+            if load_component(std.path.join(base, "projects/$project/$name"), name, project) is .Some(c) { out.push(c) }
+        }
+    }
+    out
+}
+
+pub fn load_removed_components(home_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let base = components_dir(home_dir)
+    if base.is_empty() { return [] }
+    let raw = try_read_text(std.path.join(base, "removed.json")) ?? return []
+    std.json.decode<Vec<str>>(raw) ?? []
+}
+
+fn write_component(home_dir: str, c: CustomComponent) -> bool needs { std.sys.Fs } {
+    let dir = component_dir(home_dir, c.project_id, c.name)
+    // Without a home folder (tests, remote pages) components live in memory only
+    if home_dir.is_empty() { return true }
+    if dir.is_empty() || !try_make_dir_all(dir) { return false }
+    let head = std.json.format_pretty(flesh.a2ui.json_encode_val(component_manifest(c))) ?? return false
+    try_write_text(std.path.join(dir, "script.js"), c.script) && try_write_text(std.path.join(dir, "style.css"), c.style) && try_write_text(std.path.join(dir, "component.json"), "$head\n")
+}
+
+// ---- Scope ------------------------------------------------------------------------------------------------------
+
+fn owned_component(list: Vec<CustomComponent>, project_id: str, name: str) -> Option<u64> {
+    for i in 0..list.len() { if list[i].project_id == project_id && list[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The component a project means by this name: its own, else the one for all projects.
+pub fn find_component(list: Vec<CustomComponent>, project_id: str, name: str) -> Option<CustomComponent> {
+    if owned_component(list, project_id, name) is .Some(i) { return .Some(list[i].clone()) }
+    if owned_component(list, "", name) is .Some(i) { .Some(list[i].clone()) } else { .None }
+}
+
+/// The component with its code, for the page: `owner` as in `ComponentInfo`.
+pub fn component_code(o: Orchestrator, owner: str, name: str) -> Option<CustomComponent> {
+    if !owner.starts_with("template:") {
+        let i = owned_component(o.components, owner, name) ?? return .None
+        return .Some(o.components[i].clone())
+    }
+    for t in o.templates { if "template:${t.id}" == owner { for part in t.parts {
+        if component_from_json(part) is .Ok(c) { if c.name == name { return .Some(c) } }
+    } } }
+    .None
+}
+
+pub fn component_infos(o: Orchestrator) -> Vec<ComponentInfo> {
+    let out: Vec<ComponentInfo> = []
+    for c in o.components { out.push(component_info(c.project_id, c)) }
+    for t in o.templates { for part in t.parts { if component_from_json(part) is .Ok(c) { out.push(component_info("template:${t.id}", c)) } } }
+    out
+}
+
+/// Every place that shows a component, with the definition it means.
+pub fn component_uses(o: Orchestrator, threads: Vec<ThreadPanels>) -> Vec<ComponentUse> needs { std.sys.Fs } {
+    let out: Vec<ComponentUse> = []
+    for p in o.projects {
+        let jsonl = if p.id == orchestrator_active_profile(o).id { flesh.a2ui.store_export_jsonl(o.store) }
+            else if lookup_project_workspace_mem(o.project_workspaces, p.id) is .Some(ws) { ws.a2ui_jsonl.clone() }
+            else if load_project_workspace_disk(o.home_dir, p.id) is .Some(ws) { ws.a2ui_jsonl.clone() } else { "" }
+        for name in components_in(jsonl) {
+            if find_component(o.components, p.id, name) is .Some(c) { out.push(ComponentUse { owner: c.project_id, name: name.clone(), project_id: p.id.clone(), place: "workspace", title: p.name.clone() }) }
+        }
+    }
+    for t in threads { for name in components_in(t.a2ui_jsonl) {
+        if find_component(o.components, t.project_id, name) is .Some(c) { out.push(ComponentUse { owner: c.project_id, name: name.clone(), project_id: t.project_id.clone(), place: "thread", title: t.title.clone() }) }
+    } }
+    for t in o.templates { for part in t.parts {
+        if component_from_json(part) is .Ok(c) { out.push(ComponentUse { owner: c.project_id, name: c.name, place: "template", title: t.name.clone() }) }
+    } }
+    out
+}
+
+fn put_component(mut o: Orchestrator, c: CustomComponent) -> Result<(), str> needs { std.sys.Fs } {
+    let at = owned_component(o.components, c.project_id, c.name)
+    if at.is_none() {
+        let mine = 0u64
+        for x in o.components { if x.project_id == c.project_id { mine += 1u64 } }
+        if mine >= COMPONENTS_PER_PROJECT || o.components.len() >= COMPONENTS_KEPT { return .Err("There are too many components. Remove one first") }
+    }
+    if !write_component(o.home_dir, c) { return .Err("FLESH could not save the component. Check the storage") }
+    if at is .Some(i) { o.components[i] = c.clone() } else { o.components.push(c.clone()) }
+    .Ok(())
+}
+
+/// Takes it out of the library. `keep` makes it possible to undo that.
+fn drop_component(mut o: Orchestrator, project_id: str, name: str, keep: bool) needs { std.sys.Fs } {
+    let i = owned_component(o.components, project_id, name) ?? return
+    if keep {
+        o.removed_components.push(component_to_json(o.components[i]))
+        while o.removed_components.len() > COMPONENTS_REMOVED_KEPT { let _ = o.removed_components.remove(0u64) ?? break }
+        save_removed_components(mut o)
+    }
+    o.components = o.components.filter { c => !(c.project_id == project_id && c.name == name) }
+    let dir = component_dir(o.home_dir, project_id, name)
+    if !dir.is_empty() { record_save(mut o.logs, "components", (try std.sys.Fs.remove_tree(dir)).is_ok()) }
+}
+
+fn save_removed_components(mut o: Orchestrator) needs { std.sys.Fs } {
+    let base = components_dir(o.home_dir)
+    if base.is_empty() { return }
+    let ok = try_make_dir_all(base) && try_write_text(std.path.join(base, "removed.json"), std.json.encode(o.removed_components))
+    record_save(mut o.logs, "removed components", ok)
+}
+
+/// Templates that carry this component get the new version too.
+fn refresh_parts(mut o: Orchestrator, was_in: str, c: CustomComponent) needs { std.sys.Fs } {
+    let changed = false
+    let raw = component_to_json(c)
+    for t in mut o.templates {
+        for i in 0..t.parts.len() {
+            let .Ok(old) = component_from_json(t.parts[i]) else { continue }
+            if old.name != c.name || (old.project_id != was_in && old.project_id != c.project_id) || t.parts[i] == raw { continue }
+            t.parts[i] = raw.clone()
+            changed = true
+        }
+    }
+    if changed { save_templates(mut o) }
+}
+
+/// The components a layout needs, as this project knows them. `old` helps out with those the project does not have.
+fn parts_for(o: Orchestrator, project_id: str, jsonl: str, old: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in components_in(jsonl) {
+        if find_component(o.components, project_id, name) is .Some(c) { out.push(component_to_json(c)); continue }
+        for part in old { if component_from_json(part) is .Ok(c) { if c.name == name { out.push(part.clone()) } } }
+    }
+    out
+}
+
+/// Gives a project the components a template brings along. What the project already has stays as it is.
+fn add_parts(mut o: Orchestrator, project_id: str, parts: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    for part in parts {
+        let .Ok(c) = component_from_json(part) else { continue }
+        if find_component(o.components, project_id, c.name).is_some() { continue }
+        c.project_id = project_id.clone()
+        if put_component(mut o, c) is .Err(why) { return .Err(why) }
+    }
+    .Ok(())
+}
+
+/// Drops a component for all projects after giving each project that shows it a copy of its own.
+fn unshare_component(mut o: Orchestrator, name: str, uses: Vec<ComponentUse>, also: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let i = owned_component(o.components, "", name) ?? return .Err("$name is not shared")
+    let shared = o.components[i].clone()
+    let copies = 0u64
+    let targets: Vec<str> = if also.is_empty() { [] } else { [also.clone()] }
+    for u in uses { if u.owner.is_empty() && u.name == name && u.place != "template" && !targets.contains(u.project_id) { targets.push(u.project_id.clone()) } }
+    for pid in targets {
+        if owned_component(o.components, pid, name).is_some() { continue }
+        let own = shared.clone()
+        own.project_id = pid.clone()
+        if put_component(mut o, own) is .Err(why) { return .Err(why) }
+        copies += 1u64
+    }
+    drop_component(mut o, "", name, false)
+    .Ok(copies)
+}
+
+fn save_component(mut o: Orchestrator, project_id: str, req: ComponentReq) -> Result<ComponentDone, str> needs { std.sys.Fs } {
+    if !component_name_ok(req.name) { return .Err(component_problem(CustomComponent { name: req.name.clone() })) }
+    let known = find_component(o.components, project_id, req.name)
+    let over_shared = if known is .Some(k) { k.project_id.is_empty() } else { false }
+    let next = known ?? CustomComponent { name: req.name.clone(), version: 0 }
+    next.project_id = project_id.clone()
+    next.version += 1u64
+    if !req.description.trim().is_empty() { next.description = live_short(req.description.trim(), 300) }
+    if req.height > 0u64 { next.height = component_height(req.height) }
+    if !req.script.trim().is_empty() { next.script = req.script.clone() }
+    if !req.style.is_empty() { next.style = req.style.clone() }
+    if !req.inputs.trim().is_empty() {
+        let v = flesh.a2ui.parse_json_val(req.inputs) ?? return .Err("inputs is not valid JSON")
+        next.inputs = match read_component_inputs(v) { .Ok(list) => list, .Err(why) => return .Err(why) }
+    }
+    let why = component_problem(next)
+    if !why.is_empty() { return .Err(why) }
+    if put_component(mut o, next) is .Err(e) { return .Err(e) }
+    refresh_parts(mut o, project_id, next)
+    let how = if over_shared { ". The one for all projects is unchanged; components.promote replaces it" } else { "" }
+    .Ok(ComponentDone { text: "Saved ${next.name} version ${next.version}$how" })
+}
+
+/// Everything the library can do. `uses` comes from `component_uses`.
+pub fn orchestrator_component_request(mut o: Orchestrator, req: ComponentReq, uses: Vec<ComponentUse>) -> Result<ComponentDone, str> needs { std.sys.Fs } {
+    let idx = project_index(o, req.project_id) ?? return .Err("Unknown project")
+    if idx >= o.projects.len() { return .Err("Open a project first") }
+    let pid = o.projects[idx].id.clone()
+    let own = owned_component(o.components, pid, req.name)
+    let shared = owned_component(o.components, "", req.name)
+    match req.action {
+        "save" => save_component(mut o, pid, req)
+        "delete" => {
+            if own.is_none() && shared.is_none() { return .Err("Unknown component") }
+            let owner = if own.is_some() { pid } else { "" }
+            let places: Vec<str> = []
+            for u in uses { if u.owner == owner && u.name == req.name && u.place != "template" { places.push("${u.title} (${u.place})") } }
+            let gone = if own.is_some() { "" } else if shared is .Some(i) { component_to_json(o.components[i]) } else { "" }
+            drop_component(mut o, owner, req.name, true)
+            let left = if places.is_empty() { "" } else if owner != "" && shared.is_some() { ". Its places now show the one for all projects" } else { ". Still placed in ${std.text.join(places, ", ")}, which now shows a note instead" }
+            .Ok(ComponentDone { text: "Removed ${req.name}$left. components.restore brings it back", send: gone, gone: true })
+        }
+        "restore" => {
+            let at = o.removed_components.len()
+            while at > 0u64 {
+                at -= 1u64
+                let .Ok(c) = component_from_json(o.removed_components[at]) else { continue }
+                if c.name != req.name || !(c.project_id == pid || c.project_id.is_empty()) { continue }
+                if owned_component(o.components, c.project_id, c.name).is_some() { return .Err("There is a component called ${c.name} again. Remove or rename that one first") }
+                if put_component(mut o, c) is .Err(why) { return .Err(why) }
+                let _ = o.removed_components.remove(at) ?? ""
+                save_removed_components(mut o)
+                return .Ok(ComponentDone { text: "${c.name} is back", send: if c.project_id.is_empty() { component_to_json(c) } else { "" } })
+            }
+            .Err("Nothing called ${req.name} was removed")
+        }
+        "promote" => {
+            let from = if own is .Some(i) { i } else if shared is .Some(i) { i } else { return .Err("Unknown component") }
+            let next = o.components[from].clone()
+            if own.is_some() && shared is .Some(i) { next.version = std.num.max(next.version, o.components[i].version + 1u64) }
+            next.project_id = ""
+            if put_component(mut o, next) is .Err(why) { return .Err(why) }
+            if own.is_some() { drop_component(mut o, pid, req.name, false) }
+            refresh_parts(mut o, pid, next)
+            .Ok(ComponentDone { text: "${next.name} version ${next.version} works in all projects on this machine", send: component_to_json(next) })
+        }
+        "demote" => {
+            let i = shared ?? return .Err("${req.name} is not shared")
+            let raw = component_to_json(o.components[i])
+            match unshare_component(mut o, req.name, uses, pid) {
+                .Ok(n) => .Ok(ComponentDone { text: "${req.name} is no longer shared. Each project that uses it has its own copy now ($n made)", send: raw, gone: true })
+                .Err(why) => .Err(why)
+            }
+        }
+        _ => .Err("action must be save, delete, restore, promote or demote")
+    }
+}
+
+/// What a paired machine sent. It is checked like everything else and can only touch components for all projects.
+pub fn orchestrator_component_received(mut o: Orchestrator, raw: str, gone: bool, uses: Vec<ComponentUse>) -> Result<(), str> needs { std.sys.Fs } {
+    let c = match component_from_json(raw) { .Ok(c) => c, .Err(why) => return .Err(why) }
+    c.project_id = ""
+    if gone {
+        if owned_component(o.components, "", c.name).is_none() { return .Ok(()) }
+        return match unshare_component(mut o, c.name, uses, "") { .Ok(_) => .Ok(()), .Err(why) => .Err(why) }
+    }
+    if put_component(mut o, c) is .Err(why) { return .Err(why) }
+    refresh_parts(mut o, "", c)
+    .Ok(())
+}

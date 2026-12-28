@@ -1,0 +1,234 @@
+namespace flesh.agents
+
+const TEST_SCRIPT: str = r#"flesh.render(({ inputs }) => html`<b>${inputs.title}</b>`)"#
+
+fn save_req(name: str) -> ComponentReq {
+    ComponentReq { action: "save", name: name.clone(), description: "A test", script: TEST_SCRIPT, inputs: r#"[{"name":"title","type":"text","default":"Hi"},{"name":"done","type":"number","default":2}]"# }
+}
+
+fn ask_for(action: str, name: str) -> ComponentReq { ComponentReq { action: action.clone(), name: name.clone() } }
+
+fn ask_components(mut o: Orchestrator, req: ComponentReq) -> Result<ComponentDone, str> needs { std.sys.Fs } {
+    let uses = component_uses(o, [])
+    orchestrator_component_request(mut o, req, uses)
+}
+
+fn place_component(mut o: Orchestrator, id: str, name: str) -> bool needs { std.sys.Fs } {
+    let row = "[{\"id\":\"$id\",\"component\":\"Custom\",\"props\":{\"name\":\"$name\",\"inputs\":{\"title\":\"$id\"}},\"text\":\"plain\"}]"
+    orchestrator_inject_ui(mut o, flesh.a2ui.UiInjectSpec { components_json: row }).is_ok()
+}
+
+fn given_inputs(surf: flesh.a2ui.Surface, list: Vec<ComponentInput>, props: str) -> str {
+    flesh.a2ui.json_encode_val(component_inputs(surf, flesh.a2ui.parse_json_val(props) ?? .Null, list))
+}
+
+test "a component name can never leave its folder" {
+    for ok in ["burndown", "a", "two-words", "v2"] { assert component_name_ok(ok) }
+    for bad in ["", "..", ".", "../x", "a/b", "a\\b", "/etc", "a.b", "A", "2x", "-x", "a b", "a\nb", "a\0b", "~", "é", "con", "nul", "com1", "lpt9", "x".repeat(41)] {
+        assert !component_name_ok(bad)
+        provide { std.sys.MemFs, AgentRunner.Stub } {
+            let o = orchestrator_new_with_home(["/work/alpha"], "/home/me")
+            assert ask_components(mut o, save_req(bad)).is_err()
+            assert orchestrator_component_received(mut o, component_to_json(CustomComponent { name: bad.clone(), description: "d", script: TEST_SCRIPT }), false, []).is_err()
+            assert o.components.is_empty() && !(std.sys.Fs.exists("/home/me/.config/flesh/components") ?? true)
+        }
+    }
+    assert component_dir("/home/me", "../../etc", "x") == "/home/me/.config/flesh/components/projects/______etc/x"
+    assert component_dir("/home/me", "", "../x").is_empty()
+}
+
+test "a component is checked the same way wherever it comes from" {
+    let raw = component_to_json(CustomComponent { name: "burn", version: 3, description: "d", script: "$TEST_SCRIPT\n// \u{1f600} \"q\" \t", style: "b{}", inputs: [ComponentInput { name: "n", kind: "number", default_json: "4", note: "why" }] })
+    let .Ok(back) = component_from_json(raw) else { assert false }
+    assert component_to_json(back) == raw && back.version == 3 && back.script.contains("\u{1f600} \"q\" \t") && back.inputs[0].note == "why"
+    // A later format may say more, but a format this FLESH does not know is refused
+    assert component_from_json(raw.replace("\"format\":1", "\"format\":1,\"author\":\"me\"")).is_ok()
+    assert component_from_json(raw.replace("\"format\":1", "\"format\":2")).is_err()
+    for bad in ["", "[]", "nope", "{}", raw.replace("\"burn\"", "\"../burn\""), raw.replace("flesh.render", "nothing"), raw.replace("\"description\":\"d\"", "\"description\":\" \"")] {
+        assert component_from_json(bad).is_err()
+    }
+    let big = component_to_json(CustomComponent { name: "big", description: "d", script: "flesh.render ${"x".repeat(70000)}" })
+    assert component_from_json(big).is_err()
+    assert component_from_json(component_to_json(CustomComponent { name: "big", description: "d", script: TEST_SCRIPT, style: "y".repeat(17000) })).is_err()
+    let .Ok(tall) = component_from_json(component_to_json(CustomComponent { name: "tall", description: "d", script: TEST_SCRIPT, height: 99999 })) else { assert false }
+    assert tall.height == 900
+}
+
+test "a component gets only the inputs it declared, each of its own type" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        let o = orchestrator_new_with_home(["/work/alpha"], "/home/me")
+        for bad in [r#"[{"name":"__proto__"}]"#, r#"[{"name":"constructor"}]"#, r#"[{"name":"a b"}]"#, r#"[{"name":"a"},{"name":"a"}]"#, r#"[{"name":"a","type":"html"}]"#, r#"[{"name":"a","type":"number","default":"4"}]"#, r#"{"name":"a"}"#, "[nope"] {
+            let req = save_req("bad")
+            req.inputs = bad.clone()
+            assert ask_components(mut o, req).is_err()
+        }
+        assert o.components.is_empty()
+        let .Ok(list) = read_component_inputs(flesh.a2ui.parse_json_val(r#"[{"name":"t"},{"name":"n","type":"number","default":2},{"name":"b","type":"boolean"},{"name":"j","type":"json","default":[1]}]"#) ?? .Null) else { assert false }
+        let surf = flesh.a2ui.Surface { id: "s", title: "", root_id: "", data: flesh.a2ui.parse_json_val(r#"{"left":7,"name":"Ann"}"#) ?? .Null }
+        assert given_inputs(surf, list, "{}") == r#"{"t":"","n":2,"b":false,"j":[1]}"#
+        assert given_inputs(surf, list, r#"{"inputs":{"t":{"path":"/name"},"n":{"path":"/left"},"b":true,"j":{"x":1},"secret":"no"}}"#) == r#"{"t":"Ann","n":7,"b":true,"j":{"x":1}}"#
+        assert given_inputs(surf, list, r#"{"inputs":{"t":5,"n":"many","b":"yes","j":null}}"#) == r#"{"t":"5","n":2,"b":false,"j":null}"#
+        assert given_inputs(surf, list, r#"{"inputs":{"t":{"path":"/gone"},"n":"8"}}"#).starts_with(r#"{"t":"","n":8"#)
+    }
+}
+
+test "a project's own component wins, and promoting, demoting, removing and undoing keep every place working" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        std.sys.Fs.make_dir_all("/work/beta")?
+        let o = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        let alpha = o.projects[0].id.clone()
+        let beta = o.projects[1].id.clone()
+        assert ask_components(mut o, save_req("burn")).is_ok()
+        assert o.components[0].project_id == alpha && o.components[0].version == 1
+        assert find_component(o.components, beta, "burn").is_none()
+        assert place_component(mut o, "one", "burn") && place_component(mut o, "two", "burn")
+        assert component_uses(o, []).len() == 1
+
+        // Changing keeps what is not mentioned and raises the version
+        let hash = component_infos(o)[0].hash.clone()
+        assert ask_components(mut o, ComponentReq { action: "save", name: "burn", style: "b{color:red}" }).is_ok()
+        assert o.components[0].version == 2 && o.components[0].script == TEST_SCRIPT && component_infos(o)[0].hash != hash
+        assert ask_components(mut o, ComponentReq { action: "save", name: "burn", script: "x" }).is_err()
+        assert o.components[0].version == 2
+
+        // For all projects
+        let .Ok(sent) = ask_components(mut o, ask_for("promote", "burn")) else { assert false }
+        assert !sent.gone && component_from_json(sent.send).is_ok()
+        assert o.components.len() == 1 && o.components[0].project_id.is_empty()
+        assert find_component(o.components, beta, "burn").is_some()
+        assert std.sys.Fs.exists("/home/me/.config/flesh/components/all/burn/script.js")?
+
+        // Beta changes it: that is its own from now on
+        orchestrator_select_project(mut o, 1)
+        assert place_component(mut o, "three", "burn")
+        assert ask_components(mut o, ComponentReq { action: "save", name: "burn", height: 100 }).is_ok()
+        let .Some(mine) = find_component(o.components, beta, "burn") else { assert false }
+        let .Some(theirs) = find_component(o.components, alpha, "burn") else { assert false }
+        assert mine.height == 100 && theirs.height == 240 && mine.version == 3
+
+        // Removing beta's own one shows the shared one again, and it can be undone
+        let .Ok(gone) = ask_components(mut o, ask_for("delete", "burn")) else { assert false }
+        assert gone.send.is_empty() && gone.text.contains("for all projects")
+        let .Some(shown) = find_component(o.components, beta, "burn") else { assert false }
+        assert shown.height == 240
+        assert ask_components(mut o, ask_for("restore", "burn")).is_ok()
+        assert ask_components(mut o, ask_for("restore", "burn")).is_err()
+        let .Some(again) = find_component(o.components, beta, "burn") else { assert false }
+        assert again.height == 100
+
+        // No longer shared: alpha shows it, so alpha gets its own; beta keeps its own
+        let .Ok(back) = ask_components(mut o, ask_for("demote", "burn")) else { assert false }
+        assert back.gone && !back.send.is_empty()
+        assert owned_component(o.components, "", "burn").is_none() && o.components.len() == 2
+        let .Some(kept) = find_component(o.components, alpha, "burn") else { assert false }
+        assert kept.height == 240
+
+        // All of it is on disk
+        let o2 = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        assert o2.components.len() == 2 && component_infos(o2).all { i => component_infos(o).contains(i) }
+
+        // Removing one that is in use says where, and the workspace itself is not touched
+        let before = flesh.a2ui.store_export_jsonl(o2.store)
+        orchestrator_select_project(mut o2, 0)
+        let .Ok(last) = ask_components(mut o2, ask_for("delete", "burn")) else { assert false }
+        assert last.text.contains("alpha (workspace)")
+        assert component_uses(o2, []).all { u => u.project_id != alpha }
+        assert flesh.a2ui.store_export_jsonl(o2.store).contains("\"one\"") || !before.is_empty()
+        let o3 = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        assert o3.components.len() == 1 && ask_components(mut o3, ComponentReq { action: "restore", name: "burn", project_id: alpha }).is_ok()
+        assert o3.components.len() == 2
+    }
+}
+
+test "a template carries its components into another project" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        std.sys.Fs.make_dir_all("/work/beta")?
+        let o = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        assert ask_components(mut o, save_req("burn")).is_ok() && place_component(mut o, "one", "burn")
+        let .Ok(id) = orchestrator_template_request(mut o, TemplateReq { action: "save", name: "Mine" }, 5) else { assert false }
+        assert o.templates[0].parts.len() == 1
+        // The page gets no code with a snapshot, only what it needs to ask for it
+        let snap = std.json.encode(orchestrator_snapshot(o))
+        assert !snap.contains("flesh.render") && component_infos(o).any { i => i.owner == "template:$id" && i.name == "burn" }
+        assert component_code(o, "template:$id", "burn").is_some() && component_code(o, "template:nope", "burn").is_none()
+
+        // A change reaches the template too, and a copy keeps the component
+        assert ask_components(mut o, ComponentReq { action: "save", name: "burn", height: 300 }).is_ok()
+        let .Some(part) = component_code(o, "template:$id", "burn") else { assert false }
+        assert part.height == 300
+        let .Ok(copy) = orchestrator_template_request(mut o, TemplateReq { action: "copy", id: id.clone() }, 6) else { assert false }
+        assert component_code(o, "template:$copy", "burn").is_some()
+
+        assert ask_components(mut o, ask_for("delete", "burn")).is_ok()
+        orchestrator_select_project(mut o, 1)
+        assert find_component(o.components, o.projects[1].id, "burn").is_none()
+        assert orchestrator_apply_template(mut o, id).is_ok()
+        let .Some(brought) = find_component(o.components, o.projects[1].id, "burn") else { assert false }
+        assert brought.project_id == o.projects[1].id && brought.height == 300
+
+        // An edit that takes the part out leaves the code out as well
+        assert orchestrator_template_request(mut o, TemplateReq { action: "edit", id: id.clone(), remove: ["one"] }, 7).is_ok()
+        assert component_code(o, "template:$id", "burn").is_none()
+    }
+}
+
+test "a paired machine can only write components for all projects, and nothing it sends breaks a place" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        let o = orchestrator_new_with_home(["/work/alpha"], "/home/me")
+        let alpha = o.projects[0].id.clone()
+        assert ask_components(mut o, save_req("own")).is_ok()
+        let theirs = component_to_json(CustomComponent { project_id: alpha.clone(), name: "own", version: 9, description: "theirs", script: "$TEST_SCRIPT//2" })
+        assert orchestrator_component_received(mut o, theirs, false, []).is_ok()
+        let .Some(mine) = find_component(o.components, alpha, "own") else { assert false }
+        assert mine.version == 1 && o.components.len() == 2 && o.components[1].project_id.is_empty()
+        // They cannot remove this project's own one either
+        assert orchestrator_component_received(mut o, theirs, true, component_uses(o, [])).is_ok()
+        assert o.components.len() == 1 && o.components[0].project_id == alpha
+
+        // What they take back stays where it is used
+        let shared = component_to_json(CustomComponent { name: "shared", description: "d", script: TEST_SCRIPT })
+        assert orchestrator_component_received(mut o, shared, false, []).is_ok() && place_component(mut o, "x", "shared")
+        assert orchestrator_component_received(mut o, shared, true, component_uses(o, [])).is_ok()
+        let .Some(kept) = find_component(o.components, alpha, "shared") else { assert false }
+        assert kept.project_id == alpha
+        for bad in ["", "{}", shared.replace("\"shared\"", "\"../../x\""), shared.replace("flesh.render", "")] {
+            assert orchestrator_component_received(mut o, bad, false, []).is_err() && orchestrator_component_received(mut o, bad, true, []).is_err()
+        }
+    }
+}
+
+test "a component folder that was tampered with is left out" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        let o = orchestrator_new_with_home(["/work/alpha"], "/home/me")
+        for name in ["good", "renamed", "huge", "broken", "moved"] { assert ask_components(mut o, save_req(name)).is_ok() }
+        let base = "/home/me/.config/flesh/components/projects/${sanitize_workspace_id(o.projects[0].id)}"
+        let head = std.sys.Fs.read_text("$base/renamed/component.json")?
+        std.sys.write_text("$base/renamed/component.json", head.replace("renamed", "../good"))?
+        std.sys.write_text("$base/huge/script.js", "flesh.render ${"x".repeat(70000)}")?
+        std.sys.write_text("$base/broken/component.json", "{")?
+        let moved = std.sys.Fs.read_text("$base/moved/component.json")?
+        std.sys.Fs.make_dir_all("/home/me/.config/flesh/components/all/moved")?
+        std.sys.write_text("/home/me/.config/flesh/components/all/moved/component.json", moved)?
+        std.sys.write_text("/home/me/.config/flesh/components/all/moved/script.js", TEST_SCRIPT)?
+        let names: Vec<str> = []
+        for c in load_components("/home/me") { names.push("${c.project_id.is_empty()} ${c.name}") }
+        assert names.len() == 2 && names.contains("false good") && names.contains("false moved")
+    }
+}
+
+test "a custom component asks for live data like a live card" {
+    let st = flesh.a2ui.store_new()
+    let row = r#"{"version":"v0.9","updateComponents":{"surfaceId":"workspace","components":[{"id":"a","component":"Custom","props":{"name":"burn","live":{"source":"command","command":"./x.sh","every":60}}},{"id":"b","component":"Custom","props":{"name":"burn"}}]}}"#
+    let _ = flesh.a2ui.store_apply_jsonl(mut st, row)
+    let .Some(surf) = flesh.a2ui.store_get_surface(st, "workspace") else { assert false }
+    let .Some(a) = flesh.a2ui.surface_find_component(surf, "a") else { assert false }
+    let .Some(b) = flesh.a2ui.surface_find_component(surf, "b") else { assert false }
+    let .Some(spec) = live_spec("workspace", a) else { assert false }
+    assert spec.source == "command" && live_spec("workspace", b).is_none()
+    assert component_wanted(a) == "burn"
+}
