@@ -1,0 +1,417 @@
+namespace flesh.agents
+
+// The template library: layouts for a project's workspace panel that the user or an agent keeps, plus undo for
+// everything that replaces that panel at once.
+
+/// A saved workspace layout. The project's folder and name are stored as `{{project_path}}` and `{{project_name}}`,
+/// so a template made in one project works in all of them.
+@derive(std.Json, Eq)
+pub struct WorkspaceTemplate {
+    pub id: str = ""
+    pub name: str = ""
+    pub note: str = ""
+    /// The one surface it holds, always with the id `workspace`
+    pub a2ui_jsonl: str = ""
+    pub created_unix: u64 = 0
+}
+
+@derive(std.Json)
+struct SavedTemplates {
+    pub next_id: u64 = 1
+    pub templates: Vec<WorkspaceTemplate> = []
+}
+
+/// What the workspace looked like before it was replaced. Undoing swaps it with what is there now, so it can be redone.
+@derive(std.Json, Eq)
+pub struct WorkspaceUndo {
+    pub project_id: str = ""
+    pub what: str = ""
+    /// The surfaces that were replaced. Others, such as tabs an agent added later, stay as they are.
+    pub surface_ids: Vec<str> = []
+    pub a2ui_jsonl: str = ""
+    pub active_template: str = ""
+    pub ui_prefs: Vec<flesh.a2ui.UiElementPref> = []
+    pub removed_ui_ids: Vec<str> = []
+    pub undone: bool = false
+}
+
+@derive(std.Json)
+struct SavedUndos {
+    pub undos: Vec<WorkspaceUndo> = []
+}
+
+/// `action`: save | copy | edit | delete | undo | ask
+@derive(std.Json, Eq)
+pub struct TemplateReq {
+    pub action: str = ""
+    pub id: str = ""
+    pub name: str = ""
+    pub note: str = ""
+    /// A JSON array of A2UI components: known ids are replaced, new ones are added
+    pub components: str = ""
+    /// A JSON object whose keys are set in the data the components are bound to
+    pub data: str = ""
+    pub remove: Vec<str> = []
+    /// What the user asks the template agent for
+    pub text: str = ""
+}
+
+@derive(Eq)
+pub struct BuiltinTemplate {
+    pub id: str
+    pub name: str
+    pub note: str
+}
+
+// Every page holds all of them, so the library is kept small
+const TEMPLATES_KEPT: u64 = 40
+const TEMPLATE_MAX_BYTES: u64 = 49152
+const TEMPLATES_MAX_BYTES: u64 = 262144
+const UNDOS_KEPT: u64 = 40
+const TEMPLATE_NAME_MAX: u64 = 60
+const TEMPLATE_NOTE_MAX: u64 = 200
+
+pub fn builtin_templates() -> Vec<BuiltinTemplate> {
+    [
+        BuiltinTemplate { id: "adaptive", name: "Adaptive", note: "Tasks for the agent, and buttons for the commands found in the project" }
+        BuiltinTemplate { id: "minimal", name: "Minimal", note: "Only the buttons for the project's commands" }
+        BuiltinTemplate { id: "agent-first", name: "Agent first", note: "Only the tasks for the agent" }
+    ]
+}
+
+fn builtin_template_name(id: str) -> str {
+    for b in builtin_templates() { if b.id == id { return b.name.clone() } }
+    ""
+}
+
+/// The name shown for a template id, or "" when there is no such template.
+pub fn template_name(o: Orchestrator, id: str) -> str {
+    for t in o.templates { if t.id == id { return t.name.clone() } }
+    builtin_template_name(id)
+}
+
+fn find_template(templates: Vec<WorkspaceTemplate>, id: str) -> Option<u64> {
+    for i in 0..templates.len() { if templates[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn templates_path(home_dir: str) -> str { if home_dir.is_empty() { "" } else { std.path.join(home_dir, ".config/flesh/templates.json") } }
+fn undos_path(home_dir: str) -> str { if home_dir.is_empty() { "" } else { std.path.join(home_dir, ".config/flesh/workspace-undo.json") } }
+
+pub fn load_templates(home_dir: str) -> (Vec<WorkspaceTemplate>, u64) needs { std.sys.Fs } {
+    let path = templates_path(home_dir)
+    if path.is_empty() { return ([], 1u64) }
+    let .Some(raw) = try_read_text(path) else { return ([], 1u64) }
+    let saved = try { std.json.decode<SavedTemplates>(raw)? } catch { std.json.Bad { .. } => return ([], 1u64) }
+    (saved.templates, saved.next_id)
+}
+
+pub fn load_workspace_undos(home_dir: str) -> Vec<WorkspaceUndo> needs { std.sys.Fs } {
+    let path = undos_path(home_dir)
+    if path.is_empty() { return [] }
+    let .Some(raw) = try_read_text(path) else { return [] }
+    let saved = try { std.json.decode<SavedUndos>(raw)? } catch { std.json.Bad { .. } => return [] }
+    saved.undos
+}
+
+fn save_library_file(mut o: Orchestrator, path: str, what: str, body: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let ok = try_make_dir_all(std.path.join(o.home_dir, ".config/flesh")) && try_write_text(path, body)
+    record_save(mut o.logs, what, ok)
+}
+
+fn save_templates(mut o: Orchestrator) needs { std.sys.Fs } {
+    let body = std.json.encode(SavedTemplates { next_id: o.next_template_id, templates: o.templates.clone() })
+    let path = templates_path(o.home_dir)
+    save_library_file(mut o, path, "templates", body)
+}
+
+fn save_undos(mut o: Orchestrator) needs { std.sys.Fs } {
+    let body = std.json.encode(SavedUndos { undos: o.workspace_undos.clone() })
+    let path = undos_path(o.home_dir)
+    save_library_file(mut o, path, "workspace undo", body)
+}
+
+/// `text` as it looks inside a JSON string.
+fn json_inner(text: str) -> str {
+    let quoted = std.json.encode(text)
+    quoted[1u64..(quoted.len() - 1u64)].clone()
+}
+
+fn surface_of_jsonl(jsonl: str) -> Option<flesh.a2ui.Surface> {
+    let st = flesh.a2ui.store_new()
+    let _ = flesh.a2ui.store_apply_jsonl(mut st, jsonl)
+    flesh.a2ui.store_get_surface(st, "workspace")
+}
+
+/// Drops components that cannot be reached from the root, which nobody can see.
+fn prune_surface(mut surf: flesh.a2ui.Surface) {
+    let seen: Vec<str> = [surf.root_id.clone()]
+    let at = 0u64
+    while at < seen.len() {
+        if flesh.a2ui.surface_find_component(surf, seen[at]) is .Some(c) {
+            for child in c.children { if !seen.contains(child) { seen.push(child.clone()) } }
+        }
+        at += 1u64
+    }
+    let kept: Vec<flesh.a2ui.Component> = []
+    for c in surf.components { if seen.contains(c.id) { kept.push(c.clone()) } }
+    surf.components = move kept
+}
+
+/// The surface as a template: nothing in it belongs to one project any more.
+fn template_jsonl(move surf: flesh.a2ui.Surface, prof: flesh.project.Profile) -> str {
+    surf.id = "workspace"
+    surf.ready = true
+    if !prof.name.is_empty() { surf.title = surf.title.replace(prof.name, "{{project_name}}") }
+    if surf.data is .Obj(fields) {
+        let rest: Vec<flesh.a2ui.JsonField> = []
+        for f in fields { if f.key != "project" && f.key != "agent" { rest.push(f.clone()) } }
+        surf.data = flesh.a2ui.JsonVal.Obj(move rest)
+    }
+    prune_surface(mut surf)
+    let raw = flesh.a2ui.encode_surface_jsonl(surf)
+    if prof.path.len() < 2u64 { raw } else { raw.replace(json_inner(prof.path), "{{project_path}}") }
+}
+
+/// The surface a template gives in this project. None when there is no such template.
+pub fn template_surface(templates: Vec<WorkspaceTemplate>, id: str, prof: flesh.project.Profile, agent: str) -> Option<flesh.a2ui.Surface> {
+    let builtin = !builtin_template_name(id).is_empty()
+    let store = flesh.project.synthesize_workspace_template(prof, if builtin { id } else { "adaptive" }, agent, "Ready", [])
+    let fresh = flesh.a2ui.store_get_surface(store, "workspace") ?? return .None
+    if builtin { return .Some(fresh) }
+    let raw = ""
+    for t in templates { if t.id == id { raw = t.a2ui_jsonl.clone() } }
+    let filled = raw.replace("{{project_path}}", json_inner(prof.path)).replace("{{project_name}}", json_inner(prof.name))
+    let surf = surface_of_jsonl(filled) ?? return .None
+    for key in ["project", "agent"] {
+        if flesh.a2ui.json_get_path(fresh.data, "/$key") is .Some(val) { surf.data = flesh.a2ui.json_obj_set(surf.data.clone(), key, val.clone()) }
+    }
+    .Some(surf)
+}
+
+fn part_of(ids: Vec<str>, removed_key: str) -> bool { ids.any { id => removed_key.starts_with("$id:") } }
+
+/// Puts `next` in the place of the surfaces named in `ids`, and returns what was there.
+fn swap_surfaces(mut o: Orchestrator, ids: Vec<str>, next: WorkspaceUndo) -> WorkspaceUndo {
+    let old = flesh.a2ui.store_new()
+    let incoming = flesh.a2ui.store_new()
+    let _ = flesh.a2ui.store_apply_jsonl(mut incoming, next.a2ui_jsonl)
+    let kept: Vec<flesh.a2ui.Surface> = []
+    for surf in o.store.surfaces {
+        if !ids.contains(surf.id) { kept.push(surf.clone()); continue }
+        old.surfaces.push(surf.clone())
+        if flesh.a2ui.store_get_surface(incoming, surf.id) is .Some(put) {
+            // A page that already has this surface must see that it changed
+            put.revision = surf.revision + 1u64
+            kept.push(move put)
+        }
+    }
+    for surf in incoming.surfaces { if !(kept.any { k => k.id == surf.id }) { kept.push(surf.clone()) } }
+    let was = WorkspaceUndo {
+        surface_ids: ids.clone()
+        a2ui_jsonl: flesh.a2ui.store_export_jsonl(old)
+        active_template: o.active_template.clone()
+        ui_prefs: o.ui_prefs.filter { p => ids.contains(p.surface_id) }
+        removed_ui_ids: o.removed_ui_ids.filter { r => part_of(ids, r) }
+    }
+    o.store = flesh.a2ui.SurfaceStore { surfaces: move kept, revision: o.store.revision + 1u64 }
+    o.active_template = next.active_template.clone()
+    o.ui_prefs = o.ui_prefs.filter { p => !ids.contains(p.surface_id) }
+    for p in next.ui_prefs { o.ui_prefs.push(p.clone()) }
+    o.removed_ui_ids = o.removed_ui_ids.filter { r => !part_of(ids, r) }
+    for r in next.removed_ui_ids { o.removed_ui_ids.push(r.clone()) }
+    was
+}
+
+fn remember_undo(mut o: Orchestrator, move undo: WorkspaceUndo) needs { std.sys.Fs } {
+    let pid = undo.project_id.clone()
+    let others = o.workspace_undos.filter { u => u.project_id != pid }
+    let kept: Vec<WorkspaceUndo> = []
+    for i in 0..others.len() { if i + UNDOS_KEPT > others.len() { kept.push(others[i].clone()) } }
+    kept.push(move undo)
+    o.workspace_undos = move kept
+    save_undos(mut o)
+}
+
+fn active_agent_label(o: Orchestrator) -> str {
+    "${agent_label(o.active_agent)} · ${model_display_label(o.active_agent, orchestrator_active_model(o))}"
+}
+
+/// Replaces the project's workspace tab. Other tabs stay, and `orchestrator_undo_workspace` brings the old one back.
+pub fn orchestrator_apply_template(mut o: Orchestrator, template_id: str) -> Result<(), str> needs { std.sys.Fs } {
+    let prof = orchestrator_active_profile(o)
+    let name = template_name(o, template_id)
+    if name.is_empty() { return .Err("Unknown template") }
+    let surf = template_surface(o.templates, template_id, prof, active_agent_label(o)) ?? return .Err("This template cannot be read")
+    let next = WorkspaceUndo { a2ui_jsonl: flesh.a2ui.encode_surface_jsonl(surf), active_template: template_id.clone() }
+    let was = swap_surfaces(mut o, ["workspace"], next)
+    was.project_id = prof.id.clone()
+    was.what = "template $name"
+    remember_undo(mut o, move was)
+    o.logs.push("Applied starter template -> $template_id")
+    orchestrator_persist_active_workspace(mut o)
+    .Ok(())
+}
+
+/// Back to the workspace a new project gets. This also removes the tabs agents added.
+pub fn orchestrator_reset_workspace(mut o: Orchestrator) needs { std.sys.Fs } {
+    let prof = orchestrator_active_profile(o)
+    let ids: Vec<str> = ["workspace"]
+    for surf in o.store.surfaces { if surf.id != "workspace" && surf.id != "agent-console" { ids.push(surf.id.clone()) } }
+    let fresh = template_surface([], "adaptive", prof, active_agent_label(o)) ?? return
+    let was = swap_surfaces(mut o, ids, WorkspaceUndo { a2ui_jsonl: flesh.a2ui.encode_surface_jsonl(fresh), active_template: "adaptive" })
+    was.project_id = prof.id.clone()
+    was.what = "reset"
+    remember_undo(mut o, move was)
+    o.logs.push("Reset workspace layout for ${prof.name}")
+    orchestrator_persist_active_workspace(mut o)
+}
+
+pub fn workspace_undo_for(o: Orchestrator, project_id: str) -> Option<WorkspaceUndo> {
+    for u in o.workspace_undos { if u.project_id == project_id { return .Some(u.clone()) } }
+    .None
+}
+
+/// Undoes the last template or reset in this project, or redoes it when it was undone.
+pub fn orchestrator_undo_workspace(mut o: Orchestrator) -> Result<(), str> needs { std.sys.Fs } {
+    let undo = workspace_undo_for(o, orchestrator_active_profile(o).id) ?? return .Err("Nothing to undo")
+    let was = swap_surfaces(mut o, undo.surface_ids, undo)
+    was.project_id = undo.project_id.clone()
+    was.what = undo.what.clone()
+    was.undone = !undo.undone
+    remember_undo(mut o, move was)
+    orchestrator_persist_active_workspace(mut o)
+    .Ok(())
+}
+
+fn add_template(mut o: Orchestrator, name: str, note: str, move jsonl: str, now_unix: u64) -> Result<str, str> needs { std.sys.Fs } {
+    if name.trim().is_empty() { return .Err("Give the template a name") }
+    if o.templates.len() >= TEMPLATES_KEPT { return .Err("The library is full ($TEMPLATES_KEPT templates). Delete one first") }
+    if template_too_big(o, "", jsonl) is .Some(why) { return .Err(why) }
+    let id = "tpl-${o.next_template_id}"
+    o.next_template_id += 1u64
+    o.templates.push(WorkspaceTemplate {
+        id: id.clone(), name: cut_text(name.trim(), TEMPLATE_NAME_MAX), note: cut_text(note.trim(), TEMPLATE_NOTE_MAX), a2ui_jsonl: move jsonl, created_unix: now_unix
+    })
+    save_templates(mut o)
+    .Ok(id)
+}
+
+fn template_too_big(o: Orchestrator, id: str, jsonl: str) -> Option<str> {
+    if jsonl.len() > TEMPLATE_MAX_BYTES { return .Some("This layout is too large for a template (${jsonl.len() / 1024u64} of ${TEMPLATE_MAX_BYTES / 1024u64} KB)") }
+    let total = jsonl.len()
+    for t in o.templates { if t.id != id { total += t.a2ui_jsonl.len() } }
+    if total > TEMPLATES_MAX_BYTES { .Some("The library is full. Delete a template first") } else { .None }
+}
+
+/// Changes the parts of a saved template that are given.
+fn edit_template(mut o: Orchestrator, req: TemplateReq) -> Result<str, str> needs { std.sys.Fs } {
+    if !builtin_template_name(req.id).is_empty() { return .Err("Built-in templates cannot be changed. Copy it first") }
+    let at = find_template(o.templates, req.id) ?? return .Err("Unknown template")
+    let surf = surface_of_jsonl(o.templates[at].a2ui_jsonl) ?? return .Err("This template cannot be read")
+    if !req.components.trim().is_empty() {
+        let line = "{\"updateComponents\":{\"surfaceId\":\"workspace\",\"components\":${req.components.trim()}}}"
+        let parsed = try { flesh.a2ui.parse_jsonl_line(line)? } catch {
+            flesh.a2ui.ParseError { message, .. } => return .Err("components is not valid A2UI JSON: $message")
+        }
+        let .Some(flesh.a2ui.Message.SurfaceUpdate { components, .. }) = move parsed else { return .Err("components must be an array") }
+        for c in components { flesh.a2ui.surface_upsert_component(mut surf, c.clone()) }
+        // A new component that no other one holds goes to the end
+        for c in components {
+            if c.id == surf.root_id || (surf.components.any { p => p.children.contains(c.id) }) { continue }
+            for root in mut surf.components { if root.id == surf.root_id { root.children.push(c.id.clone()) } }
+        }
+    }
+    for id in req.remove {
+        if !flesh.a2ui.surface_remove_component(mut surf, id) { return .Err("No component $id in this template") }
+    }
+    if !req.data.trim().is_empty() {
+        let data = flesh.a2ui.parse_json_val(req.data) ?? return .Err("data is not valid JSON")
+        let .Obj(fields) = data else { return .Err("data must be an object") }
+        for f in fields { surf.data = flesh.a2ui.json_obj_set(surf.data.clone(), f.key, f.val.clone()) }
+    }
+    let .Some(root) = flesh.a2ui.surface_find_component(surf, surf.root_id) else { return .Err("The template has no root component") }
+    if root.children.is_empty() { return .Err("A template cannot be empty. Delete it instead") }
+    prune_surface(mut surf)
+    let jsonl = flesh.a2ui.encode_surface_jsonl(surf)
+    if template_too_big(o, req.id, jsonl) is .Some(why) { return .Err(why) }
+    o.templates[at].a2ui_jsonl = move jsonl
+    if !req.name.trim().is_empty() { o.templates[at].name = cut_text(req.name.trim(), TEMPLATE_NAME_MAX) }
+    if !req.note.trim().is_empty() { o.templates[at].note = cut_text(req.note.trim(), TEMPLATE_NOTE_MAX) }
+    save_templates(mut o)
+    .Ok(req.id.clone())
+}
+
+const TEMPLATE_AGENT: str = "Template editor"
+
+/// The agent that changes templates in this project, if there is one.
+pub fn template_agent(agents: Vec<AgentNode>, project_id: str) -> Option<AgentNode> {
+    let found: Option<AgentNode> = .None
+    for a in agents { if a.no_report && a.title == TEMPLATE_AGENT && a.project_id == project_id { found = .Some(a.clone()) } }
+    found
+}
+
+/// Hands a wish about one template to an agent that does only that. It keeps its conversation, so "a bit smaller" works.
+fn ask_template_agent(mut o: Orchestrator, req: TemplateReq) -> Result<str, str> needs { std.sys.Fs } {
+    if req.text.trim().is_empty() { return .Err("Say what should change") }
+    let mine = find_template(o.templates, req.id) ?? return .Err("Copy the template first. Only your own can be changed")
+    let prof = orchestrator_active_profile(o)
+    if permission_rank(normalized_settings(orchestrator_effective_settings(o, prof.id)).permission_mode) == 0 {
+        return .Err("Plan mode is on, so no agent can change a template")
+    }
+    let ask = "Template ${req.id} (\"${o.templates[mine].name}\"): ${req.text.trim()}"
+    if template_agent(o.subagents, prof.id) is .Some(node) {
+        return match orchestrator_message_agent(mut o, MessageAgentReq { target: node.id.clone(), message: ask, from_id: "user", mode: "queue" }) {
+            .Ok(_) => .Ok(node.id.clone())
+            .Err(why) => .Err(why)
+        }
+    }
+    let task = """
+$ask
+
+You look after the template library of FLESH: saved layouts for the workspace panel. Change only the template you are asked about, with the tool flesh_control: templates.read shows its components and data, templates.edit replaces or adds components by id, removes ids and sets data. `@ui[template:${req.id}:<component>]` points at one component. Do not touch files, the project or its live workspace. A template is used in many projects: write {{project_path}} and {{project_name}} for what differs, and take numbers from live data instead of making them up. The user sees every edit at once, so answer with one short sentence on what changed.
+"""
+    match orchestrator_spawn_agent(mut o, SpawnAgentReq { task: task.trim(), name: TEMPLATE_AGENT }) {
+        .Ok(node) => {
+            if find_agent_idx(o.subagents, node.id) is .Some(i) { o.subagents[i].no_report = true }
+            save_agents_disk(o.home_dir, o.subagents)
+            .Ok(node.id.clone())
+        }
+        .Err(why) => .Err(why)
+    }
+}
+
+/// Everything the library can do besides using a template. Returns the id of the template it concerns.
+pub fn orchestrator_template_request(mut o: Orchestrator, req: TemplateReq, now_unix: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let prof = orchestrator_active_profile(o)
+    match req.action {
+        "save" => {
+            let surf = flesh.a2ui.store_get_surface(o.store, "workspace") ?? return .Err("This project has no workspace to save")
+            add_template(mut o, req.name, req.note, template_jsonl(move surf, prof), now_unix)
+        }
+        "copy" => {
+            let from = template_name(o, req.id)
+            if from.is_empty() { return .Err("Unknown template") }
+            let name = if req.name.trim().is_empty() { "$from copy" } else { req.name.clone() }
+            let note = req.note.clone()
+            for t in o.templates {
+                if t.id == req.id { return add_template(mut o, name, if note.is_empty() { t.note.clone() } else { note }, t.a2ui_jsonl.clone(), now_unix) }
+            }
+            for b in builtin_templates() { if b.id == req.id && note.is_empty() { note = b.note.clone() } }
+            let surf = template_surface([], req.id, prof, "") ?? return .Err("Unknown template")
+            add_template(mut o, name, note, template_jsonl(move surf, prof), now_unix)
+        }
+        "edit" => edit_template(mut o, req)
+        "delete" => {
+            let before = o.templates.len()
+            o.templates = o.templates.filter { t => t.id != req.id }
+            if o.templates.len() == before { return .Err(if builtin_template_name(req.id).is_empty() { "Unknown template" } else { "Built-in templates cannot be deleted" }) }
+            save_templates(mut o)
+            .Ok(req.id.clone())
+        }
+        "ask" => ask_template_agent(mut o, req)
+        "undo" => match orchestrator_undo_workspace(mut o) { .Ok(_) => .Ok(""), .Err(why) => .Err(why) }
+        _ => .Err("action must be save, copy, edit, delete, undo or ask")
+    }
+}

@@ -1,0 +1,569 @@
+namespace flesh.ui
+
+// Settings > Templates: the layouts a project's workspace panel can take. A card unfolds into a working preview that
+// reaches nothing real: every message from a preview ends in `templates_submit`.
+
+/// Settings tab with the template library.
+pub const TEMPLATES_TAB: u64 = 5u64
+const PREVIEW_PREFIX: str = "template:"
+
+@derive(Eq)
+pub struct TemplateCard {
+    pub id: str
+    pub name: str
+    pub note: str
+    pub built_in: bool
+    /// What `surf` was made from, to see when it is out of date
+    pub src: str
+    pub surf: flesh.a2ui.Surface
+}
+
+pub struct TemplatesView {
+    pub cards: Vec<TemplateCard> = []
+    pub open_id: str = ""
+    pub open: bool = false
+    pub open_t: f32 = 0.0
+    /// The open template with whatever was switched or typed in it
+    pub preview: Option<flesh.a2ui.Surface> = .None
+    /// What the last pressed button would have done
+    pub said: str = ""
+    pub edit: bool = false
+    pub ask: ui.TextField = ui.TextField {}
+    /// What was asked last, to give it back when the daemon says no
+    pub asked: str = ""
+    /// "" | "save" | the id being renamed
+    pub naming: str = ""
+    pub name: ui.TextField = ui.TextField {}
+    pub confirm_delete: bool = false
+    /// Saved or copied, and not in the list yet: it opens when it arrives
+    pub expecting: bool = false
+    /// The line that offers undo right after the workspace was replaced
+    pub undo_known: str = ""
+    pub undo_strip: bool = false
+    pub undo_strip_t: f32 = 0.0
+}
+
+pub enum TemplateMsg {
+    Toggle(str)
+    Copy(str)
+    Delete(str)
+    EditLayout
+    StartName(str)
+    NameInput(ui.FieldChange)
+    SaveName
+    StopName
+    AskInput(ui.FieldChange)
+    Ask
+    Undo
+    HideUndo
+}
+
+fn is_preview(surface_id: str) -> bool { surface_id.starts_with(PREVIEW_PREFIX) }
+
+/// Whether the surface shows its curation frames.
+fn surface_editing(s: FleshState, surface_id: str) -> bool { if is_preview(surface_id) { s.tpl.edit } else { s.edit_mode } }
+
+fn templates_shown(s: FleshState) -> bool { s.show_settings && s.settings_tab == TEMPLATES_TAB }
+
+/// The project the previews are filled in with, or a made-up one while there is none.
+fn templates_project(s: FleshState) -> flesh.project.Profile {
+    let prof = flesh.agents.orchestrator_active_profile(s.orch)
+    if prof.id.is_empty() || prof.path.is_empty() { flesh.project.sample_profile("example-app", "~/example-app", flesh.project.Kind.TypeScript) } else { prof }
+}
+
+fn find_card(s: FleshState, id: str) -> Option<TemplateCard> {
+    for c in s.tpl.cards { if c.id == id { return .Some(c.clone()) } }
+    .None
+}
+
+/// Brings the cards up to date. Reading a layout takes time, so only what changed is read again.
+pub fn templates_sync(mut s: FleshState) {
+    templates_watch_undo(mut s)
+    if !templates_shown(s) { return }
+    let prof = templates_project(s)
+    let base = "${prof.id}|${prof.path}|${prof.name}|${prof.commands.len()}"
+    let next: Vec<TemplateCard> = []
+    let changed = false
+    let wanted: Vec<flesh.agents.WorkspaceTemplate> = []
+    for b in flesh.agents.builtin_templates() { wanted.push(flesh.agents.WorkspaceTemplate { id: b.id, name: b.name, note: b.note }) }
+    let built_in = wanted.len()
+    for t in s.orch.templates { wanted.push(t.clone()) }
+    let arrived = ""
+    for i in 0..wanted.len() {
+        let t = wanted[i].clone()
+        let src = "$base|${t.a2ui_jsonl}"
+        let old = find_card(s, t.id)
+        if old.is_none() && i >= built_in { arrived = t.id.clone() }
+        if old is .Some(c) && c.src == src {
+            let kept = c.clone()
+            kept.name = t.name.clone()
+            kept.note = t.note.clone()
+            next.push(move kept)
+            continue
+        }
+        let .Some(surf) = flesh.agents.template_surface(s.orch.templates, t.id, prof, "Agent") else { continue }
+        surf.id = "$PREVIEW_PREFIX${t.id}"
+        if t.id == s.tpl.open_id { changed = true }
+        next.push(TemplateCard { id: t.id, name: t.name, note: t.note, built_in: i < built_in, src, surf: move surf })
+    }
+    s.tpl.cards = move next
+    if s.tpl.expecting && !arrived.is_empty() {
+        s.tpl.expecting = false
+        open_template(mut s, arrived)
+    } else if changed {
+        open_template(mut s, s.tpl.open_id.clone())
+    } else if !s.tpl.open_id.is_empty() && find_card(s, s.tpl.open_id).is_none() {
+        s.tpl.open_id = ""
+        s.tpl.open = false
+        s.tpl.preview = .None
+    }
+}
+
+fn open_template(mut s: FleshState, id: str) {
+    let .Some(card) = find_card(s, id) else { return }
+    if s.tpl.open_id != id {
+        s.tpl.open_t = 0.0f32
+        s.tpl.edit = false
+        s.tpl.ask = ui.TextField {}
+        s.tpl.naming = ""
+    }
+    s.tpl.open_id = id.clone()
+    s.tpl.open = true
+    s.tpl.said = ""
+    s.tpl.confirm_delete = false
+    s.tpl.preview = .Some(card.surf)
+    s.edit_hover_surface = ""
+    s.edit_hover_comp = ""
+    embeds_sync_descriptors(mut s)
+}
+
+/// Shows the undo line whenever the workspace on screen was replaced, also when an agent did it.
+fn templates_watch_undo(mut s: FleshState) {
+    let pid = flesh.agents.orchestrator_active_profile(s.orch).id
+    let now = "$pid|${s.orch.undo_what}|${s.orch.undo_done}"
+    if now == s.tpl.undo_known { return }
+    let same_project = s.tpl.undo_known.starts_with("$pid|")
+    s.tpl.undo_known = now
+    if !same_project || s.orch.undo_what.is_empty() { s.tpl.undo_strip = false; s.tpl.undo_strip_t = 0.0f32 }
+    else { s.tpl.undo_strip = true }
+}
+
+/// "template Minimal" as a button: "Undo template Minimal"
+fn undo_label(s: FleshState) -> str { "${if s.orch.undo_done { "Redo" } else { "Undo" }} ${s.orch.undo_what}" }
+
+/// Moves what unfolds by `dt` ms. True while something still moves.
+pub fn templates_step(mut s: FleshState, dt: f32) -> bool {
+    let (open_t, a) = remote_step_panel(s.tpl.open_t, s.tpl.open, dt, 200.0f32, 150.0f32)
+    let (strip_t, b) = remote_step_panel(s.tpl.undo_strip_t, s.tpl.undo_strip, dt, 170.0f32, 130.0f32)
+    s.tpl.open_t = open_t
+    s.tpl.undo_strip_t = strip_t
+    a || b
+}
+
+fn template_rpc(req: flesh.agents.TemplateReq) -> Option<RemoteRpc> {
+    .Some(RemoteRpc { endpoint: "/api/ui/templates", body_json: std.json.encode(req) })
+}
+
+fn payload_text(payload: flesh.a2ui.JsonVal, key: str) -> str {
+    if flesh.a2ui.json_get_path(payload, "/$key") is .Some(v) { flesh.a2ui.json_val_display(v) } else { "" }
+}
+
+/// What a button in a preview would do, in words.
+fn pressed_text(act: flesh.a2ui.UserAction) -> str {
+    if act.name == "run_command" { return "In a project this runs: ${payload_text(act.payload, "command")}" }
+    let ask = payload_text(act.payload, "instructions")
+    if ask.is_empty() { "In a project this asks the agent: ${act.name.replace("_", " ")}" } else { "In a project this asks the agent: $ask" }
+}
+
+fn preview_set(mut s: FleshState, path: str, move val: flesh.a2ui.JsonVal) {
+    let .Some(surf) = s.tpl.preview.clone() else { return }
+    let data = surf.data.clone()
+    surf.data = flesh.a2ui.json_set_path(move data, path, move val)
+    s.tpl.preview = .Some(surf)
+}
+
+fn ask_add(mut s: FleshState, text: str) {
+    let cur = s.tpl.ask.value.clone()
+    if cur.contains(text) { return }
+    s.tpl.ask.set(if cur.trim().is_empty() { "$text " } else { "${cur.trim()} $text " })
+}
+
+/// Everything that happens in the library. The first value says whether `msg` was meant for it and is now done;
+/// the second is the request to make.
+pub fn templates_submit(mut s: FleshState, msg: Msg) -> (bool, Option<RemoteRpc>) {
+    let rpc: Option<RemoteRpc> = .None
+    match msg {
+        Msg.Template(m) => { rpc = template_msg(mut s, m) }
+        Msg.A2uiAction { surface_id, component_id } => {
+            if !is_preview(surface_id) { return (false, .None) }
+            if s.tpl.preview is .Some(surf) {
+                let st = flesh.a2ui.SurfaceStore { surfaces: [surf.clone()], revision: 1 }
+                s.tpl.said = if flesh.a2ui.store_trigger_action(st, surface_id, component_id) is .Some(act) { pressed_text(act) } else { "This button does nothing" }
+            }
+        }
+        Msg.A2uiToggle { surface_id, path, next_val } => {
+            if !is_preview(surface_id) { return (false, .None) }
+            preview_set(mut s, path, flesh.a2ui.json_bool(next_val))
+        }
+        Msg.A2uiFieldInput { surface_id, path, value } => {
+            if !is_preview(surface_id) { return (false, .None) }
+            preview_set(mut s, path, flesh.a2ui.json_str(value))
+        }
+        Msg.A2uiTabSelect { surface_id, path, index } => {
+            if !is_preview(surface_id) { return (false, .None) }
+            preview_set(mut s, path, flesh.a2ui.json_int(index.to_i64()))
+        }
+        Msg.EditRequestChange { surface_id, component_id } => {
+            if !is_preview(surface_id) { return (false, .None) }
+            ask_add(mut s, "@ui[$surface_id:$component_id]")
+        }
+        Msg.EditRemoveElement { surface_id, component_id } => {
+            if !is_preview(surface_id) { return (false, .None) }
+            s.edit_hover_surface = ""
+            s.edit_hover_comp = ""
+            rpc = template_rpc(flesh.agents.TemplateReq { action: "edit", id: s.tpl.open_id.clone(), remove: [component_id.clone()] })
+        }
+        // Locks and likes belong to a project, and the right-click menu is about them
+        Msg.EditToggleLock { surface_id, .. } | Msg.EditToggleLike { surface_id, .. } => { if !is_preview(surface_id) { return (false, .None) } }
+        Msg.OpenRadialMenu { surf_id, .. } => { if !is_preview(surf_id) { return (false, .None) } }
+        _ => return (false, .None)
+    }
+    (true, rpc)
+}
+
+/// The daemon did not do what was asked. Text for the template editor goes back into its field.
+pub fn templates_failed(mut s: FleshState, reason: str) {
+    s.tpl.expecting = false
+    if !s.tpl.asked.is_empty() && s.tpl.ask.value.is_empty() { s.tpl.ask.set(s.tpl.asked.clone()) }
+    s.tpl.asked = ""
+    s.status_banner = reason.clone()
+}
+
+fn template_msg(mut s: FleshState, m: TemplateMsg) -> Option<RemoteRpc> {
+    match m {
+        TemplateMsg.Toggle(id) => {
+            if s.tpl.open_id == id && s.tpl.open { s.tpl.open = false } else { open_template(mut s, id) }
+            .None
+        }
+        TemplateMsg.Copy(id) => {
+            s.tpl.expecting = true
+            s.status_banner = "Copied the template"
+            template_rpc(flesh.agents.TemplateReq { action: "copy", id: id.clone() })
+        }
+        TemplateMsg.Delete(id) => {
+            if !s.tpl.confirm_delete { s.tpl.confirm_delete = true; return .None }
+            s.tpl.confirm_delete = false
+            s.tpl.open = false
+            s.status_banner = "Deleted the template"
+            template_rpc(flesh.agents.TemplateReq { action: "delete", id: id.clone() })
+        }
+        TemplateMsg.EditLayout => {
+            s.tpl.edit = !s.tpl.edit
+            s.edit_hover_surface = ""
+            s.edit_hover_comp = ""
+            .None
+        }
+        TemplateMsg.StartName(what) => {
+            s.tpl.naming = what.clone()
+            s.tpl.name = ui.TextField {}
+            s.tpl.name.set(if find_card(s, what) is .Some(c) { c.name.clone() } else { "" })
+            .None
+        }
+        TemplateMsg.NameInput(ch) => { let _ = s.tpl.name.apply_change(ch.clone()); .None }
+        TemplateMsg.StopName => { s.tpl.naming = ""; .None }
+        TemplateMsg.SaveName => {
+            let name = s.tpl.name.value.trim()
+            let what = s.tpl.naming.clone()
+            if name.is_empty() || what.is_empty() { s.status_banner = "Give the template a name"; return .None }
+            s.tpl.naming = ""
+            if what == "save" {
+                s.tpl.expecting = true
+                s.status_banner = "Saved this workspace as a template"
+                return template_rpc(flesh.agents.TemplateReq { action: "save", name })
+            }
+            s.status_banner = "Renamed the template"
+            template_rpc(flesh.agents.TemplateReq { action: "edit", id: what, name })
+        }
+        TemplateMsg.AskInput(ch) => { let _ = s.tpl.ask.apply_change(ch.clone()); .None }
+        TemplateMsg.Ask => {
+            let text = s.tpl.ask.value.trim()
+            if text.is_empty() { s.status_banner = "Say what should change"; return .None }
+            s.tpl.ask.set("")
+            s.tpl.asked = text.clone()
+            s.status_banner = "Asked the template editor"
+            template_rpc(flesh.agents.TemplateReq { action: "ask", id: s.tpl.open_id.clone(), text })
+        }
+        TemplateMsg.Undo => {
+            s.status_banner = if s.orch.undo_done { "Redone" } else { "Your earlier workspace is back" }
+            template_rpc(flesh.agents.TemplateReq { action: "undo" })
+        }
+        TemplateMsg.HideUndo => { s.tpl.undo_strip = false; .None }
+    }
+}
+
+// ---- Drawing ----------------------------------------------------------------------------------------------------
+
+/// A muted paragraph, broken where the page's own font needs it.
+fn draw_paragraph(mut v: ui.View<Msg>, th: Theme, key: str, text: str, max_w: f32, size: f32) {
+    let st = v.style(ui.Style { color: .Some(th.fg_muted), font: ui.Font.sized(size, FACE_BODY_REG) })
+    let lines: Vec<str> = []
+    let cur = ""
+    for word in text.split(" ") {
+        let next = if cur.is_empty() { word.clone() } else { "$cur $word" }
+        if !cur.is_empty() && md_text_width(th, next, FACE_BODY_REG, size) > max_w {
+            lines.push(cur.clone())
+            cur = word.clone()
+        } else { cur = next }
+    }
+    lines.push(cur.clone())
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        for i in 0..lines.len() {
+            v.row("l$i", ui.Box { w: .Fill, h: .Fixed(size * 1.5f32), align: .Center }) { mut v => v.text("t", lines[i].clone(), st) }
+        }
+    }
+}
+
+/// Says what just replaced the workspace, with a way back.
+fn draw_undo_strip(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobile: bool) {
+    if !s.tpl.undo_strip && s.tpl.undo_strip_t < 0.006f32 { return }
+    let sep_st = style_hairline(mut v, th)
+    let bar_st = v.style(ui.Style { bg: .Some(th.bg_overlay), pad: if is_mobile { ui.Insets.xy(10.0, 7.0) } else { ui.Insets.xy(18.0, 7.0) } })
+    let text_st = style_muted(mut v, th)
+    let what = s.orch.undo_what.clone()
+    let line = if s.orch.undo_done { "The earlier workspace is back" }
+        else if what == "reset" { "This workspace was reset" }
+        else { "This workspace now uses the $what${if is_mobile { "" } else { ". Your other tabs were left alone" }}" }
+    flesh_anim_reveal(mut v, "tpl_undo_rev", s.tpl.undo_strip_t, s.tpl.undo_strip, 47.0f32, false) { mut v, _e =>
+        v.row("tpl_undo", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+            flesh_cut_line(mut v, "t", line, 20.0f32, text_st)
+            flesh_button(mut v, th, "undo", if s.orch.undo_done { "Redo" } else { "Undo" }, "secondary", Msg.Template(TemplateMsg.Undo))
+            flesh_button(mut v, th, "hide", "Keep", "ghost", Msg.Template(TemplateMsg.HideUndo))
+        }
+        v.rect("tpl_undo_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+    }
+}
+
+fn thumb_bar(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: f32, ink: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(ink), radius: 1.5 })
+    v.rect(key, ui.Box { w, h: .Fixed(h), style: st })
+}
+
+/// One component as a small sketch. The corners follow the real ones: 6 for boxes, 2 for what sits 4 inside them.
+fn draw_thumb_node(mut v: ui.View<Msg>, th: Theme, surf: flesh.a2ui.Surface, id: str, depth: u64) {
+    if depth > 6u64 { return }
+    let .Some(c) = flesh.a2ui.surface_find_component(surf, id) else { return }
+    let soft = ui.Color.with_alpha(th.fg_primary, 0.22f32)
+    let strong = ui.Color.with_alpha(th.fg_primary, 0.62f32)
+    let shown = std.num.min(c.children.len(), 6u64)
+    let box_st = v.style(ui.Style { bg: .Some(th.bg_card), border: .Some(th.border), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(4.0) })
+    match c.kind {
+        flesh.a2ui.ComponentKind.Column => v.col(id, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+            for i in 0..shown { draw_thumb_node(mut v, th, surf, c.children[i].clone(), depth + 1u64) }
+        }
+        flesh.a2ui.ComponentKind.Row => v.row(id, ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            for i in 0..shown { draw_thumb_node(mut v, th, surf, c.children[i].clone(), depth + 1u64) }
+        }
+        flesh.a2ui.ComponentKind.Grid => {
+            let cols: Vec<ui.GridTrack> = if c.columns == 1u64 { [ui.GridTrack.Fr(1.0)] } else if c.columns >= 3u64 { [ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0)] } else { [ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0)] }
+            v.grid(id, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, cols) { mut v =>
+                for i in 0..shown { draw_thumb_node(mut v, th, surf, c.children[i].clone(), depth + 1u64) }
+            }
+        }
+        flesh.a2ui.ComponentKind.Card => v.col(id, ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: box_st }) { mut v =>
+            v.row("t", ui.Box { w: .Fill, h: .Fixed(5.0), align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v => thumb_bar(mut v, "b", .Fixed(46.0), 3.0f32, strong) }
+            for i in 0..shown { draw_thumb_node(mut v, th, surf, c.children[i].clone(), depth + 1u64) }
+        }
+        flesh.a2ui.ComponentKind.Button => {
+            let main = c.variant == "primary"
+            let st = v.style(ui.Style { bg: .Some(if main { th.fg_primary } else { th.bg_elevated }), border: .Some(if main { th.fg_primary } else { th.border_strong }), border_w: 1.0, radius: 2.0 })
+            v.rect(id, ui.Box { w: .Fill, h: .Fixed(10.0), style: st })
+        }
+        flesh.a2ui.ComponentKind.Badge => {
+            let st = v.style(ui.Style { bg: .Some(th.accent), radius: 3.0 })
+            v.rect(id, ui.Box { w: .Fixed(20.0), h: .Fixed(6.0), style: st })
+        }
+        flesh.a2ui.ComponentKind.Divider => thumb_bar(mut v, id, .Fill, 1.0f32, th.border)
+        flesh.a2ui.ComponentKind.Heading => thumb_bar(mut v, id, .Fixed(74.0), 5.0f32, strong)
+        flesh.a2ui.ComponentKind.Text => v.col(id, ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            thumb_bar(mut v, "a", .Fill, 2.0f32, soft)
+            thumb_bar(mut v, "b", .Fixed(60.0), 2.0f32, soft)
+        }
+        flesh.a2ui.ComponentKind.Metric => v.col(id, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: box_st }) { mut v =>
+            v.row("m", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(2.0) }) { mut v => v.col("mc", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                thumb_bar(mut v, "a", .Fixed(22.0), 2.0f32, soft)
+                thumb_bar(mut v, "b", .Fixed(34.0), 7.0f32, strong)
+            } }
+        }
+        flesh.a2ui.ComponentKind.Progress => {
+            let track = v.style(ui.Style { bg: .Some(soft), radius: 2.0 })
+            v.row(id, ui.Box { w: .Fill, h: .Fixed(4.0), style: track }) { mut v => thumb_bar(mut v, "f", .Fixed(48.0), 4.0f32, th.accent_text) }
+        }
+        flesh.a2ui.ComponentKind.Switch => v.row(id, ui.Box { w: .Fill, h: .Fixed(7.0), gap: 5.0, align: .Center }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(strong), radius: 3.5 })
+            v.rect("s", ui.Box { w: .Fixed(14.0), h: .Fixed(7.0), style: st })
+            thumb_bar(mut v, "l", .Fixed(44.0), 2.0f32, soft)
+        }
+        flesh.a2ui.ComponentKind.TextField => {
+            let st = v.style(ui.Style { bg: .Some(th.bg_input), border: .Some(th.border_strong), border_w: 1.0, radius: 2.0 })
+            v.rect(id, ui.Box { w: .Fill, h: .Fixed(11.0), style: st })
+        }
+        flesh.a2ui.ComponentKind.Tabs => v.row(id, ui.Box { w: .Fill, h: .Fixed(6.0), gap: 5.0, align: .Center }) { mut v =>
+            thumb_bar(mut v, "a", .Fixed(22.0), 4.0f32, strong)
+            thumb_bar(mut v, "b", .Fixed(22.0), 4.0f32, soft)
+            thumb_bar(mut v, "c", .Fixed(22.0), 4.0f32, soft)
+        }
+        flesh.a2ui.ComponentKind.Chart => v.col(id, ui.Box { w: .Fill, h: .Hug, style: box_st }) { mut v =>
+            v.row("bars", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 4.0, align: .End, pad: ui.Insets.xy(3.0, 1.0) }) { mut v =>
+                let heights: Vec<f32> = [11.0f32, 19.0f32, 14.0f32, 26.0f32, 21.0f32]
+                for i in 0..heights.len() { thumb_bar(mut v, "b$i", .Fill, heights[i], if i == 3u64 { th.accent_text } else { soft }) }
+            }
+        }
+        _ => {
+            // Text-like boxes: code, logs, tables, terminals, embedded pages
+            let st = v.style(ui.Style { bg: .Some(th.bg_code), border: .Some(th.border), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(6.0) })
+            v.col(id, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st }) { mut v =>
+                thumb_bar(mut v, "a", .Fixed(52.0), 2.0f32, strong)
+                thumb_bar(mut v, "b", .Fill, 2.0f32, soft)
+                thumb_bar(mut v, "c", .Fixed(70.0), 2.0f32, soft)
+            }
+        }
+    }
+}
+
+fn draw_template_card(s: FleshState, mut v: ui.View<Msg>, th: Theme, c: TemplateCard) {
+    let is_open = s.tpl.open && s.tpl.open_id == c.id
+    // 6 inside the sketch, 6 around it, 8 around that: every corner shares its centre
+    let card_st = v.style(ui.Style {
+        bg: .Some(if is_open { th.bg_selected } else { th.bg_card })
+        hover_bg: .Some(if is_open { th.bg_selected } else { th.bg_elevated })
+        pressed_bg: .Some(th.bg_selected)
+        border: .Some(if is_open { th.border_primary } else { th.border })
+        border_w: 1.0
+        radius: radius_around(radius_around(6.0f32, 6.0f32), 8.0f32)
+        pad: ui.Insets.all(8.0)
+    })
+    let frame_st = v.style(ui.Style { bg: .Some(th.bg_app), border: .Some(th.border_soft), border_w: 1.0, radius: radius_around(6.0f32, 6.0f32), pad: ui.Insets.all(6.0), clip_children: true })
+    let title_st = style_card_title(mut v, th)
+    let muted_st = style_muted(mut v, th)
+    v.col("tc_${c.id}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+        v.on_click(Msg.Template(TemplateMsg.Toggle(c.id.clone())))
+        v.describe(0u8, "Try the template ${c.name}")
+        v.col("thumb", ui.Box { w: .Fill, h: .Fixed(118.0), style: frame_st }) { mut v => draw_thumb_node(mut v, th, c.surf, c.surf.root_id.clone(), 0u64) }
+        v.col("about", ui.Box { w: .Fill, h: .Hug, gap: 1.0, pad: ui.Insets { top: 0.0, bottom: 4.0, left: 6.0, right: 6.0 } }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                flesh_cut_line(mut v, "n", c.name, 22.0f32, title_st)
+                if s.orch.active_template == c.id { flesh_badge(mut v, th, "use", "IN USE", "accent") }
+                act_small_chevron(mut v, th, "c", is_open)
+            }
+            flesh_cut_line(mut v, "d", if !c.note.is_empty() { c.note.clone() } else { "Your template" }, 18.0f32, muted_st)
+        }
+    }
+}
+
+/// What using a template would do to the project on screen.
+fn use_text(s: FleshState) -> str {
+    let marks = 0u64
+    for p in s.orch.ui_prefs { if p.surface_id == "workspace" { marks += 1u64 } }
+    let cleared = if marks == 0u64 { "" } else if marks == 1u64 { " One locked or liked element in it loses its mark." } else { " $marks locked or liked elements in it lose their marks." }
+    "Trying things here changes nothing. \"Use\" replaces the Workspace tab of ${templates_project(s).name}; its other tabs, its files and your chats stay as they are.$cleared You can undo it."
+}
+
+fn draw_name_field(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
+    v.row("name_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+        flesh_field(mut v, th, "tpl_name", "Name of the template", s.tpl.name, { move ch => Msg.Template(TemplateMsg.NameInput(move ch)) })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.Template(TemplateMsg.SaveName))
+        flesh_button(mut v, th, "tpl_name_ok", "Save", "primary", Msg.Template(TemplateMsg.SaveName))
+        flesh_button(mut v, th, "tpl_name_no", "Cancel", "ghost", Msg.Template(TemplateMsg.StopName))
+    }
+}
+
+fn draw_open_template(s: FleshState, mut v: ui.View<Msg>, th: Theme, c: TemplateCard, is_mobile: bool, width: f32) {
+    // The cards in the preview have radius 20 and lie 14 inside. The buttons (8) lie 12 further in: 34 - 26 = 8
+    let pad = 14.0f32
+    let panel_st = v.style(ui.Style { bg: .Some(th.bg_panel), border: .Some(th.border_primary), border_w: 1.0, radius: radius_around(20.0f32, pad), pad: ui.Insets.all(pad) })
+    let title_st = style_title(mut v, th)
+    let muted_st = style_muted(mut v, th)
+    let inner_w = width - pad * 2.0f32
+    let naming = s.tpl.naming == c.id
+    v.col("tpl_open", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: panel_st }) { mut v =>
+        v.col("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { top: 12.0, bottom: 0.0, left: 12.0, right: 12.0 } }) { mut v =>
+            if naming { draw_name_field(s, mut v, th) } else {
+                v.row("title", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    flesh_cut_line(mut v, "n", c.name, 26.0f32, title_st)
+                    if !is_mobile { draw_template_buttons(s, mut v, th, c) }
+                    flesh_button(mut v, th, "tpl_use", if is_mobile { "Use" } else { "Use in ${templates_project(s).name}" }, "primary", Msg.ApplyStarterTemplate(c.id.clone()))
+                }
+                if is_mobile { v.row("more", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v => draw_template_buttons(s, mut v, th, c) } }
+            }
+            draw_paragraph(mut v, th, "about", use_text(s), inner_w - 26.0f32, 12.5f32)
+        }
+        if s.tpl.preview is .Some(surf) { render_a2ui_surface(mut v, th, s, surf, inner_w) }
+        v.col("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { top: 0.0, bottom: 12.0, left: 12.0, right: 12.0 } }) { mut v =>
+            flesh_cut_line(mut v, "said", if s.tpl.edit { "Hover an element to remove it, or to point at it for the agent" } else if s.tpl.said.is_empty() { "Press a button to see what it would do" } else { s.tpl.said.clone() }, 20.0f32, muted_st)
+            if !c.built_in { draw_ask_row(s, mut v, th) }
+        }
+    }
+}
+
+fn draw_template_buttons(s: FleshState, mut v: ui.View<Msg>, th: Theme, c: TemplateCard) {
+    if c.built_in {
+        flesh_button(mut v, th, "tpl_copy", "Copy and change", "secondary", Msg.Template(TemplateMsg.Copy(c.id.clone())))
+        return
+    }
+    flesh_button(mut v, th, "tpl_edit", if s.tpl.edit { "Done" } else { "Edit" }, "secondary", Msg.Template(TemplateMsg.EditLayout))
+    flesh_button(mut v, th, "tpl_ren", "Rename", "ghost", Msg.Template(TemplateMsg.StartName(c.id.clone())))
+    flesh_button(mut v, th, "tpl_copy", "Copy", "ghost", Msg.Template(TemplateMsg.Copy(c.id.clone())))
+    flesh_button(mut v, th, "tpl_del", if s.tpl.confirm_delete { "Really delete?" } else { "Delete" }, if s.tpl.confirm_delete { "danger" } else { "ghost" }, Msg.Template(TemplateMsg.Delete(c.id.clone())))
+}
+
+/// Tells the template editor what to change, and shows how far it is.
+fn draw_ask_row(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
+    let muted_st = style_muted(mut v, th)
+    v.row("ask", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+        flesh_field(mut v, th, "tpl_ask", "Tell an agent what to change in this template", s.tpl.ask, { move ch => Msg.Template(TemplateMsg.AskInput(move ch)) })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.Template(TemplateMsg.Ask))
+        flesh_button(mut v, th, "tpl_ask_go", "Ask", "secondary", Msg.Template(TemplateMsg.Ask))
+    }
+    let .Some(a) = flesh.agents.template_agent(s.orch.subagents, flesh.agents.orchestrator_active_profile(s.orch).id) else { return }
+    let busy = a.status == "running" || !a.message_queue.is_empty()
+    let line = if busy { "The template editor is working. Its changes show up here" } else if a.status == "failed" { "The template editor failed. Its chat says why" } else if a.result_summary.is_empty() { "The template editor is done" } else { a.result_summary.clone() }
+    let dot_st = style_pulse_dot(mut v, th, busy)
+    v.row("agent", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+        v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot_st })
+        flesh_cut_line(mut v, "l", line, 20.0f32, muted_st)
+        flesh_flat_button(mut v, th, "chat", "Open its chat", false, Msg.SelectSubagent(a.id.clone()))
+    }
+}
+
+fn draw_templates_tab(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobile: bool) {
+    // Beside it: the sidebar, the list of tabs, and the padding of both
+    let width = v.width() - (if is_mobile { 24.0f32 } else { s.sidebar_anim_w + 236.0f32 + 44.0f32 })
+    flesh_card(mut v, th, "card_templates", "Workspace templates", "Layouts for the panel next to the chat") { mut v =>
+        draw_paragraph(mut v, th, "about", "Click a template to try it. Nothing you press in it reaches a project or an agent. Keep a workspace you like as a template and it works in all your projects.", width - 26.0f32, 13.0f32)
+        if s.tpl.naming == "save" { draw_name_field(s, mut v, th) } else {
+            v.row("tpl_top", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                flesh_button(mut v, th, "tpl_save", if is_mobile { "Save this workspace" } else { "Save the workspace of ${templates_project(s).name} as a template" }, "secondary", Msg.Template(TemplateMsg.StartName("save")))
+                if !s.orch.undo_what.is_empty() { flesh_button(mut v, th, "tpl_undo", undo_label(s), "ghost", Msg.Template(TemplateMsg.Undo)) }
+            }
+        }
+    }
+    let per_row = if is_mobile { 1u64 } else if width > 700.0f32 { 3u64 } else { 2u64 }
+    let n = s.tpl.cards.len()
+    let at = 0u64
+    while at < n {
+        let end = std.num.min(at + per_row, n)
+        v.row("tpl_row_$at", ui.Box { w: .Fill, align: .Start, gap: 12.0 }) { mut v =>
+            for i in at..(at + per_row) {
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => if i < end { draw_template_card(s, mut v, th, s.tpl.cards[i]) } }
+            }
+        }
+        for i in at..end {
+            if s.tpl.cards[i].id == s.tpl.open_id && (s.tpl.open || s.tpl.open_t > 0.006f32) {
+                flesh_anim_reveal(mut v, "tpl_rev_${s.tpl.open_id}", s.tpl.open_t, s.tpl.open, 640.0f32, false) { mut v, _e =>
+                    draw_open_template(s, mut v, th, s.tpl.cards[i], is_mobile, width)
+                }
+            }
+        }
+        at = end
+    }
+}

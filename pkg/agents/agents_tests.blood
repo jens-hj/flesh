@@ -1490,14 +1490,14 @@ test "dynamic A2UI workspaces persist per project across switches, mid-run switc
 
         // 7. Explicit Apply Starter Template & Reset Workspace replace and persist across restart!
         orchestrator_open_project(mut o2, "/work/alpha")
-        orchestrator_apply_template(mut o2, "minimal")
+        assert orchestrator_apply_template(mut o2, "minimal").is_ok()
         assert o2.active_template == "minimal"
-        assert flesh.a2ui.store_get_surface(o2.store, "agent-proposal").is_none()
+        // Only the workspace tab is replaced
+        assert flesh.a2ui.store_get_surface(o2.store, "agent-proposal").is_some()
         assert o2.ui_prefs.is_empty()
 
         let o3 = orchestrator_new_with_home(["/work/alpha"], home)
         assert o3.active_template == "minimal"
-        assert flesh.a2ui.store_get_surface(o3.store, "agent-proposal").is_none()
         let .Some(ws_min) = flesh.a2ui.store_get_surface(o3.store, "workspace") else { assert false }
         assert flesh.a2ui.surface_find_component(ws_min, "hero_card").is_none()
 
@@ -2815,4 +2815,106 @@ test "reading an issue leaves the agent nothing but the source code" {
     assert warm.contains("--permission-mode default")
     let other = AgentRequest { kind: AgentKind.Codex, provider_id: "codex", cwd: "", prompt: "x" }
     assert !feedback_read_only(mut other, "/src/flesh")
+}
+
+fn template_components(o: Orchestrator, id: str) -> str {
+    for t in o.templates { if t.id == id { return t.a2ui_jsonl.clone() } }
+    ""
+}
+
+test "a workspace is kept as a template, changed, used in another project and undone" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        std.sys.Fs.make_dir_all("/work/beta")?
+        let o = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        let add = r#"[{"id":"note","component":"Text","text":"Alpha notes"},{"id":"run","component":"Button","label":"Run","action":{"name":"run_command","context":[{"key":"command","value":"ls"},{"key":"cwd","value":"/work/alpha/src"}]}}]"#
+        assert orchestrator_inject_ui(mut o, flesh.a2ui.UiInjectSpec { components_json: add }).is_ok()
+        assert orchestrator_inject_ui(mut o, flesh.a2ui.UiInjectSpec { surface_id: "tab", title: "Tab", position: "new_tab", components_json: r#"[{"id":"x","component":"Text","text":"tab"}]"# }).is_ok()
+
+        // Nothing of the project ends up in the template
+        let .Ok(id) = orchestrator_template_request(mut o, TemplateReq { action: "save", name: " Mine " }, 5) else { assert false }
+        assert id == "tpl-1" && o.templates[0].name == "Mine" && o.templates[0].created_unix == 5
+        let saved = template_components(o, id)
+        assert saved.contains("{{project_path}}/src") && !saved.contains("/work/alpha") && !saved.contains("/agent/")
+        assert orchestrator_template_request(mut o, TemplateReq { action: "save" }, 5).is_err()
+
+        // Editing replaces by id, adds the rest at the end and removes
+        let edit = TemplateReq { action: "edit", id: id.clone(), components: r#"[{"id":"note","component":"Text","text":"For all"},{"id":"extra","component":"Badge","text":"new"}]"#, remove: ["run"], data: r#"{"n":3}"# }
+        assert orchestrator_template_request(mut o, edit, 6).is_ok()
+        let edited = template_components(o, id)
+        assert edited.contains("For all") && edited.contains("extra") && !edited.contains("run_command\",\"context\":[{\"key\":\"command\",\"value\":\"ls\"")
+        assert orchestrator_template_request(mut o, TemplateReq { action: "edit", id: id.clone(), components: "[nope" }, 6).is_err()
+        assert orchestrator_template_request(mut o, TemplateReq { action: "edit", id: id.clone(), remove: ["gone"] }, 6).is_err()
+        assert orchestrator_template_request(mut o, TemplateReq { action: "edit", id: "minimal", name: "x" }, 6).is_err()
+        assert orchestrator_template_request(mut o, TemplateReq { action: "delete", id: "minimal" }, 6).is_err()
+        assert template_components(o, id) == edited
+        // The project's own workspace was not touched by any of it
+        let .Some(live) = flesh.a2ui.store_get_surface(o.store, "workspace") else { assert false }
+        let .Some(text) = flesh.a2ui.surface_find_component(live, "note") else { assert false }
+        assert text.text.literal == "Alpha notes"
+
+        // In another project, with its own folder, name and tabs
+        orchestrator_select_project(mut o, 1)
+        orchestrator_set_ui_pref(mut o, "workspace", "hero_card", "locked")
+        assert orchestrator_inject_ui(mut o, flesh.a2ui.UiInjectSpec { surface_id: "own", title: "Own", position: "new_tab", components_json: r#"[{"id":"y","component":"Text","text":"own"}]"# }).is_ok()
+        orchestrator_set_ui_pref(mut o, "own", "y", "liked")
+        let before = flesh.a2ui.store_export_jsonl(o.store)
+        let rev = o.store.revision
+        assert orchestrator_apply_template(mut o, "nope").is_err() && o.store.revision == rev
+        assert orchestrator_apply_template(mut o, id).is_ok() && o.store.revision > rev
+        let .Some(beta) = flesh.a2ui.store_get_surface(o.store, "workspace") else { assert false }
+        assert beta.title == "beta Workspace" && flesh.a2ui.surface_find_component(beta, "extra").is_some()
+        let .Some(path) = flesh.a2ui.json_get_path(beta.data, "/project/path") else { assert false }
+        assert flesh.a2ui.json_val_display(path) == "/work/beta"
+        assert flesh.a2ui.store_get_surface(o.store, "own").is_some() && o.ui_prefs.len() == 1 && o.active_template == id
+        let snap = orchestrator_snapshot(o)
+        assert snap.undo_what == "template Mine" && !snap.undo_done && snap.templates.len() == 1
+        assert mesh_snapshot(o).templates.is_empty() && mesh_snapshot(o).undo_what.is_empty()
+
+        // Back, forward and back again, also after a restart
+        assert orchestrator_undo_workspace(mut o).is_ok()
+        assert flesh.a2ui.store_export_jsonl(o.store) == before && o.ui_prefs.len() == 2 && o.active_template == "adaptive"
+        assert orchestrator_snapshot(o).undo_done
+        let o2 = orchestrator_new_with_home(["/work/beta", "/work/alpha"], "/home/me")
+        assert o2.templates.len() == 1 && orchestrator_undo_workspace(mut o2).is_ok() && o2.active_template == id
+        assert orchestrator_undo_workspace(mut o2).is_ok() && flesh.a2ui.store_export_jsonl(o2.store) == before
+
+        // A reset takes the tabs along, and undoing it brings them back
+        orchestrator_reset_workspace(mut o2)
+        assert flesh.a2ui.store_get_surface(o2.store, "own").is_none() && o2.ui_prefs.is_empty()
+        assert orchestrator_undo_workspace(mut o2).is_ok()
+        assert flesh.a2ui.store_get_surface(o2.store, "own").is_some() && o2.ui_prefs.len() == 2
+        assert orchestrator_undo_workspace(mut o2).is_ok() && flesh.a2ui.store_get_surface(o2.store, "own").is_none()
+
+        // The other project has nothing to undo
+        orchestrator_select_project(mut o2, 1)
+        assert orchestrator_undo_workspace(mut o2).is_err()
+
+        // Copies, deleting, and ids that are never given out twice
+        let .Ok(copy) = orchestrator_template_request(mut o2, TemplateReq { action: "copy", id: "agent-first" }, 7) else { assert false }
+        assert copy == "tpl-2" && o2.templates[1].name == "Agent first copy" && template_components(o2, copy).contains("flow_row")
+        assert orchestrator_template_request(mut o2, TemplateReq { action: "delete", id: copy.clone() }, 7).is_ok()
+        let .Ok(next) = orchestrator_template_request(mut o2, TemplateReq { action: "copy", id: "tpl-1" }, 7) else { assert false }
+        assert next == "tpl-3" && o2.templates[1].name == "Mine copy"
+    }
+}
+
+test "the template editor is one agent per project and does not wake the main chat" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        let o = orchestrator_new_with_home(["/work/alpha"], "/home/me")
+        o.settings.runtime_mode = "auto"
+        o.settings.interaction_mode = "default"
+        assert orchestrator_template_request(mut o, TemplateReq { action: "ask", id: "minimal", text: "blue" }, 1).is_err()
+        let .Ok(id) = orchestrator_template_request(mut o, TemplateReq { action: "copy", id: "minimal" }, 1) else { assert false }
+        assert orchestrator_template_request(mut o, TemplateReq { action: "ask", id: id.clone() }, 1).is_err()
+        let .Ok(first) = orchestrator_template_request(mut o, TemplateReq { action: "ask", id: id.clone(), text: "Add a title" }, 1) else { assert false }
+        let .Ok(again) = orchestrator_template_request(mut o, TemplateReq { action: "ask", id: id.clone(), text: "Smaller" }, 1) else { assert false }
+        assert first == again && o.subagents.len() == 1 && o.subagents[0].message_queue.len() == 2
+        assert o.subagents[0].task.contains("templates.edit") && o.subagents[0].task.contains("{{project_path}}")
+        queue_agent_result(mut o, 0)
+        assert o.message_queue.is_empty()
+        o.settings.interaction_mode = "plan"
+        assert orchestrator_template_request(mut o, TemplateReq { action: "ask", id: id.clone(), text: "x" }, 1).is_err()
+    }
 }

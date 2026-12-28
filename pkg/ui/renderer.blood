@@ -119,6 +119,20 @@ fn component_rendered_outer_radius(surf: flesh.a2ui.Surface, comp: flesh.a2ui.Co
     }
 }
 
+/// Whether `id` lies somewhere inside `outer`.
+fn component_inside(s: FleshState, surface_id: str, id: str, outer: str) -> bool {
+    let found = if is_preview(surface_id) { s.tpl.preview.clone() } else { flesh.a2ui.store_get_surface(s.orch.store, surface_id) }
+    let .Some(surf) = found else { return false }
+    component_holds(surf, outer, id, 0u64)
+}
+
+fn component_holds(surf: flesh.a2ui.Surface, outer: str, id: str, depth: u64) -> bool {
+    if depth > 16u64 { return false }
+    let .Some(c) = flesh.a2ui.surface_find_component(surf, outer) else { return false }
+    for child in c.children { if child == id || component_holds(surf, child, id, depth + 1u64) { return true } }
+    false
+}
+
 fn render_editable_wrap(
     mut v: ui.View<Msg>,
     th: Theme,
@@ -133,14 +147,14 @@ fn render_editable_wrap(
     let pref = flesh.agents.orchestrator_ui_pref_status(s.orch, sid, cid)
     let is_locked = pref == "locked"
     let is_liked = pref == "liked"
-    let is_hovered = s.edit_mode && s.edit_hover_surface == sid && s.edit_hover_comp == cid
+    let is_hovered = surface_editing(s, sid) && s.edit_hover_surface == sid && s.edit_hover_comp == cid
     let wheel_chat = chat_wheel_active(s)
     let w_sizing = if inline_w { ui.Sizing.Hug } else { ui.Sizing.Fill }
 
     // Outside edit mode: show subtle concentric curation rim for locked/liked elements,
     // and attach a zero-overhead right-click hook so ANY workspace element can be curated
     // directly via the generalized radial context menu without entering Edit Mode!
-    if !s.edit_mode {
+    if !surface_editing(s, sid) {
         let s_rc = sid.clone()
         let c_rc = cid.clone()
         let act_idx_rc = s.orch.active_idx
@@ -248,7 +262,8 @@ fn render_editable_wrap(
             // 0 = Top-Left, 1 = Top-Right, 2 = Bottom-Left, 3 = Bottom-Right
             let v_just = if s.edit_hover_edge >= 2u64 { ui.Justify.End } else { ui.Justify.Start }
             let h_align = if (s.edit_hover_edge & 1u64) == 1u64 { ui.Align.End } else { ui.Align.Start }
-            let ed_ov_st = v.style(ui.Style { overlay: true })
+            // It spans the element, so it must let the mouse through: otherwise the hover ends as it starts
+            let ed_ov_st = v.style(ui.Style { overlay: true, blocks_input: false })
             v.col("ed_ov", ui.Box {
                 w: .Fill
                 h: .Fill
@@ -268,28 +283,30 @@ fn render_editable_wrap(
                     shadow_alpha: theme_shadow(th, 0.38f32)
                 })
                 v.row("ed_bar", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: pill_st }) { mut v =>
-                    flesh_icon_button(
-                        mut v,
-                        th,
-                        "ed_lock",
-                        "lock",
-                        "Lock ${cid}",
-                        is_locked,
-                        "bone",
-                        24.0,
-                        Msg.EditToggleLock { surface_id: sid.clone(), component_id: cid.clone() },
-                    )
-                    flesh_icon_button(
-                        mut v,
-                        th,
-                        "ed_like",
-                        "like",
-                        "Like ${cid}",
-                        is_liked,
-                        "crimson",
-                        24.0,
-                        Msg.EditToggleLike { surface_id: sid.clone(), component_id: cid.clone() },
-                    )
+                    if !is_preview(sid) {
+                        flesh_icon_button(
+                            mut v,
+                            th,
+                            "ed_lock",
+                            "lock",
+                            "Lock ${cid}",
+                            is_locked,
+                            "bone",
+                            24.0,
+                            Msg.EditToggleLock { surface_id: sid.clone(), component_id: cid.clone() },
+                        )
+                        flesh_icon_button(
+                            mut v,
+                            th,
+                            "ed_like",
+                            "like",
+                            "Like ${cid}",
+                            is_liked,
+                            "crimson",
+                            24.0,
+                            Msg.EditToggleLike { surface_id: sid.clone(), component_id: cid.clone() },
+                        )
+                    }
                     flesh_icon_button(
                         mut v,
                         th,
@@ -435,7 +452,7 @@ fn render_node(mut v: ui.View<Msg>, th: Theme, s: FleshState, surf: flesh.a2ui.S
                     render_children(mut v, th, s, surf, comp.children.clone(), depth, cell_w)
                 }
             } else {
-                let grid_inner_r = component_content_radius(surf, comp, s.edit_mode, depth)
+                let grid_inner_r = component_content_radius(surf, comp, surface_editing(s, surf.id), depth)
                 render_editable_wrap(mut v, th, s, sid, cid, key.clone(), false, grid_inner_r) { mut v =>
                     v.grid(key.clone(), ui.Box { gap: 12.0 }, cols) { mut v =>
                         render_children(mut v, th, s, surf, comp.children.clone(), depth, cell_w)
@@ -448,7 +465,7 @@ fn render_node(mut v: ui.View<Msg>, th: Theme, s: FleshState, surf: flesh.a2ui.S
     }
 
     let inline_w = is_inline_kind(comp.kind)
-    let inner_r = component_content_radius(surf, comp, s.edit_mode, depth)
+    let inner_r = component_content_radius(surf, comp, surface_editing(s, surf.id), depth)
     render_editable_wrap(mut v, th, s, sid.clone(), cid.clone(), key.clone(), inline_w, inner_r) { mut v =>
         match comp.kind {
             flesh.a2ui.ComponentKind.Card => {
@@ -542,7 +559,7 @@ fn render_node(mut v: ui.View<Msg>, th: Theme, s: FleshState, surf: flesh.a2ui.S
             }
             flesh.a2ui.ComponentKind.Button => {
                 let lbl = flesh.a2ui.surface_resolve_str(surf, comp.label)
-                let click_msg = if s.edit_mode {
+                let click_msg = if surface_editing(s, surf.id) {
                     Msg.EditNoop
                 } else {
                     Msg.A2uiAction { surface_id: sid.clone(), component_id: cid.clone() }
@@ -553,7 +570,7 @@ fn render_node(mut v: ui.View<Msg>, th: Theme, s: FleshState, surf: flesh.a2ui.S
                 let lbl = flesh.a2ui.surface_resolve_str(surf, comp.label)
                 let checked = flesh.a2ui.surface_resolve_bool(surf, comp.bind_path, comp.checked)
                 let bpath = if comp.bind_path.is_empty() { "/switches/${comp.id}" } else { comp.bind_path.clone() }
-                let click_msg = if s.edit_mode {
+                let click_msg = if surface_editing(s, surf.id) {
                     Msg.EditNoop
                 } else {
                     Msg.A2uiToggle { surface_id: sid.clone(), path: bpath, next_val: !checked }

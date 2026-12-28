@@ -35,7 +35,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
 | Package | Role |
 |---|---|
 | `pkg/a2ui` | A2UI v0.9 JSONL parser/encoder, RFC 6901 JSON Pointer data model, `SurfaceStore`, runtime lock/like curation (`store_apply_with_curation`, `store_remove_component`, `store_summarize_for_prompt`). |
-| `pkg/project` | Project stack detector (`Blood`, `Rust`, `TypeScript`, `Python`, `Nix`, `Generic`), mutable starter templates (`adaptive`, `minimal`, `agent-first`), and curation-aware incremental A2UI system prompt (`a2ui_system_prompt_with_state`). |
+| `pkg/project` | Project stack detector (`Blood`, `Rust`, `TypeScript`, `Python`, `Nix`, `Generic`), built-in workspace templates (`adaptive`, `minimal`, `agent-first`), and curation-aware incremental A2UI system prompt (`a2ui_system_prompt_with_state`). |
 | `pkg/agents` | Multi-harness CLI runner (`claude`, `antigravity`/`agy`, `opencode`, `codex`, `shell`), interruptible process-group runner (`AgentRunner.run_cancelable` via `spawn_stdout_raw`), steer/queue `Orchestrator`, inline attachment storage, skill discovery, slash/skill/`@ui` autocomplete (`compute_autocomplete`). |
 | `pkg/mesh` | Zero-account peer mesh (`flesh-pair://v1/...` single-use 256-bit key-pinned invites, audited OpenSSL Ed25519 + constant-time HMAC-SHA256 auth, unlimited nodes). |
 | `pkg/ui` | Shared responsive `pkg/ui` app (`app.blood`), A2UI renderer + Edit Workspace Mode (`renderer.blood`), Environments vector map/list (`environments.blood`), obsidian/bone/crimson theme + Bayer dithering + GPU vector icons (`theme.blood`). |
@@ -48,7 +48,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
 ## 4. Inner loop, verification & live deployment
 
 - **Unit tests (all packages):**
-  `nix run --override-input nixpkgs nixpkgs .#fhs -- -c 'blood test pkg/a2ui pkg/project pkg/agents pkg/mesh apps/daemon'`
+  `nix run --override-input nixpkgs nixpkgs .#fhs -- -c 'blood test pkg/a2ui pkg/project pkg/agents pkg/mesh pkg/ui apps/daemon'`
 - **Typecheck (all 8 packages):**
   `nix run --override-input nixpkgs nixpkgs .#fhs -- -c 'blood check'`
 - **UI-only live update (zero downtime — hot swaps `surface.wasm`):**
@@ -112,7 +112,11 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
 - **Inline Attachments:** Paperclip picker, window drag-and-drop, and clipboard `paste` upload to `POST /api/attachments/upload` (base64 decoded natively, sanitized filename, 8 MB limit, saved to `~/.cache/flesh/attachments/`). Allow attachment-only sends.
   - Attached images show a thumbnail in their chip. Clicking it grows the picture inside the composer (`ui-web/attachments.js` draws it, `zoom_step` animates it). No lightbox.
 - **Workspace Edit Mode & Incremental A2UI:**
-  - Starter templates are mutable unless curated. In Edit Mode, hover (desktop) or tap (mobile) reveals 4 edge-snapped vector icon buttons: **Lock** (hard-protected in prompt + runtime), **Like** (keep & polish only), **Change** (inserts `@ui[surface:comp] ` into composer; bare ref lets agent decide), **Remove** (instant discard via `POST /api/ui/remove`).
+  - Workspace templates live in Settings > Templates (`pkg/ui/templates.blood`, `pkg/agents/templates.blood`, `POST /api/ui/templates`). Using one replaces only the `workspace` surface and can be undone (`orchestrator_undo_workspace`); any new code that replaces a workspace must go through `swap_surfaces` so that stays true.
+  - A preview is a surface called `template:<id>`. `templates_submit` takes every message from it before anything else sees it, so nothing pressed there reaches a project or an agent. A new message that names a surface needs an arm there.
+  - Built-in templates cannot be changed, only copied. The "Template editor" subagent changes one template through `templates.edit` and never touches project files.
+  - An overlay that spans an element must have `blocks_input: false`, or the hover that shows it ends at once. Nested elements all hear the mouse, innermost first (`component_inside`).
+  - In Edit Mode, hover (desktop) or tap (mobile) reveals 4 edge-snapped vector icon buttons: **Lock** (hard-protected in prompt + runtime), **Like** (keep & polish only), **Change** (inserts `@ui[surface:comp] ` into composer; bare ref lets agent decide), **Remove** (instant discard via `POST /api/ui/remove`).
   - Always inject `store_summarize_for_prompt` via `a2ui_system_prompt_with_state` and apply agent updates through `store_apply_with_curation` so agents make targeted edits and cannot drop locked/liked subtrees.
 - **Autocomplete:** Typing `/`, `/model `, `/agent `, `/skill:`, `$`, or `@` opens inline suggestions (`compute_autocomplete`) with `ArrowUp`/`ArrowDown`/`Tab`/`Escape` wired via `v.on_key` + `flesh_has_autocomplete`.
 - **Phone / Mobile (`v.width() < 780.0f32`):**

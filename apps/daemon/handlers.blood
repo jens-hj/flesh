@@ -72,6 +72,7 @@ fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_post_route(mut b, "/api/ui/pref", ROUTE_UI_PREF)?
         add_post_route(mut b, "/api/ui/remove", ROUTE_UI_REMOVE)?
         add_post_route(mut b, "/api/ui/template", ROUTE_UI_TEMPLATE)?
+        add_post_route(mut b, "/api/ui/templates", ROUTE_UI_TEMPLATES)?
         add_post_route(mut b, "/api/attachments/upload", ROUTE_ATTACH_UPLOAD)?
         add_post_route(mut b, "/api/models/refresh", ROUTE_MODELS_REFRESH)?
         worker_get(mut b,"/api/providers/registry",ROUTE_REGISTRY)?
@@ -369,7 +370,7 @@ fn dispatch(
         if in_thread && is_peer && flesh.mesh.mesh_access_rank(access)<5 { return db_response(db_error(403,"full access required")) }
         let targeted = in_thread && (rid==ROUTE_PROMPT || rid==ROUTE_CANCEL || changes_queue(rid))
         let receipted = method_str=="POST" && (rid==ROUTE_THREAD_CREATE || rid==ROUTE_THREAD_FORK || rid==ROUTE_THREAD_ORGANIZE
-            || rid==ROUTE_PROMPT || rid==ROUTE_CANCEL || rid==ROUTE_UI_PREF || rid==ROUTE_UI_REMOVE || rid==ROUTE_UI_TEMPLATE
+            || rid==ROUTE_PROMPT || rid==ROUTE_CANCEL || rid==ROUTE_UI_PREF || rid==ROUTE_UI_REMOVE || rid==ROUTE_UI_TEMPLATE || rid==ROUTE_UI_TEMPLATES
             || rid==ROUTE_GOAL_SET || rid==ROUTE_GOAL_CLEAR || rid==ROUTE_SCHEDULES_CREATE || rid==ROUTE_SCHEDULES_CANCEL
             || rid==ROUTE_AGENTS_SPAWN || rid==ROUTE_AGENTS_MESSAGE || rid==ROUTE_QUEUE_MERGE || rid==ROUTE_QUEUE_PROMOTE)
         let receipt: Option<flesh.store.Receipt> = .None
@@ -442,7 +443,7 @@ fn dispatch(
         if method_str=="POST" && response.status<300 && Store.enabled() && (is_proxyable_workspace_route(rid) || rid==ROUTE_MCP) {
             let kind = if name=="flesh_notify_user" || rid==ROUTE_NOTIFY_SEND || rid==ROUTE_NOTIFY_DISMISS { "notify" }
                 else if rid==ROUTE_PROMPT_SECRET || rid==ROUTE_PROMPT_ANSWER || rid==ROUTE_PROMPT_APPROVE || name.starts_with("flesh_ask_user") || name.starts_with("flesh_request_") { "prompt_event" }
-                else if name=="flesh_ui_inject" || name=="flesh_html_render" || rid==ROUTE_UI_PREF || rid==ROUTE_UI_REMOVE || rid==ROUTE_UI_TEMPLATE || rid==ROUTE_MUTATE || rid==ROUTE_ACTION { "a2ui_delta" }
+                else if name=="flesh_ui_inject" || name=="flesh_html_render" || rid==ROUTE_UI_PREF || rid==ROUTE_UI_REMOVE || rid==ROUTE_MUTATE || rid==ROUTE_ACTION { "a2ui_delta" }
                 else { "thread_update" }
             let event_thread = caller.thread_id.clone()
             if rid==ROUTE_PROMPT_SECRET || rid==ROUTE_PROMPT_ANSWER || rid==ROUTE_PROMPT_APPROVE {
@@ -1223,11 +1224,23 @@ fn legacy(
             let body = try { req.json<flesh.agents.ApplyTemplateReq>()? } catch {
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid template payload"))
             }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                flesh.agents.orchestrator_apply_template(mut o, body.template.clone())
-                flesh.agents.orchestrator_snapshot(o)
+            let done: Result<flesh.agents.WorkspaceSnapshot, str> = std.sync.Shared.with_mutex(state, { mut o =>
+                if flesh.agents.orchestrator_apply_template(mut o, body.template) is .Err(why) { return .Err(why) }
+                .Ok(flesh.agents.orchestrator_snapshot(o))
             })
-            return json_ok(snap)
+            return match move done { .Ok(snap) => json_ok(snap), .Err(why) => db_response(db_error(404, why)) }
+        }
+        if rid == ROUTE_UI_TEMPLATES {
+            let body = try { req.json<flesh.agents.TemplateReq>()? } catch {
+                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid template payload"))
+            }
+            let now_u = flesh.mesh.Crypto.now_unix_sec()
+            let done: Result<flesh.agents.WorkspaceSnapshot, str> = std.sync.Shared.with_mutex(state, { mut o =>
+                if flesh.agents.orchestrator_template_request(mut o, body, now_u) is .Err(why) { return .Err(why) }
+                .Ok(flesh.agents.orchestrator_snapshot(o))
+            })
+            if body.action == "ask" { let _ = wakeup.try_send(2u64) }
+            return match move done { .Ok(snap) => json_ok(snap), .Err(why) => db_response(db_error(400, why)) }
         }
         if rid == ROUTE_ATTACH_UPLOAD {
             let body = try { req.json<flesh.agents.UploadAttachmentReq>()? } catch {

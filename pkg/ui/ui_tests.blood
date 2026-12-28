@@ -31,9 +31,9 @@ test "headless pkg/ui renders A2UI workspace, model switcher, and settings view"
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         assert s.orch.store.surfaces.len() == 3
 
-        // Toggle composer agent picker and switch agent
+        // One picker holds agents and models
         handle_msg(mut s, Msg.ToggleAgentPicker, mut cmds)
-        assert s.show_agent_picker
+        assert s.show_model_picker
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         handle_msg(mut s, Msg.SelectAgent(flesh.agents.AgentKind.Antigravity), mut cmds)
         assert !s.show_agent_picker
@@ -58,6 +58,11 @@ test "headless pkg/ui renders A2UI workspace, model switcher, and settings view"
         assert s.edit_mode
         handle_msg(mut s, Msg.EditHover { surface_id: "workspace", component_id: "hero_card", rx: 85i64, ry: 85i64 }, mut cmds)
         assert s.edit_hover_edge == 3u64
+        // What lies around the hovered element also hears the mouse, and must not take over
+        if flesh.a2ui.store_get_surface(s.orch.store, "workspace") is .Some(ws) {
+            handle_msg(mut s, Msg.EditHover { surface_id: "workspace", component_id: ws.root_id, rx: 50i64, ry: 50i64 }, mut cmds)
+        }
+        assert s.edit_hover_comp == "hero_card"
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
         handle_msg(mut s, Msg.EditToggleLock { surface_id: "workspace", component_id: "hero_card" }, mut cmds)
@@ -146,8 +151,8 @@ test "business mode renders, hides the Flesh tab, and never swells" {
         let sh = ui.FakeShell {}
         let cmds = ui.Cmds.new<Msg>()
 
-        handle_msg(mut s, Msg.OpenSettings(5u64), mut cmds)
-        assert settings_tab_shown(s) == 5u64
+        handle_msg(mut s, Msg.OpenSettings(6u64), mut cmds)
+        assert settings_tab_shown(s) == 6u64
         handle_msg(mut s, Msg.SetThemeMode("light"), mut cmds)
         assert s.orch.settings.theme_mode == "light"
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
@@ -163,8 +168,9 @@ test "business mode renders, hides the Flesh tab, and never swells" {
         // Unknown values fall back to dark instead of being stored
         handle_msg(mut s, Msg.SetThemeMode("sepia"), mut cmds)
         assert s.orch.settings.theme_mode == "dark"
+        // Appearance, where the switch is, stays open
         handle_msg(mut s, Msg.SetNoGore(false), mut cmds)
-        assert settings_tab_shown(s) == 5u64
+        assert settings_tab_shown(s) == 4u64
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     }
 }
@@ -244,4 +250,45 @@ test "phase 3/4/5 UI: MCP tab, ACP registry, orthogonal modes, PR badge, and pee
         handle_msg(mut s, Msg.SelfUpdateCancel, mut cmds)
         assert s.self_update_modal.is_none()
     }
+}
+
+test "a template preview reaches neither the project nor an agent" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let s = state_demo()
+        s.show_settings = true
+        s.settings_tab = TEMPLATES_TAB
+        templates_sync(mut s)
+        assert s.tpl.cards.len() == flesh.agents.builtin_templates().len()
+        let (opened, _) = templates_submit(mut s, Msg.Template(TemplateMsg.Toggle("agent-first")))
+        assert opened && s.tpl.open
+        let before = flesh.a2ui.store_export_jsonl(s.orch.store)
+        let .Some(surf) = s.tpl.preview.clone() else { assert false; return }
+        let pressed = 0u64
+        for c in surf.components {
+            if c.kind != flesh.a2ui.ComponentKind.Button { continue }
+            let (done, rpc) = templates_submit(mut s, Msg.A2uiAction { surface_id: surf.id.clone(), component_id: c.id.clone() })
+            assert done && rpc.is_none()
+            assert s.tpl.said.starts_with("In a project this")
+            pressed += 1u64
+        }
+        assert pressed > 0u64
+        // Switches and fields change the preview only
+        let (typed, no_rpc) = templates_submit(mut s, Msg.A2uiFieldInput { surface_id: surf.id.clone(), path: "/note", value: "hi" })
+        assert typed && no_rpc.is_none()
+        assert flesh.a2ui.store_export_jsonl(s.orch.store) == before
+        assert !s.orch.is_running && s.orch.message_queue.is_empty()
+        // The same press in the project itself is not the library's business
+        let (taken, _) = templates_submit(mut s, Msg.A2uiAction { surface_id: "workspace", component_id: "x" })
+        assert !taken
+    }
+}
+
+test "a refused request to the template editor gives the text back" {
+    let s = state_demo()
+    s.tpl.open_id = "tpl-1"
+    s.tpl.ask.set("make it red")
+    let (_, rpc) = templates_submit(mut s, Msg.Template(TemplateMsg.Ask))
+    assert rpc.is_some() && s.tpl.ask.value.is_empty()
+    templates_failed(mut s, "Plan mode is on")
+    assert s.tpl.ask.value == "make it red"
 }

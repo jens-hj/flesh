@@ -48,7 +48,6 @@ pub enum Msg {
     ToggleAddProject
     AddProjectPathInput(ui.FieldChange)
     SubmitAddProject
-    AddDemoProject(flesh.project.Kind)
     OpenImportProjects
     CloseImportProjects
     ImportRescan
@@ -174,6 +173,7 @@ pub enum Msg {
     EditRemoveElement { surface_id: str, component_id: str }
     ApplyStarterTemplate(str)
     EditNoop
+    Template(TemplateMsg)
     RequestAttachFile
     AddAttachment(flesh.agents.AttachmentRef)
     RemoveAttachment(str)
@@ -418,7 +418,7 @@ pub struct FleshState {
     pub acp_probe_current: bool = false
     pub picker_search_field: ui.TextField = ui.TextField {}
     pub edit_mode: bool = false
-    pub pending_confirm_tpl: str = ""
+    pub tpl: TemplatesView = TemplatesView {}
     pub edit_hover_surface: str = ""
     pub edit_hover_comp: str = ""
     pub edit_hover_edge: u64 = 1
@@ -922,13 +922,13 @@ pub fn settings_project_has_override(s: FleshState, project_id: str) -> bool {
     false
 }
 
-/// Settings tab actually shown: the fluid tab (5) does not exist in Business mode.
+/// Settings tab actually shown: the fluid tab (6) does not exist in Business mode.
 pub fn settings_tab_shown(s: FleshState) -> u64 {
     settings_tab_clamped(s, s.settings_tab)
 }
 
 fn settings_tab_clamped(s: FleshState, tab: u64) -> u64 {
-    if s.orch.settings.no_gore && tab >= 5u64 { 4u64 } else { tab }
+    if s.orch.settings.no_gore && tab > TEMPLATES_TAB { 4u64 } else { tab }
 }
 
 pub fn settings_read_active(s: FleshState) -> flesh.agents.HarnessSettings {
@@ -1622,6 +1622,11 @@ fn change_title(action: str) -> str {
         "model.select" => "chose a model"
         "mcp.save" => "saved an MCP server"
         "ui.template" => "applied a workspace template"
+        "ui.undo" => "brought the earlier workspace back"
+        "templates.save" => "saved a workspace template"
+        "templates.copy" => "copied a workspace template"
+        "templates.edit" => "changed a workspace template"
+        "templates.delete" => "deleted a workspace template"
         "ui.press" => "pressed a button in a panel"
         "machines.invite" => "created a pairing link"
         "machines.link" => "changed what a machine may do"
@@ -2179,7 +2184,7 @@ fn draw_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
     v.col("settings_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         // Settings header bar (embeds Machine & Project scope directly on tabs 1-4, no duplicate card!)
         let hdr_st = style_header_bar(mut v, th)
-        // Fixed height: the scope pills only exist on tabs 1-4, so a hugging bar would shift the whole page
+        // Fixed height: the scope pills only exist on some tabs, so a hugging bar would shift the whole page
         v.row("s_topbar", ui.Box { h: .Fixed(if is_mobile { 52.0f32 } else { 56.0f32 }), align: .Center, justify: .SpaceBetween, gap: 10.0, style: hdr_st }) { mut v =>
             v.row("s_tl", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
                 v.text("s_title", "Settings", title_st)
@@ -2187,7 +2192,7 @@ fn draw_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                     flesh_badge(mut v, th, "s_tag", if th.no_gore { "WORKSPACE" } else { "FLESH HARNESS" }, "accent")
                 }
             }
-            if !is_mobile && stab != 0u64 {
+            if !is_mobile && stab != 0u64 && stab != TEMPLATES_TAB {
                 draw_settings_header_scope(s, mut v, th, false)
             }
             flesh_button(mut v, th, "s_close", if is_mobile { "Back" } else { "Back to Workspace" }, "secondary", Msg.CloseSettings)
@@ -2201,7 +2206,7 @@ fn draw_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                 pad: ui.Insets.xy(8.0, 7.0)
             })
             v.row("s_mob_tabs", ui.Box { w: .Fill, gap: 4.0, align: .Center, style: mtab_st }) { mut v =>
-                let m_tabs: Vec<str> = ["Mesh", "Models", "MCP", "Skills", "Style"]
+                let m_tabs: Vec<str> = ["Mesh", "Models", "MCP", "Skills", "Style", "Templates"]
                 if !th.no_gore { m_tabs.push("Flesh") }
                 for i in 0..m_tabs.len() {
                     let is_sel = stab == i
@@ -2221,7 +2226,7 @@ fn draw_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                 }
             }
             v.rect("s_msep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
-            if stab != 0u64 {
+            if stab != 0u64 && stab != TEMPLATES_TAB {
                 let msc_st = v.style(ui.Style {
                     bg: .Some(th.bg_header)
                     pad: ui.Insets.xy(10.0, 6.0)
@@ -2241,8 +2246,8 @@ fn draw_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                     h: .Fill
                     pad: ui.Insets { top: 22.0, left: 22.0, right: 0.0, bottom: 22.0 }
                 }) { mut v =>
-                    let nav_labels: Vec<str> = ["Environments", "Models & Harnesses", "MCP Servers", "Skills & Commands", "Appearance & Layout"]
-                    let nav_icons: Vec<str> = ["environments", "models", "mcp", "skills", "appearance"]
+                    let nav_labels: Vec<str> = ["Environments", "Models & Harnesses", "MCP Servers", "Skills & Commands", "Appearance & Layout", "Templates"]
+                    let nav_icons: Vec<str> = ["environments", "models", "mcp", "skills", "appearance", "templates"]
                     if !th.no_gore {
                         nav_labels.push("Flesh")
                         nav_icons.push("flesh")
@@ -2859,9 +2864,9 @@ fn draw_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
 
                     let to_drift = setting_drift_for(s, act_settings, "agent_timeout_sec")
                     let adv_sub = if to_drift.is_some() {
-                        "Projects storage directory, agent timeout (out of sync), & demo workspace presets"
+                        "Projects storage directory & agent timeout (out of sync)"
                     } else {
-                        "Projects storage directory & demo workspace presets"
+                        "Projects storage directory & agent timeout"
                     }
                     flesh_advanced_card(
                         mut v,
@@ -2923,16 +2928,11 @@ fn draw_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                             },
                         )
                         v.text_box("to_hint", "Unlimited by default — always ignored when a persistent goal is active.", .Fill, .Hug, muted_st)
-                        flesh_divider(mut v, th, "lay_adv_div2")
-                        v.text_box("gr_lbl", "DEMO WORKSPACES", .Fill, .Hug, sec_st)
-                        v.row("graft_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                            flesh_button(mut v, th, "g_rs", "+ Rust Workspace", "secondary", Msg.AddDemoProject(flesh.project.Kind.Rust))
-                            flesh_button(mut v, th, "g_ts", "+ TypeScript Workspace", "secondary", Msg.AddDemoProject(flesh.project.Kind.TypeScript))
-                            flesh_button(mut v, th, "g_py", "+ Python Workspace", "secondary", Msg.AddDemoProject(flesh.project.Kind.Python))
-                        }
                     }
+                } else if stab == TEMPLATES_TAB {
+                    draw_templates_tab(s, mut v, th, is_mobile)
                 } else {
-                    // Tab 4: Flesh — Live viscous fluid & organic ambient controls
+                    // Tab 6: Flesh — Live viscous fluid & organic ambient controls
                     let seep_pct = if act_settings.blood_seep_speed_pct > 100u64 { 100u64 } else { act_settings.blood_seep_speed_pct }
                     let spread_pct = if act_settings.blood_fade_reach_pct > 100u64 { 100u64 } else { act_settings.blood_fade_reach_pct }
                     let seep_drift = setting_drift_for(s, act_settings, "blood_seep_speed_pct")
@@ -4662,6 +4662,8 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     draw_workspace_pane_bar(s, mut v, th, is_mobile)
                 }
 
+                if s.active_subagent_id.is_empty() && !s.raw_chat_mode { draw_undo_strip(s, mut v, th, is_mobile) }
+
                 // Edit Workspace curation banner (smooth slide-down open/close)
                 if s.edit_mode || s.edit_banner_t > 0.006f32 {
                     let eb_t = if s.edit_mode && s.edit_banner_t < 0.04f32 { 0.04f32 } else { s.edit_banner_t }
@@ -4690,12 +4692,8 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                     flesh_button(mut v, th, "eb_done", "Done", "secondary", Msg.ToggleEditMode)
                                 }
                                 v.row("eb_tpl", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                                    let mc_ad = s.pending_confirm_tpl == "adaptive"
-                                    let mc_mn = s.pending_confirm_tpl == "minimal"
-                                    let mc_af = s.pending_confirm_tpl == "agent-first"
-                                    flesh_button(mut v, th, "tpl_adapt", if mc_ad { "Confirm?" } else { "Adaptive" }, if mc_ad { "danger" } else if s.orch.active_template == "adaptive" { "primary" } else { "ghost" }, Msg.ApplyStarterTemplate("adaptive"))
-                                    flesh_button(mut v, th, "tpl_min", if mc_mn { "Confirm?" } else { "Minimal" }, if mc_mn { "danger" } else if s.orch.active_template == "minimal" { "primary" } else { "ghost" }, Msg.ApplyStarterTemplate("minimal"))
-                                    flesh_button(mut v, th, "tpl_af", if mc_af { "Confirm?" } else { "Agent" }, if mc_af { "danger" } else if s.orch.active_template == "agent-first" { "primary" } else { "ghost" }, Msg.ApplyStarterTemplate("agent-first"))
+                                    flesh_button(mut v, th, "tpl_open", "Templates", "ghost", Msg.OpenSettings(TEMPLATES_TAB))
+                                    if !s.orch.undo_what.is_empty() { flesh_button(mut v, th, "tpl_undo", undo_label(s), "ghost", Msg.Template(TemplateMsg.Undo)) }
                                 }
                             }
                         } else {
@@ -4706,13 +4704,8 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                     v.text("eb_info", "Hover any element to Lock · Like · Change · Remove  ($locked_cnt locked · $liked_cnt liked)", muted_st)
                                 }
                                 v.row("eb_r", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                                    v.text("tpl_l", "TEMPLATE:", sec_st)
-                                    let c_ad = s.pending_confirm_tpl == "adaptive"
-                                    let c_mn = s.pending_confirm_tpl == "minimal"
-                                    let c_af = s.pending_confirm_tpl == "agent-first"
-                                    flesh_button(mut v, th, "tpl_adapt", if c_ad { "Confirm Adaptive?" } else { "Adaptive" }, if c_ad { "danger" } else if s.orch.active_template == "adaptive" { "primary" } else { "ghost" }, Msg.ApplyStarterTemplate("adaptive"))
-                                    flesh_button(mut v, th, "tpl_min", if c_mn { "Confirm Minimal?" } else { "Minimal" }, if c_mn { "danger" } else if s.orch.active_template == "minimal" { "primary" } else { "ghost" }, Msg.ApplyStarterTemplate("minimal"))
-                                    flesh_button(mut v, th, "tpl_af", if c_af { "Confirm Agent-First?" } else { "Agent-First" }, if c_af { "danger" } else if s.orch.active_template == "agent-first" { "primary" } else { "ghost" }, Msg.ApplyStarterTemplate("agent-first"))
+                                    if !s.orch.undo_what.is_empty() { flesh_button(mut v, th, "tpl_undo", undo_label(s), "ghost", Msg.Template(TemplateMsg.Undo)) }
+                                    flesh_button(mut v, th, "tpl_open", "Templates", "ghost", Msg.OpenSettings(TEMPLATES_TAB))
                                     flesh_button(mut v, th, "eb_done", "Done", "secondary", Msg.ToggleEditMode)
                                 }
                             }
@@ -6483,24 +6476,6 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                 "sb_toggle" => handle_msg(mut s, Msg.ToggleSidebarCollapse, mut _cmds)
                 "sb_archived" => handle_msg(mut s, Msg.ToggleShowArchivedProjects, mut _cmds)
                 "sb_import" => handle_msg(mut s, Msg.OpenImportProjects, mut _cmds)
-                "tpl_adaptive" => {
-                    if proj_idx != s.orch.active_idx && proj_idx < s.orch.projects.len() {
-                        flesh.agents.orchestrator_select_project(mut s.orch, proj_idx)
-                    }
-                    handle_msg(mut s, Msg.ApplyStarterTemplate("adaptive"), mut _cmds)
-                }
-                "tpl_minimal" => {
-                    if proj_idx != s.orch.active_idx && proj_idx < s.orch.projects.len() {
-                        flesh.agents.orchestrator_select_project(mut s.orch, proj_idx)
-                    }
-                    handle_msg(mut s, Msg.ApplyStarterTemplate("minimal"), mut _cmds)
-                }
-                "tpl_agent_first" => {
-                    if proj_idx != s.orch.active_idx && proj_idx < s.orch.projects.len() {
-                        flesh.agents.orchestrator_select_project(mut s.orch, proj_idx)
-                    }
-                    handle_msg(mut s, Msg.ApplyStarterTemplate("agent-first"), mut _cmds)
-                }
                 "sub_open" => handle_msg(mut s, Msg.SelectSubagent(sub_id), mut _cmds)
                 "sub_unarch" => handle_msg(mut s, Msg.SubagentUnarchive(sub_id), mut _cmds)
                 "sub_arch" => handle_msg(mut s, Msg.SubagentArchive(sub_id), mut _cmds)
@@ -6879,17 +6854,6 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         Msg.ImportShowMore => import_handle_msg(mut s, Msg.ImportShowMore)
         Msg.ImportSubmit => import_handle_msg(mut s, Msg.ImportSubmit)
         Msg.ImportDismissNotice => import_handle_msg(mut s, Msg.ImportDismissNotice)
-        Msg.AddDemoProject(kind) => {
-            let n = s.orch.projects.len() + 1
-            let slug = flesh.project.project_kind_slug(kind)
-            let prof = flesh.project.sample_profile("${slug}-app-${n}", "~/projects/${slug}-app-${n}", kind)
-            s.orch.projects.push(move prof)
-            let idx = s.orch.projects.len() - 1
-            flesh.agents.orchestrator_select_project(mut s.orch, idx)
-            s.active_surface_tab = 0
-            s.show_settings = false
-            s.status_banner = "${if s.orch.settings.no_gore { "Created" } else { "Grafted" }} & adapted ${flesh.project.project_kind_label(kind)} workspace"
-        }
         Msg.SelectProvider(id) => pick_provider(mut s, id, "")
         Msg.SelectProviderModel { id, model } => {
             pick_provider(mut s, id, model)
@@ -7109,6 +7073,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.show_settings = true
             s.show_project_settings = false
             s.settings_tab = settings_tab_clamped(s, tab)
+            templates_sync(mut s)
             s.projects_base_field = ui.TextField { value: s.orch.settings.projects_base_dir.clone() }
             s.show_agent_picker = false
             s.show_model_picker = false
@@ -7170,6 +7135,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         }
         Msg.SelectSettingsTab(tab) => {
             s.settings_tab = settings_tab_clamped(s, tab)
+            templates_sync(mut s)
             s.show_settings_project_menu = false
             s.show_settings_machine_menu = false
         }
@@ -7763,6 +7729,8 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         }
         Msg.EditHover { surface_id, component_id, rx, ry } => {
             let same = s.edit_hover_surface == surface_id && s.edit_hover_comp == component_id
+            // The mouse is over an element and everything around it, and each of them says so: the innermost counts
+            if !same && s.edit_hover_surface == surface_id && component_inside(s, surface_id, s.edit_hover_comp, component_id) { return }
             if !same {
                 let near_right = rx >= 50i64
                 let near_bottom = ry >= 50i64
@@ -7822,17 +7790,16 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.status_banner = "Discarded ${surface_id}:${component_id} immediately"
         }
         Msg.ApplyStarterTemplate(tpl) => {
-            if s.edit_mode && s.pending_confirm_tpl != tpl {
-                s.pending_confirm_tpl = tpl.clone()
-                s.status_banner = "Click again to confirm replacing workspace with '$tpl' template"
-            } else {
-                s.pending_confirm_tpl = ""
-                flesh.agents.orchestrator_apply_template(mut s.orch, tpl.clone())
-                s.edit_hover_surface = ""
-                s.edit_hover_comp = ""
-                s.status_banner = "Applied '$tpl' starter template — everything is mutable unless locked"
-            }
+            let name = flesh.agents.template_name(s.orch, tpl)
+            handle_msg(mut s, Msg.ProjectOpenWorkspace(s.orch.active_idx), mut _cmds)
+            s.edit_mode = false
+            s.active_subagent_id = ""
+            s.edit_hover_surface = ""
+            s.edit_hover_comp = ""
+            s.status_banner = "Using the template $name"
         }
+        // Done by templates_submit, above
+        Msg.Template(_) => {}
         Msg.EditNoop => {}
         Msg.RequestAttachFile => {
             s.status_banner = "Choose files, drag & drop onto window, or paste images with Ctrl+V"
@@ -8026,6 +7993,10 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.orch.user_prompts = snap.user_prompts
             s.orch.approval_rules = snap.approval_rules
             s.orch.agent_changes = snap.agent_changes
+            s.orch.templates = snap.templates
+            s.orch.undo_what = snap.undo_what
+            s.orch.undo_done = snap.undo_done
+            templates_sync(mut s)
             s.orch.schedules = snap.schedules
             s.orch.notifications = snap.notifications
             s.orch.usage = snap.usage

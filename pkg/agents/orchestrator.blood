@@ -47,6 +47,11 @@ pub struct WorkspaceSnapshot {
     pub user_prompts: Vec<UserPromptItem> = []
     pub approval_rules: Vec<ApprovalRule> = []
     pub agent_changes: Vec<AgentChange> = []
+    pub templates: Vec<WorkspaceTemplate> = []
+    /// The template or reset that can be undone in this project, e.g. "template Minimal"; empty when there is none
+    pub undo_what: str = ""
+    /// It was undone, so it can be redone
+    pub undo_done: bool = false
     pub schedules: Vec<ScheduledTask> = []
     pub notifications: Vec<UserNotification> = []
     pub attachment_dir: str = ".flesh-attachments"
@@ -242,6 +247,12 @@ pub struct Orchestrator {
     pub next_prompt_seq: u64 = 1
     pub approval_rules: Vec<ApprovalRule> = []
     pub agent_changes: Vec<AgentChange> = []
+    pub templates: Vec<WorkspaceTemplate> = []
+    pub next_template_id: u64 = 1
+    /// Remote clients only: what the last daemon snapshot said can be undone
+    pub undo_what: str = ""
+    pub undo_done: bool = false
+    pub workspace_undos: Vec<WorkspaceUndo> = []
     pub next_approval_rule_seq: u64 = 1
     pub schedules: Vec<ScheduledTask> = []
     pub next_schedule_seq: u64 = 1
@@ -2071,6 +2082,7 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str, stored
     let (custom_providers, provider_prefs, provider_secrets) = load_saved_providers(home_dir, mut logs)
     let provider_probes = probe_providers(custom_providers)
     let saved_scheds = load_saved_schedules(home_dir)
+    let (templates, next_template_id) = load_templates(home_dir)
     let next_sched_seq = 1u64
     for item in saved_scheds { next_sched_seq = next_after_id(next_sched_seq, item.id) }
     let o = Orchestrator {
@@ -2098,6 +2110,9 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str, stored
         project_goals: move saved_goals
         approval_rules: move saved_rules
         agent_changes: load_agent_changes(home_dir)
+        templates: move templates
+        next_template_id
+        workspace_undos: load_workspace_undos(home_dir)
         next_approval_rule_seq: next_rule_seq
         schedules: move saved_scheds
         next_schedule_seq: next_sched_seq
@@ -2279,27 +2294,6 @@ pub fn orchestrator_inject_ui(mut o: Orchestrator, spec: flesh.a2ui.UiInjectSpec
         orchestrator_persist_active_workspace(mut o)
     }
     r
-}
-
-pub fn orchestrator_apply_template(mut o: Orchestrator, template_id: str) needs { std.sys.Fs } {
-    let prev_rev = o.store.revision
-    o.active_template = template_id.clone()
-    o.ui_prefs = []
-    o.removed_ui_ids = []
-    let prof = orchestrator_active_profile(o)
-    let m = model_display_label(o.active_agent, orchestrator_active_model(o))
-    o.logs.push("Applied starter template -> $template_id")
-    o.store = flesh.project.synthesize_workspace_template(
-        prof,
-        template_id,
-        "${agent_label(o.active_agent)} · $m",
-        "Ready",
-        o.logs,
-    )
-    if o.store.revision <= prev_rev {
-        o.store.revision = prev_rev + 1u64
-    }
-    orchestrator_persist_active_workspace(mut o)
 }
 
 fn expand_bare_ui_ref_prompt(raw: str) -> str {
@@ -2500,20 +2494,6 @@ pub fn orchestrator_set_project_archived(mut o: Orchestrator, path: str, archive
         }
     }
     o.logs.push(if archived { "Archived project: $resolved" } else { "Restored project: $resolved" })
-}
-
-pub fn orchestrator_reset_workspace(mut o: Orchestrator) needs { std.sys.Fs } {
-    let prev_rev = o.store.revision
-    o.ui_prefs = []
-    o.removed_ui_ids = []
-    o.active_template = "adaptive"
-    let prof = orchestrator_active_profile(o)
-    o.logs.push("Reset workspace layout for ${prof.name}")
-    orchestrator_rebuild_surfaces(mut o, "Ready")
-    if o.store.revision <= prev_rev {
-        o.store.revision = prev_rev + 1u64
-    }
-    orchestrator_persist_active_workspace(mut o)
 }
 
 pub fn orchestrator_select_project(mut o: Orchestrator, idx: u64) {
@@ -3835,6 +3815,8 @@ pub fn mesh_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
         if p.status != "pending" { p.questions = [] }
     }
     snap.agent_changes = []
+    snap.templates = []
+    snap.undo_what = ""
     for node in mut snap.subagents { redact_agent(mut node) }
     for msg in mut snap.queue {
         msg.prompt = ""
@@ -3851,6 +3833,7 @@ pub fn mesh_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
 
 pub fn orchestrator_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
     let prof = orchestrator_active_profile(o)
+    let undo = workspace_undo_for(o, prof.id)
     let visible = o.active_job_project_id.is_empty() || prof.id == o.active_job_project_id
     let dtos: Vec<ProjectDto> = []
     for i in 0..o.projects.len() {
@@ -3900,6 +3883,9 @@ pub fn orchestrator_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
         user_prompts: o.user_prompts.clone()
         approval_rules: o.approval_rules.clone()
         agent_changes: o.agent_changes.clone()
+        templates: o.templates.clone()
+        undo_what: if undo is .Some(u) { u.what.clone() } else { "" }
+        undo_done: if undo is .Some(u) { u.undone } else { false }
         schedules: o.schedules.clone()
         notifications: o.notifications.clone()
         providers: orchestrator_provider_states(o)

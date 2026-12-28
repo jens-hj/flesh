@@ -74,9 +74,13 @@ export async function openPage(width, height) {
     },
     /** Presses `left` px to the left of the first control with this text; icons and rows carry no text themselves. */
     press(name, left = 0) {
-      const c = page.draw().controls.find(x => x.name === name)
+      const c = page.draw().controls.find(x => x.name === name || x.value === name)
       if (!c) throw Error(`No button "${name}"`)
-      const [x, y] = [c.rect[0] + c.rect[2] / 2 - left, c.rect[1] + c.rect[3] / 2].map(v => Math.round(v * 16))
+      page.tap(c.rect[0] + c.rect[2] / 2 - left, c.rect[1] + c.rect[3] / 2)
+    },
+    tap(...at) {
+      const [x, y] = at.map(v => Math.round(v * 16))
+      page.draw()
       ui.step(now += 16, EV.move, 0, x, y); ui.step(now += 16, EV.down, 0, x, y); ui.step(now += 16, EV.up, 0, x, y)
     },
     close: () => ui.close(),
@@ -86,19 +90,23 @@ export async function openPage(width, height) {
 }
 
 const snapshot = JSON.parse(readFileSync(here('fixtures/corners.json'), 'utf8'))
+// The gear carries no text
+const openTemplate = (p, w, h) => { p.tap(...(w < 780 ? [w - 25, 24] : [230, h - 30])); p.press('Templates'); p.press('Try the template Adaptive') }
 const screens = [
   ['workspace, 1300 px', 1300, 860, () => {}],
   ['open schedule, 1300 px', 1300, 860, p => p.press('Cancel', 300)],
   ['editing a queued message, 1300 px', 1300, 860, p => p.press('Force Send', 62)],
+  ['open template, 1300 px', 1300, 860, openTemplate],
   ['workspace, phone', 400, 820, () => {}],
   ['editing a queued message, phone', 400, 820, p => p.press('Force Send', 62)],
+  ['open template, phone', 400, 820, openTemplate],
 ]
 let bad = 0, checked = 0
 for (const [name, w, h, act] of screens) {
   const page = await openPage(w, h)
   if (page.send('flesh_apply_snapshot', snapshot) === 0) throw Error('The page refused the test data')
   page.send('flesh_set_clock', { now: 1800000000, offset_min: 60 })
-  act(page)
+  act(page, w, h)
   const frame = page.draw(), all = boxes(frame.quads, frame.count), wrong = mismatches(all)
   if (list) for (const b of all) console.log(name, b.i, [b.x, b.y, b.w, b.h].map(Math.round).join(), 'r', b.r.join())
   checked += all.length; bad += wrong.length

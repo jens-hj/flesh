@@ -75,7 +75,14 @@ fn control_actions() -> Vec<ControlAction> {
         act("queue.resume","/api/agent/queue/resume","full"),
         own("goal.set","/api/goal/set","full","text"),
         own("goal.clear","/api/goal/clear","full"),
-        own("ui.template","/api/ui/template","full","template: adaptive|minimal|agent-first; replaces the workspace"),
+        own("ui.template","/api/ui/template","full","template: adaptive|minimal|agent-first, or an id from templates.list; replaces the workspace tab and leaves other tabs alone"),
+        own("ui.undo","/api/ui/templates","full","undoes the last ui.template or ui.reset; again to redo"),
+        own("templates.list","","read","the saved workspace layouts"),
+        own("templates.read","","read","id; its components and data"),
+        own("templates.save","/api/ui/templates","change","name, note?; keeps this project's workspace tab as a template"),
+        own("templates.copy","/api/ui/templates","change","id, name?; also copies a built-in one, which cannot be changed itself"),
+        own("templates.edit","/api/ui/templates","change","id, components?: A2UI components to replace or add by id, remove?: [id], data?: {key: value}, name?, note?. Use {{project_path}} and {{project_name}} for what differs per project"),
+        own("templates.delete","/api/ui/templates","full","id"),
         own("ui.pref","/api/ui/pref","full","surface_id, component_id, status: locked|liked|none"),
         own("ui.remove","/api/ui/remove","full","surface_id, component_id"),
         own("ui.reset","/api/workspace/reset","full","clears the workspace"),
@@ -280,9 +287,33 @@ fn control_args(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>
     .Ok(out)
 }
 
+fn templates_json(o: flesh.agents.Orchestrator) -> str {
+    let rows: Vec<str> = []
+    for b in flesh.agents.builtin_templates() { rows.push("{\"id\":${std.json.encode(b.id)},\"name\":${std.json.encode(b.name)},\"note\":${std.json.encode(b.note)},\"built_in\":true}") }
+    for t in o.templates { rows.push("{\"id\":${std.json.encode(t.id)},\"name\":${std.json.encode(t.name)},\"note\":${std.json.encode(t.note)},\"built_in\":false}") }
+    "[${std.text.join(rows,",")}]"
+}
+
+/// Components and data may come as JSON or as text that holds JSON.
+fn json_text(args: flesh.a2ui.JsonVal,key: str) -> str {
+    let v = flesh.a2ui.json_get_path(args,"/$key") ?? return ""
+    if v is .Str(text) { text.clone() } else { flesh.a2ui.json_encode_val(v) }
+}
+
+fn template_req(name: str,args: flesh.a2ui.JsonVal) -> flesh.agents.TemplateReq {
+    let remove: Vec<str> = []
+    if flesh.a2ui.json_get_path(args,"/remove") is .Some(v) {
+        if v is .Arr(ids) { for id in ids { remove.push(flesh.a2ui.json_val_display(id)) } } else { remove.push(flesh.a2ui.json_val_display(v)) }
+    }
+    flesh.agents.TemplateReq {
+        action: name.replace("templates.",""), id: arg(args,"id"), name: arg(args,"name"), note: arg(args,"note")
+        components: json_text(args,"components"), data: json_text(args,"data"), remove: move remove
+    }
+}
+
 /// Actions that belong to the project the agent runs in, whatever project the user is looking at.
 fn control_own(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,wakeup: std.sync.Sink<u64>,caller: flesh.agents.RunScope,
-    name: str,args: flesh.a2ui.JsonVal) -> Result<str,str> needs { std.sys.Fs } {
+    name: str,args: flesh.a2ui.JsonVal,now: u64) -> Result<str,str> needs { std.sys.Fs } {
     std.sync.Shared.with_mutex(state,{ mut o =>
         if name=="settings.read" {
             let pid = arg(args,"project_id")
@@ -296,6 +327,12 @@ fn control_own(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
                 rows.push("{\"id\":${std.json.encode(p.id)},\"name\":${std.json.encode(p.name)},\"path\":${std.json.encode(p.path)},\"archived\":${o.archived_paths.contains(p.path)}}")
             }
             return .Ok("[${std.text.join(rows,",")}]")
+        }
+        if name=="templates.list" { return .Ok(templates_json(o)) }
+        if name=="templates.read" {
+            let id = arg(args,"id")
+            for t in o.templates { if t.id==id { return .Ok(t.a2ui_jsonl.clone()) } }
+            return .Err(if flesh.agents.template_name(o,id).is_empty() { "Unknown template" } else { "Built-in templates follow the project. Copy it to get a fixed layout" })
         }
         let idx = flesh.agents.project_index(o,caller.project_id) ?? return .Err("Unknown project")
         let prev = flesh.agents.enter_project(mut o,idx)
@@ -311,9 +348,11 @@ fn control_own(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
             "goal.clear" => flesh.agents.orchestrator_clear_goal(mut o)
             "ui.reset" => flesh.agents.orchestrator_reset_workspace(mut o)
             "ui.template" => {
-                let t = arg(args,"template")
-                if t=="adaptive" || t=="minimal" || t=="agent-first" { flesh.agents.orchestrator_apply_template(mut o,t) }
-                else { result = .Err("template must be adaptive, minimal or agent-first") }
+                if flesh.agents.orchestrator_apply_template(mut o,arg(args,"template")) is .Err(e) { result = .Err("$e. See templates.list") }
+            }
+            "ui.undo" => { if flesh.agents.orchestrator_undo_workspace(mut o) is .Err(e) { result = .Err(e) } }
+            "templates.save" | "templates.copy" | "templates.edit" | "templates.delete" => {
+                result = flesh.agents.orchestrator_template_request(mut o,template_req(name,args),now)
             }
             "ui.pref" => flesh.agents.orchestrator_set_ui_pref(mut o,arg(args,"surface_id"),arg(args,"component_id"),arg(args,"status"))
             "ui.remove" => {
@@ -395,7 +434,7 @@ fn control_tool(
     let result: Result<str,str> = if action.own {
         let scope_of = caller.clone()
         if !scoped { scope_of.project_id = arg(args,"project_id") }
-        control_own(state,wakeup,scope_of,action.name,args)
+        control_own(state,wakeup,scope_of,action.name,args,flesh.mesh.Crypto.now_unix_sec())
     } else {
         let body = match control_args(state,mesh,action.name,args) { .Ok(v) => v, .Err(e) => return mcp_tool_text_result(id,e,true) }
         if action.path.starts_with("/api/a2ui/") && scoped && arg(body,"thread_id").is_empty() {
@@ -416,7 +455,7 @@ fn control_tool(
         let detail = control_detail(action,args)
         std.sync.Shared.with_mutex(state,{ mut o => flesh.agents.orchestrator_record_agent_change(mut o,caller,action.name,detail,now) })
         if Store.enabled() {
-            let saved = Store.call(DbCommand { op: "sync",event: if action.name.starts_with("ui.") { "a2ui_delta" } else { "thread_update" },thread: caller.thread_id.clone() })
+            let saved = Store.call(DbCommand { op: "sync",event: if action.name=="ui.pref" || action.name=="ui.remove" || action.name=="ui.press" || action.name=="ui.set_value" { "a2ui_delta" } else { "thread_update" },thread: caller.thread_id.clone() })
             if saved.delivered>0 { let _ = wakeup.try_send(3) }
         }
     }

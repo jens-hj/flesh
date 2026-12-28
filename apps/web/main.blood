@@ -107,18 +107,14 @@ fn execute_radial_action(
         "sb_toggle" => handle_web_msg(mut app, flesh.ui.Msg.ToggleSidebarCollapse, move cmds)
         "sb_archived" => handle_web_msg(mut app, flesh.ui.Msg.ToggleShowArchivedProjects, move cmds)
         "sb_import" => handle_web_msg(mut app, flesh.ui.Msg.OpenImportProjects, move cmds)
-        "tpl_adaptive" => {
-            app.state.pending_confirm_tpl = "adaptive"
-            handle_web_msg(mut app, flesh.ui.Msg.ApplyStarterTemplate("adaptive"), move cmds)
+        "proj_templates" => {
+            if proj_idx != active_idx && proj_idx < app.state.orch.projects.len() {
+                let c2 = handle_web_msg(mut app, flesh.ui.Msg.SelectProject(proj_idx), move cmds)
+                return handle_web_msg(mut app, flesh.ui.Msg.OpenSettings(flesh.ui.TEMPLATES_TAB), move c2)
+            }
+            handle_web_msg(mut app, flesh.ui.Msg.OpenSettings(flesh.ui.TEMPLATES_TAB), move cmds)
         }
-        "tpl_minimal" => {
-            app.state.pending_confirm_tpl = "minimal"
-            handle_web_msg(mut app, flesh.ui.Msg.ApplyStarterTemplate("minimal"), move cmds)
-        }
-        "tpl_agent_first" => {
-            app.state.pending_confirm_tpl = "agent-first"
-            handle_web_msg(mut app, flesh.ui.Msg.ApplyStarterTemplate("agent-first"), move cmds)
-        }
+        "glob_templates" => handle_web_msg(mut app, flesh.ui.Msg.OpenSettings(flesh.ui.TEMPLATES_TAB), move cmds)
         "sub_open" => handle_web_msg(mut app, flesh.ui.Msg.SelectSubagent(sub_id), move cmds)
         "sub_unarch" => handle_web_msg(mut app, flesh.ui.Msg.SubagentUnarchive(sub_id), move cmds)
         "sub_arch" => handle_web_msg(mut app, flesh.ui.Msg.SubagentArchive(sub_id), move cmds)
@@ -164,6 +160,9 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
     let (saved, change) = flesh.ui.queue_edit_submit(mut app.state, msg)
     if change is .Some(rpc) { push_outbound(mut app, rpc.endpoint, rpc.body_json) }
     if saved { return move cmds }
+    let (done, wish) = flesh.ui.templates_submit(mut app.state, msg)
+    if wish is .Some(rpc) { push_outbound(mut app, rpc.endpoint, rpc.body_json) }
+    if done { return move cmds }
     match move msg {
         flesh.ui.Msg.NavBack => {
             let prev_idx = app.state.orch.active_idx
@@ -979,12 +978,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
             }
         }
         flesh.ui.Msg.ApplyStarterTemplate(tpl) => {
-            let confirmed = !app.state.edit_mode || app.state.pending_confirm_tpl == tpl
-            if confirmed {
-                push_outbound(mut app, "/api/ui/template", std.json.encode(flesh.agents.ApplyTemplateReq {
-                    template: tpl.clone()
-                }))
-            }
+            push_outbound(mut app, "/api/ui/template", std.json.encode(flesh.agents.ApplyTemplateReq { template: tpl.clone() }))
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.ApplyStarterTemplate(tpl), mut cmds)
             }
@@ -1843,6 +1837,9 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
         sess.app.state.orch.user_prompts = snap.user_prompts.clone()
         sess.app.state.orch.approval_rules = snap.approval_rules.clone()
         sess.app.state.orch.agent_changes = snap.agent_changes.clone()
+        sess.app.state.orch.templates = snap.templates.clone()
+        sess.app.state.orch.undo_what = snap.undo_what.clone()
+        sess.app.state.orch.undo_done = snap.undo_done
         sess.app.state.orch.schedules = snap.schedules.clone()
         sess.app.state.orch.notifications = snap.notifications.clone()
         sess.app.state.orch.usage = snap.usage.clone()
@@ -1914,6 +1911,7 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
             }
             sess.app.state.pending_fleet_jump = .None
         }
+        flesh.ui.templates_sync(mut sess.app.state)
         flesh.ui.embeds_sync_descriptors(mut sess.app.state)
         sess.app.dirty = true
         if hold { 2u32 } else { 1u32 }
@@ -2376,6 +2374,7 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
     sess.app.state.activity_pill_t = apill_next
     if apill_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
     if flesh.ui.feedback_step(mut sess.app.state, dt) { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+    if flesh.ui.templates_step(mut sess.app.state, dt) { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
     if flesh.ui.schedule_step(mut sess.app.state, dt) { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
     if flesh.ui.zoom_step(mut sess.app.state, dt) { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
 
@@ -3107,6 +3106,16 @@ pub fn flesh_set_clock(handle: u64, data: [u8]) -> u32 {
 pub fn flesh_queue_edit_failed(handle: u64, data: [u8]) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     flesh.ui.queue_edit_failed(mut sess.app.state, std.text.from_utf8_slice(data) ?? "")
+    sess.app.dirty = true
+    std.hot.box_put(handle, move sess)
+    1u32
+}
+
+/// Why the daemon did not do what was asked in the template library.
+@export("flesh_templates_failed")
+pub fn flesh_templates_failed(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    flesh.ui.templates_failed(mut sess.app.state, std.text.from_utf8_slice(data) ?? "")
     sess.app.dirty = true
     std.hot.box_put(handle, move sess)
     1u32
