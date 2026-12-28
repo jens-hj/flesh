@@ -6,6 +6,7 @@ import { createMarkdownPromptOverlay, isPromptControl } from './md_editor.js'
 import { createTextSelectionOverlay } from './selection.js'
 import { createBloodFluid } from './blood_fluid.js'
 import { createRadialOverlay } from './radial_overlay.js'
+import { createModifierTracker } from './modifiers.js'
 import { createEmbedHost, isEmbedTarget } from './embeds.js'
 import { createFleetView } from './fleet.js'
 
@@ -1956,8 +1957,9 @@ export async function start(opts = {}) {
       || (document.body != null && node === document.body)
       || (document.documentElement != null && node === document.documentElement)
     const inSurface = node => !!node && (surface.contains(node) || access.contains(node) || accessOverlay.contains(node))
-    // Smooth 60fps bloody/fleshy morph driver: Steer (0.0) <-> Queue (1.0) when prompt is focused & Ctrl/Cmd held
-    let ctrlHeld = false
+    // Submit button: Queue exactly while Ctrl/Cmd is held, Steer otherwise. `flesh_set_submit_armed` decides
+    // what a click does and is set at once; the morph (0.0 -> 1.0) only animates towards it.
+    const modifiers = createModifierTracker()
     let morphCur = 0
     let morphTarget = 0
     let morphLastMs = 0
@@ -1973,7 +1975,7 @@ export async function start(opts = {}) {
       if (tornDown || ui.dead) return
       const dt = morphLastMs ? Math.min(48, Math.max(4, now - morphLastMs)) : 16
       morphLastMs = now
-      const stepAmt = dt / 320
+      const stepAmt = dt / 120
       if (morphCur < morphTarget) morphCur = Math.min(morphTarget, morphCur + stepAmt)
       else if (morphCur > morphTarget) morphCur = Math.max(morphTarget, morphCur - stepAmt)
       const br = typeof window !== 'undefined' ? window.__fleshWasm : null
@@ -1987,29 +1989,35 @@ export async function start(opts = {}) {
         morphLastMs = 0
       }
     }
+    // Typing in another field or a terminal (Ctrl+C) leaves the button alone. Focus on the canvas counts,
+    // because pressing the button itself takes focus from the prompt.
+    const ownsSubmit = () => {
+      const active = document.activeElement
+      return isPromptFocused() || !active || (!isTextTarget(active) && !isEmbedTarget(active))
+    }
     const updateMorphTarget = () => {
-      const next = (ctrlHeld && isPromptFocused()) ? 1 : 0
-      if (next !== morphTarget) {
-        morphTarget = next
-        if (!morphRaf) {
-          morphLastMs = 0
-          morphRaf = requestAnimationFrame(tickMorph)
-        }
+      if (tornDown || ui.dead) return
+      const next = (modifiers.held && ownsSubmit()) ? 1 : 0
+      if (next === morphTarget) return
+      morphTarget = next
+      const br = typeof window !== 'undefined' ? window.__fleshWasm : null
+      if (typeof br?.exports?.flesh_set_submit_armed === 'function') {
+        br.exports.flesh_set_submit_armed(br.handle, next)
+        send(EV.tick, 0, 0, 0)
+      }
+      if (!morphRaf) {
+        morphLastMs = 0
+        morphRaf = requestAnimationFrame(tickMorph)
       }
     }
-    listen(window, 'keyup', e => {
-      if (e.key === 'Control' || e.key === 'Meta' || (!e.ctrlKey && !e.metaKey)) {
-        ctrlHeld = !!(e.ctrlKey || e.metaKey)
-        updateMorphTarget()
-      }
-    })
+    const syncModifiers = e => {
+      modifiers.sync(e)
+      updateMorphTarget()
+    }
+    for (const type of ['keydown', 'keyup', 'pointermove', 'pointerdown']) listen(window, type, syncModifiers, true)
     listen(document, 'focusin', () => updateMorphTarget())
-    listen(document, 'focusout', () => setTimeout(() => { if (!tornDown && !ui.dead) updateMorphTarget() }, 0))
+    listen(document, 'focusout', () => setTimeout(updateMorphTarget, 0))
     listen(window, 'keydown', e => {
-      if (e.key === 'Control' || e.key === 'Meta' || e.ctrlKey || e.metaKey) {
-        ctrlHeld = !!(e.ctrlKey || e.metaKey)
-        updateMorphTarget()
-      }
       if (tornDown || ui.dead) return
       const inTerminalEmbed = !!e.target?.closest?.('.flesh-embed[data-kind="terminal"]')
       const inEmbed = isEmbedTarget(e.target)
@@ -2108,7 +2116,7 @@ export async function start(opts = {}) {
         if (e.key === 'Enter') {
           e.preventDefault()
           if (!e.repeat) {
-            const mods = (e.ctrlKey || e.metaKey) ? 1 : 0
+            const mods = modifiers.held ? 1 : 0
             send(ev.key, mods, 13)
           }
           return
@@ -2173,7 +2181,7 @@ export async function start(opts = {}) {
       }
     })
     listen(window, 'blur', () => {
-      ctrlHeld = false
+      modifiers.reset()
       updateMorphTarget()
       touchScroll = null
       textSel?.clear()

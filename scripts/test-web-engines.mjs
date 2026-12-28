@@ -149,6 +149,7 @@ const ev = await import(new URL('events.js', DIR))
 const at = await import(new URL('attention.js', DIR))
 const em = await import(new URL('embeds.js', DIR))
 const fl = await import(new URL('fleet.js', DIR))
+const { createModifierTracker } = await import(new URL('modifiers.js', DIR))
 const R = Object.fromEntries(await Promise.all(RENDERERS.map(async x => [x, await import(new URL(`embeds/${x}.js`, DIR))])))
 
 // ---------------------------------------------------------------------------------------- static
@@ -308,6 +309,27 @@ test('a started message leaves the queue whether the event or the send reply lan
     for (let i = 0; i < 4; i++) await c.land()
     assert.deepEqual(c.shown, { queue: [], is_running: true }, `eventFirst ${eventFirst}`)
   }
+})
+
+test('Ctrl/Cmd is held from its keydown to its keyup, whatever the event flags say', () => {
+  const m = createModifierTracker()
+  const after = (type, key, flags = {}) => { m.sync({ type, key, ctrlKey: false, metaKey: false, ...flags }); return m.held }
+  // Firefox on Wayland: a modifier's own events carry the state from before the event
+  for (const [key, flag] of [['Control', 'ctrlKey'], ['Meta', 'metaKey']]) {
+    assert.equal(after('keydown', key), true)
+    assert.equal(after('keydown', key, { [flag]: true }), true) // key repeat
+    assert.equal(after('keydown', 'Enter', { [flag]: true }), true)
+    assert.equal(after('keyup', key, { [flag]: true }), false)
+    // Everywhere else
+    assert.equal(after('keydown', key, { [flag]: true }), true)
+    assert.equal(after('keyup', key), false)
+  }
+  // A keyup lost to another window is corrected by the next event
+  after('keydown', 'Control')
+  assert.equal(after('pointermove', undefined), false)
+  after('keydown', 'Control')
+  m.reset()
+  assert.equal(m.held, false)
 })
 
 test('refresher runs one fetch at a time, keeps a full request and recovers from errors', async () => {
