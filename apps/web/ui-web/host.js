@@ -629,6 +629,9 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
           }
         }
         if (b.ariaLabel !== c.name) b.ariaLabel = c.name
+        // The canvas leaves an empty field blank. The composer shows its own hint (md_editor.js)
+        const hint = input && !isPromptControl(c) ? c.name : ''
+        if (input && b.placeholder !== hint) b.placeholder = hint
         if (input) b.syncEditor(c, frame)
         const isPlainButton = !input && c.role !== ROLE.switch
         if (isPlainButton && (c.flags & A11Y_FLAG.selectable)) b.ariaPressed = String(!!(c.flags & A11Y_FLAG.selected))
