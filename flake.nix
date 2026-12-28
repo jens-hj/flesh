@@ -44,6 +44,11 @@
                   ;;
               esac
             done
+            # `blood test` forbids inline assembly, which the Linux window library needs
+            args=()
+            for arg in "$@"; do
+              [ "$arg" = -fno-gnu-inline-asm ] || args+=("$arg")
+            done
             exec /usr/bin/clang \
               -resource-dir /usr/lib/clang/21 \
               -Wno-unused-command-line-argument \
@@ -52,7 +57,7 @@
               -L/usr/lib \
               -Wl,--dynamic-linker=${pkgs.glibc}/lib/ld-linux-x86-64.so.2 \
               -Wl,-rpath,${pkgs.glibc}/lib:${pkgs.gcc.cc.lib}/lib:/usr/lib \
-              "$@"
+              "''${args[@]}"
           '';
         in
         pkgs.buildFHSEnv {
