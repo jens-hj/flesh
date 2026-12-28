@@ -10,6 +10,7 @@ use std::{
     collections::HashMap,
     rc::Rc,
 };
+use webkit6::{WebView, prelude::*};
 
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_PATH: &str = "/StatusNotifierWatcher";
@@ -18,7 +19,7 @@ const ITEM_PATH: &str = "/StatusNotifierItem";
 const MENU: &str = "com.canonical.dbusmenu";
 const MENU_PATH: &str = "/StatusNotifierItem/Menu";
 const ICON_SIZE: i32 = 64;
-const MENU_ITEMS: [(i32, &str); 2] = [(1, "Open FLESH"), (2, "Quit")];
+const MENU_ITEMS: [(i32, &str); 3] = [(1, "Open FLESH"), (3, "Reload"), (2, "Quit")];
 
 const ITEM_XML: &str = r#"<node><interface name="org.kde.StatusNotifierItem">
 <property name="Category" type="s" access="read"/>
@@ -56,6 +57,7 @@ pub struct Tray {
     connection: gio::DBusConnection,
     app: gio::Application,
     window: glib::WeakRef<gtk4::Window>,
+    view: glib::WeakRef<WebView>,
     /// The current watcher accepted this item.
     registered: Cell<bool>,
     activation_token: RefCell<Option<String>>,
@@ -66,12 +68,14 @@ impl Tray {
     pub fn new(
         app: &gio::Application,
         window: &gtk4::Window,
+        view: &WebView,
         connection: gio::DBusConnection,
     ) -> Result<Rc<Self>> {
         let tray = Rc::new(Self {
             connection,
             app: app.clone(),
             window: window.downgrade(),
+            view: view.downgrade(),
             registered: Cell::default(),
             activation_token: RefCell::default(),
             signals: RefCell::default(),
@@ -180,6 +184,11 @@ impl Tray {
         match (id, event) {
             (1, "clicked") => self.open(),
             (2, "clicked") => self.app.quit(),
+            (3, "clicked") => {
+                if let Some(view) = self.view.upgrade() {
+                    view.reload_bypass_cache();
+                }
+            }
             _ => {}
         }
     }

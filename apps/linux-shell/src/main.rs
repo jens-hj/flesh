@@ -36,6 +36,7 @@ Usage: flesh-desktop [--server URL] [PATH | flesh-pair://v1/...] ...
 
 FLESH_SERVER_URL overrides the saved server. The default is http://127.0.0.1:8787.
 A second launch for the same server opens its arguments in the existing window.
+F5 or Ctrl+R reloads the page.
 Set FLESH_DEVTOOLS=1 to enable WebKit developer tools.
 Set FLESH_TRAY=1 (or \"tray\": true in desktop.json) for a tray icon. Closing the
 window then hides it while a system tray is available.";
@@ -292,6 +293,7 @@ fn open_window(app: &gio::Application, home: &Path, url: &Url) -> Result<gtk4::W
         .child(&view)
         .build();
     install_mouse_navigation(&window, &view);
+    install_reload_keys(&window, &view);
     install_theme_sync(&window, &view, url)?;
     let icon = gdk::Texture::from_bytes(&glib::Bytes::from_static(ICON))?;
     window.connect_realize(move |window| {
@@ -309,7 +311,7 @@ fn open_window(app: &gio::Application, home: &Path, url: &Url) -> Result<gtk4::W
 
     let tray = match connection {
         Some(connection) if server::tray_enabled(home, env::var("FLESH_TRAY").ok().as_deref()) => {
-            tray::Tray::new(app, &window, connection)
+            tray::Tray::new(app, &window, &view, connection)
                 .inspect_err(|err| eprintln!("Cannot create the tray icon: {err}"))
                 .ok()
         }
@@ -461,6 +463,33 @@ fn install_mouse_navigation(window: &gtk4::Window, view: &WebView) {
         glib::Propagation::Stop
     });
     window.add_controller(events);
+}
+
+/// WebKit returns only the keys the page did not use, so Ctrl+R still searches
+/// the shell history in a terminal.
+fn install_reload_keys(window: &gtk4::Window, view: &WebView) {
+    let keys = gtk4::EventControllerKey::new();
+    keys.set_propagation_phase(gtk4::PropagationPhase::Bubble);
+    let view = view.downgrade();
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
+        if !is_reload_key(key, modifiers) {
+            return glib::Propagation::Proceed;
+        }
+        if let Some(view) = view.upgrade() {
+            view.reload_bypass_cache();
+        }
+        glib::Propagation::Stop
+    });
+    window.add_controller(keys);
+}
+
+fn is_reload_key(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
+    let held = modifiers & gtk4::accelerator_get_default_mod_mask();
+    match key {
+        gdk::Key::F5 => held.is_empty(),
+        gdk::Key::r | gdk::Key::R => held == gdk::ModifierType::CONTROL_MASK,
+        _ => false,
+    }
 }
 
 fn install_navigation_policy(view: &WebView, origin: Origin) {
