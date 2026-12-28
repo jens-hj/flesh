@@ -198,3 +198,35 @@ fn terminal_peer_wire(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,id
         false
     }}
 }
+
+layer FeedbackForge(signed_in: bool): flesh.gitops.ForgeRunner {
+    fn run_in(repo: str,op: str,_args: flesh.a2ui.JsonVal) -> Result<str,str> {
+        if !signed_in || repo!="jens-hj/flesh" { return .Err("gh $op failed") }
+        if op=="issue_list" { return .Ok(r#"[{"number":3,"url":"https://github.com/jens-hj/flesh/issues/3","title":"Old one","state":"OPEN"}]"#) }
+        .Ok("Creating issue\nhttps://github.com/jens-hj/flesh/issues/4\n")
+    }
+}
+
+test "feedback is drafted without publishing, and only the owner can send it" {
+    assert required_rank(ROUTE_FEEDBACK_DRAFT)==6 && required_rank(ROUTE_FEEDBACK_POST)==6 && !public_route(ROUTE_FEEDBACK_POST)
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let o = flesh.agents.orchestrator_new_with_home(["/work/secret-app"],"/home/sam")
+        let state = std.sync.Shared.new_mutex(move o)
+        defer std.sync.Shared.release_mutex(move state)
+        let mesh = std.sync.Shared.new_mutex(flesh.mesh.State { local: flesh.mesh.LocalIdentity { machine_id: "m1",hostname: "desk-01",endpoint: "",fingerprint: "",pubkey_b64: "" },active_machine_id: "m1",stored_peers: [],local_os_arch: "linux/x86_64" })
+        defer std.sync.Shared.release_mutex(move mesh)
+        let ask = flesh.agents.FeedbackReq { text: "Tabs vanish on desk-01",client: "browser, Firefox 140" }
+        provide { FeedbackForge(true) } {
+            let d = feedback_draft(state,mesh,"/x/.flesh/web",ask)
+            assert d.can_post && d.title=="Tabs vanish on [machine]" && !d.by_agent
+            for line in ["- FLESH ${flesh.agents.DAEMON_VERSION}\n","- System: linux/x86_64","- Opened in: browser, Firefox 140","- Agent: "] { assert d.body.contains(line) }
+            assert !d.body.contains("secret-app") && !d.body.contains("desk-01")
+            assert tool_result(feedback_post(FeedbackPostReq { title: d.title,body: d.body })).contains("/issues/4")
+            assert feedback_post(FeedbackPostReq { title: " ",body: "x" }).status==400
+        }
+        provide { FeedbackForge(false) } {
+            assert !feedback_draft(state,mesh,"/repo/apps/web",ask).can_post
+            assert feedback_post(FeedbackPostReq { title: "a",body: "b" }).status==502
+        }
+    }
+}

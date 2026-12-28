@@ -2,6 +2,8 @@ namespace flesh.gitops
 
 pub shareable service ForgeRunner default ForgeRunner.Off {
     fn run(_cwd: str, _op: str, _args: flesh.a2ui.JsonVal) -> Result<str,str> { .Err("Forge unavailable") }
+    /// Like `run`, for a GitHub repository named in FLESH's own code. Never pass one from a request.
+    fn run_in(_repo: str, _op: str, _args: flesh.a2ui.JsonVal) -> Result<str,str> { .Err("Forge unavailable") }
 }
 pub layer ForgeRunner.Off: ForgeRunner {}
 
@@ -124,12 +126,40 @@ fn gh_args(op: str, a: flesh.a2ui.JsonVal, repo: str) -> Option<Vec<str>> {
     }
 }
 
+fn forge_env(env: Vec<(str,str)>) -> Vec<str> {
+    let vars: Vec<str> = ["GH_PROMPT_DISABLED=1","GH_HOST=github.com","NO_COLOR=1","GIT_TERMINAL_PROMPT=0"]
+    for (k,v) in env {
+        if !k.starts_with("GIT_") && k!="GH_HOST" && k!="GH_REPO" && k!="GH_PROMPT_DISABLED" && k!="NO_COLOR" { vars.push("$k=$v") }
+    }
+    vars
+}
+
+fn run_gh(cwd: str,repo: str,op: str,args: flesh.a2ui.JsonVal,vars: Vec<str>) -> Result<str,str> needs { std.sys.Process } {
+    let cmd = std.sys.command("gh")
+    if !cwd.is_empty() { cmd.cwd = cwd.clone() }
+    cmd.env = .Some(vars.clone())
+    cmd.args = gh_args(op,args,repo) ?? return .Err("Invalid forge arguments for $op")
+    cmd.args.push("--repo")
+    cmd.args.push("github.com/$repo")
+    cmd.timeout_ns = 25000000000
+    let logs = op=="ci_logs"
+    let out = std.sys.run_bytes(cmd,if logs { 24576 } else { 4194304 }) ?? return .Err("Could not run gh")
+    if out.status!=(std.sys.Exit.Code { code: 0 }) && !(logs && out.truncated && out.stdout.len()>=24576) { return .Err("gh $op failed") }
+    if !logs && out.truncated { return .Err("Forge response exceeded limit") }
+    let bytes = out.stdout
+    if logs && bytes.len()>24576 { bytes = bytes.slice(0,24576) }
+    if logs && out.truncated {
+        for _i in 0..4 {
+            if (try std.text.from_utf8(bytes)).ok() is .Some(text) { return .Ok(text) }
+            let _ = bytes.pop() ?? break
+        }
+    }
+    .Ok(std.text.from_utf8(bytes) ?? return .Err("Invalid UTF-8 from gh"))
+}
+
 pub layer ForgeRunner.Live(env: Vec<(str,str)>): ForgeRunner needs { std.sys.Process } {
     fn run(cwd: str, op: str,args: flesh.a2ui.JsonVal) -> Result<str,str> {
-        let vars: Vec<str> = ["GH_PROMPT_DISABLED=1","GH_HOST=github.com","NO_COLOR=1","GIT_TERMINAL_PROMPT=0"]
-        for (k,v) in env {
-            if !k.starts_with("GIT_") && k!="GH_HOST" && k!="GH_REPO" && k!="GH_PROMPT_DISABLED" && k!="NO_COLOR" { vars.push("$k=$v") }
-        }
+        let vars = forge_env(env)
         let git_cmd = std.sys.command("git")
         git_cmd.args = ["-C",cwd.clone(),"remote","get-url","origin"]
         git_cmd.env = .Some(vars.clone())
@@ -138,25 +168,7 @@ pub layer ForgeRunner.Live(env: Vec<(str,str)>): ForgeRunner needs { std.sys.Pro
         if origin.status!=(std.sys.Exit.Code { code: 0 }) || origin.truncated { return .Err("No git origin") }
         let (host,repo) = origin_repo(std.text.from_utf8(origin.stdout) ?? "") ?? return .Err("Unsupported forge origin")
         if host=="gitlab.com" { return .Err("GitLab origin detected. The glab adapter is unavailable.") }
-        let cmd = std.sys.command("gh")
-        cmd.cwd = cwd.clone()
-        cmd.env = .Some(move vars)
-        cmd.args = gh_args(op,args,repo) ?? return .Err("Invalid forge arguments for $op")
-        cmd.args.push("--repo")
-        cmd.args.push("github.com/$repo")
-        cmd.timeout_ns = 25000000000
-        let logs = op=="ci_logs"
-        let out = std.sys.run_bytes(cmd,if logs { 24576 } else { 4194304 }) ?? return .Err("Could not run gh")
-        if out.status!=(std.sys.Exit.Code { code: 0 }) && !(logs && out.truncated && out.stdout.len()>=24576) { return .Err("gh $op failed") }
-        if !logs && out.truncated { return .Err("Forge response exceeded limit") }
-        let bytes = out.stdout
-        if logs && bytes.len()>24576 { bytes = bytes.slice(0,24576) }
-        if logs && out.truncated {
-            for _i in 0..4 {
-                if (try std.text.from_utf8(bytes)).ok() is .Some(text) { return .Ok(text) }
-                let _ = bytes.pop() ?? break
-            }
-        }
-        .Ok(std.text.from_utf8(bytes) ?? return .Err("Invalid UTF-8 from gh"))
+        run_gh(cwd,repo,op,args,vars)
     }
+    fn run_in(repo: str, op: str,args: flesh.a2ui.JsonVal) -> Result<str,str> { run_gh("",repo,op,args,forge_env(env)) }
 }

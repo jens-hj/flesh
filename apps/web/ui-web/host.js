@@ -2019,6 +2019,8 @@ export async function start(opts = {}) {
     listen(document, 'focusout', () => setTimeout(updateMorphTarget, 0))
     listen(window, 'keydown', e => {
       if (tornDown || ui.dead) return
+      // A web dialog on top owns the keyboard
+      if (document.querySelector('dialog[open]')) return
       const inTerminalEmbed = !!e.target?.closest?.('.flesh-embed[data-kind="terminal"]')
       const inEmbed = isEmbedTarget(e.target)
       // Global FLESH app shortcuts (forwarded to Blood unless focused inside a terminal embed;

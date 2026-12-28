@@ -305,6 +305,53 @@ test "model priority ordering sets #1 enabled as default and toggles hide disabl
     }
 }
 
+test "feedback becomes an issue without private details" {
+    let facts = FeedbackFacts {
+        system: ["FLESH 0.2.0"]
+        problems: ["[Claude Code] failed: overloaded"]
+        issues: [FeedbackIssue { number: 4, title: "Queue is slow" }]
+        home: "/home/sam"
+        hosts: ["desk-01", "main"]
+    }
+    let text = "It breaks in /home/sam/work on desk-01, ask @bob.\nmain thread, key=ghp_abcdef1234567890 in task-manager-window http://desk-01.tail1.ts.net:8787"
+    let notes = feedback_notes(r#"Sure: {"title":"Queue stops","steps":["Open it","Send"],"error":"[Claude Code] failed: overloaded","duplicate":4} done"#)
+    let d = feedback_compose(text, notes, facts)
+    assert d.title == "Queue stops" && d.by_agent
+    assert d.similar == .Some(FeedbackIssue { number: 4, title: "Queue is slow" })
+    for secret in ["/home/sam", "desk-01", "@bob", "ghp_", "ts.net"] { assert !d.body.contains(secret) }
+    for kept in ["~/work", "main thread", "task-manager-window", "bob.", "Steps to reproduce (inferred by an agent)", "1. Open it\n2. Send", "failed: overloaded", "- FLESH 0.2.0"] {
+        assert d.body.contains(kept)
+    }
+
+    // The agent cannot add an error FLESH never logged, or point at an issue that is not open
+    let made_up = feedback_compose("x", .Some(FeedbackNotes { title: "t", steps: ["a"], steps_given: true, error: "boom", duplicate: 9 }), facts)
+    assert !made_up.body.contains("boom") && made_up.similar.is_none() && !made_up.body.contains("inferred")
+
+    // No answer: the user's words still make an issue
+    assert feedback_notes("I cannot help").is_none() && feedback_notes("} {").is_none() && feedback_notes("{}").is_none()
+    let plain = feedback_compose("Tabs vanish\nafter reload", .None, facts)
+    assert plain.title == "Tabs vanish" && !plain.by_agent && plain.body.contains("after reload")
+
+    assert feedback_problems(["[Codex] exited with code 1", "> [Codex · x] my error", "[subagent] @a failed: secret", "error in a reply"]) == ["[Codex] exited with code 1"]
+}
+
+test "feedback runs the selected agent without tools" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new(["/proj-a"])
+        let req = orchestrator_feedback_request(o, "write it", "/tmp/x") ?? AgentRequest { kind: AgentKind.Shell, cwd: "", prompt: "" }
+        for part in ["--tools \"\"", "--strict-mcp-config", "--permission-mode"] { assert build_command(req).args[1].contains(part) }
+        assert feedback_agent_is_confined(o) && req.cwd == "/tmp/x" && req.workspace_dirs.is_empty() && req.run_token.is_empty()
+        o.active_agent = AgentKind.Codex
+        let codex = orchestrator_feedback_request(o, "write it", "/tmp/x") ?? req
+        let codex_args = build_command(codex).args
+        assert codex_args[1].contains("--sandbox") && codex_args[codex_args.len() - 1] == "read-only"
+        o.active_agent = AgentKind.OpenCode
+        assert !feedback_agent_is_confined(o)
+        o.active_agent = AgentKind.Shell
+        assert orchestrator_feedback_request(o, "write it", "/tmp/x").is_none()
+    }
+}
+
 fn read_line(line: str) -> TurnLine { read_turn_line(line) ?? TurnLine { from: "none" } }
 
 test "a chat line names whoever wrote it" {

@@ -11,8 +11,8 @@ import { fileURLToPath } from 'node:url'
 
 const DIR = new URL('../apps/web/ui-web/', import.meta.url)
 const RENDERERS = ['diff', 'file', 'html', 'chart', 'table', 'image', 'terminal']
-const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', ...RENDERERS.map(x => `embeds/${x}.js`)]
-const CSS = ['embeds.css', 'fleet.css']
+const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', ...RENDERERS.map(x => `embeds/${x}.js`)]
+const CSS = ['embeds.css', 'fleet.css', 'feedback.css']
 const read = file => readFileSync(new URL(file, DIR), 'utf8')
 
 // ---------------------------------------------------------------------------------- DOM stand-in
@@ -1362,4 +1362,25 @@ test('fleet view: updates reuse elements; narrow widths stack with inline paths'
   view.sync({ surfaces: [] })
   assert.equal(root.style.getPropertyValue('display'), 'none')
   view.destroy()
+})
+
+// ---------------------------------------------------------------------------------- feedback
+test('feedback: the GitHub address stays short enough and whole', async () => {
+  const { issueUrl, MARK } = await import(new URL('feedback.js', DIR))
+  const short = new URL(issueUrl('https://github.com/a/b/issues', 'Tabs & "more"', 'Line one\nline #2'))
+  assert.equal(short.origin + short.pathname, 'https://github.com/a/b/issues/new')
+  assert.equal(short.searchParams.get('title'), 'Tabs & "more"')
+  assert.equal(short.searchParams.get('body'), `Line one\nline #2\n\n${MARK}`)
+  const long = issueUrl('https://github.com/a/b/issues', 't', '🩸'.repeat(5000))
+  assert.ok(long.length <= 7500 && long.length > 7400)
+  assert.match(new URL(long).searchParams.get('body'), /^🩸+\n\n\(shortened\)\n\n<!-- flesh-feedback:1 -->$/u)
+})
+
+test('feedback: names the app and browser', async () => {
+  const { describeClient } = await import(new URL('feedback.js', DIR))
+  const win = (userAgent, more = {}) => ({ navigator: { userAgent }, innerWidth: 390, innerHeight: 800, ...more })
+  const safari = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1'
+  assert.equal(describeClient(win(safari)), 'browser, Safari 18, on iPhone, 390×800')
+  assert.equal(describeClient(win('Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0')), 'browser, Firefox 140, on Linux, 390×800')
+  assert.equal(describeClient(win('', { webkit: { messageHandlers: {} } })), 'desktop app, 390×800')
 })

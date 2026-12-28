@@ -1,0 +1,96 @@
+namespace flesh.daemon
+
+const ROUTE_FEEDBACK_DRAFT: u32 = 191
+const ROUTE_FEEDBACK_POST: u32 = 192
+
+@derive(std.Json)
+struct FeedbackPostReq {
+    title: str
+    body: str
+}
+
+@derive(std.Json)
+struct FeedbackPosted {
+    url: str
+}
+
+/// Facts about this installation, plus the machine whose workspace is on screen when that is another one.
+fn feedback_system(mesh: flesh.mesh.State, web_root: str, client: str, agent: str) -> Vec<str> {
+    let released = web_root.ends_with(".flesh/web") || web_root.contains("FLESH.app/")
+    let rows: Vec<str> = ["FLESH ${flesh.agents.DAEMON_VERSION}${if released { "" } else { " (built from source)" }}"]
+    if !mesh.local_os_arch.is_empty() { rows.push("System: ${mesh.local_os_arch}") }
+    let opened = client[0..client.floor_char_boundary(std.num.min(client.len(),200))].clone()
+    if !opened.trim().is_empty() { rows.push("Opened in: ${opened.replace("\n"," ").trim()}") }
+    rows.push("Agent: $agent")
+    if !mesh.active_machine_id.is_empty() && mesh.active_machine_id!=mesh.local.machine_id {
+        if flesh.mesh.mesh_find_stored_peer(mesh,mesh.active_machine_id) is .Some(sp) {
+            rows.push("Connected to another machine: FLESH ${sp.peer.version}, ${sp.peer.os_arch}")
+        }
+    }
+    rows
+}
+
+/// Turns the user's words into an issue they can review. Nothing is published here.
+fn feedback_draft(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
+    web_root: str,req: flesh.agents.FeedbackReq,
+) -> flesh.agents.FeedbackDraft needs { std.sys.Fs, flesh.agents.AgentRunner, flesh.gitops.ForgeRunner } {
+    let (home,agent,logs,confined) = std.sync.Shared.with_mutex(state,{ o =>
+        (o.home_dir.clone(),flesh.agents.feedback_agent_label(o),o.logs.clone(),flesh.agents.feedback_agent_is_confined(o))
+    })
+    let machines = std.sync.Shared.with_mutex(mesh,{ m => m.clone() })
+    let hosts: Vec<str> = [machines.local.hostname.clone()]
+    for sp in machines.stored_peers { hosts.push(sp.peer.hostname.clone()) }
+    let list = flesh.a2ui.parse_json_val(r#"{"state":"open","limit":"100"}"#) ?? .Null
+    let found = flesh.gitops.ForgeRunner.run_in(flesh.agents.FEEDBACK_REPO,"issue_list",list)
+    let can_post = found.is_ok()
+    let facts = flesh.agents.FeedbackFacts {
+        system: feedback_system(machines,web_root,req.client,agent)
+        problems: flesh.agents.feedback_problems(logs)
+        issues: std.json.decode<Vec<flesh.agents.FeedbackIssue>>(if confined { found.ok() ?? "[]" } else { "[]" }) ?? []
+        home: home.clone()
+        hosts: move hosts
+    }
+    // An empty folder of its own, so the agent starts without any project in view
+    let cwd = std.path.join(home,".cache/flesh/feedback")
+    let ready = (try std.sys.Fs.make_dir_all(cwd)).is_ok()
+    let prompt = flesh.agents.feedback_prompt(req.text,facts)
+    let run = std.sync.Shared.with_mutex(state,{ o => flesh.agents.orchestrator_feedback_request(o,prompt,cwd) })
+    let notes: Option<flesh.agents.FeedbackNotes> = .None
+    if ready && run is .Some(job) {
+        let res = flesh.agents.AgentRunner.run(job)
+        if res.ok { notes = flesh.agents.feedback_notes(res.stdout) }
+    }
+    let draft = flesh.agents.feedback_compose(req.text,notes,facts)
+    draft.can_post = can_post
+    draft
+}
+
+fn feedback_post(req: FeedbackPostReq) -> http.Response needs { flesh.gitops.ForgeRunner } {
+    if req.title.trim().is_empty() || req.title.len()>256 || req.body.trim().is_empty() || req.body.len()>60000 {
+        return protected_response(http.Response.error_json(400u16,"bad_feedback","The issue needs a title and a text"))
+    }
+    let args = flesh.a2ui.json_obj_set(flesh.a2ui.json_obj_set(.Obj([]),"title",.Str(req.title.trim())),"body",.Str(req.body.clone()))
+    let reply = flesh.gitops.ForgeRunner.run_in(flesh.agents.FEEDBACK_REPO,"issue_create",args).ok() ?? ""
+    for line in reply.lines() {
+        if line.trim().starts_with("https://github.com/${flesh.agents.FEEDBACK_REPO}/issues/") { return json_ok(FeedbackPosted { url: line.trim() }) }
+    }
+    protected_response(http.Response.error_json(502u16,"github_failed","GitHub did not confirm the issue"))
+}
+
+fn feedback_route(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
+    web_root: str,req: http.Request,rid: u32,
+) -> http.Response needs { std.sys.Fs, flesh.agents.AgentRunner, flesh.gitops.ForgeRunner } {
+    if rid==ROUTE_FEEDBACK_POST {
+        let body = try { req.json<FeedbackPostReq>()? } catch {
+            http.Answered { .. } => return protected_response(http.Response.error_json(400u16,"bad_json","expected {\"title\",\"body\"}"))
+        }
+        return feedback_post(body)
+    }
+    let body = try { req.json<flesh.agents.FeedbackReq>()? } catch {
+        http.Answered { .. } => return protected_response(http.Response.error_json(400u16,"bad_json","expected {\"text\"}"))
+    }
+    if body.text.trim().is_empty() || body.text.len()>flesh.agents.FEEDBACK_TEXT_MAX {
+        return protected_response(http.Response.error_json(400u16,"bad_feedback","Write up to ${flesh.agents.FEEDBACK_TEXT_MAX} characters"))
+    }
+    json_ok(feedback_draft(state,mesh,web_root,body))
+}
