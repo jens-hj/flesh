@@ -65,7 +65,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
 ### Daemon & Tailscale rules
 - **Always use `./scripts/flesh-ctl.sh` (`systemd --user` unit `flesh-daemon.service`)** to start/restart the daemon. Never launch with `nohup ./flesh-daemon &` from an agent shell (it gets terminated when the command's process group exits).
 - `flesh-daemon` binds `127.0.0.1:8787` and is exposed tailnet-only with trusted TLS via `tailscale serve --bg --https=8787 http://127.0.0.1:8787` (`https://<host>.ts.net:8787`).
-- Static files are served with `Cache-Control: no-store`, so browser/phone refreshes pick up updated `surface.wasm`, `index.html`, and `ui-web/*.js` immediately.
+- Static files are served with `Cache-Control: no-store`, so browser/phone refreshes pick up updated `surface.wasm`, `index.html`, and `ui-web/*.js` immediately. Open pages refresh themselves when idle.
 
 ---
 
@@ -78,6 +78,8 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   - **Canvas:** never set `shadowBlur`; fill an offset copy of the shape in one flat alpha behind it (see `pal.shadow` in `radial_overlay.js`).
   - **Tuning:** small controls `dy` 2px, popovers 4px, large cards/toasts 6px, spread 0–3px. Alpha about 0.32–0.42 on dark themes (up to 0.55 on tiny controls), 0.10–0.14 on light. Zero-offset 1px rings (`0 0 0 1px`, optionally `inset`) are outlines, not shadows, and stay allowed.
 - **Concentric corner radii (strict invariant):** ALWAYS maintain mathematically concentric rounding for every nested container, card, row, pill, and icon button (`outer_radius = inner_radius + padding`). Never place a sharp/small-radius button or panel inside a large-radius container (or vice versa) with mismatched padding; when nesting full-capsule segmented controls (`r = h/2`) or circular icon buttons (`*_round`, `r = size/2`), size the outer row's `radius = inner_r + pad` (with matching outer edge padding).
+  - Write the outer radius as `radius_around(inner, pad)`, so the two cannot drift apart. A round badge does not fit in the corner of a low row; use a plain coloured word there.
+  - `node scripts/test-corners.mjs [surface.wasm]` draws the workspace without a browser and fails on nested corners that do not share a centre. Run it after building the web UI. When you add a screen or state, add it to `screens` there.
 - **Unfold in place (strict invariant):** New UI never opens on top of, underneath, or outside what is already there: no dialogs, modals, popups, or new windows. It unfolds with a smooth animation out of the control that opened it, and the layout around it makes room (see `draw_feedback_slot`, `flesh_anim_reveal`). It folds back into the same control.
 - **Row actions on hover:** Buttons that act on a sidebar row (fork, pin, settle, archive) show only while the pointer is over that row, selected or not (`v.hover_within`), and the row keeps its height. Phones always show them. Status badges and the subagent chevron stay visible.
 - **Settings switches:** A switch always sits in a visible row with its label, and the whole row switches (`flesh_switch`, `draw_provider_rows`). Wide windows use columns instead of longer rows. Icon, pill and switch share one centre line.
@@ -103,6 +105,9 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   - The user's answers to questions, approvals and secret requests stay theirs.
 - **Steer vs. Queue:**
   - `Enter` steers by default (interrupts active child process group via `cancel_gen` and jumps to front with steering context). `Ctrl+Enter` / `Cmd+Enter` queues FIFO without interrupting.
+  - Whoever typed a queued message can change it until it is sent (`typed_by`, `pkg/ui/queue_edit.blood`); messages from agents and schedules cannot be changed. The text moves into the composer and keeps its place in the queue.
+  - Queue routes take `?thread=`. Without it they mean the project's main chat, so an extra thread must always name itself (`remote_thread_endpoint`).
+  - The chat holds the conversation. Notes about queueing, attaching, scheduling and settings stay out of it (`is_page_note`).
   - Never run CLI agents synchronously while holding the `Orchestrator` mutex in HTTP handlers — route through the background worker (`orchestrator_submit_message` + `wakeup` sink).
 - **Inline Attachments:** Paperclip picker, window drag-and-drop, and clipboard `paste` upload to `POST /api/attachments/upload` (base64 decoded natively, sanitized filename, 8 MB limit, saved to `~/.cache/flesh/attachments/`). Allow attachment-only sends.
   - Attached images show a thumbnail in their chip. Clicking it grows the picture inside the composer (`ui-web/attachments.js` draws it, `zoom_step` animates it). No lightbox.
@@ -117,6 +122,9 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
 
 ## 6. Blood `pkg/ui` & `ui.web` gotchas
 
+- **One line of text:** A `v.text_box(.Fill, .Hug)` paints one line but takes the height of the wrapped text. Use `flesh_cut_line` for one line and `flesh_wrapped_text` for several.
+- **Composer placeholder:** The page finds the composer by its placeholder. A new one must match `isPromptLabel` in `md_editor.js`, or the input box disappears.
+- **Open pages after an update:** `ui-web/fresh.js` reloads an open page once after the daemon restarts with new files, but only when nothing is typed or half finished. State that a reload would lose belongs in `resume_point`.
 - **Text clipping:** `v.text(...)` hugs `OutlineText` width. Inside cards, columns, metrics, and rails, prefer `v.text_box(key, text, .Fill, .Hug, style)`. `apps/web/ui-web/render.js` also fits browser font metrics to `r.w`.
 - **Inline Markdown widths:** The toolkit cannot measure browser fonts, so the page sends its real glyph widths (`textAdvances` in `render.js`, `md_text_width` in `markdown.blood`). Keep both character lists the same.
 - **Icon-only buttons:** Never call `v.label(...)` inside `flesh_icon_button` — `v.label` paints visible body text! Use `v.describe(0u8, a11y_label)` for accessibility metadata instead.
