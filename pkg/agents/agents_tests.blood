@@ -2918,3 +2918,41 @@ test "the template editor is one agent per project and does not wake the main ch
         assert orchestrator_template_request(mut o, TemplateReq { action: "ask", id: id.clone(), text: "x" }, 1).is_err()
     }
 }
+
+test "a live card shows JSON, one short line or plain text from a command" {
+    let full = live_from_output(r#"{"headline":"3 open","tone":"warn","rows":[{"label":"Disk","value":"61 %","percent":61},{"label":"Too much","percent":400}]}"#)
+    assert full.headline == "3 open" && full.tone == "warn" && full.rows.len() == 2
+    assert full.rows[0].percent == 61.0 && full.rows[1].percent == 100.0
+    assert live_from_output(r#"[{"label":"a","value":"1"}]"#).rows[0].percent < 0.0
+    assert live_from_output("42\n").headline == "42"
+    assert live_from_output("").headline == "No output"
+    let long = live_from_output("${"x".repeat(9000)}\nend")
+    assert long.headline.is_empty() && long.text.len() <= 4004 && long.text.ends_with("end")
+    // Broken JSON is only text
+    assert live_from_output("{\"headline\": this is not valid json at all").text.starts_with("{")
+}
+
+test "a live command runs only after a start with full access, per project" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/one"], "/h")
+        let line = r#"{"updateComponents":{"surfaceId":"workspace","components":[{"id":"disk","component":"Live","source":"command","command":"df -h","every":1},{"id":"who","component":"Live","props":{"source":"agents"}}]}}"#
+        let _ = flesh.a2ui.store_apply_jsonl(mut o.store, line)
+        // It survives being saved and read again
+        let again = flesh.a2ui.store_new()
+        let _ = flesh.a2ui.store_apply_jsonl(mut again, flesh.a2ui.store_export_jsonl(o.store))
+        let specs = live_specs(again)
+        assert specs.len() == 2 && specs[0].key == "workspace:disk" && specs[0].command == "df -h" && specs[0].every == 5
+        assert live_from_daemon(specs[0]) && !live_from_daemon(specs[1])
+        o.settings.permission_mode = "plan"
+        o.settings.runtime_mode = "plan"
+        assert orchestrator_live_start(mut o, "one", specs[0], true).is_err()
+        o.settings.permission_mode = "full-access"
+        o.settings.runtime_mode = "full-access"
+        assert orchestrator_live_start(mut o, "one", specs[1], true).is_err()
+        assert orchestrator_live_start(mut o, "one", specs[0], true).is_ok()
+        assert live_command_started(o, "one", "df -h") && !live_command_started(o, "two", "df -h") && !live_command_started(o, "one", "df -h; rm x")
+        assert load_live_commands("/h").len() == 1
+        assert orchestrator_live_start(mut o, "one", specs[0], false).is_ok()
+        assert !live_command_started(o, "one", "df -h")
+    }
+}

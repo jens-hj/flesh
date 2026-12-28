@@ -90,16 +90,24 @@ export async function openPage(width, height) {
 }
 
 const snapshot = JSON.parse(readFileSync(here('fixtures/corners.json'), 'utf8'))
+const live = ['agents', 'usage', 'git', 'ci', 'command'].map(source => ({ id: source, component: 'Live', props: { source } }))
+snapshot.templates = [{ id: 'tpl-1', name: 'Live', note: '', created_unix: 0, a2ui_jsonl: [
+  { createSurface: { surfaceId: 'workspace', title: 'Live', root: 'root' } },
+  { updateComponents: { surfaceId: 'workspace', components: [{ id: 'root', component: 'Grid', columns: 2, children: live.map(c => c.id) }, ...live] } },
+  { beginRendering: { surfaceId: 'workspace', root: 'root' } },
+].map(line => JSON.stringify(line)).join('\n') }]
 // The gear carries no text
-const openTemplate = (p, w, h) => { p.tap(...(w < 780 ? [w - 25, 24] : [230, h - 30])); p.press('Templates'); p.press('Try the template Adaptive') }
+const openTemplate = name => (p, w, h) => { p.tap(...(w < 780 ? [w - 25, 24] : [230, h - 30])); p.press('Templates'); p.press(`Try the template ${name}`) }
 const screens = [
   ['workspace, 1300 px', 1300, 860, () => {}],
   ['open schedule, 1300 px', 1300, 860, p => p.press('Cancel', 300)],
   ['editing a queued message, 1300 px', 1300, 860, p => p.press('Edit queued message')],
-  ['open template, 1300 px', 1300, 860, openTemplate],
+  ['open template, 1300 px', 1300, 860, openTemplate('Adaptive')],
+  ['live cards, 1300 px', 1300, 1400, openTemplate('Live')],
   ['workspace, phone', 400, 820, () => {}],
   ['editing a queued message, phone', 400, 820, p => p.press('Edit queued message')],
-  ['open template, phone', 400, 820, openTemplate],
+  ['open template, phone', 400, 820, openTemplate('Adaptive')],
+  ['live cards, phone', 400, 2400, openTemplate('Live')],
 ]
 let bad = 0, checked = 0
 for (const [name, w, h, act] of screens) {

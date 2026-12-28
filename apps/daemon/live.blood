@@ -1,0 +1,138 @@
+namespace flesh.daemon
+
+// Data for the ready-made `Live` cards that the page cannot fill in itself: git, ci and command output.
+// `GET /api/ui/live?thread=` answers for all such cards of one workspace. Results are kept for as long as a card asks
+// for, so more open pages do not mean more commands. What to run always comes from the saved workspace, never from
+// the request, and a command runs only after someone with full access started it (`POST /api/ui/live`).
+const ROUTE_UI_LIVE: u32 = 104
+const ROUTE_UI_LIVE_START: u32 = 105
+const LIVE_CARDS: u64 = 24
+const LIVE_KEPT: u64 = 200
+const LIVE_COMMAND_NS: u64 = 20_000_000_000
+
+/// The last result of one source in one checkout.
+struct LiveKept {
+    id: str
+    at: u64
+    /// Someone is fetching it right now
+    busy: bool = false
+    data: flesh.agents.LiveData = flesh.agents.LiveData {}
+}
+
+fn live_ci(raw: str) -> flesh.agents.LiveData {
+    let list = flesh.a2ui.parse_json_val(raw) ?? flesh.a2ui.JsonVal.Arr([])
+    let .Arr(runs) = list else { return flesh.agents.LiveData { error: "GitHub gave no list of runs" } }
+    if runs.is_empty() { return flesh.agents.LiveData { headline: "No runs yet" } }
+    let rows: Vec<flesh.agents.LiveRow> = []
+    for r in runs {
+        let done = arg(r,"status")=="completed"
+        let end = arg(r,"conclusion")
+        let good = end=="success" || end=="skipped" || end=="neutral"
+        rows.push(flesh.agents.LiveRow {
+            label: "${arg(r,"name")} · ${arg(r,"headBranch")}"
+            value: if !done { "running" } else if end=="success" { "passed" } else if end=="failure" { "failed" } else { end.replace("_"," ") }
+            tone: if !done { "busy" } else if good { "ok" } else { "bad" }
+        })
+    }
+    let (word,tone) = match rows[0].tone { "busy" => ("Running","busy"), "ok" => ("Passing","ok"), _ => ("Failing","bad") }
+    flesh.agents.LiveData { headline: word, tone, note: "The newest runs on GitHub", rows }
+}
+
+fn live_git(repo: flesh.gitops.Repo) -> flesh.agents.LiveData needs { std.sys.Process } {
+    let g = flesh.gitops.summary(repo) ?? return flesh.agents.LiveData { error: "This folder is not a git repository" }
+    let rows: Vec<flesh.agents.LiveRow> = [flesh.agents.LiveRow { label: "Changed files", value: "${g.changed}", tone: if g.changed>0 { "warn" } else { "ok" } }]
+    if g.tracked {
+        rows.push(flesh.agents.LiveRow { label: "Commits to push", value: "${g.ahead}", tone: if g.ahead>0 { "warn" } else { "" } })
+        rows.push(flesh.agents.LiveRow { label: "Commits to pull", value: "${g.behind}", tone: if g.behind>0 { "warn" } else { "" } })
+    } else { rows.push(flesh.agents.LiveRow { label: "On a remote", value: "no" }) }
+    flesh.agents.LiveData { headline: if g.branch=="(detached)" { "No branch" } else { g.branch }, note: g.last, rows }
+}
+
+fn live_command(repo: flesh.gitops.Repo, command: str) -> flesh.agents.LiveData needs { std.sys.Process } {
+    let cmd = if std.os.windows() { std.sys.command("cmd") } else { std.sys.command("sh") }
+    cmd.cwd = repo.root.clone()
+    cmd.args = if std.os.windows() { ["/C",command.clone()] } else { ["-c","exec 2>&1 </dev/null\n$command"] }
+    let vars: Vec<str> = []
+    for (k,v) in repo.env { if k!="FLESH_RUN_TOKEN" { vars.push("$k=$v") } }
+    cmd.env = .Some(move vars)
+    cmd.timeout_ns = LIVE_COMMAND_NS
+    let out = std.sys.run_bytes(cmd,65536) ?? return flesh.agents.LiveData { error: "The command could not start, or took longer than 20 seconds" }
+    let data = flesh.agents.live_from_output(std.text.from_utf8(out.stdout) ?? "The output is not text")
+    if out.status is .Code { code } && code!=0u8 {
+        data.tone = "bad"
+        if data.note.is_empty() { data.note = "Ended with code $code" }
+    }
+    data
+}
+
+/// The folder, project and cards of a workspace. An empty `thread` is the project on screen.
+fn live_place(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, thread: str)
+    -> Option<(str,str,Vec<flesh.agents.LiveSpec>)> needs { Store } {
+    let (active,store) = std.sync.Shared.with_mutex(state,{ o => (flesh.agents.orchestrator_active_profile(o),o.store.clone()) })
+    if thread.is_empty() || thread=="main/${active.id}" { return .Some((active.path,active.id,flesh.agents.live_specs(store))) }
+    let checkout = Store.call(DbCommand { op: "checkout",thread: thread.clone() })
+    let .Some(t) = checkout.saved else { return .None }
+    let saved = flesh.a2ui.store_new()
+    let _ = flesh.a2ui.store_apply_jsonl(mut saved,t.a2ui_jsonl)
+    .Some((checkout.root,t.project_id,flesh.agents.live_specs(saved)))
+}
+
+fn live_request(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, cache: std.sync.Shared<std.sync.Mutex<FleetCache>>,
+    req: http.Request, env: Vec<(str,str)>) -> http.Response needs { std.sys.Process, Store, flesh.mesh.Crypto, flesh.gitops.ForgeRunner } {
+    let (root,project,specs) = live_place(state,arg(query_args(req),"thread")) ?? return db_response(db_error(404,"unknown workspace"))
+    let repo = flesh.gitops.Repo { root: root.clone(), env: env.clone() }
+    let out: Vec<flesh.agents.LiveData> = []
+    for spec in specs {
+        if !flesh.agents.live_from_daemon(spec) || out.len()>=LIVE_CARDS { continue }
+        if spec.source=="command" {
+            let (allowed,started) = std.sync.Shared.with_mutex(state,{ o => (flesh.agents.shell_action_allowed(o),flesh.agents.live_command_started(o,project,spec.command)) })
+            if spec.command.is_empty() { out.push(flesh.agents.LiveData { key: spec.key.clone(), error: "No command given" })
+                continue }
+            if !started { out.push(flesh.agents.LiveData { key: spec.key.clone(), waiting: true, note: spec.command.clone() })
+                continue }
+            if !allowed { out.push(flesh.agents.LiveData { key: spec.key.clone(), error: "Commands need full access in this project" })
+                continue }
+        }
+        let id = "$root|${spec.source}|${spec.command}"
+        let now = flesh.mesh.Crypto.now_unix_sec()
+        let (due,old) = std.sync.Shared.with_mutex(cache,{ mut c =>
+            for i in 0..c.live.len() {
+                if c.live[i].id!=id { continue }
+                // A fetch that never came back does not block the card for ever
+                let due = if c.live[i].busy { now>c.live[i].at+60 } else { now>=c.live[i].at+spec.every }
+                if due { c.live[i].busy = true
+                    c.live[i].at = now }
+                return (due,c.live[i].data.clone())
+            }
+            if c.live.len()>=LIVE_KEPT { c.live = [] }
+            c.live.push(LiveKept { id: id.clone(), at: now, busy: true })
+            (true,flesh.agents.LiveData {})
+        })
+        let data = if !due { old } else {
+            let fresh = match spec.source {
+                "git" => live_git(repo)
+                "ci" => match flesh.gitops.ForgeRunner.run(root,"run_list",flesh.a2ui.json_empty_obj()) { .Ok(raw) => live_ci(raw), .Err(why) => flesh.agents.LiveData { error: why } }
+                _ => live_command(repo,spec.command)
+            }
+            std.sync.Shared.with_mutex(cache,{ mut c =>
+                for i in 0..c.live.len() { if c.live[i].id==id { c.live[i].busy = false
+                    c.live[i].data = fresh.clone() } }
+            })
+            fresh
+        }
+        data.key = spec.key.clone()
+        out.push(move data)
+    }
+    json_ok(out)
+}
+
+fn live_start(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, req: http.Request) -> http.Response needs { std.sys.Fs, Store } {
+    let body = std.json.decode<flesh.agents.LiveStartReq>(std.text.from_utf8_slice(req.body_bytes()) ?? "") ?? return db_response(db_error(400,"invalid live payload"))
+    let (_,project,specs) = live_place(state,body.thread_id) ?? return db_response(db_error(404,"unknown workspace"))
+    for spec in specs {
+        if spec.key!="${body.surface_id}:${body.component_id}" { continue }
+        let done = std.sync.Shared.with_mutex(state,{ mut o => flesh.agents.orchestrator_live_start(mut o,project,spec,body.on) })
+        return match done { .Ok(_) => db_response(DbReply { json: r#"{"ok":true}"# }), .Err(why) => db_response(db_error(400,why)) }
+    }
+    db_response(db_error(404,"No live card with this id"))
+}

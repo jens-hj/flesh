@@ -1,0 +1,151 @@
+namespace flesh.ui
+
+// `Live` components: ready-made cards for agents, usage, git, ci and command output. What the page knows itself is
+// drawn at once; the rest arrives through `GET /api/ui/live`, which `index.html` asks as often as `live_wanted` says.
+
+@derive(std.Json)
+struct LiveAnswer {
+    thread: str = ""
+    items: Vec<flesh.agents.LiveData> = []
+}
+
+/// What to ask the daemon for: {"thread","every" (seconds),"keys"}, or empty while no such card is on screen.
+/// Different text means something new to ask for at once.
+pub fn live_wanted(s: FleshState) -> str {
+    if s.show_settings || s.raw_chat_mode { return "" }
+    let every = 0u64
+    let keys: Vec<str> = []
+    for spec in flesh.agents.live_specs(s.orch.store) {
+        if !flesh.agents.live_from_daemon(spec) { continue }
+        if every == 0u64 || spec.every < every { every = spec.every }
+        keys.push("${spec.key} ${spec.source} ${spec.command}")
+    }
+    if keys.is_empty() { return "" }
+    "{\"thread\":${std.json.encode(active_thread_id(s))},\"every\":$every,\"keys\":\"${s.live_started}-${std.enc.hex_32(std.hash.blake3(std.text.join(keys, "|")))}\"}"
+}
+
+/// Takes the daemon's answer. True when something on screen changed.
+pub fn live_apply(mut s: FleshState, raw: str) -> bool {
+    let got = try { std.json.decode<LiveAnswer>(raw)? } catch { std.json.Bad { .. } => return false }
+    if got.thread == s.live_thread && got.items == s.live { return false }
+    s.live_thread = got.thread.clone()
+    s.live = got.items.clone()
+    true
+}
+
+fn live_data(s: FleshState, surface_id: str, spec: flesh.agents.LiveSpec) -> Option<flesh.agents.LiveData> {
+    if is_preview(surface_id) { return .Some(flesh.agents.live_sample(spec.source)) }
+    if spec.source == "agents" { return .Some(flesh.agents.live_agents(s.orch)) }
+    if spec.source == "usage" { return .Some(flesh.agents.live_usage(s.orch.usage)) }
+    // An answer for the project that was open before says nothing about this one
+    if s.live_thread != active_thread_id(s) { return .None }
+    for d in s.live { if d.key == spec.key { return .Some(d.clone()) } }
+    .None
+}
+
+fn live_tone(th: Theme, tone: str) -> ui.Color {
+    match tone {
+        "ok" => th.fg_primary
+        "warn" => th.warn
+        "bad" => th.danger_text
+        // The accent of the Flesh themes is the red of a failure
+        "busy" => if th.no_gore { th.accent_text } else { th.drift_dot }
+        _ => th.fg_muted
+    }
+}
+
+fn live_title(source: str) -> str {
+    match source { "agents" => "Agents", "usage" => "Usage limits", "git" => "Git", "ci" => "GitHub checks", _ => "Command" }
+}
+
+fn draw_live_row(mut v: ui.View<Msg>, th: Theme, key: str, r: flesh.agents.LiveRow) {
+    let label_st = style_muted(mut v, th)
+    let ink = live_tone(th, if r.tone.is_empty() { "ok" } else { r.tone })
+    let value_st = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(12.5, FACE_BODY_SEMI) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+        v.row("r", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            if !r.tone.is_empty() {
+                let dot_st = v.style(ui.Style { bg: .Some(ink), radius: 99.0 })
+                v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot_st })
+            }
+            flesh_cut_line(mut v, "l", r.label, 18.0f32, label_st)
+            // As wide as the page draws it, so that all values end on one line
+            v.row("vb", ui.Box { w: .Fixed(md_text_width(th, r.value, FACE_BODY_SEMI, 12.5f32)), h: .Fixed(18.0), align: .Center }) { mut v => v.text("v", r.value.clone(), value_st) }
+        }
+        if r.percent >= 0.0 {
+            let track_st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(th.fg_primary, 0.12f32)), radius: 2.5 })
+            let fill_st = v.style(ui.Style { bg: .Some(ink), radius: 2.5 })
+            let part = std.num.clamp(r.percent, 0.0, 100.0).to_f32()
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed(5.0), style: track_st }) { mut v =>
+                if part > 0.5f32 {
+                    let tracks: Vec<ui.GridTrack> = if part > 99.5f32 { [ui.GridTrack.Fr(1.0)] } else { [ui.GridTrack.Fr(part), ui.GridTrack.Fr(100.0f32 - part)] }
+                    v.grid("g", ui.Box { w: .Fill, h: .Fixed(5.0) }, tracks) { mut v => v.rect("f", ui.Box { w: .Fill, h: .Fixed(5.0), style: fill_st }) }
+                }
+            }
+        }
+    }
+}
+
+/// Breaks a command at any character; its spaces mean something.
+fn live_wrap(text: str, max_w: f32) -> Vec<str> {
+    let fit = std.num.max((max_w / 7.3f32).to_u64(), 16u64)
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let at = 0u64
+        while line.len() - at > fit {
+            let end = line.floor_char_boundary(at + fit)
+            out.push(line[at..end].clone())
+            at = end
+        }
+        out.push(line[at..line.len()].clone())
+    }
+    out
+}
+
+fn draw_live_text(mut v: ui.View<Msg>, th: Theme, lines: Vec<str>) {
+    let box_st = style_code_box(mut v, th)
+    let mono_st = v.style(ui.Style { color: .Some(th.fg_primary), font: ui.Font.sized(12.0, FACE_MONO_REG) })
+    v.col("text", ui.Box { w: .Fill, h: .Hug, style: box_st }) { mut v =>
+        for i in 0..lines.len() { flesh_cut_line(mut v, "t$i", if lines[i].is_empty() { " " } else { lines[i].clone() }, 18.0f32, mono_st) }
+    }
+}
+
+fn draw_live(s: FleshState, mut v: ui.View<Msg>, th: Theme, surf: flesh.a2ui.Surface, comp: flesh.a2ui.Component, key: str, avail_w: f32) {
+    let .Some(spec) = flesh.agents.live_spec(surf.id, comp) else { return }
+    let label = flesh.a2ui.surface_resolve_str(surf, comp.label)
+    let title = if label.is_empty() { live_title(spec.source) } else { label }
+    let muted_st = style_muted(mut v, th)
+    if !(flesh.agents.LIVE_SOURCES.any { x => x == spec.source }) {
+        flesh_card(mut v, th, key, title, "") { mut v => flesh_cut_line(mut v, "e", "Unknown source \"${spec.source}\"", 18.0f32, muted_st) }
+        return
+    }
+    let .Some(d) = live_data(s, surf.id, spec) else {
+        flesh_card(mut v, th, key, title, "") { mut v => flesh_cut_line(mut v, "e", if s.native_mode { "Shown in the browser only" } else { "Loading..." }, 18.0f32, muted_st) }
+        return
+    }
+    // The variant whose second line is cut off instead of running out of the card
+    flesh_card_with_right(mut v, th, key, title, if d.waiting { "" } else { d.note.clone() }, { mut _v => }) { mut v =>
+        if d.waiting {
+            // All of it, so that it is clear what Start would run
+            draw_live_text(mut v, th, live_wrap(d.note, avail_w - 52.0f32))
+            v.row("start", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                flesh_button(mut v, th, "go", "Start", "secondary", Msg.LiveStart { surface_id: surf.id.clone(), component_id: comp.id.clone() })
+                flesh_cut_line(mut v, "why", "Runs every ${spec.every} seconds while you look at it", 18.0f32, muted_st)
+            }
+            return
+        }
+        if !d.error.is_empty() { flesh_cut_line(mut v, "e", d.error, 18.0f32, muted_st) }
+        if !d.headline.is_empty() {
+            let head_st = v.style(ui.Style { color: .Some(if d.tone == "bad" || d.tone == "warn" { live_tone(th, d.tone) } else { th.fg_primary }), font: ui.Font.sized(21.5, 17u8) })
+            flesh_cut_line(mut v, "h", d.headline, 28.0f32, head_st)
+        }
+        for i in 0..d.rows.len() { draw_live_row(mut v, th, "r$i", d.rows[i]) }
+        if !d.text.is_empty() {
+            let lines = d.text.split("\n")
+            let from = if lines.len() > 14u64 { lines.len() - 14u64 } else { 0u64 }
+            let last: Vec<str> = []
+            for i in from..lines.len() { last.push(lines[i].clone()) }
+            draw_live_text(mut v, th, last)
+        }
+    }
+}

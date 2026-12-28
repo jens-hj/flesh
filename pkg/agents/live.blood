@@ -1,0 +1,208 @@
+namespace flesh.agents
+
+// Ready-made live cards: an A2UI `Live` component names a source and FLESH fetches and draws the rest. The page fills
+// in agents and usage from what it knows, the daemon delivers git, ci and command output (`apps/daemon/live.blood`).
+
+@derive(std.Json, Eq)
+pub struct LiveRow {
+    pub label: str = ""
+    pub value: str = ""
+    /// "" | "ok" | "warn" | "bad" | "busy"
+    pub tone: str = ""
+    /// 0 to 100 draws a bar, below 0 draws none
+    pub percent: f64 = -1.0
+}
+
+@derive(std.Json, Eq)
+pub struct LiveData {
+    /// "surface:component"
+    pub key: str = ""
+    pub headline: str = ""
+    pub note: str = ""
+    pub tone: str = ""
+    pub rows: Vec<LiveRow> = []
+    /// Command output that is not JSON
+    pub text: str = ""
+    pub error: str = ""
+    /// The command was never started in this project
+    pub waiting: bool = false
+}
+
+@derive(Eq)
+pub struct LiveSpec {
+    pub key: str = ""
+    pub source: str = ""
+    pub command: str = ""
+    pub every: u64 = 30
+}
+
+/// A command someone with full access started. Only these run by themselves.
+@derive(std.Json, Eq)
+pub struct LiveCommand {
+    pub project_id: str = ""
+    pub command: str = ""
+}
+
+@derive(std.Json)
+pub struct LiveStartReq {
+    pub surface_id: str = ""
+    pub component_id: str = ""
+    pub thread_id: str = ""
+    pub on: bool = true
+}
+
+const LIVE_ROWS: u64 = 12
+const LIVE_TEXT_BYTES: u64 = 4000
+const LIVE_COMMANDS_KEPT: u64 = 100
+pub const LIVE_SOURCES: Vec<str> = ["agents", "usage", "git", "ci", "command"]
+
+/// What a `Live` component asks for, or `.None` for every other component.
+pub fn live_spec(surface_id: str, c: flesh.a2ui.Component) -> Option<LiveSpec> {
+    if c.kind != flesh.a2ui.ComponentKind.Live { return .None }
+    let props = flesh.a2ui.parse_json_val(c.props_json) ?? flesh.a2ui.json_empty_obj()
+    let source = live_text(props, "source")
+    let least = if source == "ci" { 30u64 } else { 5u64 }
+    let usual = if source == "ci" { 60u64 } else if source == "git" { 10u64 } else { 30u64 }
+    let asked = std.num.parse_u64(live_text(props, "every")) ?? 0u64
+    .Some(LiveSpec {
+        key: "$surface_id:${c.id}"
+        source
+        command: live_text(props, "command").trim()
+        every: if asked == 0u64 { usual } else { std.num.clamp(asked, least, 86400u64) }
+    })
+}
+
+/// Whether the daemon has to fetch it.
+pub fn live_from_daemon(spec: LiveSpec) -> bool { spec.source == "git" || spec.source == "ci" || spec.source == "command" }
+
+pub fn live_specs(store: flesh.a2ui.SurfaceStore) -> Vec<LiveSpec> {
+    let out: Vec<LiveSpec> = []
+    for surf in store.surfaces { for c in surf.components { if live_spec(surf.id, c) is .Some(spec) { out.push(spec) } } }
+    out
+}
+
+fn live_text(v: flesh.a2ui.JsonVal, key: str) -> str {
+    if flesh.a2ui.json_get_path(v, "/$key") is .Some(found) { flesh.a2ui.json_val_display(found) } else { "" }
+}
+
+/// Reads what a command printed. JSON fills the card: {"headline","note","tone","rows":[{"label","value","tone","percent"}]}
+/// or only the rows. One short line becomes the headline, anything else is shown as text.
+pub fn live_from_output(raw: str) -> LiveData {
+    let text = raw.trim()
+    if text.starts_with("{") || text.starts_with("[") {
+        if (try flesh.a2ui.parse_json_val(text)).ok() is .Some(v) {
+            let list = if v is .Arr(_) { v.clone() } else { flesh.a2ui.json_get_path(v, "/rows") ?? flesh.a2ui.JsonVal.Arr([]) }
+            let rows: Vec<LiveRow> = []
+            if list is .Arr(items) {
+                for item in items {
+                    if rows.len() >= LIVE_ROWS { break }
+                    let part = live_text(item, "percent")
+                    rows.push(LiveRow {
+                        label: live_short(live_text(item, "label"), 120)
+                        value: live_short(live_text(item, "value"), 60)
+                        tone: live_text(item, "tone")
+                        percent: if part.is_empty() { -1.0 } else { std.num.clamp(std.num.parse_f64(part) ?? 0.0, 0.0, 100.0) }
+                    })
+                }
+            }
+            let head = live_short(live_text(v, "headline"), 60)
+            if !rows.is_empty() || !head.is_empty() {
+                return LiveData { headline: head, note: live_short(live_text(v, "note"), 200), tone: live_text(v, "tone"), rows }
+            }
+        }
+    }
+    if text.len() <= 28u64 && !text.contains("\n") { return LiveData { headline: if text.is_empty() { "No output" } else { text } } }
+    // The end of a long output says how it went
+    let start = if text.len() > LIVE_TEXT_BYTES { text.floor_char_boundary(text.len() - LIVE_TEXT_BYTES) } else { 0u64 }
+    LiveData { text: text[start..text.len()].clone() }
+}
+
+fn live_short(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    "${text[0u64..text.floor_char_boundary(max)]}..."
+}
+
+pub fn live_agents(o: Orchestrator) -> LiveData {
+    let pid = orchestrator_active_profile(o).id
+    let rows: Vec<LiveRow> = []
+    let busy = 0u64
+    if o.is_running {
+        busy += 1u64
+        rows.push(LiveRow { label: "Main chat", value: "working", tone: "busy" })
+    }
+    for a in o.subagents {
+        if a.project_id != pid || a.status == "archived" { continue }
+        let working = a.status == "running"
+        if working { busy += 1u64 }
+        if rows.len() < LIVE_ROWS {
+            rows.push(LiveRow {
+                label: if a.title.is_empty() { a.handle.clone() } else { a.title.clone() }
+                value: if working { "working" } else { a.status.clone() }
+                tone: if working { "busy" } else if a.status == "failed" { "bad" } else { "" }
+            })
+        }
+    }
+    LiveData {
+        headline: if busy == 0u64 { "Nobody is working" } else if busy == 1u64 { "1 working" } else { "$busy working" }
+        tone: if busy > 0u64 { "busy" } else { "" }
+        rows
+    }
+}
+
+pub fn live_usage(u: UsageSnapshot) -> LiveData {
+    let rows: Vec<LiveRow> = []
+    for w in u.windows {
+        if rows.len() >= LIVE_ROWS { break }
+        let name = if w.provider.is_empty() { "" } else { "${w.provider[0u64..1u64].upper()}${w.provider[1u64..w.provider.len()]}" }
+        rows.push(LiveRow {
+            label: "$name ${w.label}".trim()
+            value: "${w.used_pct.round().to_i64()} %"
+            tone: if w.used_pct >= 95.0 { "bad" } else if w.pace_pct > 0.0 && w.used_pct > w.pace_pct { "warn" } else { "ok" }
+            percent: std.num.clamp(w.used_pct, 0.0, 100.0)
+        })
+    }
+    LiveData { rows, note: if u.windows.is_empty() { "No usage limits known yet" } else { "" } }
+}
+
+/// Made-up values for a template preview, where nothing real may be asked.
+pub fn live_sample(source: str) -> LiveData {
+    match source {
+        "agents" => LiveData { headline: "2 working", tone: "busy", rows: [
+            LiveRow { label: "Main chat", value: "working", tone: "busy" }, LiveRow { label: "Write tests", value: "working", tone: "busy" }, LiveRow { label: "Review", value: "idle" }] }
+        "usage" => LiveData { rows: [
+            LiveRow { label: "Claude 5 hours", value: "35 %", tone: "ok", percent: 35.0 }, LiveRow { label: "Codex week", value: "72 %", tone: "warn", percent: 72.0 }] }
+        "git" => LiveData { headline: "feature/login", note: "Add the login page", rows: [
+            LiveRow { label: "Changed files", value: "3", tone: "warn" }, LiveRow { label: "Commits to push", value: "2" }, LiveRow { label: "Commits to pull", value: "0" }] }
+        "ci" => LiveData { headline: "Passing", tone: "ok", rows: [
+            LiveRow { label: "Tests", value: "passed", tone: "ok" }, LiveRow { label: "Build", value: "passed", tone: "ok" }, LiveRow { label: "Release", value: "running", tone: "busy" }] }
+        _ => LiveData { headline: "42", note: "What the command prints" }
+    }
+}
+
+fn live_commands_path(home_dir: str) -> str { if home_dir.is_empty() { "" } else { std.path.join(home_dir, ".config/flesh/live-commands.json") } }
+
+pub fn load_live_commands(home_dir: str) -> Vec<LiveCommand> needs { std.sys.Fs } {
+    let path = live_commands_path(home_dir)
+    if path.is_empty() { return [] }
+    let .Some(raw) = try_read_text(path) else { return [] }
+    try { std.json.decode<Vec<LiveCommand>>(raw)? } catch { std.json.Bad { .. } => [] }
+}
+
+pub fn live_command_started(o: Orchestrator, project_id: str, command: str) -> bool {
+    (o.live_commands.any { c => c.project_id == project_id && c.command == command })
+}
+
+/// Starts or stops the command of one card. From then on it runs by itself while the card is on screen.
+pub fn orchestrator_live_start(mut o: Orchestrator, project_id: str, spec: LiveSpec, on: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if spec.source != "command" || spec.command.is_empty() { return .Err("Only a card with a command can be started") }
+    if on && !shell_action_allowed(o) { return .Err("Commands need full access in this project") }
+    let kept: Vec<LiveCommand> = []
+    for c in o.live_commands { if c.project_id != project_id || c.command != spec.command { kept.push(c.clone()) } }
+    if on { kept.push(LiveCommand { project_id: project_id.clone(), command: spec.command.clone() }) }
+    while kept.len() > LIVE_COMMANDS_KEPT { let _ = kept.remove(0u64) ?? break }
+    let body = std.json.encode(kept)
+    o.live_commands = move kept
+    let path = live_commands_path(o.home_dir)
+    save_library_file(mut o, path, "live commands", body)
+    .Ok(())
+}
