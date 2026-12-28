@@ -61,6 +61,35 @@ fn replay_events(a: flesh.a2ui.JsonVal, epoch: str) -> DbReply needs { sql.Db } 
     DbReply { json: "{\"epoch\":${std.json.encode(epoch)},\"head_seq\":$head,\"next_seq\":$next,\"events\":[${std.text.join(events,",")}]}" }
 }
 
+/// Panels of an extra thread. The chat is not one of them: it is built from the messages. Older versions stored a copy
+/// of the project's main chat here, and data for a workspace that was never drawn.
+fn thread_panels(jsonl: str) -> flesh.a2ui.SurfaceStore {
+    let st = flesh.a2ui.store_new()
+    let _ = flesh.a2ui.store_apply_jsonl(mut st,jsonl)
+    st.surfaces = st.surfaces.filter { x => x.id!="agent-console" && !x.components.is_empty() }
+    st
+}
+
+/// The chat of an extra thread, in the form of the main chat's log.
+fn thread_log(id: str,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT * FROM (SELECT rowid AS pos,* FROM messages WHERE thread_id=$id ORDER BY rowid DESC LIMIT 100) ORDER BY pos".query_as<flesh.store.Message>()?
+    let out: Vec<str> = []
+    for m in rows {
+        if m.role=="user" {
+            let label = std.sync.Shared.with_mutex(state,{ o => flesh.agents.turn_label(o,m.agent,m.model) })
+            out.push("> [$label] ${m.text}")
+            continue
+        }
+        if m.run_id is .Some(run) {
+            let steps = sql"SELECT activities_json FROM runs WHERE id=$run".scalar_opt<str>()? ?? ""
+            if steps.starts_with("[work] ") { out.push(steps) }
+        }
+        if !m.text.trim().is_empty() { out.push(m.text.clone()) }
+    }
+    if sql"SELECT error FROM runs WHERE thread_id=$id ORDER BY rowid DESC LIMIT 1".scalar_opt<str>()? is .Some(error) && !error.is_empty() { out.push("[FLESH] $error") }
+    out
+}
+
 fn bootstrap(c: DbCommand, state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, epoch: str) -> DbReply needs { sql.Db } fails { sql.Error } {
     let snap = std.sync.Shared.with_mutex(state,{ o =>
         if c.op=="redacted" { flesh.agents.mesh_snapshot(o) } else { flesh.agents.orchestrator_snapshot(o) }
@@ -88,8 +117,16 @@ fn bootstrap(c: DbCommand, state: std.sync.Shared<std.sync.Mutex<flesh.agents.Or
             snap.active_phase = ""
             snap.is_thinking = false
             snap.revision = t.a2ui_rev.to_u64()
-            let surfaces = flesh.a2ui.store_new()
-            let _ = flesh.a2ui.store_apply_jsonl(mut surfaces,snap.a2ui_jsonl)
+            let surfaces = if id.starts_with("main/") {
+                let st = flesh.a2ui.store_new()
+                let _ = flesh.a2ui.store_apply_jsonl(mut st,snap.a2ui_jsonl)
+                st
+            } else {
+                let st = thread_panels(snap.a2ui_jsonl)
+                flesh.project.store_add_console(mut st,thread_log(id,state)?,"")
+                snap.a2ui_jsonl = flesh.a2ui.store_export_jsonl(st)
+                st
+            }
             snap.surface_count = surfaces.surfaces.len()
             snap.active_agent = t.harness
             snap.active_model = t.model
