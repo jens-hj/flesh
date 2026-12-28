@@ -121,12 +121,149 @@ pub fn remote_provider_done(mut s: FleshState, error: str) {
     }
 }
 
+pub fn remote_url_encode_query(raw: str) -> str {
+    let bs = std.bytes.of_str(raw.trim())
+    let out = std.bytes.Bytes.with_capacity(bs.len() + 8u64)
+    let hex = "0123456789ABCDEF"
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn remote_apply_mcp_config(mut s: FleshState, raw: str) -> bool {
+    s.mcp_loading = false
+    try {
+        let cfg = std.json.decode<flesh.agents.McpConfig>(raw)?
+        s.mcp_config = move cfg
+        s.mcp_loaded = true
+        s.mcp_error = ""
+        true
+    } catch {
+        std.json.Bad { .. } => {
+            s.mcp_error = if raw.trim().is_empty() { "Failed to load MCP servers" } else { raw.trim() }
+            false
+        }
+    }
+}
+
+pub fn remote_apply_mcp_test(mut s: FleshState, raw: str) -> bool {
+    let tid = s.mcp_testing_id.clone()
+    s.mcp_testing_id = ""
+    let res = try { std.json.decode<McpTestResp>(raw)? } catch {
+        std.json.Bad { .. } => McpTestResp { id: tid.clone(), ok: false, error: if raw.trim().is_empty() { "Invalid probe response" } else { raw.trim() } }
+    }
+    let id = if !res.id.is_empty() { res.id } else { tid }
+    if id.is_empty() { return false }
+    let entry = McpProbeEntry {
+        id: id.clone()
+        ok: res.ok
+        tool_count: res.tool_count
+        latency_ms: res.latency_ms
+        error: res.error.clone()
+    }
+    s.mcp_test_results = s.mcp_test_results.filter { x => x.id != id }
+    s.mcp_test_results.push(move entry)
+    s.status_banner = if res.ok {
+        "MCP '$id' OK · ${res.tool_count} tools · ${res.latency_ms}ms"
+    } else if !res.error.is_empty() {
+        "MCP '$id' test failed: ${res.error}"
+    } else {
+        "MCP '$id' test failed"
+    }
+    true
+}
+
+pub fn remote_mcp_done(mut s: FleshState, error: str) {
+    s.mcp_busy = false
+    if !error.is_empty() {
+        s.mcp_error = error.clone()
+        s.status_banner = error.clone()
+    } else {
+        s.mcp_editor_open = false
+        s.mcp_error = ""
+        s.status_banner = "Saved MCP server configuration"
+    }
+}
+
+pub fn remote_apply_registry(mut s: FleshState, raw: str) -> bool {
+    s.registry_loading = false
+    try {
+        let entries = std.json.decode<Vec<flesh.agents.RegistryEntry>>(raw)?
+        s.registry_entries = move entries
+        s.registry_loaded = true
+        s.registry_error = ""
+        true
+    } catch {
+        std.json.Bad { .. } => {
+            s.registry_error = if raw.trim().is_empty() { "Could not load ACP registry" } else { raw.trim() }
+            false
+        }
+    }
+}
+
+pub fn remote_registry_done(mut s: FleshState, error: str) {
+    let id = s.registry_busy_id.clone()
+    s.registry_busy_id = ""
+    if !error.is_empty() {
+        s.registry_error = error.clone()
+        s.status_banner = error.clone()
+    } else {
+        s.registry_error = ""
+        s.status_banner = if id.is_empty() { "ACP registry updated" } else { "Updated ACP registry agent '$id'" }
+    }
+}
+
+pub fn remote_apply_attention_prefs(mut s: FleshState, raw: str) -> bool {
+    try {
+        let dto = std.json.decode<AttentionPrefsDto>(raw)?
+        s.attn_sound = dto.sound
+        s.attn_notify = dto.notify
+        if !dto.permission.is_empty() { s.attn_perm = dto.permission }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+pub fn remote_apply_self_update_result(mut s: FleshState, raw: str) -> bool {
+    s.self_update_busy = ""
+    s.self_update_modal = .None
+    let res = try { std.json.decode<SelfUpdateResultDto>(raw)? } catch {
+        std.json.Bad { .. } => SelfUpdateResultDto { ok: false, message: raw.trim() }
+    }
+    if res.unsupported && !res.machine_id.is_empty() && !s.update_unsupported_peers.contains(res.machine_id) {
+        s.update_unsupported_peers.push(res.machine_id.clone())
+    }
+    if !res.message.is_empty() {
+        s.status_banner = res.message
+    }
+    res.ok
+}
+
 /// Shared daemon-backed UI state wrapper that emits non-blocking `RemoteRpc` commands
 /// without ever executing CLI agents synchronously on the render thread.
 pub struct RemoteClientState {
     pub state: FleshState
     pub outbound: Vec<RemoteRpc> = []
     pub dirty: bool = true
+}
+
+fn remote_thread_endpoint(base: str, s: FleshState) -> str {
+    let tid = active_thread_id(s)
+    let def_tid = default_thread_id_for_project(flesh.agents.orchestrator_active_profile(s.orch).id)
+    if !tid.is_empty() && tid != def_tid {
+        "$base?thread=$tid"
+    } else {
+        base.clone()
+    }
 }
 
 pub fn remote_push(mut app: RemoteClientState, endpoint: str, body_json: str) {
@@ -634,6 +771,10 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 handle_msg(mut app.state, Msg.OpenSettings(tab), mut cmds)
             }
+            if tab == 2u64 && !app.state.mcp_loaded {
+                app.state.mcp_loading = true
+                remote_push(mut app, "/api/mcp/servers", "")
+            }
             if tab != 0u64 && app.state.mesh.peers.len() > 1u64 {
                 remote_push(mut app, "/api/mesh/settings/all", "{}")
             }
@@ -641,6 +782,10 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
         Msg.SelectSettingsTab(tab) => {
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 handle_msg(mut app.state, Msg.SelectSettingsTab(tab), mut cmds)
+            }
+            if tab == 2u64 && !app.state.mcp_loaded {
+                app.state.mcp_loading = true
+                remote_push(mut app, "/api/mcp/servers", "")
             }
             if tab != 0u64 && app.state.mesh.peers.len() > 1u64 {
                 remote_push(mut app, "/api/mesh/settings/all", "{}")
@@ -809,7 +954,8 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
                     } else {
                         "Running ${active_provider_name(app.state.orch)} ($m_lbl)..."
                     }
-                    remote_push(mut app, "/api/agent/prompt", std.json.encode(flesh.agents.PromptReq {
+                    let ep = remote_thread_endpoint("/api/agent/prompt", app.state)
+                    remote_push(mut app, ep, std.json.encode(flesh.agents.PromptReq {
                         prompt
                         agent: flesh.agents.orchestrator_active_provider_id(app.state.orch)
                         model: m
@@ -861,7 +1007,8 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
                 } else {
                     let m = flesh.agents.orchestrator_active_model(app.state.orch)
                     app.state.status_banner = "Queued follow-up for ${active_provider_name(app.state.orch)}..."
-                    remote_push(mut app, "/api/agent/prompt", std.json.encode(flesh.agents.PromptReq {
+                    let ep = remote_thread_endpoint("/api/agent/prompt", app.state)
+                    remote_push(mut app, ep, std.json.encode(flesh.agents.PromptReq {
                         prompt
                         agent: flesh.agents.orchestrator_active_provider_id(app.state.orch)
                         model: m
@@ -883,7 +1030,8 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
             app.state.orch.active_prompt = ""
             trigger_blood_swell(mut app.state, 1.45f32, -0.35f32)
             app.state.status_banner = run_stopped_banner(app.state)
-            remote_push(mut app, "/api/agent/cancel", "{}")
+            let ep = remote_thread_endpoint("/api/agent/cancel", app.state)
+            remote_push(mut app, ep, "{}")
         }
         Msg.QueuePromote(id) => {
             app.state.status_banner = "Steering with queued message #$id..."
@@ -1266,6 +1414,257 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
                 handle_msg(mut app.state, Msg.DismissNotification(nid), mut cmds)
             }
         }
+        Msg.OpenExternalUrl(url) => {
+            if md_is_safe_external_url(url) {
+                remote_push(mut app, "__local__:open_external_url", url.clone())
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.OpenExternalUrl(url), mut cmds)
+            }
+        }
+        Msg.SubmitNewThread(pid) => {
+            let ttl = app.state.new_thread_title_field.value.trim()
+            let iso = if app.state.new_thread_worktree { "worktree" } else { "shared" }
+            remote_push(mut app, "/api/threads/create", std.json.encode(CreateThreadReq {
+                project_id: pid.clone()
+                title: ttl
+                isolation: iso
+                harness: flesh.agents.orchestrator_active_provider_id(app.state.orch)
+                model: flesh.agents.orchestrator_active_model(app.state.orch)
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SubmitNewThread(pid), mut cmds)
+            }
+        }
+        Msg.ForkThread(tid) => {
+            remote_push(mut app, "/api/threads/fork", std.json.encode(ForkThreadReq {
+                from_thread_id: tid.clone()
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ForkThread(tid), mut cmds)
+            }
+        }
+        Msg.OrganizeThread { thread_id, action } => {
+            remote_push(mut app, "/api/threads/organize", std.json.encode(OrganizeThreadReq {
+                thread_id: thread_id.clone()
+                action: action.clone()
+            }))
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.OrganizeThread { thread_id, action }, mut cmds)
+            }
+        }
+        Msg.SelectThread { project_id, thread_id } => {
+            for pi in 0..app.state.orch.projects.len() {
+                if app.state.orch.projects[pi].id == project_id && pi != app.state.orch.active_idx {
+                    let path = app.state.orch.projects[pi].path.clone()
+                    remote_push(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+                    break
+                }
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SelectThread { project_id, thread_id }, mut cmds)
+            }
+        }
+        Msg.FleetJump { machine_id, project_id, agent_id, thread_id } => {
+            let is_remote = !machine_id.is_empty()
+                && machine_id != app.state.mesh.local.machine_id
+                && !app.state.mesh.peers.is_empty()
+            if is_remote {
+                remote_push(mut app, "/api/mesh/select", std.json.encode(flesh.mesh.PeerIdReq { machine_id: machine_id.clone() }))
+            } else if !project_id.is_empty() {
+                for pi in 0..app.state.orch.projects.len() {
+                    if app.state.orch.projects[pi].id == project_id && pi != app.state.orch.active_idx {
+                        let path = app.state.orch.projects[pi].path.clone()
+                        remote_push(mut app, "/api/projects/open", std.json.encode(flesh.agents.OpenProjectReq { path }))
+                        break
+                    }
+                }
+            }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.FleetJump { machine_id, project_id, agent_id, thread_id }, mut cmds)
+            }
+        }
+        Msg.PaletteAccept(idx) => {
+            let items = palette_compute_items(app.state)
+            app.state.show_palette = false
+            app.state.palette_field.set("")
+            app.state.palette_selected = 0u64
+            if idx < items.len() {
+                let it = items[idx].clone()
+                match it.action {
+                    "fork_thread" => remote_handle_msg(mut app, Msg.ForkThread(it.arg), mut cmds)
+                    "select_project" => {
+                        let pidx = std.num.parse_u64(it.arg) ?? 0u64
+                        remote_handle_msg(mut app, Msg.SelectProject(pidx), mut cmds)
+                    }
+                    "select_thread" => {
+                        let parts = it.arg.split("|")
+                        if parts.len() >= 2u64 {
+                            remote_handle_msg(mut app, Msg.SelectThread { project_id: parts[0].clone(), thread_id: parts[1].clone() }, mut cmds)
+                        }
+                    }
+                    "open_import" => remote_handle_msg(mut app, Msg.OpenImportProjects, mut cmds)
+                    "open_usage" => remote_handle_msg(mut app, Msg.OpenUsage, mut cmds)
+                    "open_settings" => remote_handle_msg(mut app, Msg.OpenSettings(1u64), mut cmds)
+                    "open_fleet" => remote_handle_msg(mut app, Msg.OpenFleet, mut cmds)
+                    "new_thread" => remote_handle_msg(mut app, Msg.ToggleNewThread(it.arg), mut cmds)
+                    "toggle_diff" => remote_handle_msg(mut app, Msg.TogglePane(PaneKind.Diff), mut cmds)
+                    "toggle_file" => remote_handle_msg(mut app, Msg.TogglePane(PaneKind.File), mut cmds)
+                    "toggle_terminal" => remote_handle_msg(mut app, Msg.TogglePane(PaneKind.Terminal), mut cmds)
+                    "toggle_split" => remote_handle_msg(mut app, Msg.ToggleSplitPane, mut cmds)
+                    "toggle_edit" => remote_handle_msg(mut app, Msg.ToggleEditMode, mut cmds)
+                    "toggle_sidebar" => remote_handle_msg(mut app, Msg.ToggleSidebarCollapse, mut cmds)
+                    "open_file" => remote_handle_msg(mut app, Msg.OpenFilePane { path: it.arg, line_start: 0u64, line_end: 0u64 }, mut cmds)
+                    _ => ()
+                }
+            }
+        }
+        Msg.McpRefresh => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.McpRefresh, mut cmds)
+            }
+            remote_push(mut app, "/api/mcp/servers", "")
+        }
+        Msg.McpSaveServer => {
+            let srv = mcp_server_from_draft(app.state.mcp_draft)
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.McpSaveServer, mut cmds)
+            }
+            if app.state.mcp_error.is_empty() && !srv.id.is_empty() {
+                let upd = flesh.agents.McpUpdate {
+                    action: "upsert"
+                    id: srv.id.clone()
+                    enabled: srv.enabled
+                    server: .Some(move srv)
+                }
+                remote_push(mut app, "/api/mcp/servers/save", std.json.encode(upd))
+            }
+        }
+        Msg.McpDeleteServer(id) => {
+            let sid = id.clone()
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.McpDeleteServer(id), mut cmds)
+            }
+            remote_push(mut app, "/api/mcp/servers/delete", std.json.encode(flesh.agents.McpUpdate {
+                action: "delete"
+                id: sid
+            }))
+        }
+        Msg.McpToggleServer { id, enabled } => {
+            let sid = id.clone()
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.McpToggleServer { id, enabled }, mut cmds)
+            }
+            remote_push(mut app, "/api/mcp/servers/toggle", std.json.encode(flesh.agents.McpUpdate {
+                action: "toggle"
+                id: sid
+                enabled
+            }))
+        }
+        Msg.McpTestServer(id) => {
+            let sid = id.clone()
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.McpTestServer(id), mut cmds)
+            }
+            remote_push(mut app, "/api/mcp/servers/test", std.json.encode(McpTestReq { id: sid }))
+        }
+        Msg.AttentionSetSound(on) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.AttentionSetSound(on), mut cmds)
+            }
+            remote_push(mut app, "__local__:attention_set_prefs", if on { "{\"sound\":true}" } else { "{\"sound\":false}" })
+        }
+        Msg.AttentionSetNotify(on) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.AttentionSetNotify(on), mut cmds)
+            }
+            if on {
+                remote_push(mut app, "__local__:attention_enable_notify", "{}")
+            } else {
+                remote_push(mut app, "__local__:attention_set_prefs", "{\"notify\":false}")
+            }
+        }
+        Msg.ToggleRegistryPanel => {
+            let was_open = app.state.registry_open
+            let was_loaded = app.state.registry_loaded
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.ToggleRegistryPanel, mut cmds)
+            }
+            if !was_open && !was_loaded {
+                let q = remote_url_encode_query(app.state.registry_search_field.value)
+                remote_push(mut app, if q.is_empty() { "/api/providers/registry" } else { "/api/providers/registry?q=$q" }, "")
+            }
+        }
+        Msg.RegistryFetch => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.RegistryFetch, mut cmds)
+            }
+            let q = remote_url_encode_query(app.state.registry_search_field.value)
+            remote_push(mut app, if q.is_empty() { "/api/providers/registry" } else { "/api/providers/registry?q=$q" }, "")
+        }
+        Msg.RegistryInstall { id, distribution } => {
+            let req = RegistryInstallReq { id: id.clone(), distribution: distribution.clone() }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.RegistryInstall { id, distribution }, mut cmds)
+            }
+            remote_push(mut app, "/api/providers/registry/install", std.json.encode(req))
+        }
+        Msg.RegistryUninstall(id) => {
+            let req = RegistryUninstallReq { id: id.clone() }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.RegistryUninstall(id), mut cmds)
+            }
+            remote_push(mut app, "/api/providers/registry/uninstall", std.json.encode(req))
+        }
+        Msg.SetInteractionMode(mode) => {
+            let in_settings = app.state.show_settings
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SetInteractionMode(mode), mut cmds)
+            }
+            if in_settings {
+                remote_push_active_settings(mut app)
+            } else {
+                remote_push(mut app, "/api/settings", std.json.encode(app.state.orch.settings))
+            }
+        }
+        Msg.SetRuntimeMode(mode) => {
+            let in_settings = app.state.show_settings
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SetRuntimeMode(mode), mut cmds)
+            }
+            if in_settings {
+                remote_push_active_settings(mut app)
+            } else {
+                remote_push(mut app, "/api/settings", std.json.encode(app.state.orch.settings))
+            }
+        }
+        Msg.SetModelOption { key, value } => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SetModelOption { key, value }, mut cmds)
+            }
+            remote_push(mut app, "/api/settings", std.json.encode(app.state.orch.settings))
+        }
+        Msg.SelfUpdateConfirm => {
+            let target_opt = app.state.self_update_modal.clone()
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SelfUpdateConfirm, mut cmds)
+            }
+            if target_opt is .Some(t) {
+                let req = SelfUpdateReq {
+                    environment_id: t.machine_id.clone()
+                    version: t.target_version.clone()
+                    confirm: "${t.machine_id}:${t.target_version}"
+                    when_busy: "refuse"
+                }
+                remote_push(mut app, "/api/mesh/self-update", std.json.encode(req))
+            }
+        }
+        Msg.RequestPickFolder => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.RequestPickFolder, mut cmds)
+            }
+            remote_push(mut app, "__local__:pick_folder", "{}")
+        }
         other => {
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 handle_msg(mut app.state, move other, mut cmds)
@@ -1376,6 +1775,24 @@ pub fn remote_apply_snapshot_value(mut state: FleshState, snap: flesh.agents.Wor
     {
         state.tip_text = ""
     }
+    if state.pending_fleet_jump is .Some(pj) && pj.mesh_switched {
+        if !pj.project_id.is_empty() {
+            for pi in 0..state.orch.projects.len() {
+                if state.orch.projects[pi].id == pj.project_id {
+                    state.orch.active_idx = pi
+                    break
+                }
+            }
+        }
+        if !pj.agent_id.is_empty() {
+            state.active_subagent_id = pj.agent_id
+            state.raw_chat_mode = false
+        } else if !pj.thread_id.is_empty() {
+            state.active_thread_id = pj.thread_id
+        }
+        state.pending_fleet_jump = .None
+    }
+    embeds_sync_descriptors(mut state)
 }
 
 /// Applies a daemon `mesh.Snapshot` JSON payload onto `FleshState`.
@@ -1385,6 +1802,13 @@ pub fn remote_apply_mesh_snapshot(mut state: FleshState, json_text: str) -> bool
         state.mesh = move msnap
         if !state.mesh.active_invite_uri.is_empty() {
             state.show_pair_panel = true
+        }
+        if state.pending_fleet_jump is .Some(pj) {
+            if state.mesh.active_machine_id == pj.machine_id {
+                let next_pj = pj.clone()
+                next_pj.mesh_switched = true
+                state.pending_fleet_jump = .Some(move next_pj)
+            }
         }
         true
     } catch { std.json.Bad { .. } => false }
@@ -1712,6 +2136,22 @@ pub fn remote_tick_fx(mut state: FleshState, dt_ms: f32) -> bool {
     if d_tm > 0.005f32 || d_tm < -0.005f32 { state.seg_theme_mode_pos = state.seg_theme_mode_pos + d_tm * seg_k; changed = true } else if state.seg_theme_mode_pos != tm_t { state.seg_theme_mode_pos = tm_t; changed = true }
     let d_ng = ng_t - state.seg_no_gore_pos
     if d_ng > 0.005f32 || d_ng < -0.005f32 { state.seg_no_gore_pos = state.seg_no_gore_pos + d_ng * seg_k; changed = true } else if state.seg_no_gore_pos != ng_t { state.seg_no_gore_pos = ng_t; changed = true }
+
+    let pn_t = pane_kind_index(state.pane_layout.left).to_f32()
+    let d_pn = pn_t - state.seg_pane_pos
+    if d_pn > 0.005f32 || d_pn < -0.005f32 { state.seg_pane_pos = state.seg_pane_pos + d_pn * seg_k; changed = true } else if state.seg_pane_pos != pn_t { state.seg_pane_pos = pn_t; changed = true }
+
+    let ft_t = state.fleet_view_tab.to_f32()
+    let d_ft = ft_t - state.seg_fleet_tab_pos
+    if d_ft > 0.005f32 || d_ft < -0.005f32 { state.seg_fleet_tab_pos = state.seg_fleet_tab_pos + d_ft * seg_k; changed = true } else if state.seg_fleet_tab_pos != ft_t { state.seg_fleet_tab_pos = ft_t; changed = true }
+
+    let fs_t = state.fleet_filter_status.to_f32()
+    let d_fs = fs_t - state.seg_fleet_status_pos
+    if d_fs > 0.005f32 || d_fs < -0.005f32 { state.seg_fleet_status_pos = state.seg_fleet_status_pos + d_fs * seg_k; changed = true } else if state.seg_fleet_status_pos != fs_t { state.seg_fleet_status_pos = fs_t; changed = true }
+
+    let im_t = if ui_effective_interaction_mode(if state.show_settings { act_st } else { state.orch.settings }) == "plan" { 1.0f32 } else { 0.0f32 }
+    let d_im = im_t - state.seg_interaction_pos
+    if d_im > 0.005f32 || d_im < -0.005f32 { state.seg_interaction_pos = state.seg_interaction_pos + d_im * seg_k; changed = true } else if state.seg_interaction_pos != im_t { state.seg_interaction_pos = im_t; changed = true }
 
     if tick_model_drag_springs(mut state, dt) {
         changed = true

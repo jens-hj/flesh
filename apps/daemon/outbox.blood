@@ -1,0 +1,59 @@
+namespace flesh.daemon
+
+@derive(sql.Row,std.Json)
+struct Delivery {
+    id: i64
+    task: str
+    peer: str
+    path: str
+    payload: str
+    attempts: i64
+}
+
+fn retry_ms(attempts: i64) -> i64 {
+    let delay: i64 = 2000
+    for _ in 0i64..std.num.clamp(attempts,0i64,8i64) { delay *= 2 }
+    std.num.min(delay,300000i64)
+}
+
+fn enqueue(task: str,path: str,payload: str,now: i64) needs { sql.Db } fails { sql.Error } {
+    let expires = now+604800000
+    let _ = sql"INSERT INTO mesh_outbox(task,path,payload,due,expires) VALUES($task,$path,$payload,$now,$expires)".exec()?
+}
+
+fn pending_delivery(now: i64) -> DbReply needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE remote_tasks SET state='failed' WHERE id IN (SELECT task FROM mesh_outbox WHERE expires<=$now)".exec()?
+    let _ = sql"DELETE FROM mesh_outbox WHERE expires<=$now".exec()?
+    let rows = sql"SELECT o.id,o.task,t.peer,o.path,o.payload,o.attempts FROM mesh_outbox o JOIN remote_tasks t ON o.task=t.id WHERE o.due<=$now AND o.id IN (SELECT min(id) FROM mesh_outbox GROUP BY task) ORDER BY o.due LIMIT 8".query_as<Delivery>()?
+    DbReply { json: std.json.encode(rows) }
+}
+
+fn outbox_loop(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,stop: std.sync.Channel<u64>)
+    needs { Store,http.Client,flesh.mesh.Crypto } {
+    loop {
+        if stop.recv_timeout(1000000000) is .Err(.Closed) { break }
+        let _ = Store.call(DbCommand { op: "remote_poll" })
+        let rows = std.json.decode<Vec<Delivery>>(Store.call(DbCommand { op: "remote_due" }).json) ?? continue
+        for row in rows {
+            let (local,peer) = std.sync.Shared.with_mutex(mesh,{ m =>
+                (m.local.machine_id.clone(),flesh.mesh.mesh_find_stored_peer(m,row.peer)) })
+            let ok = false
+            if peer is .Some(sp) {
+                if send_signed_mesh_post(local,sp,row.path,row.payload) is .Some(resp) { ok = resp.status>=200 && resp.status<300 }
+            }
+            let _ = Store.call(DbCommand { op: if ok { "remote_ack" } else { "remote_retry" },revision: row.id,payload: "${row.attempts}" })
+        }
+    }
+}
+
+fn peer_health_loop(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,stop: std.sync.Channel<u64>)
+    needs { std.sys.Clock,std.sys.Fs,http.Client,flesh.mesh.Crypto } {
+    loop {
+        let peers = std.sync.Shared.with_mutex(mesh,{ m => m.stored_peers.clone() })
+        for sp in peers {
+            if stop.recv_timeout(1000000) is .Err(.Closed) { return }
+            let _ = perform_remote_ping(mesh,sp.peer.machine_id)
+        }
+        if stop.recv_timeout(60000000000) is .Err(.Closed) { break }
+    }
+}

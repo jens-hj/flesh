@@ -578,7 +578,7 @@ test "chat history and native session continuity carry full context across turns
     assert cmd_ag.args[6] == "agy-conv-7"
 
     let cmd_cx = build_command(AgentRequest { kind: AgentKind.Codex, cwd: "/tmp", prompt: "next", model: "gpt-6.3-astra", session_id: "cx-thr-9" })
-    assert cmd_cx.args[1].contains("codex exec resume")
+    assert cmd_cx.args[1].contains("codex exec --sandbox read-only -c approval_policy=never resume")
     assert cmd_cx.args[5] == "cx-thr-9"
 
     let cmd_oc = build_command(AgentRequest { kind: AgentKind.OpenCode, cwd: "/tmp", prompt: "next", model: "anthropic/claude-opus-5-6", session_id: "oc-s-4" })
@@ -597,6 +597,7 @@ test "chat history and native session continuity carry full context across turns
             ok: true, exit_code: 0i32, stdout: "Hello! Ready to help.", stderr: "", extracted_a2ui: [], summary: "ok", session_id: "agy-conv-42"
         })
 
+        o.settings.permission_mode = "full-access"
         // Turn 2: Shell command runs in between
         let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "blood test", agent: "shell" })
         let .Some(prep_sh) = orchestrator_begin_next_job(mut o) else { assert false }
@@ -817,6 +818,7 @@ test "parent and user queue management: inspect, reorder, merge, cancel, and ato
 
         // 2. Main user workspace queue: merge + atomic multi force-send + cancel
         o.is_running = true
+        o.active_job_project_id = orchestrator_active_profile(o).id
         o.active_prompt = "Active turn"
         let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "Step A", mode: "queue" })
         let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "Step B", mode: "queue" })
@@ -1387,6 +1389,7 @@ test "worktree subagent starts only once its worktree exists and is dropped when
         let .Some(plan) = orchestrator_plan_subagent_worktree(o, n.id) else { assert false }
         assert plan.candidates[0] == "/repo"
         let .Ok(ready) = orchestrator_finish_subagent_worktree(mut o, n.id, create_subagent_worktree(plan)) else { assert false }
+        std.sys.Fs.make_dir_all(std.path.join(ready.worktree_path, ".git"))?
         assert ready.worktree_path.ends_with("/worktrees/iso")
         assert orchestrator_plan_subagent_worktree(o, n.id).is_none()
         let .Some((_, req, _)) = orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787") else { assert false }
@@ -1451,6 +1454,7 @@ test "unknown and disabled providers are errors for /agent, prompts and subagent
 
         let .Err(e) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "t", harness: "nope" }) else { assert false }
         assert e.contains("unknown provider 'nope'") && o.subagents.is_empty()
+        o.settings.permission_mode = "full-access"
         let .Ok(node) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "t", harness: "pi" }) else { assert false }
         assert node.harness == "pi" && node.model.is_empty()
         let .Some((_, req, _)) = orchestrator_begin_next_subagent_job(mut o, "http://d") else { assert false }
@@ -1471,6 +1475,7 @@ test "active non-core provider routes prompts and stays readable for older clien
     provide { std.sys.MemFs, AgentRunner.Stub } {
         std.sys.Fs.make_dir_all("/p")?
         let o = orchestrator_new_with_home(["/p"], "")
+        o.settings.permission_mode = "full-access"
         assert orchestrator_run_prompt(mut o, "/agent pi", "").ok
         assert orchestrator_run_prompt(mut o, "/model openai/gpt-6-luna", "").ok
         let snap = orchestrator_snapshot(o)
@@ -1558,6 +1563,7 @@ test "custom providers persist with secrets kept out of providers.json and snaps
 
         let o2 = orchestrator_new_with_home(["/p"], "/h")
         assert o2.custom_providers.len() == 1 && o2.custom_providers[0].command == "/h/bin/my-agent"
+        o2.settings.permission_mode = "full-access"
         let _ = orchestrator_submit_message(mut o2, PromptReq { agent: "my-agent", prompt: "hi", mode: "queue" })
         let .Some(job) = orchestrator_begin_next_job(mut o2) else { assert false }
         assert job.req.acp_command == "/h/bin/my-agent" && job.req.acp_args[0] == "--acp" && job.req.model == "m1"
@@ -1617,7 +1623,7 @@ test "pi amp roo aider and acp commands never launch another harness" {
     assert provider_argv("roo") == "-c|exec roo \"$$@\" </dev/null|flesh-roo|--print|--output-format|stream-json|--model|m1| @notes fix it"
     assert provider_argv("aider") == "-c|exec aider \"$$@\" </dev/null|flesh-aider|--message| @notes fix it|--no-stream|--no-pretty|--no-check-update|--model|m1|--yes-always"
     assert provider_argv("gemini").contains("exit 78") && provider_argv("whatever").contains("exit 78")
-    let w = base.clone()
+    let w = move base
     w.provider_id = "pi"
     w.prompt = "it's"
     assert build_windows_command(w).args[7].contains("& pi '-p' '--mode' 'json' '--thinking' 'high' '--model' 'm1' '--session' 's1' 'it''s'")
@@ -1736,7 +1742,7 @@ fn acp_prompting(mode: str) -> AcpTurn {
         r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#
         r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#
     ])
-    assert t.step == AcpStep.Prompt && t.session_id == "s1" && sent.contains("\"id\":3,\"method\":\"session/prompt\"")
+    assert t.step == AcpStep.Prompt && t.meta.session_id == "s1" && sent.contains("\"id\":3,\"method\":\"session/prompt\"")
     t
 }
 
@@ -1745,12 +1751,12 @@ test "acp handshake opens a session, then sets the model, the mode and sends the
     req.model = "m2"
     let t = acp_turn_new(req)
     let init = acp_talk(mut t, [])
-    assert init == r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"flesh","version":"0.1.7"}}}"#
+    assert init == r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true},"terminal":true},"clientInfo":{"name":"flesh","version":"0.1.7"}}}"#
     let new = acp_talk(mut t, ["not json", "{broken", r#"{"jsonrpc":"2.0","id":99,"result":{}}"#, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"fake","version":"2"}}}"#])
     assert new == r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}"#
     let model = acp_talk(mut t, [r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]},"configOptions":[{"id":"llm","category":"model","type":"select","currentValue":"m1","options":[{"group":"g","options":[{"value":"m1","name":"M1"},{"value":"m2","name":"M2"}]}]}]}}"#])
     assert model.contains(r#""method":"session/set_config_option","params":{"sessionId":"s1","configId":"llm","value":"m2"}"#)
-    assert t.models.len() == 2 && t.current_model == "m1"
+    assert t.meta.models.len() == 2 && t.meta.current_model == "m1"
     let mode = acp_talk(mut t, [r#"{"jsonrpc":"2.0","id":3,"result":{}}"#])
     assert mode.contains(r#""method":"session/set_mode","params":{"sessionId":"s1","modeId":"plan"}"#)
     let prompt = acp_talk(mut t, [r#"{"jsonrpc":"2.0","id":4,"result":{}}"#])
@@ -1777,12 +1783,12 @@ test "acp falls back to set_model, resumes sessions and authenticates only with 
     assert acp_talk(mut t, [r#"{"id":3,"result":{}}"#]).contains(r#""configId":"model","value":"m2""#)
     assert acp_talk(mut t, [r#"{"id":4,"error":{"code":-32601,"message":"no"}}"#]).contains(r#""session/set_model","params":{"sessionId":"old","modelId":"m2"}"#)
     assert acp_talk(mut t, [r#"{"id":5,"error":{"code":-32601,"message":"no"}}"#]).contains("session/prompt")
-    assert t.parser.stream_text.is_empty() && t.session_id == "old"
+    assert t.parser.stream_text.is_empty() && t.meta.session_id == "old"
 
     // A lost session fails the turn, so the next one carries the whole conversation
     let lost = acp_turn_new(req)
     let _ = acp_talk(mut lost, [r#"{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#, r#"{"id":2,"error":{"code":-32602,"message":"gone"}}"#])
-    assert lost.step == AcpStep.Failed && lost.session_id.is_empty()
+    assert lost.step == AcpStep.Failed && lost.meta.session_id.is_empty()
 
     let init = r#"{"id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"login","name":"Log in"},{"id":"key","type":"env_var","vars":[{"name":"FAKE_KEY"}]}]}}"#
     let denied = r#"{"id":2,"error":{"code":-32000,"message":"Authentication required"}}"#
@@ -1859,7 +1865,7 @@ test "acp permissions match options by kind and unknown requests get method not 
     assert acp_pick_allow(only_always, false).is_none() && acp_pick_allow(only_always, true) == .Some("forever")
 
     let sent = acp_talk(mut t, [r#"{"jsonrpc":"2.0","id":41,"method":"fs/read_text_file","params":{}}"#, r#"{"jsonrpc":"2.0","method":"whatever/notify"}"#])
-    assert sent == r#"{"jsonrpc":"2.0","id":41,"error":{"code":-32601,"message":"Method not found: fs/read_text_file"}}"#
+    assert sent == r#"{"jsonrpc":"2.0","id":41,"error":{"code":-32602,"message":"Invalid session"}}"#
 
     let _ = acp_talk(mut t, [ask.clone()])
     acp_turn_cancel(mut t)
@@ -1991,7 +1997,7 @@ test "acp runner drives a real stdio agent: approval, probe, steering, timeout a
         let script = dir.join("agent.py")?
         let log = dir.join("log")?
         std.sys.write_text(script, FAKE_ACP)?
-        provide { AgentRunner.Live(std.sys.Env.vars()) } {
+        provide { RunObserver.None, SessionCache.Off, AgentRunner.Live(std.sys.Env.vars()) } {
             let state = std.sync.Shared.new_mutex(orchestrator_new([root.clone()]))
             defer std.sync.Shared.release_mutex(move state)
             let gen = std.sync.Shared.new_atomic<u64>(0u64)
@@ -2090,14 +2096,17 @@ test "acp subagent streams into itself and asks in its own project" {
         let other = dir.join("other")?
         std.sys.Fs.make_dir_all(open)?
         std.sys.Fs.make_dir_all(other)?
-        provide { AgentRunner.Live(std.sys.Env.vars()) } {
+        provide { RunObserver.None, SessionCache.Off, AgentRunner.Live(std.sys.Env.vars()) } {
             let o = orchestrator_new([other.clone(), open.clone()])
             for i in 0..o.projects.len() {
                 if o.projects[i].path == open { o.active_idx = i }
             }
-            let .Ok(node) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "go", project: other.clone(), harness: "goose", permission_mode: "accept-edits" }) else { assert false }
+            o.settings.permission_mode = "full-access"
+            let .Ok(node) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "go", project: other.clone(), harness: "goose", permission_mode: "full-access" }) else { assert false }
             assert node.project_path == other && node.project_id != orchestrator_active_profile(o).id
             let .Some((id, req, gen)) = orchestrator_begin_next_subagent_job(mut o, "http://x") else { assert false }
+            // Exercise the ACP approval protocol directly after the full-access dispatch gate.
+            req.permission_mode = "accept-edits"
             req.acp_command = "python3"
             req.acp_args = [script.clone(), log.clone()]
             let state = std.sync.Shared.new_mutex(move o)
@@ -2117,7 +2126,7 @@ test "acp subagent streams into itself and asks in its own project" {
                     }
                     asked
                 }
-                let res = AgentRunner.run_subagent_streaming(req, gen, state, id.clone())
+                let res = AgentRunner.run_subagent_streaming(req, gen, state, id)
                 let .Some(p) = std.tasks.Task.join_ok(move user) else { assert false }
                 assert p.agent_id == id && p.project_id == node.project_id && p.agent_handle == node.handle
                 assert res.ok && res.stdout.starts_with("picked \"no\" for perm-1")
@@ -2128,4 +2137,436 @@ test "acp subagent streams into itself and asks in its own project" {
             })
         }
     }
+}
+
+test "queued jobs, hidden workspaces, sessions, skills and followups stay in their project" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/alpha/.agents/skills/alpha")?
+        std.sys.write_text("/alpha/.agents/skills/alpha/SKILL.md", "Alpha skill marker")?
+        let o = orchestrator_new_with_home(["/alpha", "/beta"], "/home/test")
+        o.daemon_url = "http://127.0.0.1:9876"
+        o.harness_sessions = [HarnessSession { project_id: "alpha", harness: "claude", session_id: "first" }]
+        let original = orchestrator_submit_message(mut o, PromptReq { prompt: "/skill:alpha review", mode: "queue" })
+        let secret = orchestrator_create_secret_prompt(mut o, SecretPromptSpec { title: "access", reason: "test" })
+        let ask = orchestrator_create_question_prompt(mut o, QuestionPromptSpec {
+            title: "choose", reason: "test", questions: [QuestionItem { id: "q", question: "choice?" }]
+        })
+        let _ = orchestrator_create_schedule(mut o, CreateScheduleReq { prompt: "later", delay_seconds: 2 }, 100)
+        let .Ok(node) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "child" }) else { assert false }
+        orchestrator_open_project(mut o, "/beta")
+        let other = orchestrator_submit_message(mut o, PromptReq { prompt: "private-beta", mode: "queue" })
+        assert orchestrator_merge_queued(mut o, [original.job_id, other.job_id], "").is_none()
+        assert orchestrator_remove_queued(mut o, other.job_id)
+        let beta = flesh.a2ui.store_export_jsonl(o.store)
+        let .Some(job) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert job.job.project_id == "alpha" && job.req.session_id == "first"
+        assert job.req.cwd.ends_with("/alpha") && job.req.system_prompt.contains("Alpha skill marker")
+        assert job.req.system_prompt.contains("9876/mcp") && !job.req.system_prompt.contains("private-beta")
+        assert flesh.a2ui.store_export_jsonl(o.store) == beta
+        o.live_stream_text = "alpha-only"
+        let hidden = orchestrator_snapshot(o)
+        assert hidden.active_prompt.is_empty() && hidden.live_stream_text.is_empty()
+        let redirect = orchestrator_submit_message(mut o, PromptReq { prompt: "switch" })
+        assert !redirect.interrupt_active && o.message_queue[0].prev_prompt.is_empty()
+        assert !orchestrator_promote_queued(mut o, redirect.job_id).interrupt_active
+        assert orchestrator_remove_queued(mut o, redirect.job_id)
+        orchestrator_finish_job(mut o, job.job, stub_run_result(job.req))
+        assert o.chat_history[0].project_id == "alpha" && orchestrator_active_profile(o).id == "beta"
+        assert !flesh.a2ui.store_export_jsonl(o.store).contains("agent-proposal")
+        let _ = orchestrator_resolve_secret_with_time(mut o, RespondSecretReq { prompt_id: secret.id, value: "private" }, 100)
+        let _ = orchestrator_resolve_question(mut o, RespondQuestionReq {
+            prompt_id: ask.id, answers: [QuestionAnswer { question_id: "q", other_text: "answer-canary" }]
+        })
+        assert orchestrator_tick_schedules(mut o, 103) == 1
+        let _ = orchestrator_return_result(mut o, ReturnResultReq { agent_id: node.id, summary: "done" })
+        assert o.message_queue.len() == 4
+        assert o.message_queue[0].private_delivery && o.message_queue[1].private_delivery
+        for job2 in o.message_queue { assert job2.project_id == "alpha" }
+        let safe = std.json.encode(mesh_snapshot(o))
+        assert !safe.contains("answer-canary") && !safe.contains(".secret")
+        orchestrator_open_project(mut o, "/alpha")
+        assert flesh.a2ui.store_export_jsonl(o.store).contains("agent-proposal")
+        o.message_queue = [QueuedMessage { project_id: "removed", id: 432, agent: "claude", prompt: "never" }]
+        assert orchestrator_begin_next_job(mut o).is_none()
+    }
+}
+
+test "recovered worktrees cannot fall back to the main checkout and repo links are candidates" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/main"], "/home/test")
+        assert orchestrator_add_project_link(mut o, AddProjectLinkReq { project_id: "main", kind: "repo", target: "/linked" })
+        let .Ok(node) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "edit", isolation: "worktree" }) else { assert false }
+        let .Some(plan) = orchestrator_plan_subagent_worktree(o, node.id) else { assert false }
+        assert plan.candidates.contains("/linked") && node.worktree_pending
+        let recovered = orchestrator_new_with_home(["/main"], "/home/test")
+        assert recovered.subagents[0].status == "failed" && recovered.subagents[0].result_summary.contains("Isolation")
+        assert recovered.message_queue.len() == 1 && recovered.message_queue[0].prompt.contains("Isolation failed")
+        assert orchestrator_new_with_home(["/main"], "/home/test").message_queue.is_empty()
+        assert orchestrator_begin_next_subagent_job(mut recovered, "http://local").is_none()
+        recovered.subagents[0].worktree_pending = false
+        recovered.subagents[0].worktree_path = "/gone"
+        recovered.subagents[0].pending_prompt = "cannot run"
+        assert orchestrator_begin_next_subagent_job(mut recovered, "http://local").is_none()
+    }
+}
+
+test "untrusted drivers fail closed at workspace and child execution in all narrower modes" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        for mode in ["plan", "accept-edits", "auto"] {
+            let o = orchestrator_new(["/p"])
+            o.settings.permission_mode = mode.clone()
+            let _ = orchestrator_submit_message(mut o, PromptReq { agent: "opencode", prompt: "test" })
+            assert orchestrator_begin_next_job(mut o).is_none()
+            assert std.text.join(o.logs, " ").contains("cannot enforce")
+            assert !orchestrator_handle_action(mut o, ActionReq { action: "run_command", surface_id: "x", component_id: "c" }).ok
+            let _ = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "edit", harness: "shell" })
+            assert orchestrator_begin_next_subagent_job(mut o, "http://local").is_none()
+            assert o.subagents[0].result_summary.contains("cannot enforce")
+        }
+    }
+}
+
+test "chat cap rebases per-project offsets, startup restores sparse ids and Windows paths" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let turns = Vec.new<ChatTurn>()
+        turns.push(ChatTurn { project_id: "b", text: "preserved", role: "user" })
+        for i in 0..205u64 { turns.push(ChatTurn { project_id: "a", text: "$i", role: "user" }) }
+        let sessions: Vec<HarnessSession> = [
+            HarnessSession { project_id: "a", harness: "claude", session_id: "aa", synced_turn_count: 190 }
+            HarnessSession { project_id: "b", harness: "codex", session_id: "bb", synced_turn_count: 90 }
+        ]
+        assert save_chat_state_disk("/h", turns, sessions)
+        let saved = load_saved_chat_state("/h")
+        assert saved.turns.len() == 201 && saved.turns[0].text == "preserved" && saved.turns[1].text == "5"
+        assert saved.sessions[0].synced_turn_count == 185 && saved.sessions[1].synced_turn_count == 1
+        std.sys.write_text(chat_state_file_path("/h"), std.json.encode(SavedChatState { turns: [], sessions }))?
+        assert load_saved_chat_state("/h").sessions[0].synced_turn_count == 0
+        let o = orchestrator_new_with_home(["/main"], "/h")
+        o.next_link_seq = 30
+        assert orchestrator_add_project_link(mut o, AddProjectLinkReq { project_id: "main", target: "/more" })
+        o.next_agent_seq = 50
+        o.next_queue_id = 60
+        let _ = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "test" })
+        o.next_schedule_seq = 40
+        let _ = orchestrator_create_schedule(mut o, CreateScheduleReq { prompt: "test", delay_seconds: 1 }, 100)
+        let fresh = orchestrator_new_with_home(["/main"], "/h")
+        assert fresh.next_link_seq == 31 && fresh.next_schedule_seq == 41 && fresh.next_agent_seq == 51 && fresh.next_queue_id == 61
+        for path in [r#"C:\projects\alpha"#, r#"\\server\share\beta"#] {
+            orchestrator_open_project(mut fresh, path)
+            assert orchestrator_active_profile(fresh).path == path
+        }
+        assert !looks_like_project_path("bare")
+    }
+}
+
+test "native MCP setup uses run environment, Claude private config and ACP new load resume" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let req = acp_req("full-access")
+        req.run_token = "unit-test-token"
+        req.daemon_url = "http://127.0.0.1:9876"
+        req.project_id = "p"
+        req.agent_id = "ag-1"
+        for method in ["new", "load", "resume"] {
+            req.session_id = if method == "new" { "" } else { "old" }
+            let t = acp_turn_new(req)
+            let init = if method == "resume" {
+                r#"{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true},"loadSession":true,"sessionCapabilities":{"resume":{}}}}}"#
+            } else { r#"{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true},"loadSession":true}}}"# }
+            let sent = acp_talk(mut t, [init])
+            assert sent.contains("session/$method") && sent.contains("9876/mcp") && sent.contains("Bearer unit-test-token")
+            assert sent.contains(r#""headers":[{"name":"Authorization""#)
+        }
+        for init in [
+            r#"{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}"#
+            r#"{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":false}}}}"#
+        ] {
+            let t = acp_turn_new(req)
+            let sent = acp_talk(mut t, [init.clone()])
+            assert sent.contains("session/new") && sent.contains(r#""mcpServers":[]"#) && !sent.contains(req.run_token)
+        }
+        req.provider_id = "claude"
+        req.mcp_config = claude_config(req, [])
+        assert std.sys.Fs.read_text(req.mcp_config)?.contains("Bearer unit-test-token")
+        let cl = build_command(req)
+        assert cl.args[1].contains("--mcp-config") && !std.text.join(cl.args, " ").contains(req.run_token)
+        assert !cl.args[1].contains("--allowedTools")
+        for mode in ["plan", "accept-edits", "auto"] {
+            req.permission_mode = mode.clone()
+            assert build_command(req).args[1].contains("--allowedTools mcp__flesh --mcp-config")
+            assert build_windows_command(req).args[7].contains("--allowedTools mcp__flesh --mcp-config")
+        }
+        req.provider_id = "codex"
+        req.permission_mode = "auto"
+        let cx = build_command(req)
+        assert cx.args[1].contains("--sandbox workspace-write") && cx.args[1].contains("mcp_servers.flesh.bearer_token_env_var")
+        assert !std.text.join(cx.args, " ").contains(req.run_token)
+        let .Some(env) = acp_child_env([], run_environment(req)) else { assert false }
+        assert env.contains("FLESH_PROJECT_ID=p") && env.contains("FLESH_AGENT_ID=ag-1") && env.contains("FLESH_RUN_TOKEN=unit-test-token")
+    }
+}
+
+@timeout(ms: 30000)
+test "native CLI transport passes scoped env and config, scrubs echoes and times out busy output" {
+    provide { std.sys.Host, std.tasks.PoolTasks, RunObserver.None, SessionCache.Off } {
+        if std.os.windows() { return }
+        let dir = std.r#test.TempDir.with_prefix("flesh-cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cwd = dir.path()
+        let script = r#"#!/bin/sh
+set -eu
+[ "$FLESH_AGENT_ID" = workspace ] && [ "$FLESH_PROJECT_ID" = alpha ] || exit 12
+case "$0" in
+  *claude)
+    while [ "$1" != "--allowedTools" ]; do shift; done
+    [ "$2" = "mcp__flesh" ] && [ "$3" = "--mcp-config" ] && [ "$#" -eq 4 ] || exit 13
+    shift 2
+    printf '%s' "$2" > config-path
+    grep -q "Bearer $FLESH_RUN_TOKEN" "$2"
+    grep -q "$FLESH_DAEMON_URL/mcp" "$2"
+    ;;
+  *codex)
+    printf '%s\n' "$@" > argv
+    grep -Fxq 'mcp_servers.flesh.url="http://127.0.0.1:9881/mcp"' argv
+    grep -Fxq 'mcp_servers.flesh.bearer_token_env_var="FLESH_RUN_TOKEN"' argv
+    ;;
+esac
+echo "$FLESH_RUN_TOKEN"
+"#
+        for prog in ["claude", "codex"] {
+            let path = dir.join(prog)?
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 448u32)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, script)?
+        }
+        let path = std.sys.Env.var("PATH") ?? "/bin:/usr/bin"
+        let env: Vec<(str, str)> = [("PATH", "$cwd:$path"), ("TMPDIR", cwd.clone())]
+        let state = std.sync.Shared.new_mutex(Orchestrator { projects: [] })
+        defer std.sync.Shared.release_mutex(move state)
+        for id in ["claude", "codex"] {
+            let req = AgentRequest {
+                kind: .Claude, provider_id: id.clone(), prompt: "test", cwd: cwd.clone()
+                project_id: "alpha", agent_id: "workspace", session_id: "old", timeout_ms: 5000
+                daemon_url: "http://127.0.0.1:9881", run_token: "unit-run-token"
+            }
+            let res = run_streaming_turn(req, env, state, "", { => false })
+            assert res.ok && !res.stdout.contains(req.run_token)
+        }
+        let config = std.sys.Fs.read_text(dir.join("config-path")?)?
+        assert !std.sys.Fs.exists(config)?
+        let noisy = AgentRequest {
+            kind: .Shell, permission_mode: "full-access", prompt: "(yes abc | head -c 100000000)", cwd: cwd.clone(), timeout_ms: 30
+        }
+        let timed = run_streaming_turn(noisy, env, state, "", { => false })
+        assert !timed.ok && timed.stderr.contains("timed out")
+    }
+}
+
+test "permission ceilings normalize before checking and save failures reach the console" {
+    assert clamp_permission_mode(" full-access ", "plan") == "plan"
+    assert clamp_permission_mode("bad-mode", "auto") == "plan"
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new(["/a"])
+        std.sys.write_text("/file", "existing")?
+        o.home_dir = "/file"
+        orchestrator_refresh_usage(mut o, 0)
+        assert std.text.join(o.logs, " ").contains("could not save usage")
+        assert std.sys.Fs.read_text("/file")? == "existing"
+    }
+}
+
+test "project goal rounds continue behind jobs in a different visible project" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new(["/first", "/second"])
+        let _ = orchestrator_set_goal(mut o, "Goal A")
+        let .Some(job) = orchestrator_begin_next_job(mut o) else { assert false }
+        orchestrator_select_project(mut o, 1)
+        let _ = orchestrator_set_goal(mut o, "Goal B")
+        orchestrator_finish_job(mut o, job.job, AgentRunResult {
+            ok: true, exit_code: 0i32, stdout: "In progress", stderr: "", extracted_a2ui: [], summary: "ok"
+        })
+        assert o.message_queue.len() == 2
+        assert o.message_queue[0].project_id == "second" && o.message_queue[0].prompt.contains("Goal B")
+        assert o.message_queue[1].project_id == "first" && o.message_queue[1].prompt.contains("Goal A")
+        assert orchestrator_active_profile(o).id == "second"
+    }
+}
+
+test "same-named checkouts have separate working directories and child results keep their provider" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/left/app", "/right/app"], "/home/test")
+        let first = orchestrator_managed_root_for(o, o.projects[0])
+        let second = orchestrator_managed_root_for(o, o.projects[1])
+        assert first != second && first.ends_with("/app")
+        let .Ok(node) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "check" }) else { assert false }
+        orchestrator_select_project(mut o, 1)
+        orchestrator_select_agent(mut o, .Codex)
+        let _ = orchestrator_return_result(mut o, ReturnResultReq { agent_id: node.id, summary: "left-only" })
+        assert !flesh.a2ui.store_export_jsonl(o.store).contains("left-only")
+        let .Some(job) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert job.req.cwd == first && job.req.provider_id == "claude"
+        assert job.job.project_id == o.projects[0].id
+    }
+}
+
+test "child followups share the project session only when their ceiling permits it" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new(["/project"])
+        o.settings.permission_mode = "full-access"
+        let settings = o.settings.clone()
+        settings.permission_mode = "accept-edits"
+        o.project_configs[0].settings_override = .Some(settings)
+        o.harness_sessions = [HarnessSession { project_id: "project", harness: "claude", session_id: "real", synced_turn_count: 1 }]
+        o.chat_history = [ChatTurn { project_id: "project", role: "user", text: "original context" }]
+        for mode in ["accept-edits", "plan", "plan"] {
+            let .Ok(node) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "inspect", permission_mode: mode.clone() }) else { assert false }
+            let _ = orchestrator_return_result(mut o, ReturnResultReq { agent_id: node.id, summary: "finished" })
+            let .Some(prep) = orchestrator_begin_next_job(mut o) else { assert false }
+            let isolated = mode == "plan"
+            assert prep.req.permission_mode == mode
+            assert prep.req.session_id == (if isolated { "" } else { "real" })
+            assert prep.req.prompt.contains("original context") == isolated
+            let failed = o.chat_history.len() > 3
+            orchestrator_finish_job(mut o, prep.job, AgentRunResult {
+                ok: !failed, exit_code: if failed { 1i32 } else { 0i32 }
+                stdout: if failed { "" } else { "ok" }, stderr: "", extracted_a2ui: [], summary: "done"
+                session_id: if failed { "" } else if isolated { "throwaway" } else { "real" }
+            })
+            assert o.harness_sessions.len() == 1 && o.harness_sessions[0].session_id == "real"
+            assert o.harness_sessions[0].synced_turn_count == 3
+        }
+    }
+}
+
+test "private reply promotion and child force send omit bodies from logs" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new(["/project"])
+        enqueue_followup(mut o, "project", "claude", "plan", "private-canary", true)
+        let id = o.message_queue[0].id
+        assert !orchestrator_promote_queued(mut o, id).interrupt_active
+        o.active_job_project_id = "project"
+        o.is_running = true
+        assert orchestrator_promote_queued(mut o, id).interrupt_active
+        let .Ok(node) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "worker" }) else { assert false }
+        let _ = orchestrator_message_agent(mut o, MessageAgentReq {
+            target: node.id.clone(), message: "private-canary", mode: "queue", private_delivery: true
+        })
+        let pending = o.subagents[0].message_queue[1].id
+        let .Ok((msg, _)) = orchestrator_force_send_agent_queue(mut o, node.id, [pending]) else { assert false }
+        assert msg.body.contains("private-canary")
+        for logs in [o.logs.clone(), o.subagents[0].logs.clone()] {
+            let text = std.text.join(logs, " ")
+            assert text.contains("[Private reply]") && !text.contains("private-canary")
+        }
+    }
+}
+
+test "missing worktree sends exactly one isolation failure to the parent" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/project"], "/h")
+        let .Ok(parent) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "parent" }) else { assert false }
+        let .Some(_) = orchestrator_begin_next_subagent_job(mut o, "") else { assert false }
+        let .Ok(child) = orchestrator_spawn_agent(mut o, SpawnAgentReq {
+            task: "child", parent_id: parent.id, isolation: "worktree"
+        }) else { assert false }
+        let _ = orchestrator_finish_subagent_worktree(mut o, child.id, .Ok(("/missing", "branch")))
+        assert orchestrator_begin_next_subagent_job(mut o, "").is_none()
+        assert orchestrator_begin_next_subagent_job(mut o, "").is_none()
+        assert o.subagents[1].status == "failed" && o.subagents[0].message_queue.len() == 1
+        assert o.subagents[0].message_queue[0].body.contains("Isolation failed")
+        let recovered = orchestrator_new_with_home(["/project"], "/h")
+        assert recovered.subagents[1].status == "failed" && recovered.subagents[0].message_queue.len() == 1
+    }
+}
+
+test "startup sweep only removes orphaned Claude configs with exact numeric names" {
+    provide { std.sys.MemFs } {
+        if !std.os.linux() { return }
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.Fs.make_dir_all("/proc/123")?
+        std.sys.Fs.make_dir_all("/temp/flesh-mcp-789-8.json")?
+        for name in ["flesh-mcp-123-4.json", "flesh-mcp-456-5.json", "flesh-mcp-other-1.json", "other.json"] {
+            std.sys.write_text("/temp/$name", "test")?
+        }
+        let env: Vec<(str, str)> = [("TMPDIR", "/temp")]
+        assert sweep_claude_configs(env, 100000u64) == 1
+        assert !std.sys.Fs.exists("/temp/flesh-mcp-456-5.json")?
+        assert std.sys.Fs.exists("/temp/flesh-mcp-123-4.json")? && std.sys.Fs.exists("/temp/flesh-mcp-other-1.json")?
+        assert std.sys.Fs.exists("/temp/flesh-mcp-789-8.json")? && std.sys.Fs.exists("/temp/other.json")?
+    }
+}
+
+test "event delta v1 uses one SSE data line, structured JSON and durable cursors" {
+    let e = StreamEvent {
+        epoch: "db", seq: 9, prev_seq: 7, ts: 100, r#type: .ThreadUpdate,
+        thread_id: "quoted\"\n", d: flesh.a2ui.json_obj_set(flesh.a2ui.json_empty_obj(), "text", .Str("a\nb"))
+    }
+    let frame = e.sse()
+    assert frame.starts_with("id: 9\nevent: thread_update\ndata: {") && frame.ends_with("\n\n")
+    let data = e.data()
+    let c = std.json.Cursor.new(data)
+    assert c.field("v")?.as_u64()? == 1 && c.field("prev_seq")?.as_i64()? == 7
+    assert c.field("d")?.field("text")?.as_str()? == "a\nb"
+    assert c.field("thread_id")?.as_str()? == e.thread_id && !c.field("eph")?.as_bool()?
+    e.eph = true
+    e.r#type = .StreamDelta
+    assert e.sse().starts_with("event: stream_delta\n")
+    let ch = std.sync.Channel.new<RunMsg>(1)
+    defer std.sync.Channel.release(move ch)
+    let io = RunIo { sink: ch.sink(), cancel_gen: std.sync.Shared.new_atomic<u64>(0), expected_gen: 0 }
+    defer io.release()
+    assert !io.cancelled()
+    std.sync.Shared.with(io.cancel_gen, { a => a.store(1, std.sync.Ordering.Release) })
+    assert io.cancelled()
+    assert io.sink.try_send(.StreamDelta("delta")).is_ok()
+    assert ch.try_recv() is .Ok(.StreamDelta(_))
+}
+
+test "RunIo reports the spawned process ID before any CLI frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks, RunObserver.None, SessionCache.Off, AgentRunner.Live([]) } {
+        if std.os.windows() { return }
+        let ch = std.sync.Channel.new<RunMsg>(8)
+        defer std.sync.Channel.release(move ch)
+        let io = RunIo { sink: ch.sink(), cancel_gen: std.sync.Shared.new_atomic<u64>(0), expected_gen: 0 }
+        defer io.release()
+        let req = AgentRequest { kind: .Shell, permission_mode: "full-access", prompt: "echo ok", cwd: "/tmp", run_id: "r1" }
+        assert AgentRunner.run_io(req, io).ok
+        let .Ok(.Spawned { run_id, pid }) = ch.try_recv() else { assert false }
+        assert run_id == "r1" && pid > 0
+    }
+}
+
+test "normalized project link retries and colliding updates preserve the existing ID" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/demo")?
+        let o = orchestrator_new(["/demo"])
+        let p = orchestrator_active_profile(o)
+        let count = orchestrator_project_config_for(o,p).links.len()
+        let req = AddProjectLinkReq { project_id: p.id.clone(), target: " https://example.test ", kind: " URL ", label: "first" }
+        assert orchestrator_add_project_link(mut o,req)
+        let first = orchestrator_project_config_for(o,p).links[count].id.clone()
+        req.label = "second"
+        req.kind = "url"
+        req.target = "https://example.test"
+        assert orchestrator_add_project_link(mut o,req)
+        assert orchestrator_project_config_for(o,p).links.len()==count+1
+        req.target = "https://other.test"
+        assert orchestrator_add_project_link(mut o,req)
+        let existing = orchestrator_project_config_for(o,p).links[count+1].clone()
+        existing.target = " https://example.test "
+        existing.label = "updated"
+        assert orchestrator_update_project_link(mut o,p.id,move existing)
+        let links = orchestrator_project_config_for(o,p).links
+        assert links.len()==count+1 && links[count].id==first && links[count].label=="updated"
+    }
+}
+
+test "file citations are backward compatible and XML escaped" {
+    let c = std.json.decode<CitationRef>(r#"{"id":"1","text":"<a>"}"#)?
+    assert c.kind=="text" && c.path.is_empty() && c.line_start==0
+    c.kind = "file"
+    c.path = "a&b\""
+    c.context = "<tag>"
+    let block = format_citations_block([c],"")
+    assert block.contains("a&amp;b&quot;") && block.contains("&lt;tag&gt;") && block.contains("&lt;a&gt;")
 }

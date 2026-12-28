@@ -1,0 +1,204 @@
+namespace flesh.daemon
+
+@derive(sql.Row, std.Json)
+struct PrBadge {
+    id: str
+    thread_id: str
+    url: str
+    title: str
+    state: str
+    head_oid: str
+    updated_at: i64
+    number: i64
+    ci: str
+    mergeable: str
+    watching: bool
+}
+
+@derive(sql.Row)
+struct Watch {
+    pr_id: str
+    active: bool
+    next_poll_at: i64
+    failures: i64
+    revision: i64
+    permission_ceiling: str
+    last_head_sha: str
+    last_ci_digest: str
+    last_review_count: i64
+    last_comment_id: str
+    last_mergeable: str
+    last_state: str
+}
+
+struct DuePr {
+    id: str
+    revision: i64
+    thread: str
+    root: str
+    url: str
+}
+
+struct WatchWake {
+    thread: str
+    message: flesh.agents.QueuedMessage
+    notification: flesh.agents.UserNotification
+    agent: Option<flesh.agents.AgentMessage> = .None
+}
+
+fn badge_list(id: str) -> DbReply needs { sql.Db } fails { sql.Error } {
+    let prs = sql"SELECT p.*,coalesce(w.active,0) AS watching FROM linked_prs p LEFT JOIN pr_watches w ON p.id=w.pr_id WHERE p.thread_id=$id ORDER BY p.updated_at DESC,p.id".query_as<PrBadge>()?
+    let watches: Vec<str> = []
+    for p in prs { if p.watching { watches.push(p.id.clone()) } }
+    DbReply { json: "{\"prs\":${std.json.encode(prs)},\"active_watches\":${std.json.encode(watches)}}" }
+}
+
+fn save_pr(thread: str, s: flesh.gitops.PrSnapshot, now: i64) -> str needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let id = db_uuid()?
+    let _ = sql"INSERT INTO linked_prs(id,thread_id,url,title,state,head_oid,updated_at,number,ci,mergeable) VALUES($id,$thread,${s.url},${s.title},${s.state},${s.head},$now,${s.number},${s.ci},${s.mergeable}) ON CONFLICT(thread_id,url) DO UPDATE SET title=excluded.title,state=excluded.state,head_oid=excluded.head_oid,updated_at=excluded.updated_at,number=excluded.number,ci=excluded.ci,mergeable=excluded.mergeable".exec()?
+    sql"SELECT id FROM linked_prs WHERE thread_id=$thread AND url=${s.url}".scalar<str>()?
+}
+
+fn save_baseline(id: str,s: flesh.gitops.PrSnapshot,ceiling: str,now: i64) needs { sql.Db } fails { sql.Error } {
+    let active = !s.settled()
+    let due = now+flesh.gitops.poll_delay_ms(s.ci,0)
+    let _ = sql"INSERT INTO pr_watches(pr_id,active,next_poll_at,permission_ceiling,last_head_sha,last_ci_digest,last_review_count,last_comment_id,last_mergeable,last_state) VALUES($id,$active,$due,$ceiling,${s.head},${s.digest},${s.reviews},${s.comment},${s.mergeable},${s.state}) ON CONFLICT(pr_id) DO UPDATE SET active=excluded.active,next_poll_at=excluded.next_poll_at,revision=revision+1,failures=0,permission_ceiling=excluded.permission_ceiling,last_head_sha=excluded.last_head_sha,last_ci_digest=excluded.last_ci_digest,last_review_count=excluded.last_review_count,last_comment_id=excluded.last_comment_id,last_mergeable=excluded.last_mergeable,last_state=excluded.last_state".exec()?
+}
+
+fn forge_command(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply
+    needs { sql.Db,std.sys.Random } fails { sql.Error } {
+    if c.op=="forge_due" {
+        let out = DbReply {}
+        for w in sql"SELECT w.* FROM pr_watches w JOIN linked_prs p ON w.pr_id=p.id JOIN threads t ON t.id=p.thread_id WHERE w.active=1 AND w.next_poll_at<=$now AND t.archived_at IS NULL AND t.worktree_pending=0 ORDER BY w.next_poll_at LIMIT 32".query_as<Watch>()? {
+            let p = flesh.store.LinkedPr.find(w.pr_id)? ?? fail sql.Error.NotFound
+            let t = flesh.store.Thread.find(p.thread_id)? ?? fail sql.Error.NotFound
+            out.due.push(DuePr { id: w.pr_id.clone(),revision: w.revision,thread: t.id.clone(),root: checkout_path(t)?,url: p.url.clone() })
+        }
+        return out
+    }
+    let thread = c.thread
+    let t = flesh.store.Thread.find(thread)? ?? return db_error(404,"Unknown thread")
+    if !c.scope_id.is_empty() && c.scope_id!=t.project_id { return db_error(403,"Thread outside project") }
+    if c.op=="forge_list" { return badge_list(thread)? }
+    if t.archived_at.is_some() || t.worktree_pending { return db_error(409,"Checkout unavailable") }
+    if c.op=="forge_checkout" { return DbReply { root: checkout_path(t)? } }
+    if c.op=="forge_poll" { return apply_poll(c,t,now,state)? }
+    let n = flesh.gitops.forge_number(c.args,c.op=="forge_issue_link").to_i64()
+    let out = DbReply { event: "thread_update",thread: thread.clone() }
+    if c.op=="forge_pr_unwatch" || c.op=="forge_pr_unlink" {
+        let url = arg(c.args,"url")
+        if n==0 && url.is_empty() { return db_error(400,"Expected PR number or URL") }
+        let ids = sql"SELECT id FROM linked_prs WHERE thread_id=$thread AND (($url<>'' AND url=$url) OR ($url='' AND number=$n))".query_as<PrId>()?
+        if ids.len()>1 { return db_error(409,"Use the full PR URL") }
+        for item in ids {
+            if c.op=="forge_pr_unlink" { let _ = sql"DELETE FROM linked_prs WHERE id=${item.id}".exec()? }
+            else { let _ = sql"UPDATE pr_watches SET active=0,revision=revision+1 WHERE pr_id=${item.id}".exec()? }
+        }
+        return out
+    }
+    if c.op=="forge_issue_link" {
+        let id = db_uuid()?
+        let url = arg(c.args,"url")
+        let title = arg(c.args,"title")
+        let status = arg(c.args,"state")
+        if n==0 || url.is_empty() { return db_error(400,"Invalid issue") }
+        let _ = sql"INSERT INTO linked_issues(id,thread_id,number,url,title,state,updated_at) VALUES($id,$thread,$n,$url,$title,$status,$now) ON CONFLICT(thread_id,url) DO UPDATE SET title=excluded.title,state=excluded.state,updated_at=excluded.updated_at".exec()?
+        out.json = "{\"url\":${std.json.encode(url)},\"number\":$n}"
+        return out
+    }
+    if c.op!="forge_pr_watch" && c.op!="forge_pr_link" { return db_error(400,"Unknown forge operation") }
+    let s = flesh.gitops.snapshot(c.payload) ?? return db_error(502,"Incomplete PR observation")
+    let id = save_pr(thread,s,now)?
+    if c.op=="forge_pr_watch" {
+        save_baseline(id,s,flesh.agents.clamp_permission_mode(c.ceiling,t.permission_ceiling),now)?
+    }
+    out.json = badge_list(thread)?.json
+    out
+}
+
+@derive(sql.Row)
+struct PrId { id: str }
+
+fn apply_poll(c: DbCommand,t: flesh.store.Thread,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>)
+    -> DbReply needs { sql.Db,std.sys.Random } fails { sql.Error } {
+    let id = c.run
+    // A reply in flight before unwatch, relink or another successful poll is stale.
+    let w = sql"SELECT * FROM pr_watches WHERE pr_id=$id AND active=1 AND revision=${c.revision}".query_opt<Watch>()? ?? return DbReply {}
+    let p = flesh.store.LinkedPr.find(id)? ?? return DbReply {}
+    if p.thread_id!=t.id { return db_error(403,"Mismatched thread") }
+    let s = flesh.gitops.snapshot(c.payload) ?? flesh.gitops.PrSnapshot {}
+    if s.url.is_empty() || s.url!=p.url {
+        let failures = std.num.min(w.failures+1,6)
+        let due = now+flesh.gitops.poll_delay_ms("",failures)
+        let _ = sql"UPDATE pr_watches SET failures=$failures,next_poll_at=$due,revision=revision+1 WHERE pr_id=$id".exec()?
+        return DbReply {}
+    }
+    let last = flesh.gitops.PrSnapshot { head: w.last_head_sha, digest: w.last_ci_digest, reviews: w.last_review_count,
+        comment: w.last_comment_id,mergeable: w.last_mergeable,state: w.last_state }
+    save_baseline(id,s,w.permission_ceiling,now)?
+    let out = DbReply { thread: t.id.clone() }
+    if last.head!=s.head || last.digest!=s.digest || last.mergeable!=s.mergeable || last.state!=s.state || s.title!=p.title {
+        let _ = save_pr(t.id,s,now)?
+        out.event = "thread_update"
+    }
+    for kind in flesh.gitops.transitions(last,s) {
+        let key = flesh.gitops.event_key(id,kind,s)
+        let payload = "{\"from_handle\":\"pr-watch\",\"kind\":${std.json.encode(kind)},\"url\":${std.json.encode(s.url)},\"head_sha\":${std.json.encode(s.head)},\"ci\":${std.json.encode(s.ci)},\"reviews\":${s.reviews},\"comment_id\":${std.json.encode(s.comment)}}"
+        if sql"INSERT OR IGNORE INTO pr_watch_events(event_key,pr_id,kind,payload,created_at) VALUES($key,$id,$kind,$payload,$now)".exec()?==0 { continue }
+        let (qid,seq) = std.sync.Shared.with_mutex(state,{ mut o =>
+            o.next_queue_id += 1
+            o.next_notify_seq += 1
+            (o.next_queue_id-1,o.next_notify_seq-1)
+        })
+        let msg = flesh.agents.QueuedMessage { id: qid,project_id: t.project_id.clone(),agent: t.harness.clone(),model: t.model.clone(),
+            prompt: "[System event from pr-watch] $payload",from_handle: "pr-watch",permission_ceiling: w.permission_ceiling.clone() }
+        let notice = flesh.agents.UserNotification { id: "ntf-$seq",seq,project_id: t.project_id.clone(),agent_handle: "pr-watch",
+            title: "PR #${s.number} · $kind",body: s.url.clone(),created_at_unix: now.to_u64()/1000,
+            level: if kind=="conflict" || kind=="ci_fail" { "warning" } else { "info" } }
+        let wake = WatchWake { thread: t.id.clone(),message: msg.clone(),notification: notice }
+        let raw = std.json.encode(msg)
+        if t.kind=="agent" {
+            let a = flesh.store.Thread.find(t.id)? ?? fail sql.Error.NotFound
+            let node = std.json.decode<flesh.agents.AgentNode>(a.agent_json ?? "") ?? fail sql.Error.Decode
+            let item = flesh.agents.AgentMessage { id: qid,from_handle: "pr-watch",body: msg.prompt.clone(),mode: "queue" }
+            node.message_queue.push(item.clone())
+            let saved = std.json.encode(node)
+            let _ = sql"UPDATE threads SET agent_json=$saved WHERE id=${t.id}".exec()?
+            raw = std.json.encode(item)
+            wake.agent = .Some(item)
+        }
+        let pos = sql"SELECT coalesce(max(position),0)+1 FROM queue_items WHERE thread_id=${t.id}".scalar<i64>()?
+        let _ = flesh.store.QueueItem.insert(flesh.store.QueueItem { id: "watch/$key",thread_id: t.id.clone(),message_json: raw,position: pos,created_at: now })?
+        let _ = sql"UPDATE threads SET status=CASE WHEN status='running' THEN status ELSE 'queued' END,last_activity_at=$now,settled_at=NULL WHERE id=${t.id}".exec()?
+        out.wakes.push(move wake)
+        out.event = "thread_update"
+    }
+    out
+}
+
+fn deliver_watch(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,wakes: Vec<WatchWake>) {
+    std.sync.Shared.with_mutex(state,{ mut o =>
+        for w in wakes {
+            if w.thread.starts_with("main/") { o.message_queue.push(w.message.clone()) }
+            else if w.agent is .Some(item) && flesh.agents.find_agent_idx(o.subagents,w.thread) is .Some(idx) {
+                o.subagents[idx].message_queue.push(item.clone())
+            }
+            o.notifications.push(w.notification.clone())
+            if o.notifications.len()>30 { o.notifications = o.notifications.slice(o.notifications.len()-30,o.notifications.len()) }
+        }
+    })
+}
+
+fn watch_loop(stop: std.sync.Channel<u64>,wake: std.sync.Sink<u64>) needs { Store,flesh.gitops.ForgeRunner } {
+    loop {
+        if stop.recv_timeout(10000000000) is .Err(.Closed) { break }
+        let batch = Store.call(DbCommand { op: "forge_due" })
+        for item in batch.due {
+            if stop.is_closed() { return }
+            let args = flesh.a2ui.json_obj_set(.Obj([]),"url",.Str(item.url.clone()))
+            let body = flesh.gitops.ForgeRunner.run(item.root,"pr_read",args).ok() ?? ""
+            let result = Store.call(DbCommand { op: "forge_poll",run: item.id.clone(),revision: item.revision,thread: item.thread.clone(),payload: body })
+            if !result.wakes.is_empty() { let _ = wake.try_send(3) }
+        }
+    }
+}

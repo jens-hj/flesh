@@ -108,3 +108,87 @@ test "a2ui enforces locked components and supports immediate removal" {
     assert summary.contains("[LOCKED]")
     assert summary.contains("added_widget [Text]")
 }
+
+test "a2ui rich primitives roundtrip, unknown preservation, and curation locking" {
+    let st = store_new()
+    let stream = """
+{"createSurface":{"surfaceId":"rich","title":"Rich Primitives","root":"root"}}
+{"updateComponents":{"surfaceId":"rich","components":[{"id":"root","component":"Column","children":["d1","f1","t1","h1","c1","i1","tb1","u1"]},{"id":"d1","component":"DiffView","label":"Patch","text":"1 file changed","height":340,"props":{"patch":"--- a/a.txt\\n+++ b/a.txt\\n@@ -1 +1 @@\\n-old\\n+new"}},{"id":"f1","component":"FilePreview","path":"pkg/ui/app.blood","lineStart":10,"lineEnd":20,"height":280,"text":"app.blood:10-20"},{"id":"t1","component":"Terminal","props":{"sessionId":"term-1","cwd":"/repo"},"height":260,"text":"Terminal session"},{"id":"h1","component":"HtmlFrame","props":{"title":"Preview","html":"<p>hi</p>"},"height":300,"text":"HTML preview"},{"id":"c1","component":"Chart","props":{"type":"bar","title":"Latency","labels":["a","b"],"series":[{"name":"ms","values":[12,24]}]},"height":240,"text":"Latency chart"},{"id":"i1","component":"Image","props":{"path":"shot.png","alt":"Screenshot"},"text":"Screenshot"},{"id":"tb1","component":"Table","props":{"title":"Checks","columns":["Name","Status"],"rows":[["a2ui","ok"]]},"text":"Checks table"},{"id":"u1","component":"FutureWidget","props":{"alpha":42,"nested":{"ok":true}},"text":"fallback"}]}}
+{"beginRendering":{"surfaceId":"rich","root":"root"}}
+"""
+    let applied = store_apply_jsonl(mut st, stream)
+    assert applied == 3
+
+    let .Some(s1) = store_get_surface(st, "rich") else { assert false }
+    let .Some(d1) = surface_find_component(s1, "d1") else { assert false }
+    assert d1.kind == ComponentKind.DiffView
+    assert d1.height_px == 340u64
+    assert d1.props_json.contains("patch")
+    assert surface_resolve_str(s1, d1.text) == "1 file changed"
+
+    let .Some(f1) = surface_find_component(s1, "f1") else { assert false }
+    assert f1.kind == ComponentKind.FilePreview
+    assert f1.height_px == 280u64
+    assert f1.props_json.contains("pkg/ui/app.blood")
+
+    let .Some(t1) = surface_find_component(s1, "t1") else { assert false }
+    assert t1.kind == ComponentKind.Terminal
+    assert t1.props_json.contains("term-1")
+
+    let .Some(h1) = surface_find_component(s1, "h1") else { assert false }
+    assert h1.kind == ComponentKind.HtmlFrame
+    assert h1.props_json.contains("Preview")
+
+    let .Some(c1) = surface_find_component(s1, "c1") else { assert false }
+    assert c1.kind == ComponentKind.Chart
+    assert c1.props_json.contains("Latency")
+
+    let .Some(i1) = surface_find_component(s1, "i1") else { assert false }
+    assert i1.kind == ComponentKind.Image
+    assert i1.props_json.contains("shot.png")
+
+    let .Some(tb1) = surface_find_component(s1, "tb1") else { assert false }
+    assert tb1.kind == ComponentKind.Table
+    assert tb1.props_json.contains("Checks")
+
+    // Unknown component kind is preserved rather than silently downgraded to Text
+    let .Some(u1) = surface_find_component(s1, "u1") else { assert false }
+    assert u1.kind == ComponentKind.Unknown
+    assert u1.raw_kind == "FutureWidget"
+    assert u1.props_json.contains("42")
+
+    // Full JSONL export + re-parse preserves all 7 rich primitives + Unknown raw_kind & props
+    let exported = store_export_jsonl(st)
+    let st2 = store_new()
+    let _ = store_apply_jsonl(mut st2, exported)
+    let .Some(s2) = store_get_surface(st2, "rich") else { assert false }
+    let .Some(u2) = surface_find_component(s2, "u1") else { assert false }
+    assert u2.kind == ComponentKind.Unknown
+    assert u2.raw_kind == "FutureWidget"
+    assert u2.props_json.contains("42")
+    let .Some(d2) = surface_find_component(s2, "d1") else { assert false }
+    assert d2.kind == ComponentKind.DiffView
+    assert d2.height_px == 340u64
+    assert d2.props_json.contains("patch")
+
+    // Curation lock protects rich embed from overwrite and container drop
+    let hostile = """
+{"updateComponents":{"surfaceId":"rich","components":[{"id":"root","component":"Column","children":["c1"]},{"id":"d1","component":"DiffView","text":"wiped","props":{"patch":""}}]}}
+"""
+    let _ = store_apply_jsonl_with_curation(mut st2, hostile, ["rich:d1"], ["rich:tb1"])
+    let .Some(s3) = store_get_surface(st2, "rich") else { assert false }
+    let .Some(d3) = surface_find_component(s3, "d1") else { assert false }
+    assert surface_resolve_str(s3, d3.text) == "1 file changed"
+    let .Some(r3) = surface_find_component(s3, "root") else { assert false }
+    assert r3.children.contains("d1")
+    assert r3.children.contains("tb1")
+
+    let summary = store_summarize_for_prompt(st2, [UiElementPref {
+        surface_id: "rich"
+        component_id: "d1"
+        status: "locked"
+    }])
+    assert summary.contains("d1 [DiffView]")
+    assert summary.contains("[LOCKED]")
+    assert summary.contains("u1 [Unknown(FutureWidget)]")
+}

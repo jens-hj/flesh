@@ -1,0 +1,230 @@
+namespace flesh.agents
+
+struct AcpTerminal {
+    id: str
+    child: Option<std.sys.IoChild>
+    output: str = ""
+    limit: u64 = 1048576
+    truncated: bool = false
+    exit: Option<i32> = .None
+    waiters: Vec<flesh.a2ui.JsonVal> = []
+}
+
+fn close_terminal(move term: AcpTerminal) needs { std.sys.Process } {
+    if move term.child is .Some(child) { std.sys.IoChild.abort(move child) }
+}
+
+struct AcpPending {
+    frame: flesh.a2ui.JsonVal
+    prompt_id: str
+    original: str
+}
+
+fn client_error(mut t: AcpTurn,id: flesh.a2ui.JsonVal,code: i64,message: str) {
+    acp_reply(mut t,id,"error",acp_obj([acp_field("code",.Int(code)),acp_str_field("message",message)]))
+}
+
+fn client_path(t: AcpTurn, raw: str, directory: bool) -> Option<str> needs { std.sys.Fs } {
+    if raw.is_empty() || has_control_byte(raw) || raw.contains("\\") { return .None }
+    let path = if raw.starts_with("/") { raw.clone() } else { std.path.join(t.cwd,raw) }
+    for part in path.lower().split("/") {
+        if part==".." || part==".git" || part==".ssh" || part.contains("secrets") || part.starts_with(".env") { return .None }
+    }
+    let logical = std.path.normalize(path)
+    let roots: Vec<str> = [t.cwd.clone()]
+    if !directory { for link in t.workspace_dirs { roots.push(link.clone()) } }
+    for root in roots {
+        if root.is_empty() { continue }
+        let base = std.sys.Fs.resolve(root) ?? continue
+        let prefix = std.path.normalize(root)
+        let candidate = if logical==prefix || logical.starts_with("$prefix/") {
+            "$base${logical[prefix.len()..logical.len()]}"
+        } else { logical.clone() }
+        if candidate!=base && !candidate.starts_with("$base/") { continue }
+        let full = std.sys.Fs.resolve(candidate) ?? continue
+        if full!=candidate { return .None }
+        if directory {
+            let stat = std.sys.Fs.stat(full) ?? return .None
+            if stat.kind==.Dir { return .Some(full) }
+        } else if full.starts_with("$base/") { return .Some(full) }
+    }
+    .None
+}
+
+fn acp_file_content(path: str, create: bool) -> Option<str> needs { std.sys.Fs } {
+    if create && !(std.sys.Fs.exists(path) ?? true) { return .Some("") }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,4194304) ?? return .None
+    .Some(bytes.to_str() ?? return .None)
+}
+
+fn acp_read_lines(text: str, line: u64, limit: u64) -> str {
+    let n: u64 = 1
+    let from = if line==1 { 0u64 } else { text.len() }
+    for i in 0..text.len() {
+        if text.byte(i)!=10 { continue }
+        n += 1
+        if n==line { from = i+1 }
+        if n>=line && n-line>=limit { return text[from..i+1].clone() }
+    }
+    text[from..text.len()].clone()
+}
+
+fn client_approval(mut t: AcpTurn,frame: flesh.a2ui.JsonVal,command: str,reason: str,original: str,ask: AcpPermission -> (str,str)) -> bool {
+    let id = acp_sub(frame,"id")
+    let (prompt_id,decision) = ask(AcpPermission { rpc_id: id.clone(), options: [], title: if jv_obj_str(frame,"method")=="fs/write_text_file" { "Approve file edit" } else { "Approve ACP action" }, command: command.clone(), reason: reason.clone() })
+    if decision=="approved_once" || decision=="approved_always" { return true }
+    if decision.is_empty() && !prompt_id.is_empty() {
+        t.pending_ops.push(AcpPending { frame: frame.clone(), prompt_id, original: original.clone() })
+    } else { client_error(mut t,id,-32001,"Action denied") }
+    false
+}
+
+fn client_file(mut t: AcpTurn,frame: flesh.a2ui.JsonVal,approved: bool,original: str,ask: AcpPermission -> (str,str)) needs { std.sys.Fs } {
+    let id = acp_sub(frame,"id")
+    let params = acp_sub(frame,"params")
+    let write = jv_obj_str(frame,"method")=="fs/write_text_file"
+    let path = client_path(t,jv_obj_str(params,"path"),false) ?? return client_error(mut t,id,-32602,"Invalid workspace path")
+    if write && t.permission_mode=="plan" { return client_error(mut t,id,-32001,"Plan mode is read-only") }
+    let text = acp_file_content(path,write) ?? return client_error(mut t,id,-32602,"Expected a UTF-8 file of at most 4 MiB")
+    if !write {
+        let line = if jv_obj_get(params,"line").is_some() { jv_obj_u64(params,"line") } else { 1u64 }
+        let limit = if jv_obj_get(params,"limit").is_some() { jv_obj_u64(params,"limit") } else { std.u64.MAX }
+        if line==0 || limit==0 { return client_error(mut t,id,-32602,"Invalid line or limit") }
+        return acp_reply(mut t,id,"result",acp_obj([acp_str_field("content",acp_read_lines(text,line,limit))]))
+    }
+    let .Str(content) = acp_sub(params,"content") else { return client_error(mut t,id,-32602,"Missing content") }
+    if content.len()>4194304 { return client_error(mut t,id,-32602,"File too large") }
+    if approved && original!=text { return client_error(mut t,id,-32001,"File changed while awaiting approval") }
+    if !approved && t.permission_mode!="accept-edits" && t.permission_mode!="auto" && t.permission_mode!="full-access" {
+        let patch = diff.format_unified(text,content,"a$path","b$path",3).to_str() ?? return client_error(mut t,id,-32602,"Invalid diff")
+        if !client_approval(mut t,frame,"Write $path",patch,text,ask) { return }
+    }
+    if (try std.sys.Fs.write(path,std.bytes.of_str(content))).is_err() { return client_error(mut t,id,-32603,"Atomic write failed") }
+    let _ = upsert_activity(mut t.parser,ActivityItem {
+        id: "acp-edit-${flesh.a2ui.json_val_display(id)}", kind: "edit", title: "Edited file", detail: path, status: "done"
+    })
+    acp_reply(mut t,id,"result",acp_obj([]))
+}
+
+fn terminal_create(mut t: AcpTurn,mut terms: Vec<AcpTerminal>,frame: flesh.a2ui.JsonVal,approved: bool,base_env: Vec<(str,str)>,ask: AcpPermission -> (str,str))
+    needs { std.sys.Fs, std.sys.Process } {
+    let id = acp_sub(frame,"id")
+    let params = acp_sub(frame,"params")
+    if t.permission_mode=="plan" { return client_error(mut t,id,-32001,"Terminals disabled in plan mode") }
+    if terms.len_linear()>=8 { return client_error(mut t,id,-32602,"Terminal limit reached") }
+    let raw = jv_obj_str(params,"cwd")
+    let cwd = client_path(t,if raw.is_empty() { t.cwd.clone() } else { raw },true) ?? return client_error(mut t,id,-32602,"Invalid terminal cwd")
+    let command = jv_obj_str(params,"command")
+    if command.is_empty() || has_control_byte(command) { return client_error(mut t,id,-32602,"Invalid command") }
+    let args: Vec<str> = []
+    for item in acp_items(params,"args") {
+        let .Str(arg) = item else { return client_error(mut t,id,-32602,"Invalid argument") }
+        args.push(arg.clone())
+    }
+    let env: Vec<AcpEnvVar> = []
+    for item in acp_items(params,"env") {
+        let name = jv_obj_str(item,"name")
+        if !valid_env_name(name) { return client_error(mut t,id,-32602,"Invalid environment") }
+        env.push(AcpEnvVar { name, value: jv_obj_str(item,"value") })
+    }
+    if !approved && t.permission_mode!="auto" && t.permission_mode!="full-access" {
+        let argv = command.clone()
+        for arg in args {
+            argv.push(" ")
+            if arg.contains(" ") || has_control_byte(arg) || arg.contains("\"") { argv.push(std.json.encode(arg)) }
+            else { argv.push(arg) }
+        }
+        let context = "Working directory: $cwd"
+        if !env.is_empty() {
+            argv = "env[${std.enc.hex_32(std.hash.blake3(std.json.encode(env)))}] $argv"
+            for pair in env { context.push("\n${pair.name}=[redacted]") }
+        }
+        if !client_approval(mut t,frame,argv,context,"",ask) { return }
+    }
+    let child = acp_spawn(command,args,acp_child_env(base_env,env),cwd) ?? return client_error(mut t,id,-32603,"Spawn failed")
+    child.close_stdin()
+    t.meta.terminal_seq += 1
+    let tid = "term-${t.meta.terminal_seq}"
+    let limit = if jv_obj_get(params,"outputByteLimit").is_some() { std.num.min(jv_obj_u64(params,"outputByteLimit"),1048576u64) } else { 1048576u64 }
+    terms.push_linear(AcpTerminal { id: tid.clone(), child: .Some(move child), limit })
+    acp_reply(mut t,id,"result",acp_obj([acp_str_field("terminalId",tid)]))
+}
+
+fn terminal_exit(code: i32) -> flesh.a2ui.JsonVal {
+    acp_obj([acp_field("exitCode",.Int(code.to_i64()))])
+}
+
+fn poll_terminal(mut term: AcpTerminal) needs { std.sys.Process } {
+    let .Some(child) = move std.mem.replace(mut term.child,Option.None) else { return }
+    let buf = std.bytes.Bytes.with_capacity(16384)
+    let drained = true
+    for err in [false,true] {
+        for i in 0..8u64 {
+            let .Some(n) = acp_read(mut child,mut buf,err,0) else { break }
+            if n==0 { break }
+            term.output.push(std.text.from_utf8_lossy(buf.view_of()))
+            if term.output.len()>term.limit {
+                let start = term.output.len()-term.limit
+                while start<term.output.len() && !term.output.is_char_boundary(start) { start += 1 }
+                term.output = term.output[start..term.output.len()].clone()
+                term.truncated = true
+            }
+            if i==7 { drained = false }
+        }
+    }
+    if drained && (child.try_wait() ?? Option.None) is .Some(exit) {
+        term.exit = .Some(exit_code_of(exit))
+        std.sys.IoChild.abort(move child)
+    } else {
+        if move std.mem.replace(mut term.child,Option.Some(move child)) is .Some(old) { std.sys.IoChild.abort(move old) }
+    }
+}
+
+fn terminal_tick(mut t: AcpTurn,mut terms: Vec<AcpTerminal>,method: str,id: flesh.a2ui.JsonVal,tid: str) needs { std.sys.Process } {
+    let found = false
+    for term in move std.mem.replace(mut terms,Vec.new_linear<AcpTerminal>()) {
+        poll_terminal(mut term)
+        let selected = !method.is_empty() && term.id==tid
+        if selected {
+            found = true
+            if method=="terminal/kill" || method=="terminal/release" {
+                if move std.mem.replace(mut term.child,Option.None) is .Some(child) {
+                    std.sys.IoChild.abort(move child)
+                    term.exit = .Some(137)
+                }
+                acp_reply(mut t,id,"result",acp_obj([]))
+            } else if method=="terminal/wait_for_exit" { term.waiters.push(id.clone()) }
+            else if method=="terminal/output" {
+                let fields: Vec<flesh.a2ui.JsonField> = [acp_str_field("output",term.output),acp_field("truncated",.Bool(term.truncated))]
+                if term.exit is .Some(code) { fields.push(acp_field("exitStatus",terminal_exit(code))) }
+                acp_reply(mut t,id,"result",acp_obj(move fields))
+            } else { client_error(mut t,id,-32601,"Unknown terminal method") }
+        }
+        if term.exit is .Some(code) {
+            for waiter in term.waiters { acp_reply(mut t,waiter,"result",terminal_exit(code)) }
+            term.waiters = []
+        }
+        if selected && method=="terminal/release" { close_terminal(move term) }
+        else { terms.push_linear(move term) }
+    }
+    if !method.is_empty() && !found { client_error(mut t,id,-32602,"Unknown terminal") }
+}
+
+// A wait request only registers its id. The next 50 ms tick still processes cancellation.
+fn acp_client_tick(mut t: AcpTurn,mut terms: Vec<AcpTerminal>,base_env: Vec<(str,str)>,ask: AcpPermission -> (str,str),decision_of: str -> str)
+    needs { std.sys.Process, std.sys.Fs } {
+    terminal_tick(mut t,mut terms,"",.Null,"")
+    for op in move std.mem.replace(mut t.pending_ops,[]) {
+        let decision = decision_of(op.prompt_id)
+        if decision.is_empty() { t.pending_ops.push(move op) }
+        else if decision!="approved_once" && decision!="approved_always" { client_error(mut t,acp_sub(op.frame,"id"),-32001,"Action denied") }
+        else if jv_obj_str(op.frame,"method")=="terminal/create" { terminal_create(mut t,mut terms,op.frame,true,base_env,ask) }
+        else { client_file(mut t,op.frame,true,op.original,ask) }
+    }
+    for frame in move std.mem.replace(mut t.client_requests,[]) {
+        let method = jv_obj_str(frame,"method")
+        if method.starts_with("fs/") { client_file(mut t,frame,false,"",ask) }
+        else if method=="terminal/create" { terminal_create(mut t,mut terms,frame,false,base_env,ask) }
+        else { terminal_tick(mut t,mut terms,method,acp_sub(frame,"id"),jv_obj_str(acp_sub(frame,"params"),"terminalId")) }
+    }
+}

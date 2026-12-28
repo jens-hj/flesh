@@ -1,0 +1,206 @@
+namespace flesh.daemon
+
+struct CursorState {
+    pids: Map<str,u32> = Map.new()
+    epoch: str = ""
+    head: i64 = 0
+    clients: Vec<Subscription> = []
+    stopping: bool = false
+    steering: Set<str> = Set.new()
+    cancelled: Set<str> = Set.new()
+}
+
+struct Subscription {
+    conn: http.ConnId
+    peer: str
+    thread: str
+    topics: str
+    terminal: str = ""
+}
+
+fn frame_data(epoch: str, seq: i64, kind: str, thread: str, run: str, now: i64, eph: bool, data: str) -> str {
+    let prev = if eph || seq == 0 { seq } else { seq-1 }
+    "{\"v\":1,\"epoch\":${std.json.encode(epoch)},\"seq\":$seq,\"prev_seq\":$prev,\"eph\":$eph,\"type\":${std.json.encode(kind)},\"thread_id\":${std.json.encode(thread)},\"run_id\":${std.json.encode(run)},\"ts\":$now,\"d\":$data}"
+}
+
+fn publish_delta(epoch: str, out: DbReply, now: i64, eph: bool) needs { http.SseHub } {
+    let kind = out.event.clone()
+    let data = frame_data(epoch,out.seq,kind,out.thread,out.run,now,eph,out.data)
+    if data.len()>131072 {
+        if eph { return }
+        kind = "resync_required"
+        data = frame_data(epoch,out.seq,kind,out.thread,out.run,now,eph,"{}")
+    }
+    let frame = http.SseFrame { id: if eph { "" } else { "${out.seq}" }, event: kind.clone(), data }
+    let _ = http.SseHub.publish("all",frame)
+    let _ = http.SseHub.publish("event:$kind",frame)
+    if !out.thread.is_empty() {
+        let _ = http.SseHub.publish("thread:${out.thread}",frame)
+        let _ = http.SseHub.publish("thread:${out.thread}:$kind",frame)
+    }
+}
+
+fn replay_events(a: flesh.a2ui.JsonVal, epoch: str) -> DbReply needs { sql.Db } fails { sql.Error } {
+    let head = head_seq()?
+    let since = std.num.parse_i64(arg(a,"since")) ?? 0
+    let until = std.num.min(head,std.num.parse_i64(arg(a,"until")) ?? head)
+    let thread = arg(a,"thread")
+    let oldest = sql.scalar_opt<i64>("SELECT seq FROM run_events ORDER BY seq LIMIT 1",[])? ?? (head+1)
+    if since < oldest-1 || since > head || (!arg(a,"epoch").is_empty() && arg(a,"epoch") != epoch) { return db_error(410,"resync_required") }
+    let rows = sql"SELECT * FROM run_events WHERE seq>$since AND seq<=$until AND ($thread='' OR thread_id=$thread) ORDER BY seq LIMIT 501".query_as<flesh.store.RunEvent>()?
+    let events: Vec<str> = []
+    let bytes: u64 = 0
+    let next = std.num.max(since,until)
+    for row in rows {
+        let frame = frame_data(epoch,row.seq,row.r#type,row.thread_id,row.run_id ?? "",row.created_at,false,row.payload)
+        if events.len()==500 || bytes+frame.len()+1>1_572_000 { next = row.seq - 1
+            break }
+        bytes += frame.len()+1
+        events.push(move frame)
+    }
+    DbReply { json: "{\"epoch\":${std.json.encode(epoch)},\"head_seq\":$head,\"next_seq\":$next,\"events\":[${std.text.join(events,",")}]}" }
+}
+
+fn bootstrap(c: DbCommand, state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, epoch: str) -> DbReply needs { sql.Db } fails { sql.Error } {
+    let snap = std.sync.Shared.with_mutex(state,{ o =>
+        if c.op=="redacted" { flesh.agents.mesh_snapshot(o) } else { flesh.agents.orchestrator_snapshot(o) }
+    })
+    let head = head_seq()?
+    let id = arg(c.args,"thread")
+    if id.is_empty() && !snap.projects.is_empty() { id = "main/${snap.project_id}" }
+    let claimed: Vec<flesh.store.QueueItem> = []
+    if !id.is_empty() && c.op!="redacted" {
+        let .Some(t) = flesh.store.Thread.find(id)? else { return db_error(404,"unknown thread") }
+        if t.project_id != snap.project_id || !id.starts_with("main/") {
+            let .Some(p) = flesh.store.Project.find(t.project_id)? else { return db_error(404,"missing project") }
+            snap.project_id = p.id
+            snap.project_name = p.name
+            snap.project_path = p.path
+            snap.stack = p.kind
+            snap.a2ui_jsonl = t.a2ui_jsonl
+            let meta = std.json.decode<flesh.agents.SavedWorkspaceMeta>(t.curation) ?? flesh.agents.SavedWorkspaceMeta {}
+            snap.ui_prefs = meta.ui_prefs
+            snap.removed_ui_ids = meta.removed_ui_ids
+            snap.active_template = meta.active_template
+            snap.is_running = t.status=="running"
+            snap.active_provider_id = t.harness.clone()
+            snap.active_run_id = 0
+            snap.active_phase = ""
+            snap.is_thinking = false
+            snap.revision = t.a2ui_rev.to_u64()
+            let surfaces = flesh.a2ui.store_new()
+            let _ = flesh.a2ui.store_apply_jsonl(mut surfaces,snap.a2ui_jsonl)
+            snap.surface_count = surfaces.surfaces.len()
+            snap.active_agent = t.harness
+            snap.active_model = t.model
+            snap.live_stream_text = ""
+            snap.active_prompt = ""
+            snap.live_activities = []
+            snap.queue = []
+            for item in flesh.store.queue(id)? {
+                if item.state=="queued" {
+                    let msg = std.json.decode<flesh.agents.QueuedMessage>(item.message_json) ?? continue
+                    snap.queue.push(move msg)
+                }
+            }
+        }
+        snap.user_prompts = snap.user_prompts.filter { p => p.thread_id==id || p.thread_id.is_empty() && "main/${p.project_id}"==id }
+        if !id.starts_with("main/") {
+            snap.goals = []
+            if t.goal_json is .Some(goal) { snap.goals.push(std.json.decode<flesh.agents.ProjectGoal>(goal) ?? fail sql.Error.Decode) }
+        }
+        claimed = sql"SELECT * FROM queue_items WHERE thread_id=$id AND state='claimed' ORDER BY position".query_as<flesh.store.QueueItem>()?
+    }
+    DbReply { json: "{\"epoch\":${std.json.encode(epoch)},\"head_seq\":$head,\"thread_id\":${std.json.encode(id)},\"claimed\":${std.json.encode(claimed)},\"snapshot\":${std.json.encode(snap)}}" }
+}
+
+fn subscribe_client(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>, conn: http.ConnId) needs { http.SseHub, flesh.mesh.Crypto, flesh.terminal.Sessions } {
+    let clients = std.sync.Shared.with_mutex(cursor,{ h => h.clients.clone() })
+    for sub in clients {
+        if sub.conn != conn { continue }
+        if !sub.terminal.is_empty() {
+            let _ = http.SseHub.subscribe(conn,"term:${sub.terminal}")
+            flesh.terminal.Sessions.refresh(sub.terminal)
+            break
+        }
+        let base = if sub.thread.is_empty() { "all" } else { "thread:${sub.thread}" }
+        if sub.topics.is_empty() {
+            let _ = http.SseHub.subscribe(conn,base)
+        } else {
+            let filter = sub.topics.split(",")
+            if !filter.contains("resync_required") && !sub.topics.starts_with("peer:") { filter.push("resync_required") }
+            for topic in filter {
+                if topic.starts_with("peer:") {
+                    if sub.peer.is_empty() { let _ = http.SseHub.subscribe(conn,topic) }
+                } else {
+                    let _ = http.SseHub.subscribe(conn,if base=="all" { "event:$topic" } else { "$base:$topic" })
+                }
+            }
+        }
+        let (epoch,seq) = std.sync.Shared.with_mutex(cursor,{ h => (h.epoch.clone(),h.head) })
+        let d = "{\"head_seq\":$seq,\"daemon_version\":${std.json.encode(flesh.agents.DAEMON_VERSION)},\"caps\":[\"sse\",\"query_sig\",\"threads\",\"replay\"]}"
+        let _ = http.SseHub.push_to(conn,http.SseFrame { event: "hello", data: frame_data(epoch,seq,"hello",sub.thread,"",db_now(),true,d) })
+        break
+    }
+}
+
+fn remove_client(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>, conn: http.ConnId) needs { http.SseHub } {
+    std.sync.Shared.with_mutex(cursor,{ mut h => h.clients = h.clients.filter { s => s.conn != conn } })
+    http.SseHub.unsubscribe_all(conn)
+}
+
+fn check_peer_streams(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,cursor: std.sync.Shared<std.sync.Mutex<CursorState>>) needs { http.SseHub } {
+    let clients = std.sync.Shared.with_mutex(cursor,{ h => h.clients.clone() })
+    for sub in clients {
+        if sub.peer.is_empty() { continue }
+        let allowed = std.sync.Shared.with_mutex(mesh,{ m =>
+            flesh.mesh.mesh_access_rank(flesh.mesh.mesh_peer_access_to_local(m,sub.peer)) >= 5
+        })
+        if !allowed {
+            // Drop every queued delivery first. The peer relay closes its body
+            // on this terminal control frame, even on an otherwise idle stream.
+            remove_client(cursor,sub.conn)
+            if !sub.terminal.is_empty() {
+                let _ = http.SseHub.push_to(sub.conn,http.SseFrame { event: "exit", data: r#"{"exit_code":null,"signal":"access revoked"}"# })
+                continue
+            }
+            let data = frame_data("",0,"resync_required","","",0,true,r#"{"status":403,"reason":"access_revoked"}"#)
+            let _ = http.SseHub.push_to(sub.conn,http.SseFrame { event: "resync_required", data })
+        }
+    }
+}
+
+layer RunEvents(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>): flesh.agents.RunObserver needs { http.SseHub, flesh.mesh.Crypto, Store } {
+    fn steering(req: flesh.agents.AgentRequest) -> bool {
+        std.sync.Shared.with_mutex(cursor,{ h => !h.stopping && h.steering.contains(req.run_id) })
+    }
+    fn cancelled(req: flesh.agents.AgentRequest) -> bool {
+        std.sync.Shared.with_mutex(cursor,{ h => h.stopping || h.cancelled.contains(req.run_id) })
+    }
+
+    fn event(req: flesh.agents.AgentRequest, msg: flesh.agents.RunMsg) {
+        let (epoch,seq) = std.sync.Shared.with_mutex(cursor,{ h => (h.epoch.clone(),h.head) })
+        let delta = DbReply { seq, thread: req.thread_id.clone(), run: req.run_id.clone() }
+        match msg {
+            .Spawned { run_id,pid } => {
+                std.sync.Shared.with_mutex(cursor,{ mut h => h.pids.insert(run_id.clone(),pid) })
+                delta.event = "activity_patch"
+                delta.data = "{\"pid\":$pid}"
+            }
+            .Frame { text, activities, phase, thinking, final_frame } => {
+                if final_frame { std.sync.Shared.with_mutex(cursor,{ mut h => let _ = h.pids.remove(req.run_id) }) }
+                delta.event = "stream_delta"
+                delta.data = "{\"text\":${std.json.encode(text)},\"replace\":true,\"phase\":${std.json.encode(phase)},\"thinking\":$thinking}"
+                publish_delta(epoch,delta,db_now(),true)
+                delta.event = "activity_patch"
+                delta.data = "{\"activities\":${std.json.encode(activities)}}"
+            }
+            .Ask(_) | .Withdraw(_) => {
+                let _ = Store.call(DbCommand { op: "sync", event: "prompt_event", thread: req.thread_id.clone(), run: req.run_id.clone() })
+                return
+            }
+            _ => return
+        }
+        publish_delta(epoch,delta,db_now(),true)
+    }
+}

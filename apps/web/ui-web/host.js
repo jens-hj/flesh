@@ -1,4 +1,4 @@
-import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE } from './abi.js'
+import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE, QUAD, QUAD_KIND, QUAD_OVERLAY, QUAD_CLIP_INDEX, QUAD_FROST, CLIP } from './abi.js'
 import { bindEditor } from './editor.js'
 import { openWindow } from './window.js'
 import { load, renderer, setFontStacks } from './render.js'
@@ -6,6 +6,8 @@ import { createMarkdownPromptOverlay, isPromptControl } from './md_editor.js'
 import { createTextSelectionOverlay } from './selection.js'
 import { createBloodFluid } from './blood_fluid.js'
 import { createRadialOverlay } from './radial_overlay.js'
+import { createEmbedHost, isEmbedTarget } from './embeds.js'
+import { createFleetView } from './fleet.js'
 
 // Browsers wrap `setTimeout` delays past signed 32-bit int max to 1 ms.
 export const MAX_TIMEOUT_MS = 2_147_483_647
@@ -45,7 +47,9 @@ export function ensureOverlayCanvases(surface, access) {
     }
     return c
   }
-  const overlayBack = placeAfter('overlay', 'canvas', true, access)
+  const embedsEl = document.getElementById('embeds')
+  const overlayAnchor = embedsEl && embedsEl.parentNode === surface ? embedsEl : access
+  const overlayBack = placeAfter('overlay', 'canvas', true, overlayAnchor)
   const overlayLabels = placeAfter('overlay-labels', 'canvas', true, overlayBack)
   const accessOverlay = placeAfter('access-overlay', 'div', false, overlayLabels)
   return { overlayBack, overlayLabels, accessOverlay, createdIds }
@@ -610,7 +614,7 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         const readOnly = !!(c.flags & A11Y_FLAG.readOnly)
         if (input) {
           if (b.readOnly !== readOnly) b.readOnly = readOnly
-          const managedByMd = !isOverlay && isPromptControl(c)
+          const managedByMd = isPromptControl(c)
           if (managedByMd) {
             b.style.pointerEvents = 'none'
             b.tabIndex = -1
@@ -939,6 +943,178 @@ export async function start(opts = {}) {
 
   let bloodFluid = null
   let radialOverlay = null
+  let embedHost = null
+  let fleetView = null
+  let lastEmbedsRev = -1
+  let cachedEmbedDescriptors = []
+  let lastFleetRev = -1
+  const decoder = new TextDecoder()
+
+  function readWasmJson(exportName, cap = 1 << 19) {
+    const br = typeof window !== 'undefined' ? window.__fleshWasm : null
+    if (!br || typeof br.exports?.[exportName] !== 'function') return null
+    let curCap = cap
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const ptr = br.exports.blood_alloc(curCap, 16) >>> 0
+      if (!ptr) return null
+      let n = 0
+      try {
+        n = br.exports[exportName](br.handle, ptr, curCap) >>> 0
+        if (n === 0) return ''
+        if (n <= curCap) {
+          return decoder.decode(new Uint8Array(br.exports.memory.buffer, ptr, n))
+        }
+      } finally {
+        br.exports.blood_free(ptr, curCap)
+      }
+      // Payload exceeded initial cap: retry once with the exact returned byte length
+      if (attempt === 0 && n > curCap && n <= (16 << 20)) {
+        curCap = n
+        continue
+      }
+      return null
+    }
+    return null
+  }
+
+  function pushWasmJson(exportName, obj) {
+    const br = typeof window !== 'undefined' ? window.__fleshWasm : null
+    if (!br || typeof br.exports?.[exportName] !== 'function') return 0
+    const bytes = encoder.encode(typeof obj === 'string' ? obj : JSON.stringify(obj))
+    const cap = Math.max(1, bytes.length)
+    const ptr = br.exports.blood_alloc(cap, 16) >>> 0
+    if (!ptr) return 0
+    try {
+      if (bytes.length > 0) new Uint8Array(br.exports.memory.buffer, ptr, bytes.length).set(bytes)
+      return br.exports[exportName](br.handle, ptr, bytes.length) >>> 0
+    } finally {
+      br.exports.blood_free(ptr, cap)
+    }
+  }
+
+  let overlayHitRects = []
+
+  function collectOverlayHitRects(frame) {
+    const rects = []
+    if (!frame) return rects
+    const vw = width || 1280
+    const vh = height || 800
+    // 1. Visible non-gradient overlay quads (composer, trays, pickers, edit toolbar, badges, tooltips)
+    const qCount = frame.quads && frame.count ? Math.min(frame.count, Math.floor(frame.quads.byteLength / STRIDE.quad)) : 0
+    const clipCount = frame.clips && frame.clipCount ? Math.min(frame.clipCount, Math.floor(frame.clips.byteLength / STRIDE.clip)) : 0
+    if (qCount > 0) {
+      const dv = new DataView(frame.quads.buffer, frame.quads.byteOffset, qCount * STRIDE.quad)
+      const clipDv = clipCount > 0 ? new DataView(frame.clips.buffer, frame.clips.byteOffset, clipCount * STRIDE.clip) : null
+      for (let i = 0; i < qCount; i++) {
+        const p = i * STRIDE.quad
+        const flags = dv.getUint32(p + QUAD.flags, true)
+        if ((flags & QUAD_OVERLAY) === 0) continue
+        const kind = dv.getUint32(p + QUAD.kind, true)
+        if (kind === QUAD_KIND.gradient) continue
+        let x = dv.getFloat32(p + QUAD.rect, true)
+        let y = dv.getFloat32(p + QUAD.rect + 4, true)
+        let w = dv.getFloat32(p + QUAD.rect + 8, true)
+        let h = dv.getFloat32(p + QUAD.rect + 12, true)
+        if (!(w > 0 && h > 0)) continue
+        // Skip full-viewport non-modal wrappers/scrims (modals already make embeds & fleet inert)
+        if (w >= vw * 0.92 && h >= vh * 0.92) continue
+        const fillAlphaBits = dv.getUint16(p + QUAD.fill + 6, true) & 0x7fff
+        const borderBits = dv.getUint16(p + QUAD.border, true) & 0x7fff
+        if (fillAlphaBits === 0 && borderBits === 0 && (flags & QUAD_FROST) === 0) continue
+        let cx = 0, cy = 0, cw = 0, ch = 0
+        if (flags & QUAD_CLIP_INDEX) {
+          const ci = flags >>> 16
+          if (clipDv && ci < clipCount) {
+            const cp = ci * STRIDE.clip
+            cx = clipDv.getFloat32(cp + CLIP.rect, true)
+            cy = clipDv.getFloat32(cp + CLIP.rect + 4, true)
+            cw = clipDv.getFloat32(cp + CLIP.rect + 8, true)
+            ch = clipDv.getFloat32(cp + CLIP.rect + 12, true)
+          }
+        } else {
+          cx = dv.getFloat32(p + QUAD.clip, true)
+          cy = dv.getFloat32(p + QUAD.clip + 4, true)
+          cw = dv.getFloat32(p + QUAD.clip + 8, true)
+          ch = dv.getFloat32(p + QUAD.clip + 12, true)
+        }
+        if (cw > 0 && ch > 0) {
+          const x2 = Math.min(x + w, cx + cw)
+          const y2 = Math.min(y + h, cy + ch)
+          x = Math.max(x, cx)
+          y = Math.max(y, cy)
+          w = x2 - x
+          h = y2 - y
+          if (!(w > 0 && h > 0)) continue
+        }
+        rects.push([x, y, x + w, y + h])
+      }
+    }
+    // 2. Interactive overlay controls (excluding full-height non-blocking `footer` wrapper groups)
+    if (Array.isArray(frame.controls)) {
+      for (const c of frame.controls) {
+        if (!(c.overlay || (c.flags & CTRL_OVERLAY))) continue
+        const [x, y, w, h] = c.rect
+        if (!(w > 0 && h > 0)) continue
+        if (c.role === ROLE.group && w >= vw * 0.55 && h >= vh * 0.65) continue
+        rects.push([x, y, x + w, y + h])
+      }
+    }
+    return rects
+  }
+
+  function isOverlayHit(clientX, clientY) {
+    if (radialOverlay?.isOpen()) return true
+    if (!overlayHitRects.length || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return false
+    const box = surface.getBoundingClientRect()
+    const wx = (clientX - box.left) / uiScale
+    const wy = (clientY - box.top) / uiScale
+    for (let i = 0; i < overlayHitRects.length; i++) {
+      const r = overlayHitRects[i]
+      if (wx >= r[0] && wx <= r[2] && wy >= r[1] && wy <= r[3]) return true
+    }
+    return false
+  }
+
+  function syncEmbedsAndFleet(frame) {
+    const br = typeof window !== 'undefined' ? window.__fleshWasm : null
+    if (embedHost) {
+      if (br && typeof br.exports?.flesh_embeds_rev === 'function') {
+        const rev = br.exports.flesh_embeds_rev(br.handle) >>> 0
+        if (rev !== lastEmbedsRev) {
+          const raw = readWasmJson('flesh_get_embeds')
+          if (raw !== null && raw !== '') {
+            try {
+              const parsed = JSON.parse(raw)
+              if (Array.isArray(parsed)) {
+                cachedEmbedDescriptors = parsed
+                lastEmbedsRev = rev
+              }
+            } catch {
+              // Preserve previous descriptors instead of blanking embeds on transient parse error
+            }
+          }
+        }
+      }
+      const editMode = !!(br && typeof br.exports?.flesh_is_edit_mode === 'function'
+        && (br.exports.flesh_is_edit_mode(br.handle) >>> 0) === 1)
+      embedHost.sync(frame, uiScale, { editMode, descriptors: cachedEmbedDescriptors })
+    }
+    if (fleetView) {
+      if (br && typeof br.exports?.flesh_get_fleet_rev === 'function') {
+        const frev = br.exports.flesh_get_fleet_rev(br.handle) >>> 0
+        if (frev !== lastFleetRev) {
+          const raw = readWasmJson('flesh_get_fleet_view')
+          if (raw !== null && raw !== '') {
+            try {
+              fleetView.update(JSON.parse(raw))
+              lastFleetRev = frev
+            } catch {}
+          }
+        }
+      }
+      fleetView.sync(frame, uiScale)
+    }
+  }
   let lastClickClient = {
     x: typeof window !== 'undefined' ? window.innerWidth * 0.72 : 900,
     y: typeof window !== 'undefined' ? window.innerHeight * 0.80 : 640,
@@ -1025,6 +1201,10 @@ export async function start(opts = {}) {
     bloodFluid = null
     radialOverlay?.destroy()
     radialOverlay = null
+    embedHost?.destroy()
+    embedHost = null
+    fleetView?.destroy()
+    fleetView = null
     mdPrompt?.destroy()
     mdPrompt = null
     sync?.destroy()
@@ -1086,8 +1266,10 @@ export async function start(opts = {}) {
       }
       lastFrame = frame
       frame.pointerFocus = lastInputWasPointer
+      overlayHitRects = collectOverlayHitRects(frame)
       paint(frame)
       sync(frame, type === ev.down)
+      syncEmbedsAndFleet(frame)
       mdPrompt?.sync(frame, uiScale)
       syncCursor()
       syncBloodConfig()
@@ -1258,12 +1440,52 @@ export async function start(opts = {}) {
     }, () => lastInputWasPointer)
     mdPrompt = createMarkdownPromptOverlay(
       surface,
-      access,
+      overlayLabels,
       () => {
         if (!tornDown && !ui.dead) send(EV.tick, 0, 0, 0)
       },
       null,
     )
+    const embedsLayer = el('embeds')
+    if (embedsLayer) {
+      const embedApiFetch = (path, opts) => (typeof window !== 'undefined' && typeof window.__fleshApiFetch === 'function')
+        ? window.__fleshApiFetch(path, opts)
+        : fetch(path, opts)
+      embedHost = createEmbedHost({
+        container: embedsLayer,
+        apiFetch: embedApiFetch,
+        onMeasured: (slot, h16) => {
+          const br = typeof window !== 'undefined' ? window.__fleshWasm : null
+          if (!br || typeof br.exports?.flesh_embed_measured !== 'function') return
+          if ((br.exports.flesh_embed_measured(br.handle, slot, h16) >>> 0) === 1 && !tornDown && !ui.dead) {
+            send(EV.tick, 0, 0, 0)
+          }
+        },
+        onEvent: evObj => {
+          if (pushWasmJson('flesh_embed_event', evObj) === 1 && !tornDown && !ui.dead) {
+            send(EV.tick, 0, 0, 0)
+            window.__fleshOnStep?.()
+          }
+        },
+        onScrollBubble: info => {
+          if (tornDown || ui.dead || !info) return
+          const pt = readPoint({ clientX: info.clientX, clientY: info.clientY })
+          const mult = info.deltaMode === 1 ? 28 : info.deltaMode === 2 ? (height || 600) * uiScale * 0.85 : 1
+          const sx = clampI32(-info.dx * mult * 16 / uiScale)
+          const sy = clampI32(-info.dy * mult * 16 / uiScale)
+          if (sx !== 0 || sy !== 0) dispatchScroll(pt, sx, sy)
+        },
+      })
+      fleetView = createFleetView({
+        container: embedsLayer,
+        onEvent: evObj => {
+          if (pushWasmJson('flesh_fleet_event', evObj) === 1 && !tornDown && !ui.dead) {
+            send(EV.tick, 0, 0, 0)
+            window.__fleshOnStep?.()
+          }
+        },
+      })
+    }
     bloodFluid = createBloodFluid(el('blood-fluid'))
     if (typeof window !== 'undefined') window.__fleshBlood = bloodFluid
     radialOverlay = createRadialOverlay(surface, () => uiScale)
@@ -1417,7 +1639,7 @@ export async function start(opts = {}) {
     for (const type of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'auxclick']) {
       listen(window, type, handleSideButton, true)
     }
-    listen(surface, 'pointerdown', e => {
+    const handleSurfacePointerDown = (e, fromOverlayCapture = false) => {
       if (tornDown) return
       if (Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
         lastClickClient.x = e.clientX
@@ -1473,7 +1695,8 @@ export async function start(opts = {}) {
         return
       }
       if (pointer !== null || e.button !== 0 || !e.isPrimary) return
-      if (isNativeEditable(e.target)) {
+      if (!fromOverlayCapture && isEmbedTarget(e.target)) return
+      if (!fromOverlayCapture && isNativeEditable(e.target)) {
         textSel?.clear()
         if (point(ev.down, e)) send(ev.cancel)
         return
@@ -1482,11 +1705,12 @@ export async function start(opts = {}) {
       e.preventDefault()
       const pt = readPoint(e)
       if (!pt) return
-      textSel?.onPointerDown(e)
+      if (!fromOverlayCapture) textSel?.onPointerDown(e)
       // Some Blood controls apply a value immediately on Down, even if a
       // subsequent Cancel arrives. Defer touch Down until tap or drag intent.
+      const pressTarget = fromOverlayCapture ? surface : e.target
       touchScroll = e.pointerType === 'touch'
-        ? { x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, target: e.target, pt }
+        ? { x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, target: pressTarget, pt }
         : null
       let captured = false
       if (typeof surface.setPointerCapture === 'function') {
@@ -1506,8 +1730,31 @@ export async function start(opts = {}) {
           window.removeEventListener('pointercancel', onPointerCancel, capture)
         }
       }
-      if (!touchScroll) press(pt, e.target)
-    })
+      if (!touchScroll) press(pt, pressTarget)
+    }
+    listen(surface, 'pointerdown', e => handleSurfacePointerDown(e, false))
+    // Capture-phase overlay guard: Blood overlays (`composer`, trays, pickers, edit toolbar, radial)
+    // paint visually above `.flesh-embed` / `.flesh-fleet`; intercept hits before embeds swallow them.
+    listen(surface, 'pointerdown', e => {
+      if (tornDown || !isEmbedTarget(e.target) || !isOverlayHit(e.clientX, e.clientY)) return
+      e.stopPropagation()
+      handleSurfacePointerDown(e, true)
+    }, true)
+    listen(surface, 'click', e => {
+      if (tornDown || !isEmbedTarget(e.target) || !isOverlayHit(e.clientX, e.clientY)) return
+      e.stopPropagation()
+      e.preventDefault()
+    }, true)
+    listen(surface, 'dblclick', e => {
+      if (tornDown || !isEmbedTarget(e.target) || !isOverlayHit(e.clientX, e.clientY)) return
+      e.stopPropagation()
+      e.preventDefault()
+    }, true)
+    listen(surface, 'contextmenu', e => {
+      if (tornDown || !isEmbedTarget(e.target) || !isOverlayHit(e.clientX, e.clientY)) return
+      e.stopPropagation()
+      e.preventDefault()
+    }, true)
     // Coalesce high-frequency pointermove events (e.g. 1000Hz mice on Linux WebKitGTK) to 1 per rAF
     let pendingMovePt = null
     let pendingMoveRaf = 0
@@ -1529,7 +1776,7 @@ export async function start(opts = {}) {
       pendingMoveRaf = 0
       pendingMovePt = null
     })
-    listen(surface, 'pointermove', e => {
+    const handleSurfacePointerMove = (e, fromOverlayCapture = false) => {
       if (radialOverlay?.isOpen()) {
         radialOverlay.onMove(e.clientX, e.clientY)
         return
@@ -1539,8 +1786,8 @@ export async function start(opts = {}) {
         if (pt) send(ev.move, rightMod, pt[0], pt[1])
         return
       }
-      if (isNativeEditable(e.target)) return
-      if (textSel?.onPointerMove(e)) return
+      if (!fromOverlayCapture && (isNativeEditable(e.target) || isEmbedTarget(e.target))) return
+      if (!fromOverlayCapture && textSel?.onPointerMove(e)) return
       if (touchScroll && pointer === e.pointerId) {
         const dxTotal = e.clientX - touchScroll.x
         const dyTotal = e.clientY - touchScroll.y
@@ -1583,18 +1830,30 @@ export async function start(opts = {}) {
           pendingMoveRaf = requestAnimationFrame(flushPendingMove)
         }
       }
-    })
+    }
+    listen(surface, 'pointermove', e => handleSurfacePointerMove(e, false))
+    listen(surface, 'pointermove', e => {
+      if (tornDown || !isEmbedTarget(e.target) || !isOverlayHit(e.clientX, e.clientY)) return
+      e.stopPropagation()
+      handleSurfacePointerMove(e, true)
+    }, true)
+    listen(surface, 'pointerup', e => {
+      if (tornDown || !isEmbedTarget(e.target) || !isOverlayHit(e.clientX, e.clientY)) return
+      e.stopPropagation()
+      flushPendingMove()
+      onPointerUp(e)
+    }, true)
     listen(surface, 'pointerup', e => {
       flushPendingMove()
       onPointerUp(e)
     })
     listen(surface, 'dblclick', e => {
-      if (tornDown || ui.dead || isNativeEditable(e.target)) return
+      if (tornDown || ui.dead || isNativeEditable(e.target) || isEmbedTarget(e.target)) return
       textSel?.onDblClick(e)
     })
     listen(surface, 'contextmenu', e => {
       if (tornDown || ui.dead) return
-      if (isNativeEditable(e.target)) return
+      if (isNativeEditable(e.target) || isEmbedTarget(e.target)) return
       // Suppress OS browser context menu so our right-click-hold-drag radial pie menu owns it!
       e.preventDefault()
     })
@@ -1640,7 +1899,7 @@ export async function start(opts = {}) {
         cancelSmoothScroll()
       }
     }, true)
-    listen(surface, 'wheel', e => {
+    const handleSurfaceWheel = e => {
       if (tornDown || ui.dead || e.defaultPrevented || e.ctrlKey || e.metaKey) return
       if (e.target && e.target.tagName === 'TEXTAREA' && e.target.scrollHeight > e.target.clientHeight) return
       // Read deltaMode first: Firefox reports pixel deltas when the deltas are read before it.
@@ -1686,7 +1945,13 @@ export async function start(opts = {}) {
         textSel?.clear()
         e.preventDefault()
       }
-    }, { passive: false })
+    }
+    listen(surface, 'wheel', e => {
+      if (tornDown || ui.dead || !isEmbedTarget(e.target) || !isOverlayHit(e.clientX, e.clientY)) return
+      e.stopPropagation()
+      handleSurfaceWheel(e)
+    }, { capture: true, passive: false })
+    listen(surface, 'wheel', handleSurfaceWheel, { passive: false })
     const isRootTarget = node => !node || node === window || node === document
       || (document.body != null && node === document.body)
       || (document.documentElement != null && node === document.documentElement)
@@ -1746,6 +2011,38 @@ export async function start(opts = {}) {
         updateMorphTarget()
       }
       if (tornDown || ui.dead) return
+      const inTerminalEmbed = !!e.target?.closest?.('.flesh-embed[data-kind="terminal"]')
+      const inEmbed = isEmbedTarget(e.target)
+      // Global FLESH app shortcuts (forwarded to Blood unless focused inside a terminal embed;
+      // on held key repeats, still suppress browser defaults without double-dispatching)
+      if (!e.defaultPrevented && !e.isComposing && !inTerminalEmbed) {
+        const br = typeof window !== 'undefined' ? window.__fleshWasm : null
+        const dispatchShortcut = code => {
+          if (!br || typeof br.exports?.flesh_dispatch_shortcut !== 'function') return false
+          const ok = (br.exports.flesh_dispatch_shortcut(br.handle, code) >>> 0) === 1
+          if (ok) {
+            send(EV.tick, 0, 0, 0)
+            window.__fleshOnStep?.()
+          }
+          return ok
+        }
+        const fire = code => {
+          e.preventDefault()
+          if (!e.repeat) dispatchShortcut(code)
+        }
+        const mod = (e.metaKey || e.ctrlKey) && !e.altKey
+        const k = typeof e.key === 'string' ? e.key.toLowerCase() : ''
+        if (mod && !e.shiftKey && k === 'k') { fire(1); return }
+        if (mod && !e.shiftKey && k === 'b') { fire(2); return }
+        if (mod && !e.shiftKey && e.key === '\\') { fire(3); return }
+        if (mod && !e.shiftKey && k === 'j') { fire(4); return }
+        if (mod && e.shiftKey && k === 'e') { fire(5); return }
+        if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && !isNativeEditable(e.target)) {
+          if (e.key === 'ArrowUp') { fire(6); return }
+          if (e.key === 'ArrowDown') { fire(7); return }
+        }
+      }
+      if (inEmbed) return
       if (!isTextTarget(e.target) && textSel?.onKeyDown(e)) return
       const noMod = !e.metaKey && !e.ctrlKey && !e.altKey
       let needKeyModeSync = false

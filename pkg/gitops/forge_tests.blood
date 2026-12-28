@@ -1,0 +1,36 @@
+namespace flesh.gitops
+
+const SAMPLE_PR: str = r#"{"number":42,"url":"https://github.com/acme/demo/pull/42","title":"demo","headRefOid":"a","state":"OPEN","mergeable":"MERGEABLE","reviews":[{}],"comments":[{"id":"c1"}],"statusCheckRollup":[{"status":"COMPLETED","conclusion":"FAILURE","name":"tests"}]}"#
+
+test "forge arguments are atomic, origin-bound and never shell expanded" {
+    assert origin_repo("git@github.com:acme/demo.git") == .Some(("github.com","acme/demo"))
+    assert origin_repo("https://gitlab.com/group/sub/demo.git") == .Some(("gitlab.com","group/sub/demo"))
+    assert origin_repo("https://github.com.evil/acme/demo").is_none()
+    let a = flesh.a2ui.parse_json_val(r#"{"title":"--help","body":"$(echo unsafe)","number":42,"run_id":91,"event":"comment","method":"rebase"}"#)?
+    for op in ["pr_create","pr_list","pr_read","pr_review","pr_merge","ci_logs","ci_rerun","issue_create","issue_list","issue_read"] {
+        let argv = gh_args(op,a,"acme/demo") ?? []
+        assert argv.len()>=3
+        if op.ends_with("_create") || op=="pr_review" { assert argv.contains("$(echo unsafe)") }
+        if op=="ci_logs" { assert argv.contains("--log-failed") }
+        if op=="pr_merge" { assert argv.contains("--rebase") }
+    }
+    assert gh_args("pr_merge",flesh.a2ui.parse_json_val(r#"{"number":"--help"}"#)?,"acme/demo").is_none()
+    assert gh_args("pr_read",flesh.a2ui.parse_json_val(r#"{"url":"https://github.com/other/demo/pull/42"}"#)?,"acme/demo").is_none()
+}
+
+test "baseline, CI transitions, terminal states and backoff are stable" {
+    let a = snapshot(SAMPLE_PR) ?? PrSnapshot {}
+    assert a.reviews==1 && a.comment=="c1" && a.ci=="fail"
+    assert transitions(PrSnapshot {},a).is_empty() && transitions(a,a).is_empty()
+    let b = snapshot(SAMPLE_PR.replace("FAILURE","SUCCESS").replace("c1","c2").replace("[{}]","[{},{}]").replace("MERGEABLE","CONFLICTING")) ?? PrSnapshot {}
+    assert transitions(a,b)==["ci_pass","review","comment","conflict"]
+    assert transitions(b,a).contains("ci_fail")
+    assert snapshot("{}").is_none()
+    b.state = "MERGED"
+    assert transitions(a,b).contains("merged") && transitions(b,b).is_empty()
+    b.state = "CLOSED"
+    assert transitions(a,b).contains("closed")
+    assert poll_delay_ms("pending",0)==30000 && poll_delay_ms("pass",0)==90000
+    assert poll_delay_ms("",2)==60000 && poll_delay_ms("",20)==900000
+    assert event_key("a","review",a)!=event_key("b","review",a)
+}

@@ -1,5 +1,86 @@
 namespace flesh.agents
 
+fn mcp_enabled(req: AgentRequest) -> bool {
+    !req.daemon_url.is_empty() && !req.run_token.is_empty()
+}
+
+fn run_environment(req: AgentRequest) -> Vec<AcpEnvVar> {
+    let private = if request_driver(req)==.CodexCli { mcp_private_env(req) } else { [] }
+    if !mcp_enabled(req) {
+        for entry in req.acp_env { private.push(entry.clone()) }
+        return private
+    }
+    let extra: Vec<AcpEnvVar> = [
+        AcpEnvVar { name: "FLESH_DAEMON_URL", value: req.daemon_url.clone() }
+        AcpEnvVar { name: "FLESH_RUN_TOKEN", value: req.run_token.clone(), sensitive: true }
+        AcpEnvVar { name: "FLESH_AGENT_ID", value: req.agent_id.clone() }
+        AcpEnvVar { name: "FLESH_PROJECT_ID", value: req.project_id.clone() }
+    ]
+    for entry in private { extra.push(entry.clone()) }
+    for entry in req.acp_env {
+        if !entry.name.lower().starts_with("flesh_") { extra.push(entry.clone()) }
+    }
+    extra
+}
+
+fn redact_token(text: str, token: str) -> str {
+    if token.is_empty() { text.clone() } else { text.replace(token, "[redacted]") }
+}
+
+fn claude_config_dir(base_env: Vec<(str, str)>) -> str {
+    let dir = "/tmp"
+    for (key, value) in base_env {
+        if (key == "TMPDIR" || key == "TEMP") && !value.is_empty() { dir = value.clone() }
+    }
+    dir
+}
+
+/// Only remove our numeric pid/nonce files. On procfs systems keep files
+/// belonging to live processes. Elsewhere allow a day for other instances.
+pub fn sweep_claude_configs(base_env: Vec<(str, str)>, now: u64) -> u64 needs { std.sys.Fs } {
+    let dir = claude_config_dir(base_env)
+    let entries = std.sys.Fs.list(dir) ?? return 0u64
+    let procfs = std.os.linux() && (std.sys.Fs.exists("/proc/self") ?? false)
+    let removed = 0u64
+    for entry in entries {
+        if !entry.name.starts_with("flesh-mcp-") || !entry.name.ends_with(".json") || entry.name.len() < 18u64 { continue }
+        let name = entry.name
+        let parts = name[10u64..name.len() - 5u64].clone().split("-")
+        if parts.len() != 2 { continue }
+        let pid = std.num.parse_u64(parts[0]) ?? continue
+        let nonce = std.num.parse_u64(parts[1]) ?? continue
+        if name != "flesh-mcp-$pid-$nonce.json" { continue }
+        let path = std.path.join(dir, name)
+        let stat = std.sys.Fs.stat(path) ?? continue
+        if !(stat.kind is .File) { continue }
+        if procfs {
+            if std.sys.Fs.exists("/proc/$pid") ?? true { continue }
+        } else {
+            if stat.modified.ns <= 0i64 || (stat.modified.ns / 1_000_000_000i64).to_u64() + 86400u64 > now { continue }
+        }
+        if try_remove_file(path) { removed += 1u64 }
+    }
+    removed
+}
+
+fn claude_config(req: AgentRequest, base_env: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    let dir = claude_config_dir(base_env)
+    let (pid, nonce) = std.sys.Fs.temp_seed(dir)
+    let path = std.path.join(dir, "flesh-mcp-$pid-$nonce.json")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384u32) ?? return ""
+    let body = mcp_config_body(req)
+    let ok = try {
+        std.sys.Fs.write_all(fd, body)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok {
+        let _ = try_remove_file(path)
+        return ""
+    }
+    path
+}
+
 fn compose_prompt(req: AgentRequest) -> str {
     let trimmed = req.prompt.trim()
     // When piping a raw harness slash command (e.g. `/compact`, `/review`, `/plan`),
@@ -16,6 +97,7 @@ fn compose_prompt(req: AgentRequest) -> str {
 
 fn claude_perm_flag(mode: str) -> str {
     match mode {
+        "supervised" => "default"
         "accept-edits" => "acceptEdits"
         "auto" => "auto"
         "full-access" => "bypassPermissions"
@@ -135,7 +217,11 @@ fn undrivable_result(req: AgentRequest) -> Option<AgentRunResult> {
     })
 }
 
-pub fn build_command(req: AgentRequest) -> std.sys.Command {
+const OPENCODE_PATH: str = "PATH=\"$$PATH:$$HOME/.opencode/bin\"; export PATH; "
+
+pub fn build_command(input: AgentRequest) -> std.sys.Command {
+    let req = input.clone()
+    normalize_request(mut req)
     let full = compose_prompt(req)
     let timeout_ns = req.timeout_ms * 1_000_000u64
     let is_slash = req.pipe_slash_commands && full.starts_with("/")
@@ -280,11 +366,12 @@ pub fn build_command(req: AgentRequest) -> std.sys.Command {
             let sandbox = codex_sandbox_flag(req.permission_mode)
             let eff_flag = cli_effort_flag(req.effort_level)
             let bypass_flag = if is_full { " --dangerously-bypass-approvals-and-sandbox" } else { "" }
+            let resume_flags = if is_full { "" } else { " --sandbox $sandbox -c approval_policy=never" }
             if has_sess {
                 if !req.model.is_empty() {
                     c.args = [
                         "-c",
-                        "exec codex exec resume --json --model \"$2\"$eff_flag$bypass_flag --skip-git-repo-check \"$3\" \"$1\" </dev/null",
+                        "exec codex exec$resume_flags resume --json --model \"$2\"$eff_flag$bypass_flag --skip-git-repo-check \"$3\" \"$1\" </dev/null",
                         "flesh-codex",
                         full,
                         req.model.clone(),
@@ -293,7 +380,7 @@ pub fn build_command(req: AgentRequest) -> std.sys.Command {
                 } else {
                     c.args = [
                         "-c",
-                        "exec codex exec resume --json$eff_flag$bypass_flag --skip-git-repo-check \"$2\" \"$1\" </dev/null",
+                        "exec codex exec$resume_flags resume --json$eff_flag$bypass_flag --skip-git-repo-check \"$2\" \"$1\" </dev/null",
                         "flesh-codex",
                         full,
                         sess_id,
@@ -354,6 +441,31 @@ pub fn build_command(req: AgentRequest) -> std.sys.Command {
             c.args = ["-c", "echo '$ACP_NO_CLI' >&2; exit 78"]
             c
         }
+    }
+    if driver == ProviderDriver.OpenCodeCli {
+        cmd.args[1] = "$OPENCODE_PATH${cmd.args[1]}"
+    }
+    if driver == ProviderDriver.ClaudeCli && !req.mcp_config.is_empty() {
+        let allow = if is_full { "" } else { " --allowedTools mcp__flesh" }
+        cmd.args[1] = cmd.args[1].replace(" </dev/null", "$allow --mcp-config \"$$${cmd.args.len() - 2u64}\" </dev/null")
+        cmd.args.push(req.mcp_config.clone())
+    }
+    if driver==.AgyCli && !req.mcp_config.is_empty() {
+        cmd.args[1] = cmd.args[1].replace(" </dev/null"," --settings \"$$${cmd.args.len()-2}\" </dev/null")
+        cmd.args.push(req.mcp_config.clone())
+    }
+    if driver==.CodexCli {
+        for override in codex_overrides(req) {
+            // Use positional parameters even for a URL containing shell metacharacters.
+            let param = "$${"
+            let ref = "$param${cmd.args.len()-2}}"
+            cmd.args[1] = cmd.args[1].replace(" --skip-git-repo-check"," -c \"$ref\" --skip-git-repo-check")
+            cmd.args.push(override.clone())
+        }
+    }
+    if driver == ProviderDriver.CodexCli && mcp_enabled(req) {
+        let config = r#" -c 'mcp_servers.flesh.bearer_token_env_var="FLESH_RUN_TOKEN"' -c "mcp_servers.flesh.url=\"$FLESH_DAEMON_URL/mcp\"""#
+        cmd.args[1] = cmd.args[1].replace(" --skip-git-repo-check", "$config --skip-git-repo-check")
     }
     cmd.cwd = req.cwd.clone()
     cmd.timeout_ns = timeout_ns
@@ -418,7 +530,9 @@ fn ps_cli_script(cli: str) -> str {
 }
 
 /// Windows twin of `build_command`: same flags, every dynamic value quoted as a literal.
-pub fn build_windows_command(req: AgentRequest) -> std.sys.Command {
+pub fn build_windows_command(input: AgentRequest) -> std.sys.Command {
+    let req = input.clone()
+    normalize_request(mut req)
     let full = compose_prompt(req)
     let prompt = ps_native_arg(full)
     let model = ps_native_arg(req.model)
@@ -436,6 +550,10 @@ pub fn build_windows_command(req: AgentRequest) -> std.sys.Command {
             if has_model { c.push(" --model $model") }
             c.push(" --output-format stream-json --verbose --include-partial-messages --permission-mode $perm")
             if has_sess { c.push(" --resume $sess") }
+            if !req.mcp_config.is_empty() {
+                if !is_full { c.push(" --allowedTools mcp__flesh") }
+                c.push(" --mcp-config ${ps_native_arg(req.mcp_config)}")
+            }
             if is_full { c.push(" --dangerously-skip-permissions") }
             c.push(claude_effort_flag(req.effort_level))
             ps_cli_script(c)
@@ -448,6 +566,7 @@ pub fn build_windows_command(req: AgentRequest) -> std.sys.Command {
             if has_sess { c.push(" --conversation $sess") }
             if is_full { c.push(" --dangerously-skip-permissions") }
             c.push(cli_effort_flag(req.effort_level))
+            if !req.mcp_config.is_empty() { c.push(" --settings ${ps_native_arg(req.mcp_config)}") }
             if !req.pipe_slash_commands { c.push(" --disable-slash-commands") }
             ps_cli_script(c)
         }
@@ -460,14 +579,20 @@ pub fn build_windows_command(req: AgentRequest) -> std.sys.Command {
         }
         ProviderDriver.CodexCli => {
             let sandbox = ps_native_arg(codex_sandbox_flag(req.permission_mode))
-            let c = if has_sess { "codex exec resume --json" } else { "codex exec --json" }
+            let c = "codex exec"
+            if !is_full { c.push(" --sandbox $sandbox -c approval_policy=never") }
+            if has_sess { c.push(" resume") }
+            c.push(" --json")
+            if mcp_enabled(req) {
+                let url = "mcp_servers.flesh.url=${std.json.encode("${req.daemon_url}/mcp")}"
+                c.push(" -c ${ps_native_arg(url)} -c mcp_servers.flesh.bearer_token_env_var=FLESH_RUN_TOKEN")
+            }
             if has_model { c.push(" --model $model") }
             c.push(cli_effort_flag(req.effort_level))
             if is_full {
                 c.push(" --dangerously-bypass-approvals-and-sandbox")
-            } else if !has_sess {
-                c.push(" --sandbox $sandbox")
             }
+            for config in codex_overrides(req) { c.push(" -c ${ps_native_arg(config)}") }
             c.push(" --skip-git-repo-check")
             if has_sess { c.push(" $sess") }
             c.push(" $prompt")
@@ -560,63 +685,42 @@ pub fn sanitize_effort_variants(list: Vec<ModelOption>) -> Vec<ModelOption> {
 
 // Only the workspace runner uses an empty target. A removed child must never
 // redirect its remaining output to the parent or to a reused handle.
-fn publish_cli_stream(mut o: Orchestrator, agent_id: str, parser: StreamParserState, text: str, final_frame: bool) {
-    if agent_id.is_empty() {
-        o.live_activities = parser.activities.clone()
-        if !final_frame || !text.is_empty() {
-            o.live_stream_text = text.clone()
-        }
-        o.is_thinking = !final_frame && parser.is_thinking
-        if !final_frame {
-            o.active_phase = parser.active_phase.clone()
-        }
-    } else {
-        for idx in 0..o.subagents.len() {
-            if o.subagents[idx].id == agent_id && o.subagents[idx].status == "running" {
-                o.subagents[idx].live_activities = parser.activities.clone()
-                o.subagents[idx].live_stream_text = text.clone()
-                o.subagents[idx].is_thinking = !final_frame && parser.is_thinking
-                o.subagents[idx].active_phase = parser.active_phase.clone()
-                break
-            }
-        }
-    }
-    o.store.revision += 1u64
-}
-
-/// True once this subagent was steered, cancelled, archived, or removed since the turn began.
-/// The generation is per agent, so interrupting one subagent never stops the others.
-fn subagent_superseded(orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>, agent_id: str, my_gen: u64) -> bool {
-    std.sync.Shared.with_mutex(orch, { o =>
-        match find_agent_idx(o.subagents, agent_id) {
-            .Some(idx) => o.subagents[idx].cancel_gen != my_gen
-            .None => true
-        }
-    })
-}
-
-fn run_streaming_turn(
-    req: AgentRequest,
+fn run_io_turn(
+    input: AgentRequest,
     base_env: Vec<(str, str)>,
-    orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>,
-    agent_id: str,
-    superseded: || -> bool,
-) -> AgentRunResult needs { std.sys.Process, std.sys.Clock } {
+    io: RunIo,
+) -> AgentRunResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, SessionCache } {
+    let req = input.clone()
+    normalize_request(mut req)
+    defer release_claim(req)
     if undrivable_result(req) is .Some(res) { return res }
     if request_driver(req) == ProviderDriver.Acp {
-        run_acp_streaming(req, base_env, orch, agent_id, superseded)
+        run_acp_streaming(req, base_env, io)
     } else {
-        run_cli_streaming(req, orch, agent_id, superseded)
+        let driver = request_driver(req)
+        let use_stream = driver==.ClaudeCli && (req.session_epoch!=0 || !req.thread_id.is_empty())
+        if (driver==.ClaudeCli || driver==.AgyCli) && (mcp_enabled(req) || !req.mcp_servers.is_empty()) {
+            let path = claude_config(req, base_env)
+            if path.is_empty() { return acp_failed_result(req, "Could not create private MCP config") }
+            let configured = req.clone()
+            configured.mcp_config = path.clone()
+            let res = if use_stream {
+                run_warm_claude(configured,base_env,io)
+            } else { run_cli_streaming(configured, base_env, io) }
+            let _ = try_remove_file(path)
+            return res
+        }
+        if use_stream { return run_warm_claude(req,base_env,io) }
+        run_cli_streaming(req, base_env, io)
     }
 }
 
 fn run_cli_streaming(
     req: AgentRequest,
-    orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>,
-    agent_id: str,
-    superseded: || -> bool,
-) -> AgentRunResult needs { std.sys.Process } {
-    if superseded() {
+    base_env: Vec<(str, str)>,
+    io: RunIo,
+) -> AgentRunResult needs { std.sys.Process, std.sys.Clock } {
+    if io.cancelled() {
         return AgentRunResult {
             ok: false
             exit_code: -2i32
@@ -628,7 +732,26 @@ fn run_cli_streaming(
         }
     }
 
+    if request_driver(req)==.CodexCli {
+        let names: Map<str,str> = Map.new()
+        for (k,v) in base_env { names.insert(k.lower(),v.clone()) }
+        for item in req.acp_env { names.insert(item.name.lower(),item.value.clone()) }
+        for e in mcp_private_env(req) {
+            let name = e.name.lower()
+            if names.lookup(name) is .Some(old) && old!=e.value {
+                return acp_failed_result(req,"Conflicting Codex MCP environment variable: ${e.name}")
+            }
+            names.insert(name,e.value.clone())
+        }
+    }
     let raw = build_raw_command(req)
+    if mcp_enabled(req) || !req.mcp_servers.is_empty() {
+        let env = std.sys.EnvMap.from(base_env) ?? return acp_failed_result(req, "Invalid process environment")
+        for entry in run_environment(req) {
+            env = std.sys.EnvMap.set(move env, entry.name, entry.value) ?? return acp_failed_result(req, "Invalid run environment")
+        }
+        raw.env = .Some(move env)
+    }
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null
         stdout: std.sys.Stream.Inherit
@@ -653,6 +776,7 @@ fn run_cli_streaming(
         }
     }
 
+    let _ = io.sink.send(.Spawned { run_id: req.run_id.clone(), pid: child.pid() })
     let parser = stream_parser_for(req)
     let line_buf = std.bytes.Bytes.with_capacity(4096u64)
     let raw_acc = std.bytes.Bytes.with_capacity(8192u64)
@@ -660,17 +784,17 @@ fn run_cli_streaming(
     let max_bytes: u64 = 4u64 * 1024u64 * 1024u64
     let poll_ms: u64 = 50u64
     let poll_ns: u64 = poll_ms * 1_000_000u64
-    let waited_ms: u64 = 0u64
+    let started = std.sys.Clock.now()
     let interrupted = false
     let timed_out = false
     let eof = false
 
     while !eof && !interrupted && !timed_out {
-        if superseded() {
+        if io.cancelled() {
             interrupted = true
             break
         }
-        if req.timeout_ms > 0u64 && waited_ms >= req.timeout_ms {
+        if req.timeout_ms > 0u64 && (std.sys.Clock.now() - started) / 1_000_000u64 >= req.timeout_ms {
             timed_out = true
             break
         }
@@ -704,18 +828,12 @@ fn run_cli_streaming(
                     }
                     if parser.dirty {
                         parser.dirty = false
-                        std.sync.Shared.with_mutex(orch, { mut o =>
-                            publish_cli_stream(mut o, agent_id, parser, parser.stream_text, false)
-                        })
+                        emit_frame(req,io, parser, parser.stream_text, false)
                     }
                 }
             }
             .Err(is_timeout) => {
-                if is_timeout {
-                    waited_ms += poll_ms
-                } else {
-                    eof = true
-                }
+                if !is_timeout { eof = true }
             }
         }
     }
@@ -725,18 +843,14 @@ fn run_cli_streaming(
         stream_parser_feed_line(mut parser, tail)
     }
     // Push final parsed activities & live usage telemetry snapshot before closing
-    let final_txt_live = stream_parser_final_text(parser)
-    std.sync.Shared.with_mutex(orch, { mut o =>
-        publish_cli_stream(mut o, agent_id, parser, final_txt_live, true)
-        if parser.has_usage_delta {
-            usage_record_delta(mut o.usage, parser.usage_delta, 0u64)
-        }
-    })
+    redact_display(req,mut parser)
+    let final_txt_live = redact_run(req,stream_parser_final_text(parser))
+    emit_frame(req,io, parser, final_txt_live, true)
 
     let model_tag = request_model_label(req)
     if interrupted {
         std.sys.ReadPipeChild.abort(move child)
-        let partial = if !final_txt_live.is_empty() { final_txt_live } else { raw_acc.into_str_lossy() }
+        let partial = if !final_txt_live.is_empty() { final_txt_live } else { redact_run(req,raw_acc.into_str_lossy()) }
         return AgentRunResult {
             ok: false
             exit_code: -2i32
@@ -749,7 +863,7 @@ fn run_cli_streaming(
     }
     if timed_out {
         std.sys.ReadPipeChild.abort(move child)
-        let partial = if !final_txt_live.is_empty() { final_txt_live } else { raw_acc.into_str_lossy() }
+        let partial = if !final_txt_live.is_empty() { final_txt_live } else { redact_run(req,raw_acc.into_str_lossy()) }
         return AgentRunResult {
             ok: false
             exit_code: -1i32
@@ -767,7 +881,7 @@ fn run_cli_streaming(
         std.sys.IoError { .. } => std.sys.Exit.Unknown
     }
     let code = exit_code_of(exit_st)
-    let stdout_s = if !final_txt_live.is_empty() { final_txt_live } else { raw_acc.into_str_lossy() }
+    let stdout_s = if !final_txt_live.is_empty() { final_txt_live } else { redact_run(req,raw_acc.into_str_lossy()) }
     let ok = code == 0i32 && parser.run_error.is_empty()
     let a2ui_lines = flesh.a2ui.extract_a2ui_lines(stdout_s)
     let summary = if ok {
@@ -792,7 +906,19 @@ fn run_cli_streaming(
 
 /// `base_env` is the daemon's environment, read once at startup: a child that gets extra variables
 /// needs the full list, and a `shareable` layer cannot need `std.sys.Env`.
-pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.sys.Process, std.sys.Clock } {
+pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, RunObserver, SessionCache } {
+    fn mcp_servers(home: str,req: AgentRequest) -> Vec<McpServer> {
+        effective_mcp_servers(home,req.project_id,req.provider_id,base_env)
+    }
+    fn prepare_session(req: AgentRequest) -> (u64,str) { SessionCache.prepare(req) }
+    fn abandon_session(req: AgentRequest) { release_claim(req) }
+    fn evict_sessions(thread: str, sweep: bool) { SessionCache.evict(thread,sweep) }
+    fn session_cached(token: str) -> bool { SessionCache.cached(token) }
+
+    fn run_io(req: AgentRequest, io: RunIo) -> AgentRunResult {
+        run_io_turn(req, base_env, io)
+    }
+
     fn run(req: AgentRequest) -> AgentRunResult {
         if undrivable_result(req) is .Some(res) { return res }
         if request_driver(req) == ProviderDriver.Acp { return run_acp_detached(req, base_env, { => false }) }
@@ -818,9 +944,10 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
         for i in 0..raw_lines.len() {
             stream_parser_feed_line(mut parser, raw_lines[i])
         }
+        redact_display(req,mut parser)
         let parsed_txt = stream_parser_final_text(parser)
-        let stdout_s = if parsed_txt.is_empty() { raw_stdout } else { parsed_txt }
-        let stderr_s = std.text.from_utf8(out.stderr) ?? ""
+        let stdout_s = redact_run(req,if parsed_txt.is_empty() { raw_stdout } else { parsed_txt })
+        let stderr_s = redact_run(req,std.text.from_utf8(out.stderr) ?? "")
         let code = exit_code_of(out.status)
         let ok = code == 0i32 && parser.run_error.is_empty() && !out.timed_out
         let a2ui_lines = flesh.a2ui.extract_a2ui_lines(stdout_s)
@@ -899,7 +1026,7 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
         let max_bytes: u64 = 4u64 * 1024u64 * 1024u64
         let poll_ms: u64 = 80u64
         let poll_ns: u64 = poll_ms * 1_000_000u64
-        let waited_ms: u64 = 0u64
+        let started = std.sys.Clock.now()
         let interrupted = false
         let timed_out = false
         let eof = false
@@ -910,7 +1037,7 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
                 interrupted = true
                 break
             }
-            if req.timeout_ms > 0u64 && waited_ms >= req.timeout_ms {
+            if req.timeout_ms > 0u64 && (std.sys.Clock.now() - started) / 1_000_000u64 >= req.timeout_ms {
                 timed_out = true
                 break
             }
@@ -931,11 +1058,7 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
                     }
                 }
                 .Err(is_timeout) => {
-                    if is_timeout {
-                        waited_ms += poll_ms
-                    } else {
-                        eof = true
-                    }
+                    if !is_timeout { eof = true }
                 }
             }
         }
@@ -980,8 +1103,9 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
         for i in 0..raw_lines.len() {
             stream_parser_feed_line(mut parser, raw_lines[i])
         }
+        redact_display(req,mut parser)
         let parsed_txt = stream_parser_final_text(parser)
-        let stdout_s = if parsed_txt.is_empty() { raw_stdout } else { parsed_txt }
+        let stdout_s = redact_run(req,if parsed_txt.is_empty() { raw_stdout } else { parsed_txt })
         let ok = code == 0i32 && parser.run_error.is_empty()
         let a2ui_lines = flesh.a2ui.extract_a2ui_lines(stdout_s)
         let summary = if ok {
@@ -1039,7 +1163,8 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
             return exit_code_of(found.status) == 0i32
         }
         let cmd = std.sys.command("sh")
-        cmd.args = ["-c", "command -v $prog >/dev/null 2>&1"]
+        let prefix = if kind == AgentKind.OpenCode { OPENCODE_PATH } else { "" }
+        cmd.args = ["-c", "${prefix}command -v $prog >/dev/null 2>&1"]
         cmd.timeout_ns = 3_000_000_000u64
         let res = try { std.sys.run_bytes(cmd, 4096u64)? } catch { std.sys.IoError { .. } => return false }
         exit_code_of(res.status) == 0i32
@@ -1059,7 +1184,8 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
             }
         } else {
             let sh = std.sys.command("sh")
-            sh.args = ["-c", "command -v \"$$1\" >/dev/null 2>&1", "flesh-probe", cmd.clone()]
+            let prefix = if cmd == "opencode" { OPENCODE_PATH } else { "" }
+            sh.args = ["-c", "${prefix}command -v \"$$1\" >/dev/null 2>&1", "flesh-probe", cmd.clone()]
             sh.timeout_ns = 3_000_000_000u64
             sh
         }
@@ -1084,7 +1210,7 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
                     ps_command(ps_cli_script("opencode models 2>$$null"), 15_000_000_000u64)
                 } else {
                     let sh = std.sys.command("sh")
-                    sh.args = ["-c", "opencode models 2>/dev/null </dev/null"]
+                    sh.args = ["-c", "${OPENCODE_PATH}opencode models 2>/dev/null </dev/null"]
                     sh.timeout_ns = 5_000_000_000u64
                     sh
                 }
@@ -1172,7 +1298,7 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
         }
     }
 
-    fn create_worktree(repo_hint: str, wt_path: str, branch: str) -> Result<str, str> {
+    fn create_worktree(repo_hint: str, wt_path: str, branch: str, base_ref: str) -> Result<str, str> {
         let rev = std.sys.command("git")
         rev.args = ["-C", repo_hint.clone(), "rev-parse", "--show-toplevel"]
         rev.timeout_ns = 10_000_000_000u64
@@ -1189,8 +1315,24 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
             return .Err("empty git toplevel for $repo_hint")
         }
 
+        // A crash between git worktree add and the store commit can leave a
+        // registered checkout behind. Adopt only this exact repo/path/branch.
+        if std.sys.Fs.exists(wt_path) ?? false {
+            let listing = std.sys.command("git")
+            listing.args = ["-C",repo_root.clone(),"worktree","list","--porcelain","-z"]
+            listing.timeout_ns = 10_000_000_000
+            let existing = std.sys.run_bytes(listing,1048576) ?? return .Err("cannot inspect worktrees")
+            let actual = std.sys.Fs.resolve(wt_path) ?? return .Err("invalid worktree")
+            if actual==wt_path && existing.status==(std.sys.Exit.Code { code: 0 }) {
+                for entry in (std.text.from_utf8(existing.stdout) ?? "").split("\u{0}\u{0}") {
+                    let fields = entry.split("\u{0}")
+                    if fields.contains("worktree $actual") && fields.contains("branch refs/heads/$branch") { return .Ok(actual) }
+                }
+            }
+            return .Err("existing worktree does not match")
+        }
         let add = std.sys.command("git")
-        add.args = ["-C", repo_root.clone(), "worktree", "add", "-b", branch.clone(), wt_path.clone(), "HEAD"]
+        add.args = ["-C", repo_root.clone(), "-c","core.hooksPath=/dev/null","worktree", "add", "-b", branch.clone(), wt_path.clone(), base_ref.clone()]
         add.timeout_ns = 30_000_000_000u64
         let add_out = try {
             std.sys.run_bytes(add, 16384u64)?

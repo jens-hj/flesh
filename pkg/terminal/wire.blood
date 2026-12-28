@@ -1,0 +1,143 @@
+namespace flesh.terminal
+
+fn row_json(row: vt.RowSnapshot) -> str {
+    let ls = match row.line_size {
+        .Single => 0u64
+        .DoubleWidth => 1
+        .DoubleHeightTop => 2
+        .DoubleHeightBottom => 3
+    }
+    let out = "\"wrapped\":${row.wrapped},\"ls\":$ls,\"bg\":["
+    let sep = ""
+    for b in row.bg_spans {
+        out.push("$sep[${b.start_col},${b.end_col},${vt.PackedColor.from_color(b.color).raw()}]")
+        sep = ","
+    }
+    out.push("],\"runs\":[")
+    sep = ""
+    for r in row.runs {
+        let s = r.style
+        out.push("$sep[${r.start_col},${r.end_col},${std.json.encode(r.text)},${s.fg.raw()},${s.bg.raw()},${s.attrs},${s.underline.to_u64()},${r.pinned}]")
+        sep = ","
+    }
+    out.push("],\"links\":[")
+    sep = ""
+    for link in row.links {
+        out.push("$sep[${link.start_col},${link.end_col},${std.json.encode(link.id)},${std.json.encode(link.uri)}]")
+        sep = ","
+    }
+    out.push("]")
+    out
+}
+
+// Keep the wire generation independent of VT's cell generation. Cursor and
+// termios-only updates must participate in the same gap detection.
+fn screen_json(s: vt.Snapshot, title: str, pwd: bool, gen: u64, full: bool) -> str {
+    let cursor = match s.cursor {
+        .Visible { row,col,shape,blink } => {
+            let code = match shape { .Block => 0u64, .Underline => 1, .Bar => 2 }
+            "{\"vis\":true,\"r\":$row,\"c\":$col,\"shape\":$code,\"blink\":$blink}"
+        }
+        _ => "{\"vis\":false,\"r\":0,\"c\":0,\"shape\":0,\"blink\":false}"
+    }
+    let scroll = "{\"len\":${s.scroll.scrollback_len},\"off\":${s.scroll.viewport_offset},\"vp\":${s.scroll.viewport_rows}}"
+    let out = "{\"gen\":$gen,\"alt\":${s.screen==.Alternate},\"title\":${std.json.encode(title)},\"pwd\":$pwd,\"cursor\":$cursor,\"scroll\":$scroll,"
+    if full { out.push("\"rows\":${s.size.rows},\"cols\":${s.size.cols},\"lines\":[") }
+    else { out.push("\"prev_gen\":${gen-1},\"dirty_rows\":[") }
+    let sep = ""
+    for i in 0..s.rows.len() {
+        if !full && !s.rows[i].dirty { continue }
+        out.push("$sep{")
+        if !full { out.push("\"i\":$i,") }
+        out.push(row_json(s.rows[i]))
+        out.push("}")
+        sep = ","
+    }
+    out.push("]}")
+    out
+}
+
+fn field(a: flesh.a2ui.JsonVal, path: str) -> str {
+    if flesh.a2ui.json_get_path(a,path) is .Some(v) { return flesh.a2ui.json_val_display(v) }
+    ""
+}
+
+fn parse_key(name: str) -> Option<vt.Key> {
+    let key: vt.Key = match name {
+        "Enter" => .Enter
+        "Tab" => .Tab
+        "Backspace" => .Backspace
+        "Escape" => .Escape
+        "Insert" => .Insert
+        "Delete" => .Delete
+        "ArrowUp" => .Up
+        "ArrowDown" => .Down
+        "ArrowLeft" => .Left
+        "ArrowRight" => .Right
+        "Home" => .Home
+        "End" => .End
+        "PageUp" => .PageUp
+        "PageDown" => .PageDown
+        _ => {
+            if name.is_empty() { return .None }
+            if name.starts_with("F") && name.len()>1 {
+                let n = std.num.parse_u64(name[1..name.len()]) ?? return .None
+                if n<1 || n>12 { return .None }
+                return .Some(.F(n.to_u8()))
+            }
+            let ch: Option<u32> = .None
+            for c in name.chars() {
+                if ch.is_some() { return .None }
+                ch = .Some(c)
+            }
+            .Char(ch ?? return .None)
+        }
+    }
+    .Some(key)
+}
+
+fn size(a: flesh.a2ui.JsonVal) -> Option<pty.WinSize> {
+    let rows = std.num.parse_u64(field(a,"/rows")) ?? return .None
+    let cols = std.num.parse_u64(field(a,"/cols")) ?? return .None
+    if rows<2 || rows>500 || cols<8 || cols>1000 { return .None }
+    .Some(pty.WinSize { rows: rows.to_u16(), cols: cols.to_u16(),
+        xpixel: std.num.min(65535u64,std.num.parse_u64(field(a,"/xpixel")) ?? 0).to_u16(),
+        ypixel: std.num.min(65535u64,std.num.parse_u64(field(a,"/ypixel")) ?? 0).to_u16() })
+}
+
+pub fn command(action: str, a: flesh.a2ui.JsonVal) -> Option<TermCmd> {
+    match action {
+        "close" => .Some(.Close)
+        "resize" => .Some(.Resize(size(a) ?? return .None))
+        "scroll" => {
+            let n = std.num.parse_i64(field(a,"/delta_rows")) ?? return .None
+            .Some(.Scroll(-std.num.clamp(n,-1000000,1000000)))
+        }
+        "signal" => .Some(.Signal(match field(a,"/signal").lower() {
+            "int" | "sigint" | "interrupt" => .Interrupt
+            "term" | "sigterm" | "terminate" => .Terminate
+            "quit" | "sigquit" => .Quit
+            "kill" | "sigkill" => .Kill
+            "hup" | "sighup" | "hangup" => .Hangup
+            _ => return .None
+        }))
+        "input" => {
+            if flesh.a2ui.json_get_path(a,"/text") is .Some(.Str(text)) {
+                if field(a,"/paste")=="true" { return .Some(.Paste(text)) }
+                return .Some(.Write(std.bytes.of_str(text)))
+            }
+            if flesh.a2ui.json_get_path(a,"/data_b64") is .Some(.Str(data)) {
+                return .Some(.Write(std.enc.base64_decode_vec(std.bytes.of_str(data),.Standard) ?? return .None))
+            }
+            let key = parse_key(field(a,"/key/key")) ?? return .None
+            let mods = vt.KeyMods { shift: field(a,"/key/mods/shift")=="true", ctrl: field(a,"/key/mods/ctrl")=="true", alt: field(a,"/key/mods/alt")=="true" }
+            .Some(.Key(vt.KeyEvent { key, mods, action: match field(a,"/key/action") {
+                "" | "press" => .Press
+                "repeat" => .Repeat
+                "release" => .Release
+                _ => return .None
+            } }))
+        }
+        _ => .None
+    }
+}

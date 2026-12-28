@@ -23,6 +23,197 @@ enum MdSpanKind {
 struct MdSpan {
     kind: MdSpanKind
     text: str
+    href: str = ""
+}
+
+/// Rich citation metadata for text, file-range, and diff-hunk citations.
+@derive(std.Json, Eq)
+pub struct UiCitationMeta {
+    pub id: str
+    pub kind: str = "text"
+    pub path: str = ""
+    pub line_start: u64 = 0
+    pub line_end: u64 = 0
+    pub side: str = ""
+    pub rev: str = ""
+}
+
+/// Escapes XML attribute metacharacters so file paths and context strings cannot break `<citation ...>`.
+pub fn xml_escape_attr(s: str) -> str {
+    s.replace("&", "&amp;")
+        .replace("\"", "&quot;")
+        .replace("'", "&apos;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+}
+
+/// Formats a compact human + machine context tag for a structured citation.
+pub fn format_ui_citation_context(m: UiCitationMeta) -> str {
+    if m.path.is_empty() {
+        return m.kind.clone()
+    }
+    let range = if m.line_start > 0u64 && m.line_end > m.line_start {
+        ":${m.line_start}-${m.line_end}"
+    } else if m.line_start > 0u64 {
+        ":${m.line_start}"
+    } else {
+        ""
+    }
+    let side_tag = if m.side.is_empty() { "" } else { " (${m.side})" }
+    "${m.path}${range}${side_tag}"
+}
+
+/// Escapes XML body text so embedded `</citation>` or markup cannot break `<citation>` tags.
+pub fn xml_escape_text(raw: str) -> str {
+    let out = ""
+    let bs = std.bytes.of_str(raw)
+    let start = 0u64
+    let i = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        let rep = if b == 38u8 {
+            "&amp;"
+        } else if b == 60u8 {
+            "&lt;"
+        } else if b == 62u8 {
+            "&gt;"
+        } else {
+            ""
+        }
+        if !rep.is_empty() {
+            if i > start { out.push(raw[start..i].clone()) }
+            out.push(rep)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < bs.len() { out.push(raw[start..bs.len()].clone()) }
+    out
+}
+
+/// Builds an XML-safe `<citations>` block carrying kind/path/line/side/rev attributes.
+pub fn format_ui_citations_block(
+    citations: Vec<flesh.agents.CitationRef>,
+    metas: Vec<UiCitationMeta>,
+    prompt: str,
+) -> str {
+    if citations.is_empty() { return "" }
+    let has_inline_ref = for i in 0..citations.len() {
+        if prompt.contains("[${citations[i].id}]") { break true }
+    } else { false }
+    let header = if has_inline_ref {
+        "The user's message references the following exact quoted excerpt(s) (matched by [id]):"
+    } else {
+        "The user is replying directly to the following exact quoted excerpt(s):"
+    }
+    let parts: Vec<str> = ["<citations>", header]
+    for i in 0..citations.len() {
+        let c = citations[i].clone()
+        let src = if c.source == "user" { "user_message" } else { "agent_message" }
+        let meta = UiCitationMeta { id: c.id.clone() }
+        for mi in 0..metas.len() {
+            if metas[mi].id == c.id {
+                meta = metas[mi].clone()
+                break
+            }
+        }
+        let attrs = "id=\"${xml_escape_attr(c.id)}\" from=\"$src\" kind=\"${xml_escape_attr(meta.kind)}\""
+        if !meta.path.is_empty() {
+            attrs.push(" path=\"${xml_escape_attr(meta.path)}\"")
+        }
+        if meta.line_start > 0u64 {
+            attrs.push(" line_start=\"${meta.line_start}\"")
+        }
+        if meta.line_end > 0u64 {
+            attrs.push(" line_end=\"${meta.line_end}\"")
+        }
+        if !meta.side.is_empty() {
+            attrs.push(" side=\"${xml_escape_attr(meta.side)}\"")
+        }
+        if !meta.rev.is_empty() {
+            attrs.push(" rev=\"${xml_escape_attr(meta.rev)}\"")
+        }
+        if !c.context.is_empty() {
+            attrs.push(" context=\"${xml_escape_attr(c.context)}\"")
+        }
+        parts.push("<citation $attrs>\n${xml_escape_text(c.text)}\n</citation>")
+    }
+    parts.push("</citations>")
+    std.text.join(parts, "\n")
+}
+
+pub fn md_is_safe_external_url(url: str) -> bool {
+    let u = url.trim().lower()
+    u.starts_with("http://") || u.starts_with("https://") || u.starts_with("mailto:")
+}
+
+fn md_parse_line_spec(tail: str) -> Option<(u64, u64)> {
+    if tail.is_empty() { return .None }
+    if md_find_str(tail, "-", 0u64) is .Some(dash) && dash > 0u64 && dash + 1u64 < tail.len() {
+        let ls = try { std.num.parse_u64(tail[0u64..dash].clone())? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let le = try { std.num.parse_u64(tail[dash + 1u64..tail.len()].clone())? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if ls == 0u64 || le < ls { return .None }
+        return .Some((ls, le))
+    }
+    let ls = try { std.num.parse_u64(tail)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if ls == 0u64 { return .None }
+    .Some((ls, ls))
+}
+
+/// Detects `path.ext:line`, `path.ext:line:col`, or `path.ext:line-line[:col]` references.
+pub fn md_parse_file_loc(raw: str) -> Option<(str, u64, u64)> {
+    let s = raw.trim()
+    if s.is_empty() || s.contains(" ") || s.contains("://") || s.starts_with("mailto:") {
+        return .None
+    }
+    // Strip optional leading `./`
+    let clean = if s.starts_with("./") { s[2u64..s.len()].clone() } else { s }
+    // Find last `:` separating path from line[:col] or line-line[:col]
+    let bs = std.bytes.of_str(clean)
+    let colon_opt: Option<u64> = .None
+    let idx = bs.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if bs[idx] == 58u8 {
+            colon_opt = .Some(idx)
+            break
+        }
+    }
+    let .Some(colon) = colon_opt else { return .None }
+    if colon < 3u64 || colon + 1u64 >= bs.len() { return .None }
+    let path = clean[0u64..colon].clone()
+    let tail = clean[colon + 1u64..bs.len()].clone()
+    // Strip optional trailing `:col` (e.g. `foo.blood:42:10` or `foo.blood:42-60:1`)
+    let col_ok = try {
+        let _ = std.num.parse_u64(tail.clone())?
+        true
+    } catch { std.Malformed { .. } | std.Overflow { .. } => false }
+    if col_ok {
+        let prev_colon_opt: Option<u64> = .None
+        let pidx = colon
+        while pidx > 0u64 {
+            pidx -= 1u64
+            if bs[pidx] == 58u8 {
+                prev_colon_opt = .Some(pidx)
+                break
+            }
+        }
+        if prev_colon_opt is .Some(pc) && pc >= 3u64 && pc + 1u64 < colon {
+            let p2 = clean[0u64..pc].clone()
+            let t2 = clean[pc + 1u64..colon].clone()
+            if p2.contains(".") && !p2.starts_with("http") {
+                if md_parse_line_spec(t2) is .Some((ls, le)) {
+                    return .Some((p2, ls, le))
+                }
+            }
+        }
+    }
+    // Path must look like a file (`foo.ext` or `dir/file.ext`)
+    if !path.contains(".") || path.starts_with("http") { return .None }
+    if md_parse_line_spec(tail) is .Some((ls, le)) {
+        return .Some((path, ls, le))
+    }
+    .None
 }
 
 fn md_is_space(b: u8) -> bool {
@@ -47,15 +238,25 @@ fn md_find_str(s: str, needle: str, from: u64) -> Option<u64> {
     try { .Some(s.find_from(needle, from)?) } catch { NotFound => .None }
 }
 
-fn md_push_span(mut out: Vec<MdSpan>, kind: MdSpanKind, text: str) {
+fn md_push_span_href(mut out: Vec<MdSpan>, kind: MdSpanKind, text: str, href: str) {
     if text.is_empty() {
         return
     }
-    if !out.is_empty() && out[out.len() - 1u64].kind == kind && kind != MdSpanKind.Code && kind != MdSpanKind.Token {
+    if !out.is_empty()
+        && out[out.len() - 1u64].kind == kind
+        && out[out.len() - 1u64].href == href
+        && kind != MdSpanKind.Code
+        && kind != MdSpanKind.Token
+        && kind != MdSpanKind.Link
+    {
         out[out.len() - 1u64].text.push(text)
     } else {
-        out.push(MdSpan { kind, text: text.clone() })
+        out.push(MdSpan { kind, text: text.clone(), href: href.clone() })
     }
+}
+
+fn md_push_span(mut out: Vec<MdSpan>, kind: MdSpanKind, text: str) {
+    md_push_span_href(mut out, kind, text, "")
 }
 
 fn md_parse_inline(raw: str) -> Vec<MdSpan> {
@@ -167,14 +368,16 @@ fn md_parse_inline(raw: str) -> Vec<MdSpan> {
             }
         }
 
-        // Markdown link: [label](url)
+        // Markdown link: [label](url) — preserve href for safe web links & file:line jumps
         if b == 91u8 {
             if md_find_str(raw, "](", i + 1u64) is .Some(mid) {
                 if md_find_str(raw, ")", mid + 2u64) is .Some(end) && mid > i + 1u64 {
                     if i > plain_start {
                         md_push_span(mut out, MdSpanKind.Plain, raw[plain_start..i].clone())
                     }
-                    md_push_span(mut out, MdSpanKind.Link, raw[i + 1u64..mid].clone())
+                    let lbl = raw[i + 1u64..mid].clone()
+                    let href = raw[mid + 2u64..end].trim()
+                    md_push_span_href(mut out, MdSpanKind.Link, lbl, href)
                     i = end + 1u64
                     plain_start = i
                     continue
@@ -383,7 +586,7 @@ fn md_render_inline_wrapped(
                     cur_line = []
                     cur_w = 0.0f32
                 }
-                md_push_span(mut cur_line, sp.kind, piece)
+                md_push_span_href(mut cur_line, sp.kind, piece, sp.href.clone())
                 cur_w += pw
             }
         }
@@ -454,8 +657,12 @@ fn md_render_inline_wrapped(
                         MdSpanKind.Code => {
                             let mw = md_mono_width(sp.text, size - 0.8f32)
                             let capped_mw = if mw > avail - 14.0f32 { avail - 14.0f32 } else { mw }
+                            let file_loc = md_parse_file_loc(sp.text)
                             v.row("cw_${si}", ui.Box { w: .Hug, h: .Hug, align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
                                 v.row("c_${si}", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: code_pill_st }) { mut v =>
+                                    if file_loc is .Some((fpath, ls, le)) {
+                                        v.on_click(Msg.OpenFilePane { path: fpath, line_start: ls, line_end: le })
+                                    }
                                     v.text_box("ct", sp.text, .Fixed(capped_mw), .Hug, code_txt_st)
                                 }
                             }
@@ -494,7 +701,19 @@ fn md_render_inline_wrapped(
                         }
                         MdSpanKind.Link => {
                             let sw = md_prop_width(sp.text, size, true)
+                            let href_c = sp.href.clone()
+                            let loc_opt = if !href_c.is_empty() {
+                                md_parse_file_loc(href_c.clone())
+                            } else {
+                                md_parse_file_loc(sp.text.clone())
+                            }
+                            let safe_ext = md_is_safe_external_url(href_c.clone())
                             v.row("a_${si}", ui.Box { w: .Fixed(sw), h: .Fixed(line_h), align: .Center }) { mut v =>
+                                if loc_opt is .Some((fpath, ls, le)) {
+                                    v.on_click(Msg.OpenFilePane { path: fpath, line_start: ls, line_end: le })
+                                } else if safe_ext {
+                                    v.on_click(Msg.OpenExternalUrl(href_c))
+                                }
                                 v.text_box("t", sp.text, .Fixed(sw), .Fixed(line_h), link_st)
                             }
                         }
@@ -537,6 +756,33 @@ fn md_ordered_prefix(trimmed: str) -> Option<(str, str)> {
 
 fn md_is_hr(trimmed: str) -> bool {
     trimmed == "---" || trimmed == "***" || trimmed == "___" || trimmed == "----" || trimmed == "-----"
+}
+
+fn md_is_table_sep(trimmed: str) -> bool {
+    if !trimmed.contains("-") || !trimmed.contains("|") { return false }
+    let bs = std.bytes.of_str(trimmed)
+    let dashes = 0u64
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == 45u8 {
+            dashes += 1u64
+        } else if b != 124u8 && b != 58u8 && b != 32u8 && b != 9u8 {
+            return false
+        }
+    }
+    dashes >= 2u64
+}
+
+fn md_split_table_row(trimmed: str) -> Vec<str> {
+    let s = trimmed.trim()
+    if s.starts_with("|") && s.len() > 1u64 { s = s[1u64..s.len()].clone() }
+    if s.ends_with("|") && s.len() > 1u64 { s = s[0u64..s.len() - 1u64].clone() }
+    let raw = s.split("|")
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        out.push(raw[i].trim())
+    }
+    out
 }
 
 fn md_wrap_mono_line(mut v: ui.View<Msg>, line: str, max_w: f32) -> Vec<str> {
@@ -618,14 +864,84 @@ pub fn flesh_render_markdown(mut v: ui.View<Msg>, th: Theme, key: str, text: str
                 if i < raw_lines.len() {
                     i += 1u64
                 }
+                let raw_code = std.text.join(code_lines.clone(), "\n")
                 v.col("fb_${block_ix}", ui.Box { w: .Fill, gap: 4.0, style: code_box_st }) { mut v =>
-                    if !lang.is_empty() {
-                        v.text("fl", lang.upper(), sec_st)
+                    v.row("fh", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                        v.text("fl", if lang.is_empty() { "CODE" } else { lang.upper() }, sec_st)
+                        flesh_icon_button(
+                            mut v,
+                            th,
+                            "fcp",
+                            "copy",
+                            "Copy code",
+                            false,
+                            "ghost",
+                            22.0,
+                            Msg.CopyText { label: "code block", text: raw_code },
+                        )
                     }
                     for ci in 0..code_lines.len() {
                         let wrapped = md_wrap_mono_line(mut v, code_lines[ci].clone(), max_w - 28.0f32)
                         for wi in 0..wrapped.len() {
                             v.text("cl_${ci}_${wi}", wrapped[wi].clone(), code_st)
+                        }
+                    }
+                }
+                block_ix += 1u64
+                continue
+            }
+
+            // 1b. Markdown table (| col | col | + separator row |---|---|)
+            if trimmed.contains("|") && i + 1u64 < raw_lines.len() && md_is_table_sep(raw_lines[i + 1u64].trim()) {
+                let hdr_cells = md_split_table_row(trimmed)
+                let body_rows: Vec<Vec<str>> = []
+                i += 2u64
+                while i < raw_lines.len() {
+                    let rt = raw_lines[i].trim()
+                    if rt.is_empty() || !rt.contains("|") { break }
+                    body_rows.push(md_split_table_row(rt))
+                    i += 1u64
+                }
+                let ncols = if hdr_cells.is_empty() { 1u64 } else { hdr_cells.len() }
+                let tbl_st = v.style(ui.Style {
+                    bg: .Some(th.bg_panel)
+                    border: .Some(th.border)
+                    border_w: 1.0
+                    radius: 8.0
+                    clip_children: true
+                })
+                let th_row_st = v.style(ui.Style {
+                    bg: .Some(th.bg_elevated)
+                    pad: ui.Insets.xy(10.0, 6.0)
+                })
+                let td_row_st = v.style(ui.Style {
+                    pad: ui.Insets.xy(10.0, 6.0)
+                })
+                let th_txt_st = v.style(ui.Style {
+                    color: .Some(th.fg_bold)
+                    font: ui.Font.sized(12.0, FACE_BODY_SEMI)
+                })
+                let td_txt_st = v.style(ui.Style {
+                    color: .Some(th.fg_primary)
+                    font: ui.Font.sized(12.0, FACE_BODY_REG)
+                })
+                let sep_st = style_hairline(mut v, th)
+                let tracks: Vec<ui.GridTrack> = []
+                for _ti in 0..ncols { tracks.push(ui.GridTrack.Fr(1.0)) }
+                v.col("tbl_${block_ix}", ui.Box { w: .Fill, gap: 0.0, style: tbl_st }) { mut v =>
+                    v.grid("th_r", ui.Box { w: .Fill, gap: 8.0, style: th_row_st }, tracks.clone()) { mut v =>
+                        for ci in 0..ncols {
+                            v.text_box("hc_${ci}", hdr_cells[ci].clone(), .Fill, .Hug, th_txt_st)
+                        }
+                    }
+                    for ri in 0..body_rows.len() {
+                        v.rect("ts_${ri}", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                        let row = body_rows[ri].clone()
+                        v.grid("tr_${ri}", ui.Box { w: .Fill, gap: 8.0, style: td_row_st }, tracks.clone()) { mut v =>
+                            for ci in 0..ncols {
+                                let cell = if ci < row.len() { row[ci].clone() } else { "" }
+                                v.text_box("dc_${ci}", cell, .Fill, .Hug, td_txt_st)
+                            }
                         }
                     }
                 }
@@ -816,14 +1132,16 @@ fn md_single_line_preview(s: str, max_chars: u64) -> str {
 
 /// Renders a live chat / agent event stream with distinct styled User Message cards (`YOU`),
 /// T3-style collapsed-by-default Agent-to-Agent message pills (showing sender author, clickable
-/// to expand), subtle status lines, and full Markdown agent responses.
-pub fn flesh_render_chat_stream_ex(
+/// to expand), subtle status lines, full Markdown agent responses, and an explicit
+/// "Show earlier messages" toggle instead of silent truncation.
+pub fn flesh_render_chat_stream_full(
     mut v: ui.View<Msg>,
     th: Theme,
     key: str,
     lines: Vec<str>,
     max_w: f32,
     expanded_agent_msgs: Vec<str>,
+    show_all: bool,
 ) {
     let muted_st = style_muted(mut v, th)
     let user_card_st = v.style(ui.Style {
@@ -863,12 +1181,22 @@ pub fn flesh_render_chat_stream_ex(
     })
     let dot_st = v.style(ui.Style { bg: .Some(th.accent_text), radius: 99.0 })
 
-    // Keep recent 80 lines so long multi-turn conversations stay responsive
-    let start = if lines.len() > 80u64 { lines.len() - 80u64 } else { 0u64 }
+    let has_earlier = lines.len() > 80u64
+    let start = if !show_all && has_earlier { lines.len() - 80u64 } else { 0u64 }
     let i = start
     let turn_ix = 0u64
 
     v.col(key.clone(), ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        if has_earlier {
+            v.row("hist_toggle_row", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+                let lbl = if show_all {
+                    "Hide earlier messages"
+                } else {
+                    "Show earlier messages (${start} earlier lines)"
+                }
+                flesh_button(mut v, th, "hist_toggle", lbl, "ghost", Msg.ToggleChatShowAll)
+            }
+        }
         if lines.is_empty() {
             v.text_box("empty", "(no messages yet)", .Fill, .Hug, muted_st)
         } else {
@@ -995,7 +1323,18 @@ pub fn flesh_render_chat_stream_ex(
     }
 }
 
+pub fn flesh_render_chat_stream_ex(
+    mut v: ui.View<Msg>,
+    th: Theme,
+    key: str,
+    lines: Vec<str>,
+    max_w: f32,
+    expanded_agent_msgs: Vec<str>,
+) {
+    flesh_render_chat_stream_full(mut v, th, key, lines, max_w, expanded_agent_msgs, false)
+}
+
 pub fn flesh_render_chat_stream(mut v: ui.View<Msg>, th: Theme, key: str, lines: Vec<str>, max_w: f32) {
     let empty_exp: Vec<str> = []
-    flesh_render_chat_stream_ex(mut v, th, key, lines, max_w, empty_exp)
+    flesh_render_chat_stream_full(mut v, th, key, lines, max_w, empty_exp, false)
 }

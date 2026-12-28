@@ -1,0 +1,350 @@
+namespace flesh.ui
+
+// ============================================================================
+// SPLIT PANES: Workspace | Chat | Diff | File | Terminal
+// Desktop >= 780px: up to 2 panes side-by-side (min 360px each, 1px hairline).
+// Mobile < 780px: single active pane with `flesh_sliding_pill` switcher.
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum PaneKind {
+    Workspace
+    Chat
+    Diff
+    File
+    Terminal
+}
+
+@derive(Eq)
+pub struct PaneLayout {
+    pub left: PaneKind = PaneKind.Workspace
+    pub right: Option<PaneKind> = .None
+    pub ratio: f32 = 0.5f32
+}
+
+pub fn pane_kind_index(k: PaneKind) -> u64 {
+    match k {
+        PaneKind.Workspace => 0u64
+        PaneKind.Chat => 1u64
+        PaneKind.Diff => 2u64
+        PaneKind.File => 3u64
+        PaneKind.Terminal => 4u64
+    }
+}
+
+pub fn pane_kind_from_index(idx: u64) -> PaneKind {
+    match idx {
+        1u64 => PaneKind.Chat
+        2u64 => PaneKind.Diff
+        3u64 => PaneKind.File
+        4u64 => PaneKind.Terminal
+        _ => PaneKind.Workspace
+    }
+}
+
+pub fn pane_kind_label(k: PaneKind) -> str {
+    match k {
+        PaneKind.Workspace => "Workspace"
+        PaneKind.Chat => "Chat"
+        PaneKind.Diff => "Diff"
+        PaneKind.File => "File"
+        PaneKind.Terminal => "Terminal"
+    }
+}
+
+pub fn pane_is_visible(layout: PaneLayout, k: PaneKind) -> bool {
+    if layout.left == k { return true }
+    if layout.right is .Some(rk) { rk == k } else { false }
+}
+
+/// Toggles a tool pane (`Diff`, `File`, `Terminal`, `Chat`) into/out of the right split slot.
+pub fn pane_toggle_secondary(mut layout: PaneLayout, k: PaneKind, is_mobile: bool) {
+    if is_mobile {
+        layout.left = if layout.left == k { PaneKind.Workspace } else { k }
+        layout.right = .None
+        return
+    }
+    if layout.right is .Some(rk) && rk == k {
+        layout.right = .None
+        return
+    }
+    if layout.left == k {
+        if layout.right is .Some(rk) {
+            layout.left = rk
+            layout.right = .None
+        } else {
+            layout.left = PaneKind.Workspace
+        }
+        return
+    }
+    layout.right = .Some(k)
+}
+
+/// Toggles side-by-side split mode on desktop.
+pub fn pane_toggle_split(mut layout: PaneLayout) {
+    if layout.right.is_some() {
+        layout.right = .None
+    } else if layout.left == PaneKind.Workspace {
+        layout.right = .Some(PaneKind.Chat)
+    } else {
+        layout.right = .Some(PaneKind.Workspace)
+    }
+}
+
+/// Cel-shaded PR / CI status pill in the workspace header (0-blur offset shadow).
+fn draw_thread_pr_pill(mut v: ui.View<Msg>, th: Theme, key: str, pr: ThreadPrBadge) {
+    let dot_col = match pr.ci {
+        "pass" => th.vital
+        "fail" => th.danger_text
+        "pending" => th.warn
+        _ => th.fg_muted
+    }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(th.bg_elevated)
+        hover_bg: .Some(th.bg_selected)
+        pressed_bg: .Some(th.bg_selected)
+        border: .Some(if pr.ci == "fail" { theme_danger_rim(th) } else { th.border_strong })
+        border_w: 1.0
+        radius: 99.0
+        pad: ui.Insets.xy(9.0, 0.0)
+        shadow_blur: 0.0
+        shadow_dy: 2.0
+        shadow_alpha: theme_shadow(th, 0.36f32)
+    })
+    let dot_st = v.style(ui.Style {
+        bg: .Some(dot_col)
+        radius: 99.0
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(th.fg_primary)
+        font: ui.Font.sized(11.5, FACE_MONO_SEMI)
+        text_trim: .Cap
+    })
+    let num_lbl = if pr.number > 0i64 { "#${pr.number}" } else { "PR" }
+    let ci_lbl = if pr.ci.is_empty() || pr.ci == "none" { "no checks" } else { "CI ${pr.ci}" }
+    let tip_txt = if pr.title.is_empty() {
+        "$num_lbl · ${pr.state} · $ci_lbl"
+    } else {
+        "$num_lbl · ${pr.title} · $ci_lbl"
+    }
+    let url = pr.url.clone()
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 6.0, style: pill_st }) { mut v =>
+        v.on_click(Msg.OpenExternalUrl(url))
+        v.describe(0u8, "Open pull request $num_lbl ($ci_lbl)")
+        v.rect("ci_dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot_st })
+        v.text("pr_num", num_lbl, lbl_st)
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            ui.InputKind.Move => ui.Reply.Send(Msg.TooltipShow {
+                text: tip_txt.clone()
+                x: ev.rect.x + ev.rect.w * 0.5f32
+                y: ev.rect.y + ev.rect.h + 6.0f32
+            })
+            ui.InputKind.Leave => ui.Reply.Send(Msg.TooltipHide)
+            _ => ui.Reply.Pass
+        }
+    })
+}
+
+/// Renders the compact workspace pane switcher strip (desktop: thread title + PR badge + quick icon toggles;
+/// mobile: single-pane `flesh_sliding_pill` switcher + PR badge).
+pub fn draw_workspace_pane_bar(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobile: bool) {
+    let sep_st = style_hairline(mut v, th)
+    let body_st = style_body(mut v, th)
+    let muted_st = style_muted(mut v, th)
+    let bar_st = v.style(ui.Style {
+        bg: .Some(th.bg_header)
+        pad: if is_mobile { ui.Insets.xy(10.0, 6.0) } else { ui.Insets.xy(14.0, 6.0) }
+    })
+    let pr_opt = active_thread_primary_pr(s)
+
+    if is_mobile {
+        let active_idx = pane_kind_index(s.pane_layout.left)
+        v.row("mob_pane_bar", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0, style: bar_st }) { mut v =>
+            let cell_w = if v.width() > 380.0f32 { 58.0f32 } else { 50.0f32 }
+            flesh_sliding_pill(
+                mut v,
+                th,
+                "mob_pane_seg",
+                ["Work", "Chat", "Diff", "File", "Term"],
+                active_idx,
+                s.seg_pane_pos,
+                cell_w,
+                24.0f32,
+                false,
+                { idx => Msg.SetMobilePane(pane_kind_from_index(idx)) },
+            )
+            v.row("mob_pb_r", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                if pr_opt is .Some(pr) {
+                    draw_thread_pr_pill(mut v, th, "mob_pr_pill", pr)
+                }
+                flesh_icon_button(
+                    mut v,
+                    th,
+                    "mob_pal_btn",
+                    "palette",
+                    "Command palette (Mod+K)",
+                    s.show_palette,
+                    "ghost",
+                    28.0,
+                    Msg.TogglePalette,
+                )
+            }
+        }
+        v.rect("mob_pane_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+        return
+    }
+
+    let pname = flesh.agents.orchestrator_active_profile(s.orch).name
+    let ttitle = active_thread_title(s)
+    v.row("pane_bar", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0, style: bar_st }) { mut v =>
+        v.row("pb_l", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("pb_proj", pname, body_st)
+            v.text("pb_dot", "·", muted_st)
+            v.text("pb_th", settings_truncate_label(ttitle, 32u64), muted_st)
+            if pr_opt is .Some(pr) {
+                draw_thread_pr_pill(mut v, th, "pb_pr_pill", pr)
+            }
+            if s.pane_layout.right is .Some(rk) {
+                flesh_badge(mut v, th, "pb_sp", "${pane_kind_label(s.pane_layout.left)} | ${pane_kind_label(rk)}", "muted")
+            }
+        }
+        v.row("pb_r", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            flesh_icon_button(
+                mut v,
+                th,
+                "pb_diff",
+                "diff",
+                "Toggle Diff pane (Mod+Shift+E)",
+                pane_is_visible(s.pane_layout, PaneKind.Diff),
+                "ghost",
+                28.0,
+                Msg.TogglePane(PaneKind.Diff),
+            )
+            flesh_icon_button(
+                mut v,
+                th,
+                "pb_file",
+                "file",
+                "Toggle File pane",
+                pane_is_visible(s.pane_layout, PaneKind.File),
+                "ghost",
+                28.0,
+                Msg.TogglePane(PaneKind.File),
+            )
+            flesh_icon_button(
+                mut v,
+                th,
+                "pb_term",
+                "terminal",
+                "Toggle Terminal pane (Mod+J)",
+                pane_is_visible(s.pane_layout, PaneKind.Terminal),
+                "ghost",
+                28.0,
+                Msg.TogglePane(PaneKind.Terminal),
+            )
+            flesh_icon_button(
+                mut v,
+                th,
+                "pb_split",
+                "split",
+                "Toggle Split pane (Mod+\\)",
+                s.pane_layout.right.is_some(),
+                "ghost",
+                28.0,
+                Msg.ToggleSplitPane,
+            )
+            flesh_icon_button(
+                mut v,
+                th,
+                "pb_pal",
+                "palette",
+                "Command palette (Mod+K)",
+                s.show_palette,
+                "ghost",
+                28.0,
+                Msg.TogglePalette,
+            )
+        }
+    }
+    v.rect("pane_bar_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+}
+
+/// Renders one embed-backed tool pane (`Diff`, `File`, `Terminal`) with a slim header + close icon,
+/// mounting the corresponding DOM `v.surface` slot on Web and a clean native fallback on desktop.
+pub fn draw_embed_tool_pane(
+    s: FleshState,
+    mut v: ui.View<Msg>,
+    th: Theme,
+    kind: PaneKind,
+    key: str,
+    pane_w: ui.Sizing,
+    bottom_clearance: f32,
+) {
+    let sep_st = style_hairline(mut v, th)
+    let sec_st = style_section_label(mut v, th)
+    let body_st = style_body(mut v, th)
+    let muted_st = style_muted(mut v, th)
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(th.bg_panel)
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+
+    let (slot, title, sub, icon_name) = match kind {
+        PaneKind.Diff => (EMBED_SLOT_DIFF, "DIFF", if s.diff_pane_path.is_empty() { "Working tree" } else { s.diff_pane_path.clone() }, "diff")
+        PaneKind.File => {
+            let loc = if s.file_pane_path.is_empty() {
+                "Select a file or click a file:line link"
+            } else if s.file_pane_line_start > 0u64 {
+                if s.file_pane_line_end > s.file_pane_line_start {
+                    "${s.file_pane_path}:${s.file_pane_line_start}-${s.file_pane_line_end}"
+                } else {
+                    "${s.file_pane_path}:${s.file_pane_line_start}"
+                }
+            } else {
+                s.file_pane_path.clone()
+            }
+            (EMBED_SLOT_FILE, "FILE", loc, "file")
+        }
+        PaneKind.Terminal => {
+            let term_id = embeds_terminal_id_for_thread(s, active_thread_id(s))
+            (EMBED_SLOT_TERMINAL, "TERMINAL", if term_id.is_empty() { "Interactive shell" } else { term_id }, "terminal")
+        }
+        _ => (0u32, "PANE", "", "split")
+    }
+
+    v.col(key, ui.Box { w: pane_w, h: .Fill, gap: 0.0 }) { mut v =>
+        v.row("ph", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0, style: hdr_st }) { mut v =>
+            v.row("ph_l", ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                flesh_inline_icon(mut v, "ph_ic", icon_name, th.fg_muted)
+                v.text("ph_t", title, sec_st)
+                v.text_box("ph_s", sub, .Fill, .Hug, muted_st)
+            }
+            flesh_icon_button(
+                mut v,
+                th,
+                "ph_x",
+                "close",
+                "Close pane",
+                false,
+                "ghost",
+                24.0,
+                Msg.CloseSecondaryPane(kind),
+            )
+        }
+        v.rect("ph_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+        if s.native_mode {
+            v.col("nat_fb", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                flesh_card(mut v, th, "nat_card", "${pane_kind_label(kind)} Pane", "Native desktop preview") { mut v =>
+                    v.text_box("nat_txt", "Interactive ${pane_kind_label(kind)} surface is hosted in the web canvas (slot 0x${slot}).", .Fill, .Hug, body_st)
+                }
+            }
+        } else {
+            let slot_pad = ui.Insets { top: 0.0, left: 0.0, right: 0.0, bottom: bottom_clearance }
+            v.col("slot_wrap", ui.Box { w: .Fill, h: .Fill, pad: slot_pad }) { mut v =>
+                v.surface("pane_slot_${slot}", slot, .Fill, .Fill)
+            }
+        }
+    }
+}

@@ -1,0 +1,332 @@
+namespace flesh.store
+
+test "schema, pragmas, epoch and checkpoint survive reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flesh-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = database_path(tmp.path())?
+        if !std.os.windows() {
+            assert (std.sys.Fs.stat(std.path.parent(path)?)?.mode & 0o777u16) == 0o700u16
+        }
+        let epoch = provide { sql.sqlite.Open(path, readers: 0, trusted: true) } {
+            let id = initialize()?
+            assert std.Uuid.parse(id)?.version() == 4
+            assert sql.migrate([v1(),v2(),v3()])? == 0
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+            let last: i64 = 0
+            assert !checkpoint(mut last, 299_999, false)?
+            assert checkpoint(mut last, 300_000, false)?
+            assert checkpoint(mut last, 300_001, true)?
+            id
+        }
+        let again = database_path(tmp.path())?
+        provide { sql.sqlite.Open(again, readers: 0, trusted: true) } {
+            assert initialize()? == epoch
+        }
+    }
+}
+
+fn seed() needs { sql.Db } fails { sql.Error } {
+    let _ = Project.insert(Project { id: "p", path: "/p", name: "test", default_thread_id: .Some("t") })?
+    let _ = Thread.insert(Thread { id: "t", project_id: "p", title: "Main" })?
+}
+
+test "threads, links, forks, pagination, sessions and literal search" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flesh-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = database_path(tmp.path())?
+        provide { sql.sqlite.Open(path, readers: 0, trusted: true) } {
+            let _ = initialize()?
+            seed()?
+            let _ = ProjectLink.insert(ProjectLink { id: "l", project_id: "p", label: "root", target: "/p" })?
+            assert links("p")?.len() == 1
+            assert projects()?.len() == 1
+            let child = fork_thread("t", "a", "Alpha", .Some("turn"), 1)?
+            let _ = fork_thread("a", "b", "Beta", .None, 2)?
+            assert descendants("t")?.len() == 2 && child.depth == 1
+            assert threads("p")?.len() == 3 && search_threads("p","LPH")?[0].id == "a"
+            pin("a", true)?
+            snooze("a", .Some(55))?
+            settle("a", 9)?
+            archive("a", .Some(10))?
+            unread("a", 2)?
+            let .Some(t) = Thread.find("a")? else { fail sql.Error.NotFound }
+            assert t.pinned && t.snoozed_until == .Some(55) && t.archived_at == .Some(10)
+            assert t.unread_count == 2 && t.status == "settled"
+            assert (try Thread.insert(Thread { id: "bad", project_id: "missing" })).is_err()
+            save_session(HarnessSession { thread_id: "t", harness: "x", session_id: "old" })?
+            save_session(HarnessSession { thread_id: "t", harness: "x", session_id: "new" })?
+            assert sessions("t")?[0].session_id == "new"
+            delete_session("t","x")?
+            append_message(Message { id: "one", thread_id: "t", role: "user", text: "100% match", created_at: 4 })?
+            append_message(Message { id: "two", thread_id: "t", role: "assistant", text: "ok", created_at: 4 })?
+            assert messages("t",1,1)?[0].id == "one"
+            assert search_messages("t","%",10)?.len() == 1 && messages("a",10,0)?.is_empty()
+        }
+    }
+}
+
+test "queue ordering, explicit claims, run completion and boot recovery" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flesh-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = database_path(tmp.path())?
+        provide { sql.sqlite.Open(path, readers: 0, trusted: true) } {
+            let _ = initialize()?
+            seed()?
+            enqueue(QueueItem { id: "q", thread_id: "t", message_json: "{}" })?
+            enqueue(QueueItem { id: "s", mode: "steer", thread_id: "t", message_json: "{}" })?
+            assert queue("t")?[0].id == "s"
+            reorder("q",-2)?
+            assert queue("t")?[0].id == "q"
+            reorder("s",-3)?
+            let .Some(item) = claim("t")? else { fail sql.Error.NotFound }
+            assert item.id == "s" && item.state == "claimed"
+            let _ = QueueItem.delete("q")?
+            start_run(Run { id: "r", thread_id: "t", turn_id: "one" })?
+            finish_run("r", RunFinish { status: "ok", final_text: "done", ended_at: 11 })?
+            start_run(Run { id: "r2", thread_id: "t", turn_id: "two", queue_item_id: .Some("s"), started_at: 12 })?
+            assert interrupt_running_on_boot(44)? == 1 && interrupt_running_on_boot(45)? == 0
+            let history = runs("t")?
+            assert history[0].status == "interrupted" && history[1].final_text == "done"
+            assert queue("t")?[0].state == "claimed" && claim("t")?.is_none()
+            assert threads("p")?[0].status == "failed"
+            enqueue(QueueItem { id: "next", thread_id: "t", message_json: "{}" })?
+            assert interrupt_running_on_boot(46)?==0
+            assert threads("p")?[0].status=="queued"
+            assert queue("t")?.len()==2
+        }
+    }
+}
+
+test "event log and state commit together, rollback together, and prune monotonically" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flesh-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = database_path(tmp.path())?
+        provide { sql.sqlite.Open(path, readers: 0, trusted: true) } {
+            let _ = initialize()?
+            seed()?
+            let event = RunEvent { thread_id: "t", r#type: "thread_update", payload: "{}", created_at: 2 }
+            let seq = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+                provide { sql.InTx(tx.id()) } { pin("t",true)? }
+                append_in_tx(tx,event)?
+            })?
+            let rollback = try sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } { pin("t",false)? }
+                let _ = append_in_tx(tx,event)?
+                fail sql.Error.Usage
+            })
+            assert rollback.is_err() && threads("p")?[0].pinned
+            assert replay_since(0,10)?.len() == 1 && replay_since(seq,10)?.is_empty()
+            assert prune_old(3)? == 1
+            let secret = RunEvent { thread_id: "t", r#type: "prompt_event", payload: "{\"prompt\":{\"kind\":\"secret\",\"value\":\"never-write\"}}" }
+            let next = sql.tx_write(|mut tx: sql.Tx| -> i64 { append_in_tx(tx,secret)? })?
+            assert next > seq && replay_since(seq,1)?[0].payload == "{\"kind\":\"secret\"}"
+        }
+    }
+}
+
+test "secret prompts, schedule deduplication, checkpoints, linked PRs and command receipts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flesh-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = database_path(tmp.path())?
+        provide { sql.sqlite.Open(path, readers: 0, trusted: true) } {
+            let _ = initialize()?
+            seed()?
+            add_request(PendingRequest { id: "req", thread_id: "t", kind: "secret", request_json: "do not persist" })?
+            complete_request("req","resolved",.Some("hidden"),8)?
+            let request = requests("t")?[0]
+            assert request.response_json.is_none() && request.request_json == "{}"
+            let _ = Schedule.insert(Schedule { id: "s", thread_id: .Some("t"), enabled: true, spec_json: "{}" })?
+            assert due_schedules(1)?.len() == 1
+            let fire = ScheduleRun { schedule_id: "s", due_at: 5 }
+            assert record_fire(fire)? && !record_fire(fire)?
+            fire.status = "ok"
+            update_fire(fire)?
+            assert schedule_runs("s")?[0].status == "ok"
+            delete_fire("s",5)?
+            assert schedule_runs("s")?.is_empty()
+            let _ = Checkpoint.insert(Checkpoint { id: "c", thread_id: "t", turn_id: "turn", phase: "start" })?
+            let _ = LinkedPr.insert(LinkedPr { id: "pr", thread_id: "t", url: "https://example.test/1" })?
+            assert checkpoints("t")?.len() == 1 && linked_prs("t")?.len() == 1
+            let cmd = Receipt { actor: "a", command_id: "c", route: "/go", body_sha256: "hash" }
+            assert check_receipt(cmd)? is .New
+            cmd.status = 201
+            cmd.response_json = "{}"
+            record_receipt(cmd)?
+            let .Cached(hit) = check_receipt(cmd)? else { fail sql.Error.NotFound }
+            assert hit.status == 201
+            cmd.body_sha256 = "other"
+            assert check_receipt(cmd)? is .Conflict
+            cmd.body_sha256 = "hash"
+            cmd.route = "/else"
+            assert check_receipt(cmd)? is .Conflict
+            assert prune_receipts(86_400_000)? == 0 && prune_receipts(86_400_001)? == 1
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "one fork owns Open while concurrent producers submit commands over a channel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("flesh-actor")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = database_path(tmp.path())?
+        let inbox = std.sync.Channel.new<str>(16)
+        defer std.sync.Channel.release(move inbox)
+        scope {
+            let owner = fork {
+                provide { sql.sqlite.Open(path, open_options()) } {
+                    let _ = initialize()?
+                    seed()?
+                    while true {
+                        let id = inbox.recv() ?? break
+                        append_message(Message { id: id.clone(), thread_id: "t", role: "user", text: id })?
+                    }
+                    let last: i64 = 0
+                    let _ = checkpoint(mut last, 1, true)?
+                    messages("t",20,0)?.len()
+                }
+            }
+            let a = fork { for i in 0..8 { assert inbox.try_send("a-$i").is_ok() } }
+            let b = fork { for i in 0..8 { assert inbox.try_send("b-$i").is_ok() } }
+            a.join_ok()
+            b.join_ok()
+            std.sync.Channel.close(inbox)
+            assert owner.join() is .Ok(16)
+        }
+        provide { sql.sqlite.Open(path, open_options()) } {
+            let _ = initialize()?
+            assert messages("t",20,0)?.len() == 16
+        }
+    }
+}
+
+test "atomic legacy import validates every file, preserves originals and exports live changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flesh-import")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let dir = "$home/.config/flesh"
+        let path = database_path(home)?
+        let root = "$home/Alpha"
+        let chat = r#"{"turns":[{"project_id":"Alpha","role":"user","text":"old","extra":"unknown"}],"sessions":[{"project_id":"Alpha","harness":"codex","session_id":"sess","synced_turn_count":1}]}"#
+        let src = "$dir/workspaces/alpha.jsonl"
+        let ui = "{\"version\":\"0.9\",\"createSurface\":{\"surfaceId\":\"alpha\"}}\n"
+        std.sys.Fs.make_dir_all("$dir/workspaces")?
+        std.sys.write_text("$dir/projects.json",std.json.encode<Vec<str>>([root.clone()]))?
+        std.sys.write_text("$dir/archived_projects.json",std.json.encode<Vec<str>>([root.clone()]))?
+        std.sys.write_text("$dir/project-configs.json",r#"[{"project_id":"Alpha","name":"renamed","links":[{"id":"l","label":"docs","kind":"url","target":"https://example.test"},{"id":"l2","label":"duplicate","kind":" URL ","target":" https://example.test "}]}]"#)?
+        std.sys.write_text("$dir/goals.json",r#"[{"project_id":"Alpha","text":"ship"}]"#)?
+        std.sys.write_text("$dir/agents.json",r#"[{"id":"ag-2","handle":"@two","project_id":"Alpha","project_path":"Alpha","title":"two","depth":2,"parent_id":"ag-1"},{"id":"ag-1","handle":"@one","project_id":"Alpha","project_path":"Alpha","title":"one","session_id":"native"}]"#)?
+        std.sys.write_text("$dir/schedules.json",r#"{"schedules":[{"id":"s","project_id":"Alpha","title":"test","prompt":"update","next_run_unix":32}]}"#)?
+        std.sys.write_text("$dir/workspaces/alpha.meta.json",r#"{"active_template":"minimal","removed_ui_ids":["card"]}"#)?
+        std.sys.write_text("$dir/chat-history.json","{broken")?
+        std.sys.write_text(src,"{}\n{bad\n")?
+        provide { sql.sqlite.Open(path, open_options()) } {
+            let _ = initialize()?
+            let bad_chat = try {
+                let _ = import_legacy(home,55)?
+                ""
+            } catch { ImportError { file, .. } => file, _ => ? }
+            assert bad_chat == "chat-history.json" && projects()?.is_empty()
+            std.sys.write_text("$dir/chat-history.json",chat)?
+            let bad_ui = try {
+                let _ = import_legacy(home,55)?
+                ""
+            } catch { ImportError { file, .. } => file, _ => ? }
+            assert bad_ui == "workspaces/alpha.jsonl" && projects()?.is_empty()
+            std.sys.write_text(src,ui)?
+            assert import_legacy(home,55)? && !import_legacy(home,56)?
+            assert projects()?.len() == 1 && projects()?[0].archived_at == .Some(55)
+            assert links("Alpha")?.len()==1
+            assert links("Alpha")?[0].label == "docs" && threads("Alpha")?.len() == 3
+            let .Some(main) = Thread.find("main/Alpha")? else { fail sql.Error.NotFound }
+            assert main.curation.contains("card") && main.a2ui_jsonl == ui && main.goal_json.is_some()
+            assert messages(main.id,10,0)?[0].text == "old" && sessions(main.id)?[0].synced_turn_count == 1
+            assert descendants("ag-1")?[0].id == "ag-2" && sessions("ag-1")?[0].session_id == "native"
+            assert due_schedules(32000)?[0].next_run_at == 32000
+            append_message(Message { id: "new", thread_id: main.id.clone(), role: "assistant", text: "new", created_at: 60 })?
+            export_original("$home/original")?
+            export_legacy("$home/current")?
+            assert std.sys.Fs.read_text("$home/original/chat-history.json")? == chat
+            assert std.sys.Fs.read_text("$home/original/workspaces/alpha.jsonl")? == ui
+            assert std.sys.Fs.read_text("$dir/chat-history.json")? == chat
+            let live = std.json.decode<LegacyChat>(std.sys.Fs.read_text("$home/current/chat-history.json")?)?
+            assert live.turns.len() == 2 && live.turns[1].text == "new"
+            assert std.sys.Fs.read_text("$home/current/workspaces/alpha.jsonl")? == ui
+        }
+    }
+}
+
+test "a command nests run and message writes with an event and receipt, then recovers after reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flesh-commit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = database_path(tmp.path())?
+        let cmd = Receipt { actor: "client", command_id: "1", route: "/run", body_sha256: "digest", status: 202, response_json: "{}" }
+        provide { sql.sqlite.Open(path, open_options()) } {
+            let _ = initialize()?
+            seed()?
+            enqueue(QueueItem { id: "q", thread_id: "t", message_json: "{}" })?
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    assert check_receipt(cmd)? is .New
+                    let .Some(item) = claim("t")? else { fail sql.Error.NotFound }
+                    start_run(Run { id: "run", thread_id: "t", turn_id: "turn", queue_item_id: .Some(item.id) })?
+                    append_message(Message { id: "m", thread_id: "t", run_id: .Some("run"), role: "user", text: "go" })?
+                    record_receipt(cmd)?
+                }
+                let _ = append_in_tx(tx,RunEvent { thread_id: "t", run_id: .Some("run"), r#type: "thread_update", payload: "{}" })?
+            })?
+        }
+        provide { sql.sqlite.Open(path, open_options()) } {
+            let _ = initialize()?
+            assert check_receipt(cmd)? is .Cached(_)
+            assert replay_since(0,10)?.len() == 1 && messages("t",10,0)?.len() == 1
+            assert interrupt_running_on_boot(42)? == 1
+            assert queue("t")?[0].state == "claimed" && claim("t")?.is_none()
+            assert runs("t")?[0].status == "interrupted"
+        }
+    }
+}
+
+test "v1 linked PRs and epoch survive the forward-only forge migration" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forge-upgrade")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = database_path(tmp.path())?
+        provide { sql.sqlite.Open(path, open_options()) } {
+            assert sql.migrate([v1()])? == 1
+            seed()?
+            let _ = sql.exec("INSERT INTO kv VALUES('epoch','before')",[])?
+            let _ = sql.exec("INSERT INTO linked_prs VALUES('id','t','url','old','OPEN','abc',123)",[])?
+        }
+        provide { sql.sqlite.Open(path, open_options()) } {
+            assert initialize()? == "before"
+            assert sql.scalar<str>("SELECT title||ci FROM linked_prs WHERE id='id'",[])? == "old"
+            assert sql.scalar<i64>("SELECT count(*) FROM pr_watches",[])? == 0
+            assert sql.scalar<i64>("SELECT count(*) FROM pr_watch_events",[])? == 0
+            assert sql.scalar<i64>("SELECT count(*) FROM linked_issues",[])? == 0
+            assert sql.migrate([v1(),v2(),v3()])? == 0
+        }
+    }
+}
+
+test "v2 database migrates forward with existing threads intact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("v3")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = database_path(tmp.path())?
+        provide { sql.sqlite.Open(path,readers: 0,trusted: true) } {
+            let _ = sql.migrate([v1(),v2()])?
+            seed()?
+            let _ = initialize()?
+            assert Thread.find("t")?.is_some()
+            assert sql.scalar_opt<i64>("SELECT count(*) FROM mesh_outbox",[])? == .Some(0)
+        }
+    }
+}

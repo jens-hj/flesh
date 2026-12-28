@@ -1,0 +1,89 @@
+namespace flesh.daemon
+
+const ROUTE_TERM_LIST: u32 = 182
+const ROUTE_TERM_OPEN: u32 = 183
+const ROUTE_TERM_STREAM: u32 = 184
+const ROUTE_TERM_INPUT: u32 = 185
+const ROUTE_TERM_RESIZE: u32 = 186
+const ROUTE_TERM_SIGNAL: u32 = 187
+const ROUTE_TERM_SCROLL: u32 = 188
+const ROUTE_TERM_CLOSE: u32 = 189
+const ROUTE_GIT_PRS: u32 = 190
+
+layer TerminalFrames: flesh.terminal.Frames needs { http.SseHub } {
+    fn send(id: str,event: str,data: str) {
+        let _ = http.SseHub.publish("term:$id",http.SseFrame { event: event.clone(), data: data.clone() })
+    }
+}
+
+fn terminal_cwd(root: str,path: str) -> Option<str> needs { std.sys.Fs } {
+    if root.is_empty() || path.contains("\u{0}") { return .None }
+    let base = std.sys.Fs.resolve(root) ?? return .None
+    let cwd = if path.is_empty() || path=="." { base.clone() } else if path.starts_with("/") { path.clone() } else { std.path.join(base,path) }
+    let real = std.sys.Fs.resolve(cwd) ?? return .None
+    if real!=base && !real.starts_with("$base/") { return .None }
+    let stat = std.sys.Fs.stat(real) ?? return .None
+    if !(stat.kind is .Dir) { return .None }
+    .Some(real)
+}
+
+fn terminal_request(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,req: http.Request,rid: u32)
+    -> http.Response needs { Store, std.sys.Fs, flesh.mesh.Crypto, flesh.terminal.Sessions } {
+    if rid==ROUTE_TERM_LIST { return db_response(DbReply { json: "{\"terminals\":${flesh.terminal.Sessions.list()}}" }) }
+    let id = req.param(0) ?? ""
+    if rid==ROUTE_TERM_STREAM { return http.Response.status(if flesh.terminal.Sessions.exists(id) { 200 } else { 404 }) }
+    let raw = std.text.from_utf8_slice(req.body_bytes()) ?? return http.Response.status(400)
+    let a = flesh.a2ui.parse_json_val(if raw.is_empty() { "{}" } else { raw }) ?? return http.Response.status(400)
+    if rid==ROUTE_TERM_OPEN {
+        if !(a is .Obj(_)) { return http.Response.status(400) }
+        let project = arg(a,"project_id")
+        let thread = arg(a,"thread_id")
+        if thread.is_empty() {
+            let pid = if project.is_empty() { std.sync.Shared.with_mutex(state,{ o => flesh.agents.orchestrator_active_profile(o).id }) } else { project.clone() }
+            thread = "main/$pid"
+        }
+        let info = Store.call(DbCommand { op: "checkout",thread: thread.clone() })
+        if info.status!=200 { return db_response(info) }
+        let .Some(t) = info.saved else { return http.Response.status(404) }
+        if !project.is_empty() && t.project_id!=project { return http.Response.status(403) }
+        if t.archived_at.is_some() { return http.Response.status(409) }
+        let cwd = terminal_cwd(info.root,arg(a,"cwd")) ?? return db_response(db_error(400,"invalid terminal directory"))
+        let sid = flesh.mesh.Crypto.random_hex(16)
+        if !flesh.mesh.valid_hex(sid,32) { return http.Response.status(500) }
+        let code = flesh.terminal.Sessions.open(sid,thread,cwd,a)
+        if code!=200 { return db_response(db_error(code,"terminal open failed")) }
+        return db_response(DbReply { json: "{\"id\":\"$sid\"}" })
+    }
+    let action = match rid {
+        ROUTE_TERM_INPUT => "input"
+        ROUTE_TERM_RESIZE => "resize"
+        ROUTE_TERM_SIGNAL => "signal"
+        ROUTE_TERM_SCROLL => "scroll"
+        ROUTE_TERM_CLOSE => "close"
+        _ => return http.Response.status(404)
+    }
+    let cmd = flesh.terminal.command(action,a) ?? return db_response(db_error(400,"invalid terminal command"))
+    let code = flesh.terminal.Sessions.send(id,cmd)
+    if code!=200 { return db_response(db_error(code,"terminal unavailable or busy")) }
+    db_response(DbReply { json: "{\"ok\":true}" })
+}
+
+fn terminal_pipe(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,sid: str) -> http.Outcome needs { flesh.mesh.Crypto } {
+    let (local,sp) = relay_target(mesh) ?? return .Reply(http.Response.status(403))
+    if !flesh.mesh.valid_hex(sid,32) || !flesh.mesh.valid_endpoint(sp.peer.endpoint) { return .Reply(http.Response.status(400)) }
+    let path = "/api/terminal/$sid/stream"
+    let ts = flesh.mesh.Crypto.now_unix_sec()
+    let sig = flesh.mesh.mesh_sign_request(sp.shared_secret,ts,"GET",path,"")
+    if !flesh.mesh.valid_hex(sig,64) { return .Reply(http.Response.status(502)) }
+    let upstream = try {
+        http.ClientRequest.get("${sp.peer.endpoint}$path")
+            .with_header("X-Flesh-Peer",local)?
+            .with_header("X-Flesh-Ts","$ts")?
+            .with_header("X-Flesh-Sig",sig)?
+            .with_header("Accept","text/event-stream")?
+            .with_timeout(http.ClientTimeout { total_ms: 0, connect_ms: 5000, headers_ms: 8000, idle_ms: 30000 })
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return .Reply(http.Response.status(502))
+    }
+    .Pipe { upstream }
+}

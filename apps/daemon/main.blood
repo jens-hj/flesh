@@ -95,7 +95,7 @@ const ROUTE_PROVIDERS_PROBE: u32 = 144u32
 const ROUTE_OPT_BASE: u32 = 1000u32
 
 fn add_post_route(mut b: http.RouterBuilder, path: str, id: u32) fails { http.RouteConflict } {
-    b.add(http.Method.Post, path, id)?
+    b.add_with_plan(.Post, path, id, .Worker {})?
     b.add(http.Method.Options, path, ROUTE_OPT_BASE + id)?
 }
 
@@ -121,13 +121,15 @@ fn verify_mesh_hmac(
     // Only copy the matching record. No subprocess runs under the mesh lock.
     let snapshot = flesh.mesh.State { local, active_machine_id: "", stored_peers: [move sp] }
     flesh.mesh.mesh_verify_request(snapshot, flesh.mesh.SignedRequest {
-        peer_id: peer, ts, sig, method: method.clone(), path: path.clone(), body
+        peer_id: peer, ts, sig, command: req.header("X-Flesh-Command") ?? "", method: method.clone(), path: flesh.mesh.signed_target(path,std.text.from_utf8_slice(req.query()) ?? return false), body
     })
 }
 
 fn is_proxyable_workspace_route(rid: u32) -> bool {
-    if rid == ROUTE_HEALTH || rid == ROUTE_MCP { return false }
-    if rid == ROUTE_INDEX || rid == ROUTE_STATIC || rid == ROUTE_STATIC_UIWEB || rid == ROUTE_STATIC_FONTS || rid == ROUTE_STATIC_LOGOS || rid == ROUTE_STATIC_ICONS || rid == ROUTE_STATIC_NODE {
+    if rid>=170 && rid<=180 { return false }
+    if rid>=ROUTE_REGISTRY && rid<=ROUTE_SERVERS_TEST { return false }
+    if rid == ROUTE_EVENTS || rid == ROUTE_MESH_EVENTS || rid == ROUTE_HEALTH || rid == ROUTE_MCP { return false }
+    if rid == ROUTE_INDEX || rid == ROUTE_STATIC || rid == ROUTE_EMBEDS || rid == ROUTE_STATIC_UIWEB || rid == ROUTE_STATIC_FONTS || rid == ROUTE_STATIC_LOGOS || rid == ROUTE_STATIC_ICONS || rid == ROUTE_STATIC_NODE {
         return false
     }
     if rid == ROUTE_MESH_STATUS || rid == ROUTE_MESH_INVITE || rid == ROUTE_MESH_PAIR || rid == ROUTE_MESH_JOIN
@@ -142,7 +144,7 @@ fn is_proxyable_workspace_route(rid: u32) -> bool {
 }
 
 fn is_read_only_workspace_route(rid: u32) -> bool {
-    rid == ROUTE_WORKSPACE
+    rid == ROUTE_WORKSPACE || rid == ROUTE_BOOTSTRAP || rid == ROUTE_THREADS
         || rid == ROUTE_USAGE
         || rid == ROUTE_AGENTS_USAGE
         || rid == ROUTE_SCHEDULES_LIST
@@ -228,10 +230,11 @@ fn send_signed_mesh_request(
     method_str: str,
     path: str,
     body_s: str,
+    command: str = "",
 ) -> Option<http.ClientResponse> needs { flesh.mesh.Crypto, http.Client } {
     if !flesh.mesh.valid_endpoint(sp.peer.endpoint) { return .None }
     let ts = flesh.mesh.Crypto.now_unix_sec()
-    let sig = flesh.mesh.mesh_sign_request(sp.shared_secret, ts, method_str, path, body_s)
+    let sig = flesh.mesh.mesh_sign_request(sp.shared_secret, ts, method_str, path, body_s, command)
     if !flesh.mesh.valid_hex(sig, 64u64) { return .None }
     let url = "${sp.peer.endpoint}$path"
     // Settings saves wait for every peer in turn, so a peer that just timed out gets a short retry only
@@ -251,6 +254,7 @@ fn send_signed_mesh_request(
                 .with_text_body(body_s)
                 .with_header("Content-Type", "application/json")?
         }
+        if !command.is_empty() { base_req = base_req.with_header("X-Flesh-Command",command)? }
         let req = base_req
             .with_header("X-Flesh-Peer", local_id)?
             .with_header("X-Flesh-Ts", "$ts")?
@@ -521,6 +525,12 @@ pub fn apply_single_setting_field(
         }
         "permission_mode" => {
             dst.permission_mode = src.permission_mode.clone()
+            dst.interaction_mode = src.interaction_mode.clone()
+            dst.runtime_mode = src.runtime_mode.clone()
+            true
+        }
+        "model_options" => {
+            dst.model_options = src.model_options.clone()
             true
         }
         "effort_level" => {
@@ -716,18 +726,21 @@ fn perform_remote_join(
 fn perform_remote_ping(
     mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
     machine_id: str,
-) -> flesh.mesh.Snapshot needs { std.sys.Fs, flesh.mesh.Crypto, http.Client } {
+) -> flesh.mesh.Snapshot needs { std.sys.Fs, std.sys.Clock, flesh.mesh.Crypto, http.Client } {
     let found = std.sync.Shared.with_mutex(mesh, { m =>
         (m.local.machine_id.clone(), flesh.mesh.mesh_find_stored_peer(m, machine_id.clone()))
     })
     let (local_id, sp_opt) = move found
     if sp_opt is .Some(sp) {
+        let began = std.sys.Clock.now()
         match send_signed_mesh_post(local_id, sp.clone(), "/api/mesh/ping", "{}") {
             .Some(resp) if resp.status == 200u16 => {
                 let pr_opt: Option<flesh.mesh.PingResp> = try { .Some(resp.json<flesh.mesh.PingResp>()?) } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => .None }
                 std.sync.Shared.with_mutex(mesh, { mut m =>
-                    flesh.mesh.mesh_mark_status(mut m, machine_id.clone(), "standby", 3u64)
+                    flesh.mesh.mesh_mark_status(mut m, machine_id.clone(), "standby", (std.sys.Clock.now()-began)/1000000)
                     if pr_opt is .Some(pr) {
+                        for peer in mut m.stored_peers { if peer.peer.machine_id==machine_id { peer.peer.version = pr.version.clone()
+                            peer.caps = pr.caps.clone() } }
                         flesh.mesh.mesh_update_peer_meta(mut m, machine_id.clone(), pr.os_arch, pr.available_agents, pr.settings_override)
                     }
                 })
@@ -745,7 +758,8 @@ fn perform_remote_ping(
 pub fn run_one_main_job(
     state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
     cancel_gen: std.sync.Shared<std.sync.Atomic<u64>>,
-) -> bool needs { std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto } {
+    env: Vec<(str,str)> = [],
+) -> bool needs { std.sys.Process, std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto, Store } {
     let picked: Option<(flesh.agents.PreparedJob, u64)> = std.sync.Shared.with_mutex(state, { mut o =>
         let gen_now = std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) })
         match flesh.agents.orchestrator_begin_next_job(mut o) {
@@ -756,13 +770,22 @@ pub fn run_one_main_job(
     if picked is .Some((prep, my_gen)) {
         // Execute the CLI/agent completely outside the orchestrator mutex while
         // streaming structured NDJSON tool/thinking/text events live into state!
-        let res = flesh.agents.AgentRunner.run_streaming(prep.req, cancel_gen, my_gen, state)
+        prep.req.thread_id = "main/${prep.req.project_id}"
+        let start = Store.call(DbCommand { op: "start", thread: prep.req.thread_id.clone(), event: "thread_update", job: .Some(prep.job.clone()) })
+        prep.req.run_id = start.run
+        capture_run(prep.req.thread_id,prep.req.run_id,"start",env)
+        let res = if start.status==200 && start_run(state, mut prep.req) {
+            flesh.agents.AgentRunner.run_streaming(prep.req, cancel_gen, my_gen, state)
+        } else { run_auth_failure() }
 
-        let now_u = flesh.mesh.Crypto.now_unix_sec()
+        let cached = flesh.agents.AgentRunner.session_cached(prep.req.run_token)
         std.sync.Shared.with_mutex(state, { mut o =>
+            if !cached { revoke_run(mut o, prep.req.run_token) }
             flesh.agents.orchestrator_finish_job(mut o, prep.job, res)
-            flesh.agents.orchestrator_refresh_usage(mut o, now_u)
         })
+        capture_run(prep.req.thread_id,prep.req.run_id,"end",env)
+        persist_finish(prep.req,res)
+        if !res.interrupted { refresh_usage(state) }
         return true
     }
     false
@@ -770,26 +793,54 @@ pub fn run_one_main_job(
 
 pub fn run_one_subagent_job(
     state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
-) -> bool needs { std.sys.Fs, flesh.agents.AgentRunner } {
+) -> bool needs { std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto, Store } {
     let sub_picked: Option<(str, flesh.agents.AgentRequest, u64)> = std.sync.Shared.with_mutex(state, { mut o =>
-        flesh.agents.orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787")
+        let url = o.daemon_url.clone()
+        flesh.agents.orchestrator_begin_next_subagent_job(mut o, url)
     })
     let .Some((sub_id, sub_req, sub_gen)) = move sub_picked else { return false }
-    let sub_res = flesh.agents.AgentRunner.run_subagent_streaming(sub_req, sub_gen, state, sub_id.clone())
-    std.sync.Shared.with_mutex(state, { mut o =>
-        flesh.agents.orchestrator_finish_subagent_job(mut o, sub_id, sub_res)
+    sub_req.thread_id = sub_id.clone()
+    let prompt = std.sync.Shared.with_mutex(state,{ o =>
+        if flesh.agents.find_agent_idx(o.subagents,sub_id) is .Some(i) { o.subagents[i].active_prompt.clone() } else { "" }
     })
+    let job = flesh.agents.QueuedMessage { id: 0, prompt, agent: sub_req.provider_id.clone(), model: sub_req.model.clone(), permission_ceiling: sub_req.permission_mode.clone() }
+    let start = Store.call(DbCommand { op: "start", thread: sub_id.clone(), event: "thread_update", job: .Some(job) })
+    sub_req.run_id = start.run
+    let sub_res = if start.status==200 && start_run(state, mut sub_req) {
+        flesh.agents.AgentRunner.run_subagent_streaming(sub_req, sub_gen, state, sub_id.clone())
+    } else { run_auth_failure() }
+    let cached = flesh.agents.AgentRunner.session_cached(sub_req.run_token)
+    let archived = std.sync.Shared.with_mutex(state, { mut o =>
+        if !cached { revoke_run(mut o, sub_req.run_token) }
+        flesh.agents.orchestrator_finish_subagent_job(mut o, sub_id, sub_res)
+        if flesh.agents.find_agent_idx(o.subagents,sub_id) is .Some(i) { o.subagents[i].status=="archived" } else { true }
+    })
+    if cached && archived { flesh.agents.AgentRunner.evict_sessions(sub_id,false) }
+    persist_finish(sub_req,sub_res)
     true
+}
+
+fn run_finish(res: flesh.agents.AgentRunResult) -> flesh.store.RunFinish {
+    flesh.store.RunFinish {
+        status: if res.interrupted { "canceled" } else if res.ok { "ok" } else { "failed" },
+        final_text: if res.stdout.is_empty() { res.summary.clone() } else { res.stdout.clone() },
+        error: if res.ok { "" } else { res.summary.clone() }, ended_at: 0
+    }
+}
+
+fn persist_finish(req: flesh.agents.AgentRequest,res: flesh.agents.AgentRunResult) needs { Store } {
+    if req.run_id.is_empty() { return }
+    let _ = Store.call(DbCommand { op: "finish", thread: req.thread_id.clone(), run: req.run_id.clone(), event: "thread_update", finish: .Some(run_finish(res)) })
 }
 
 pub fn run_one_worker_job(
     state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
     cancel_gen: std.sync.Shared<std.sync.Atomic<u64>>,
-) -> bool needs { std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto } {
-    if run_one_main_job(state, cancel_gen) {
-        return true
+) -> bool needs { std.sys.Process, std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto } {
+    provide { NoStore } {
+        if run_one_main_job(state, cancel_gen) { return true }
+        run_one_subagent_job(state)
     }
-    run_one_subagent_job(state)
 }
 
 /// One slot of the subagent pool. Each finished job wakes the router, since its result may start a parent turn.
@@ -797,7 +848,7 @@ fn run_subagent_worker(
     state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
     jobs: std.sync.Channel<u64>,
     wakeup: std.sync.Sink<u64>,
-) needs { std.sys.Fs, flesh.agents.AgentRunner } {
+) needs { std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto, Store } {
     loop {
         let open = try { let _ = jobs.recv()?
                         true } catch { std.sync.ChannelClosed { .. } => false }
@@ -812,8 +863,15 @@ fn run_subagent_worker(
 pub fn spawn_subagent(
     state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
     req: flesh.agents.SpawnAgentReq,
+    caller: flesh.agents.RunScope = flesh.agents.RunScope {},
 ) -> Result<flesh.agents.AgentNode, str> needs { std.sys.Fs, flesh.agents.AgentRunner } {
-    let spawned = std.sync.Shared.with_mutex(state, { mut o => flesh.agents.orchestrator_spawn_agent(mut o, req) })
+    let spawned = std.sync.Shared.with_mutex(state, { mut o =>
+        if caller.run_id != 0 && !run_is_current(o, caller) {
+            Result.Err("Run is no longer active")
+        } else {
+            flesh.agents.orchestrator_spawn_for_provider(mut o, req, caller.provider_id, caller.thread_id)
+        }
+    })
     let node = match move spawned {
         .Ok(n) => n
         .Err(e) => return Result.Err(e)
@@ -824,1169 +882,7 @@ pub fn spawn_subagent(
     std.sync.Shared.with_mutex(state, { mut o => flesh.agents.orchestrator_finish_subagent_worktree(mut o, node.id, made) })
 }
 
-pub layer DaemonApp(
-    state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
-    mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
-    cancel_gen: std.sync.Shared<std.sync.Atomic<u64>>,
-    wakeup: std.sync.Sink<u64>,
-    web_root: str,
-    auth: OwnerAuth,
-): http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, flesh.agents.AgentRunner, flesh.mesh.Crypto, http.Client } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(http.Method.Get, "/api/health", ROUTE_HEALTH)?
-        b.add(http.Method.Get, "/api/workspace", ROUTE_WORKSPACE)?
-        add_post_route(mut b, "/api/projects/discover", ROUTE_PROJECTS_DISCOVER)?
-        add_post_route(mut b, "/api/projects/import", ROUTE_PROJECTS_IMPORT)?
-        add_post_route(mut b, "/api/projects/open", ROUTE_OPEN_PROJECT)?
-        add_post_route(mut b, "/api/projects/remove", ROUTE_REMOVE_PROJECT)?
-        add_post_route(mut b, "/api/projects/archive", ROUTE_ARCHIVE_PROJECT)?
-        add_post_route(mut b, "/api/projects/settings", ROUTE_PROJECT_SETTINGS)?
-        add_post_route(mut b, "/api/projects/settings-override", ROUTE_PROJECT_SETTINGS_OVERRIDE)?
-        add_post_route(mut b, "/api/projects/links/add", ROUTE_PROJECT_LINK_ADD)?
-        add_post_route(mut b, "/api/projects/links/remove", ROUTE_PROJECT_LINK_REMOVE)?
-        add_post_route(mut b, "/api/workspace/reset", ROUTE_WORKSPACE_RESET)?
-        add_post_route(mut b, "/api/agent/select", ROUTE_SELECT_AGENT)?
-        add_post_route(mut b, "/api/model/select", ROUTE_SELECT_MODEL)?
-        add_post_route(mut b, "/api/settings", ROUTE_SETTINGS)?
-        add_post_route(mut b, "/api/agent/prompt", ROUTE_PROMPT)?
-        add_post_route(mut b, "/api/agent/cancel", ROUTE_CANCEL)?
-        add_post_route(mut b, "/api/agent/queue/promote", ROUTE_QUEUE_PROMOTE)?
-        add_post_route(mut b, "/api/agent/queue/remove", ROUTE_QUEUE_REMOVE)?
-        add_post_route(mut b, "/api/agent/queue/resume", ROUTE_QUEUE_RESUME)?
-        add_post_route(mut b, "/api/agent/queue/reorder", ROUTE_QUEUE_REORDER)?
-        add_post_route(mut b, "/api/agent/queue/merge", ROUTE_QUEUE_MERGE)?
-        add_post_route(mut b, "/api/agent/queue/cancel", ROUTE_QUEUE_CANCEL_MANY)?
-        add_post_route(mut b, "/api/agent/queue/force-send", ROUTE_QUEUE_FORCE_SEND)?
-        add_post_route(mut b, "/api/agents/queue/merge", ROUTE_AGENTS_QUEUE_MERGE)?
-        add_post_route(mut b, "/api/agents/queue/cancel", ROUTE_AGENTS_QUEUE_CANCEL)?
-        add_post_route(mut b, "/api/agents/queue/force-send", ROUTE_AGENTS_QUEUE_FORCE_SEND)?
-        add_post_route(mut b, "/api/agents/queue/reorder", ROUTE_AGENTS_QUEUE_REORDER)?
-        add_post_route(mut b, "/api/a2ui/action", ROUTE_ACTION)?
-        add_post_route(mut b, "/api/a2ui/mutate", ROUTE_MUTATE)?
-        add_post_route(mut b, "/api/ui/pref", ROUTE_UI_PREF)?
-        add_post_route(mut b, "/api/ui/remove", ROUTE_UI_REMOVE)?
-        add_post_route(mut b, "/api/ui/template", ROUTE_UI_TEMPLATE)?
-        add_post_route(mut b, "/api/attachments/upload", ROUTE_ATTACH_UPLOAD)?
-        add_post_route(mut b, "/api/models/refresh", ROUTE_MODELS_REFRESH)?
-        b.add(http.Method.Get, "/api/providers", ROUTE_PROVIDERS_LIST)?
-        add_post_route(mut b, "/api/providers/save", ROUTE_PROVIDERS_SAVE)?
-        add_post_route(mut b, "/api/providers/delete", ROUTE_PROVIDERS_DELETE)?
-        add_post_route(mut b, "/api/providers/toggle", ROUTE_PROVIDERS_TOGGLE)?
-        add_post_route(mut b, "/api/providers/select", ROUTE_PROVIDERS_SELECT)?
-        add_post_route(mut b, "/api/providers/probe", ROUTE_PROVIDERS_PROBE)?
-        b.add(http.Method.Get, "/api/usage", ROUTE_USAGE)?
-        add_post_route(mut b, "/api/usage/refresh", ROUTE_USAGE_REFRESH)?
-        b.add(http.Method.Get, "/api/agents/usage", ROUTE_AGENTS_USAGE)?
-        add_post_route(mut b, "/api/goal/set", ROUTE_GOAL_SET)?
-        add_post_route(mut b, "/api/goal/clear", ROUTE_GOAL_CLEAR)?
-        add_post_route(mut b, "/api/prompts/secret", ROUTE_PROMPT_SECRET)?
-        add_post_route(mut b, "/api/prompts/answer", ROUTE_PROMPT_ANSWER)?
-        add_post_route(mut b, "/api/prompts/approve", ROUTE_PROMPT_APPROVE)?
-        add_post_route(mut b, "/api/approvals/revoke", ROUTE_APPROVAL_REVOKE)?
-        b.add(http.Method.Get, "/api/schedules", ROUTE_SCHEDULES_LIST)?
-        add_post_route(mut b, "/api/schedules/create", ROUTE_SCHEDULES_CREATE)?
-        add_post_route(mut b, "/api/schedules/cancel", ROUTE_SCHEDULES_CANCEL)?
-        add_post_route(mut b, "/api/notifications/send", ROUTE_NOTIFY_SEND)?
-        add_post_route(mut b, "/api/notifications/dismiss", ROUTE_NOTIFY_DISMISS)?
-        add_post_route(mut b, "/mcp", ROUTE_MCP)?
-        b.add(http.Method.Get, "/api/agents", ROUTE_AGENTS_LIST)?
-        add_post_route(mut b, "/api/agents/spawn", ROUTE_AGENTS_SPAWN)?
-        add_post_route(mut b, "/api/agents/message", ROUTE_AGENTS_MESSAGE)?
-        add_post_route(mut b, "/api/agents/return", ROUTE_AGENTS_RETURN)?
-        add_post_route(mut b, "/api/agents/unarchive", ROUTE_AGENTS_UNARCHIVE)?
-        add_post_route(mut b, "/api/agents/archive", ROUTE_AGENTS_ARCHIVE)?
-        add_post_route(mut b, "/api/agents/cancel", ROUTE_AGENTS_CANCEL)?
-        b.add(http.Method.Get, "/api/mesh/status", ROUTE_MESH_STATUS)?
-        add_post_route(mut b, "/api/mesh/invite", ROUTE_MESH_INVITE)?
-        add_post_route(mut b, "/api/mesh/pair", ROUTE_MESH_PAIR)?
-        add_post_route(mut b, "/api/mesh/join", ROUTE_MESH_JOIN)?
-        add_post_route(mut b, "/api/mesh/ping", ROUTE_MESH_PING)?
-        add_post_route(mut b, "/api/mesh/check", ROUTE_MESH_CHECK)?
-        add_post_route(mut b, "/api/mesh/select", ROUTE_MESH_SELECT)?
-        add_post_route(mut b, "/api/mesh/link", ROUTE_MESH_LINK)?
-        add_post_route(mut b, "/api/mesh/unlink", ROUTE_MESH_UNLINK)?
-        add_post_route(mut b, "/api/mesh/link-sync", ROUTE_MESH_LINK_SYNC)?
-        add_post_route(mut b, "/api/mesh/revoke", ROUTE_MESH_REVOKE)?
-        add_post_route(mut b, "/api/mesh/revoke-notify", ROUTE_MESH_REVOKE_NOTIFY)?
-        add_post_route(mut b, "/api/mesh/local", ROUTE_MESH_LOCAL)?
-        add_post_route(mut b, "/api/mesh/settings/get", ROUTE_MESH_SETTINGS_GET)?
-        add_post_route(mut b, "/api/mesh/settings/sync", ROUTE_MESH_SETTINGS_SYNC)?
-        add_post_route(mut b, "/api/mesh/settings/fetch", ROUTE_MESH_SETTINGS_FETCH)?
-        add_post_route(mut b, "/api/mesh/settings/push", ROUTE_MESH_SETTINGS_PUSH)?
-        add_post_route(mut b, "/api/mesh/settings/all", ROUTE_MESH_SETTINGS_ALL)?
-        add_post_route(mut b, "/api/mesh/settings/sync-field", ROUTE_MESH_SETTINGS_SYNC_FIELD)?
-        add_post_route(mut b, "/api/mesh/settings/sync-field-peer", ROUTE_MESH_SETTINGS_SYNC_FIELD_PEER)?
-        b.add(http.Method.Get, "/", ROUTE_INDEX)?
-        b.add(http.Method.Get, "/ui-web/{file}", ROUTE_STATIC_UIWEB)?
-        b.add(http.Method.Get, "/fonts/{file}", ROUTE_STATIC_FONTS)?
-        b.add(http.Method.Get, "/logos/{file}", ROUTE_STATIC_LOGOS)?
-        b.add(http.Method.Get, "/icons/{file}", ROUTE_STATIC_ICONS)?
-        b.add(http.Method.Get, "/node/{file}", ROUTE_STATIC_NODE)?
-        b.add(http.Method.Get, "/{file}", ROUTE_STATIC)?
-    }
 
-    fn handle(mut req: http.Request) -> http.Response {
-        let rid = req.route_id()
-        if !trusted_origin(req, auth) {
-            return protected_response(http.Response.error_json(403u16, "forbidden", "Untrusted Host or Origin"))
-        }
-        if rid >= ROUTE_OPT_BASE {
-            return protected_response(http.Response.no_content())
-        }
-        if rid != ROUTE_ATTACH_UPLOAD && req.body_bytes().len() > 1048576u64 {
-            return protected_response(http.Response.error_json(413u16, "body_too_large", "Request exceeds 1 MiB"))
-        }
-        let method_str = if req.method() == http.Method.Get { "GET" } else { "POST" }
-        let path_str = std.text.from_utf8_slice(req.path()) ?? ""
-        let is_peer = req.header("X-Flesh-Peer").is_some()
-        let peer_id = req.header("X-Flesh-Peer") ?? ""
-        let access = "Full access"
-        if !public_route(rid) {
-            if is_peer || signed_only(rid) {
-                if !verify_mesh_hmac(mesh, req, method_str, path_str) {
-                    return protected_response(http.Response.error_json(401u16, "unauthorized", "Invalid mesh signature"))
-                }
-                access = std.sync.Shared.with_mutex(mesh, { m => flesh.mesh.mesh_peer_access_to_local(m, peer_id) })
-                if flesh.mesh.mesh_access_rank(access) < required_rank(rid) {
-                    return protected_response(http.Response.error_json(403u16, "access_denied", "Insufficient directional access"))
-                }
-            } else if !flesh.mesh.valid_hex(auth.token, 64u64) || !flesh.mesh.ct_eq_str(req.bearer() ?? "", auth.token) {
-                return protected_response(http.Response.error_json(401u16, "owner_required", "Owner authentication required"))
-            }
-        }
-        if !is_peer && is_proxyable_workspace_route(rid) && (req.header("X-Flesh-Proxy") ?? "") == "1" {
-            let (local_id, active_id, sp_opt, out_acc) = std.sync.Shared.with_mutex(mesh, { m =>
-                let lid = m.local.machine_id.clone()
-                let aid = m.active_machine_id.clone()
-                if aid != lid && !aid.is_empty() {
-                    (lid.clone(), aid.clone(), flesh.mesh.mesh_find_stored_peer(m, aid), flesh.mesh.mesh_link_access(m, lid, aid))
-                } else {
-                    let no_sp: Option<flesh.mesh.StoredPeer> = .None
-                    (lid, aid, no_sp, "Full access")
-                }
-            })
-            if active_id != local_id && !active_id.is_empty() {
-                if move sp_opt is .Some(sp) {
-                    if flesh.mesh.mesh_access_rank(out_acc) == 0 {
-                        return protected_response(http.Response.error_json(403u16, "link_missing", "No outbound access link to ${sp.peer.hostname} — click + Link in Environments"))
-                    }
-                    if flesh.mesh.mesh_access_rank(out_acc) < required_rank(rid) {
-                        return protected_response(http.Response.error_json(403u16, "read_only_link", "Link to ${sp.peer.hostname} has insufficient access"))
-                    }
-                    let body_s = if method_str == "GET" { "" } else { std.text.from_utf8_slice(req.body_bytes()) ?? "" }
-                    match send_signed_mesh_request(local_id, sp.clone(), method_str, path_str, body_s) {
-                        .Some(resp) => {
-                            let txt = try { resp.text()? } catch {
-                                http.ClientError.Request { .. } | http.ClientError.Response { .. } => "{\"error\":\"invalid_remote_response\"}"
-                            }
-                            return protected_response(http.Response.text(resp.status, txt).with_content_type("application/json"))
-                        }
-                        .None => {
-                            return protected_response(http.Response.error_json(502u16, "peer_unreachable", "Remote machine ${sp.peer.hostname} is unreachable at ${sp.peer.endpoint}"))
-                        }
-                    }
-                }
-                return protected_response(http.Response.error_json(409u16, "peer_missing", "Selected peer is no longer paired"))
-            }
-        }
-        if rid == ROUTE_GOAL_SET {
-            let body = try { req.json<flesh.agents.SetGoalReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"text\": \"...\"}"))
-            }
-            let (snap, should_wake) = std.sync.Shared.with_mutex(state, { mut o =>
-                let out = flesh.agents.orchestrator_set_goal(mut o, body.text.clone())
-                (flesh.agents.orchestrator_snapshot(o), out.wake_worker)
-            })
-            if should_wake {
-                let _ = wakeup.try_send(1u64)
-            }
-            return json_ok(snap)
-        }
-        if rid == ROUTE_GOAL_CLEAR {
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                flesh.agents.orchestrator_clear_goal(mut o)
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_PROMPT_SECRET {
-            let body = try { req.json<flesh.agents.RespondSecretReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"prompt_id\",\"value\",\"decline\"}"))
-            }
-            let now_u = flesh.mesh.Crypto.now_unix_sec()
-            let res_and_snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let (r, wake) = flesh.agents.orchestrator_resolve_secret_with_time(mut o, body, now_u)
-                (move r, wake, flesh.agents.orchestrator_snapshot(o))
-            })
-            let (r, wake, snap) = move res_and_snap
-            return match move r {
-                .Ok(_) => {
-                    if wake {
-                        let _ = wakeup.try_send(1u64)
-                    }
-                    json_ok(snap)
-                }
-                .Err(msg) => protected_response(http.Response.error_json(400u16, "secret_failed", msg))
-            }
-        }
-        if rid == ROUTE_PROMPT_ANSWER {
-            let body = try { req.json<flesh.agents.RespondQuestionReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"prompt_id\",\"answers\",\"decline\"}"))
-            }
-            let res = std.sync.Shared.with_mutex(state, { mut o =>
-                let (opt, wake) = flesh.agents.orchestrator_resolve_question(mut o, body.clone())
-                (opt.is_some(), wake, flesh.agents.orchestrator_snapshot(o))
-            })
-            let (ok, wake, snap) = move res
-            if !ok {
-                return protected_response(http.Response.error_json(404u16, "prompt_not_found", "prompt not found"))
-            }
-            if wake {
-                let _ = wakeup.try_send(1u64)
-            }
-            return json_ok(snap)
-        }
-        if rid == ROUTE_PROMPT_APPROVE {
-            let body = try { req.json<flesh.agents.RespondApprovalReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"prompt_id\",\"decision\"}"))
-            }
-            let now_u = flesh.mesh.Crypto.now_unix_sec()
-            let res = std.sync.Shared.with_mutex(state, { mut o =>
-                let (opt, wake) = flesh.agents.orchestrator_resolve_approval(mut o, body.clone(), now_u)
-                (opt.is_some(), wake, flesh.agents.orchestrator_snapshot(o))
-            })
-            let (ok, wake, snap) = move res
-            if !ok {
-                return protected_response(http.Response.error_json(404u16, "prompt_not_found", "approval prompt not found"))
-            }
-            if wake {
-                let _ = wakeup.try_send(1u64)
-            }
-            return json_ok(snap)
-        }
-        if rid == ROUTE_APPROVAL_REVOKE {
-            let body = try { req.json<flesh.agents.RevokeApprovalRuleReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"rule_id\":\"...\"}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_revoke_approval_rule(mut o, body.rule_id.clone())
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_SCHEDULES_LIST {
-            let list = std.sync.Shared.with_mutex(state, { o =>
-                flesh.agents.orchestrator_list_schedules(o, true)
-            })
-            return json_ok(list)
-        }
-        if rid == ROUTE_SCHEDULES_CREATE {
-            let body = try { req.json<flesh.agents.CreateScheduleReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected schedule JSON"))
-            }
-            let now_u = flesh.mesh.Crypto.now_unix_sec()
-            let res = std.sync.Shared.with_mutex(state, { mut o =>
-                let r = flesh.agents.orchestrator_create_schedule(mut o, body.clone(), now_u)
-                (move r, flesh.agents.orchestrator_snapshot(o))
-            })
-            let (r, snap) = move res
-            return match move r {
-                .Ok(_) => json_ok(snap)
-                .Err(msg) => protected_response(http.Response.error_json(400u16, "bad_schedule", msg))
-            }
-        }
-        if rid == ROUTE_SCHEDULES_CANCEL {
-            let body = try { req.json<flesh.agents.ScheduleIdReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"id\":\"...\"}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_cancel_schedule(mut o, body.id.clone())
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_NOTIFY_SEND {
-            let body = try { req.json<flesh.agents.NotifyUserReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"title\":\"...\"}"))
-            }
-            let now_u = flesh.mesh.Crypto.now_unix_sec()
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_notify_user(mut o, body.clone(), now_u)
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_NOTIFY_DISMISS {
-            let body = try { req.json<flesh.agents.DismissNotifyReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"id\":\"...\"}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_dismiss_notification(mut o, body.id.clone())
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_USAGE {
-            let now_u = flesh.mesh.Crypto.now_unix_sec()
-            let usage = std.sync.Shared.with_mutex(state, { mut o =>
-                flesh.agents.orchestrator_refresh_usage(mut o, now_u)
-                o.usage.clone()
-            })
-            return json_ok(usage)
-        }
-        if rid == ROUTE_USAGE_REFRESH {
-            let now_u = flesh.mesh.Crypto.now_unix_sec()
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                flesh.agents.orchestrator_refresh_usage(mut o, now_u)
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_AGENTS_USAGE {
-            let now_u = flesh.mesh.Crypto.now_unix_sec()
-            let res = std.sync.Shared.with_mutex(state, { mut o =>
-                if !o.settings.allow_agent_usage_access {
-                    (false, flesh.agents.usage_default_snapshot())
-                } else {
-                    flesh.agents.orchestrator_refresh_usage(mut o, now_u)
-                    (true, o.usage.clone())
-                }
-            })
-            let (allowed, usage) = move res
-            if !allowed {
-                return protected_response(http.Response.error_json(403u16, "usage_access_disabled", "Agent access to FLESH usage data is disabled in settings"))
-            }
-            return json_ok(usage)
-        }
-        if rid == ROUTE_MCP {
-            let raw = std.text.from_utf8_lossy(req.body_bytes())
-            return handle_mcp_request(raw, state, cancel_gen, wakeup)
-        }
-        if rid == ROUTE_AGENTS_LIST {
-            let list = std.sync.Shared.with_mutex(state, { o => o.subagents.clone() })
-            return json_ok(list)
-        }
-        if rid == ROUTE_AGENTS_SPAWN {
-            let body = try { req.json<flesh.agents.SpawnAgentReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"task\": \"...\"}"))
-            }
-            let r = spawn_subagent(state, body)
-            let snap = std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_snapshot(o) })
-            return match move r {
-                .Ok(_) => {
-                    let _ = wakeup.try_send(2u64)
-                    json_ok(snap)
-                }
-                .Err(e) => protected_response(http.Response.error_json(400u16, "spawn_failed", e))
-            }
-        }
-        if rid == ROUTE_AGENTS_MESSAGE {
-            let body = try { req.json<flesh.agents.MessageAgentReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\", \"message\": \"...\"}"))
-            }
-            let res = std.sync.Shared.with_mutex(state, { mut o =>
-                let r = flesh.agents.orchestrator_message_agent(mut o, body.clone())
-                (move r, flesh.agents.orchestrator_snapshot(o))
-            })
-            let (r, snap) = move res
-            return match move r {
-                .Ok((node, should_interrupt)) => {
-                    if node.id == "workspace" {
-                        if should_interrupt { bump_cancel_gen(cancel_gen) }
-                        let _ = wakeup.try_send(1u64)
-                    } else {
-                        let _ = wakeup.try_send(2u64)
-                    }
-                    json_ok(snap)
-                }
-                .Err(e) => protected_response(http.Response.error_json(404u16, "message_failed", e))
-            }
-        }
-        if rid == ROUTE_AGENTS_RETURN {
-            let body = try { req.json<flesh.agents.ReturnResultReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"agent_id\": \"...\", \"summary\": \"...\"}"))
-            }
-            let res = std.sync.Shared.with_mutex(state, { mut o =>
-                let r = flesh.agents.orchestrator_return_result(mut o, body.clone())
-                (move r, flesh.agents.orchestrator_snapshot(o))
-            })
-            let (r, snap) = move res
-            return match move r {
-                .Ok(_) => {
-                    let _ = wakeup.try_send(1u64)
-                    json_ok(snap)
-                }
-                .Err(e) => protected_response(http.Response.error_json(404u16, "return_failed", e))
-            }
-        }
-        if rid == ROUTE_AGENTS_UNARCHIVE {
-            let body = try { req.json<flesh.agents.UnarchiveAgentReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\"}"))
-            }
-            let res = std.sync.Shared.with_mutex(state, { mut o =>
-                let r = flesh.agents.orchestrator_unarchive_agent(mut o, body.clone())
-                (move r, flesh.agents.orchestrator_snapshot(o))
-            })
-            let (r, snap) = move res
-            return match move r {
-                .Ok(_) => {
-                    if !body.message.trim().is_empty() {
-                        let _ = wakeup.try_send(1u64)
-                    }
-                    json_ok(snap)
-                }
-                .Err(e) => protected_response(http.Response.error_json(404u16, "unarchive_failed", e))
-            }
-        }
-        if rid == ROUTE_AGENTS_ARCHIVE {
-            let body = try { req.json<flesh.agents.CancelAgentReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\"}"))
-            }
-            let res = std.sync.Shared.with_mutex(state, { mut o =>
-                let r = flesh.agents.orchestrator_archive_agent(mut o, body.target.clone())
-                (move r, flesh.agents.orchestrator_snapshot(o))
-            })
-            let (r, snap) = move res
-            return match move r {
-                .Ok(_) => json_ok(snap)
-                .Err(e) => protected_response(http.Response.error_json(404u16, "archive_failed", e))
-            }
-        }
-        if rid == ROUTE_AGENTS_CANCEL {
-            let body = try { req.json<flesh.agents.CancelAgentReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\"}"))
-            }
-            let res = std.sync.Shared.with_mutex(state, { mut o =>
-                let r = flesh.agents.orchestrator_cancel_subagent(mut o, body.target.clone())
-                (move r, flesh.agents.orchestrator_snapshot(o))
-            })
-            let (r, snap) = move res
-            return match move r {
-                .Ok(_) => json_ok(snap)
-                .Err(e) => protected_response(http.Response.error_json(404u16, "cancel_failed", e))
-            }
-        }
-        if rid == ROUTE_HEALTH {
-            return json_ok(flesh.agents.HealthResp {
-                ok: true
-                version: flesh.a2ui.version()
-                agents: []
-            })
-        }
-        if rid == ROUTE_WORKSPACE {
-            let snap = std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_snapshot(o) })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_PROJECTS_DISCOVER {
-            let body = try { req.json<flesh.agents.DiscoverProjectsReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected discovery options"))
-            }
-            // Only copy state under the mutex. Even symlink resolution can block on network mounts.
-            let home = std.sync.Shared.with_mutex(state, { o => o.home_dir.clone() })
-            let resp = flesh.discover.discover_all(home, body)
-            let (paths, archived) = std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_project_paths(o) })
-            flesh.discover.mark_existing(mut resp, paths, archived)
-            return json_ok(resp)
-        }
-        if rid == ROUTE_PROJECTS_IMPORT {
-            let body = try { req.json<flesh.agents.ImportProjectsReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected project items"))
-            }
-            if body.items.len() > 2048 {
-                return protected_response(http.Response.error_json(413u16, "too_many_projects", "Import up to 2048 projects at a time"))
-            }
-            let resp = std.sync.Shared.with_mutex(state, { mut o =>
-                flesh.agents.orchestrator_import_batch(mut o, body.items, body.activate_first)
-            })
-            return json_ok(resp)
-        }
-        if rid == ROUTE_OPEN_PROJECT {
-            let body = try { req.json<flesh.agents.OpenProjectReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"path\": \"...\"}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                flesh.agents.orchestrator_open_project(mut o, body.path.clone())
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_REMOVE_PROJECT {
-            let body = try { req.json<flesh.agents.RemoveProjectReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"path\": \"...\"}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_remove_project(mut o, body.path.clone())
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_ARCHIVE_PROJECT {
-            let body = try { req.json<flesh.agents.ArchiveProjectReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"path\": \"...\", \"archived\": true}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                flesh.agents.orchestrator_set_project_archived(mut o, body.path.clone(), body.archived)
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_WORKSPACE_RESET {
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                flesh.agents.orchestrator_reset_workspace(mut o)
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_SELECT_AGENT {
-            let body = try { req.json<flesh.agents.SelectAgentReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"agent\": \"...\"}"))
-            }
-            return provider_response(std.sync.Shared.with_mutex(state, { mut o =>
-                let r = flesh.agents.orchestrator_select_provider(mut o, body.agent)
-                (move r, flesh.agents.orchestrator_snapshot(o))
-            }))
-        }
-        if rid == ROUTE_PROVIDERS_LIST {
-            return json_ok(std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_provider_states(o) }))
-        }
-        if rid == ROUTE_PROVIDERS_SAVE {
-            let body = try { req.json<flesh.agents.AcpProviderConfig>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"id\",\"name\",\"command\",\"args\",\"env\"}"))
-            }
-            return provider_response(std.sync.Shared.with_mutex(state, { mut o =>
-                let r = flesh.agents.orchestrator_save_provider(mut o, body)
-                (move r, flesh.agents.orchestrator_snapshot(o))
-            }))
-        }
-        if rid == ROUTE_PROVIDERS_DELETE {
-            let body = try { req.json<flesh.agents.ProviderDeleteReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"id\": \"...\"}"))
-            }
-            return provider_response(std.sync.Shared.with_mutex(state, { mut o =>
-                let r = flesh.agents.orchestrator_delete_provider(mut o, body.id)
-                (move r, flesh.agents.orchestrator_snapshot(o))
-            }))
-        }
-        if rid == ROUTE_PROVIDERS_TOGGLE {
-            let body = try { req.json<flesh.agents.ProviderToggleReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"id\": \"...\", \"enabled\": true}"))
-            }
-            return provider_response(std.sync.Shared.with_mutex(state, { mut o =>
-                let r = flesh.agents.orchestrator_toggle_provider(mut o, body.id, body.enabled)
-                (move r, flesh.agents.orchestrator_snapshot(o))
-            }))
-        }
-        if rid == ROUTE_PROVIDERS_SELECT {
-            let body = try { req.json<flesh.agents.ProviderSelectReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"id\": \"...\"}"))
-            }
-            return provider_response(std.sync.Shared.with_mutex(state, { mut o =>
-                let r = if body.id.trim().is_empty() || body.model.is_empty() {
-                    flesh.agents.orchestrator_select_provider(mut o, body.id)
-                } else {
-                    flesh.agents.orchestrator_select_provider_model(mut o, body.id, body.model)
-                }
-                (move r, flesh.agents.orchestrator_snapshot(o))
-            }))
-        }
-        if rid == ROUTE_PROVIDERS_PROBE {
-            let body = try { req.json<flesh.agents.ProviderProbeReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"id\",\"command\",\"args\",\"env\",\"auth_method_id\"}"))
-            }
-            let planned = std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_plan_probe(o, body) })
-            let plan = match move planned {
-                .Ok(p) => p
-                .Err(e) => return protected_response(http.Response.error_json(400u16, "provider_rejected", e))
-            }
-            // Outside the mutex: the agent may take seconds to start
-            let found = flesh.agents.AgentRunner.probe_acp(plan.command, plan.args, plan.env, plan.cwd, plan.auth_method_id)
-            if found.ok && plan.is_saved && !found.models.is_empty() {
-                std.sync.Shared.with_mutex(state, { mut o =>
-                    let _ = flesh.agents.orchestrator_cache_provider_models(mut o, plan.id, found.models)
-                })
-            }
-            return json_ok(found)
-        }
-        if rid == ROUTE_SELECT_MODEL {
-            let body = try { req.json<flesh.agents.SelectModelReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"agent\": \"...\", \"model\": \"...\"}"))
-            }
-            return provider_response(std.sync.Shared.with_mutex(state, { mut o =>
-                if !body.effort.is_empty() {
-                    flesh.agents.orchestrator_set_effort(mut o, body.effort.clone())
-                }
-                let r: Result<str, str> = if !body.agent.is_empty() || !body.model.is_empty() {
-                    flesh.agents.orchestrator_select_provider_model(mut o, body.agent, body.model)
-                } else {
-                    Result.Ok("")
-                }
-                (move r, flesh.agents.orchestrator_snapshot(o))
-            }))
-        }
-        if rid == ROUTE_SETTINGS {
-            let body = try { req.json<flesh.agents.HarnessSettings>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid settings payload"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                flesh.agents.orchestrator_update_settings(mut o, body.clone())
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            if !is_peer { let _ = fanout_cluster_settings(state, mesh, false) }
-            return json_ok(snap)
-        }
-        if rid == ROUTE_PROMPT {
-            let body = try { req.json<flesh.agents.PromptReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"prompt\": \"...\"}"))
-            }
-            let ceiling = flesh.mesh.mesh_access_to_permission_mode(access)
-            if ceiling == "full-access" && !body.agent.trim().is_empty() {
-                let bad = std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_resolve_provider(o, body.agent).err() })
-                if bad is .Some(e) { return protected_response(http.Response.error_json(400u16, "provider_rejected", e)) }
-            }
-            let submitted = std.sync.Shared.with_mutex(state, { mut o =>
-                if ceiling != "full-access" && !flesh.agents.restricted_prompt_allowed(o, body) {
-                    Option.None
-                } else {
-                    let out = flesh.agents.orchestrator_submit_capped(mut o, body, ceiling)
-                    if out.interrupt_active { bump_cancel_gen(cancel_gen) }
-                    Option.Some((flesh.agents.orchestrator_snapshot(o), out.wake_worker))
-                }
-            })
-            let .Some((snap, should_wake)) = move submitted else {
-                return protected_response(http.Response.error_json(403u16, "access_denied", "Full access required for this prompt"))
-            }
-            if should_wake {
-                let _ = wakeup.try_send(1u64)
-            }
-            return json_ok(snap)
-        }
-        if rid == ROUTE_CANCEL {
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                if flesh.agents.orchestrator_cancel_active(mut o) {
-                    bump_cancel_gen(cancel_gen)
-                }
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_QUEUE_PROMOTE {
-            let body = try { req.json<flesh.agents.QueueItemReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"id\": 1}"))
-            }
-            let (snap, should_wake) = std.sync.Shared.with_mutex(state, { mut o =>
-                let out = flesh.agents.orchestrator_promote_queued(mut o, body.id)
-                if out.interrupt_active {
-                    bump_cancel_gen(cancel_gen)
-                }
-                (flesh.agents.orchestrator_snapshot(o), out.wake_worker)
-            })
-            if should_wake {
-                let _ = wakeup.try_send(1u64)
-            }
-            return json_ok(snap)
-        }
-        if rid == ROUTE_QUEUE_REMOVE {
-            let body = try { req.json<flesh.agents.QueueItemReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"id\": 1}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_remove_queued(mut o, body.id)
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_QUEUE_REORDER {
-            let body = try { req.json<flesh.agents.QueueReorderReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"ids\": [1, 2]}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_reorder_queued(mut o, body.ids)
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_QUEUE_MERGE {
-            let body = try { req.json<flesh.agents.QueueIdsReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"ids\": [1, 2]}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_merge_queued(mut o, body.ids, body.separator)
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_QUEUE_CANCEL_MANY {
-            let body = try { req.json<flesh.agents.QueueIdsReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"ids\": [1, 2]}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_cancel_queued_many(mut o, body.ids)
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_QUEUE_FORCE_SEND {
-            let body = try { req.json<flesh.agents.QueueIdsReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"ids\": [1, 2]}"))
-            }
-            let (snap, should_wake) = std.sync.Shared.with_mutex(state, { mut o =>
-                let out = flesh.agents.orchestrator_force_send_queued(mut o, body.ids)
-                if out.interrupt_active {
-                    bump_cancel_gen(cancel_gen)
-                }
-                (flesh.agents.orchestrator_snapshot(o), out.wake_worker)
-            })
-            if should_wake {
-                let _ = wakeup.try_send(1u64)
-            }
-            return json_ok(snap)
-        }
-        if rid == ROUTE_AGENTS_QUEUE_MERGE {
-            let body = try { req.json<flesh.agents.SubagentQueueIdsReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\", \"ids\": [1, 2]}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_merge_agent_queue(mut o, body.target.clone(), body.ids, body.separator)
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_AGENTS_QUEUE_CANCEL {
-            let body = try { req.json<flesh.agents.SubagentQueueIdsReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\", \"ids\": [1]}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_cancel_agent_queue(mut o, body.target.clone(), body.ids)
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_AGENTS_QUEUE_FORCE_SEND {
-            let body = try { req.json<flesh.agents.SubagentQueueIdsReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\", \"ids\": [1]}"))
-            }
-            let (snap, should_wake) = std.sync.Shared.with_mutex(state, { mut o =>
-                let r = flesh.agents.orchestrator_force_send_agent_queue(mut o, body.target.clone(), body.ids)
-                let wake = match move r {
-                    .Ok((_, should_interrupt)) => {
-                        // Subagents stop through their own `cancel_gen`
-                        if should_interrupt && flesh.agents.is_workspace_target(body.target) {
-                            bump_cancel_gen(cancel_gen)
-                        }
-                        true
-                    }
-                    .Err(_) => false
-                }
-                (flesh.agents.orchestrator_snapshot(o), wake)
-            })
-            if should_wake {
-                let _ = wakeup.try_send(1u64)
-            }
-            return json_ok(snap)
-        }
-        if rid == ROUTE_AGENTS_QUEUE_REORDER {
-            let body = try { req.json<flesh.agents.SubagentQueueIdsReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\", \"ids\": [1, 2]}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_reorder_agent_queue(mut o, body.target.clone(), body.ids)
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_QUEUE_RESUME {
-            let (snap, should_wake) = std.sync.Shared.with_mutex(state, { mut o =>
-                let w = flesh.agents.orchestrator_resume_queue(mut o)
-                (flesh.agents.orchestrator_snapshot(o), w)
-            })
-            if should_wake {
-                let _ = wakeup.try_send(1u64)
-            }
-            return json_ok(snap)
-        }
-        if rid == ROUTE_ACTION {
-            let body = try { req.json<flesh.agents.ActionReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid action payload"))
-            }
-            let payload = try { flesh.a2ui.parse_json_val(body.payload_json)? } catch { flesh.a2ui.ParseError { .. } => flesh.a2ui.json_empty_obj() }
-            let preq = if body.action == "run_command" {
-                let cmd = if flesh.a2ui.json_get_path(payload, "/command") is .Some(v) {
-                    flesh.a2ui.json_val_display(v)
-                } else {
-                    "git status -sb"
-                }
-                flesh.agents.PromptReq { prompt: cmd, agent: "shell", mode: "steer" }
-            } else if body.action == "adapt_workspace" {
-                flesh.agents.PromptReq { prompt: "/adapt", agent: "", mode: "steer" }
-            } else {
-                let prompt = "The user triggered A2UI action '${body.action}' on surface '${body.surface_id}' component '${body.component_id}' with payload ${body.payload_json}. Respond and update the A2UI surface if appropriate."
-                flesh.agents.PromptReq { prompt, agent: "", mode: "steer" }
-            }
-            let (snap, should_wake) = std.sync.Shared.with_mutex(state, { mut o =>
-                let out = flesh.agents.orchestrator_submit_message(mut o, preq.clone())
-                if out.interrupt_active {
-                    bump_cancel_gen(cancel_gen)
-                }
-                (flesh.agents.orchestrator_snapshot(o), out.wake_worker)
-            })
-            if should_wake {
-                let _ = wakeup.try_send(1u64)
-            }
-            return json_ok(snap)
-        }
-        if rid == ROUTE_MUTATE {
-            let body = try { req.json<flesh.agents.MutateReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid mutate payload"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                flesh.agents.orchestrator_mutate(mut o, body.clone())
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_UI_PREF {
-            let body = try { req.json<flesh.agents.UiPrefReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid ui pref payload"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                flesh.agents.orchestrator_set_ui_pref(mut o, body.surface_id.clone(), body.component_id.clone(), body.status.clone())
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_UI_REMOVE {
-            let body = try { req.json<flesh.agents.UiRemoveReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid ui remove payload"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_remove_ui_element(mut o, body.surface_id.clone(), body.component_id.clone())
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_UI_TEMPLATE {
-            let body = try { req.json<flesh.agents.ApplyTemplateReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid template payload"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                flesh.agents.orchestrator_apply_template(mut o, body.template.clone())
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_ATTACH_UPLOAD {
-            let body = try { req.json<flesh.agents.UploadAttachmentReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"name\",\"mime\",\"data_b64\"}"))
-            }
-            let res = std.sync.Shared.with_mutex(state, { mut o =>
-                flesh.agents.orchestrator_save_attachment(mut o, body.clone())
-            })
-            match move res {
-                .Ok(att) => return json_ok(att)
-                .Err(msg) => return protected_response(http.Response.error_json(400u16, "upload_failed", msg))
-            }
-        }
-        if rid == ROUTE_PROJECT_SETTINGS {
-            let body = try { req.json<flesh.agents.UpdateProjectConfigReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"project_id\",\"name\",\"root_override\"}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_update_project_config(mut o, body.clone())
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_PROJECT_SETTINGS_OVERRIDE {
-            let body = try { req.json<flesh.agents.UpdateProjectSettingsReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"project_id\",\"settings\"}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_set_project_settings(mut o, body.project_id, body.settings)
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_PROJECT_LINK_ADD {
-            let body = try { req.json<flesh.agents.AddProjectLinkReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"project_id\",\"label\",\"kind\",\"target\"}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_add_project_link(mut o, body.clone())
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_PROJECT_LINK_REMOVE {
-            let body = try { req.json<flesh.agents.RemoveProjectLinkReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"project_id\",\"link_id\"}"))
-            }
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let _ = flesh.agents.orchestrator_remove_project_link(mut o, body.clone())
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_MODELS_REFRESH {
-            let snap = std.sync.Shared.with_mutex(state, { mut o =>
-                flesh.agents.orchestrator_refresh_models(mut o)
-                flesh.agents.orchestrator_snapshot(o)
-            })
-            return json_ok(snap)
-        }
-
-        // ---- Zero-account cryptographic peer-to-peer mesh endpoints ----
-        if rid == ROUTE_MESH_STATUS {
-            let snap = std.sync.Shared.with_mutex(mesh, { m => flesh.mesh.mesh_snapshot(m) })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_MESH_INVITE {
-            let minted = std.sync.Shared.with_mutex(mesh, { mut m =>
-                if flesh.mesh.mesh_create_invite(mut m).is_some() { Option.Some(flesh.mesh.mesh_snapshot(m)) } else { Option.None }
-            })
-            let .Some(snap) = move minted else { return protected_response(http.Response.error_json(503u16, "crypto", "Invite unavailable")) }
-            return json_ok(snap)
-        }
-        if rid == ROUTE_MESH_PAIR {
-            let body = try { req.json<flesh.mesh.PairHandshakeReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid pair handshake"))
-            }
-            let cur_settings_json = std.sync.Shared.with_mutex(state, { o =>
-                std.json.encode(o.settings.clone())
-            })
-            let resp = std.sync.Shared.with_mutex(mesh, { mut m =>
-                flesh.mesh.mesh_accept_pair_with_settings(mut m, body.clone(), cur_settings_json.clone())
-            })
-            let status: u16 = if resp.ok { 200u16 } else { 403u16 }
-            return protected_response(http.Response.json<flesh.mesh.PairHandshakeResp>(status, resp))
-        }
-        if rid == ROUTE_MESH_JOIN {
-            let body = try { req.json<flesh.mesh.JoinByUriReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"uri\": \"flesh-pair://...\"}"))
-            }
-            match perform_remote_join(mesh, body.uri) {
-                .Ok(snap) => return json_ok(snap)
-                .Err(msg) => return protected_response(http.Response.error_json(400u16, "pair_failed", msg))
-            }
-        }
-        if rid == ROUTE_MESH_PING {
-            let reply = std.sync.Shared.with_mutex(mesh, { m =>
-                flesh.mesh.PingResp {
-                    ok: true
-                    machine_id: m.local.machine_id.clone()
-                    hostname: m.local.hostname.clone()
-                    fingerprint: m.local.fingerprint.clone()
-                    ts: flesh.mesh.Crypto.now_unix_sec()
-                    os_arch: m.local_os_arch.clone()
-                    available_agents: m.local_available_agents.clone()
-                    settings_override: m.local_settings_override
-                }
-            })
-            return json_ok(reply)
-        }
-        if rid == ROUTE_MESH_CHECK {
-            let body = try { req.json<flesh.mesh.PeerIdReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"machine_id\": \"...\"}"))
-            }
-            let snap = perform_remote_ping(mesh, body.machine_id)
-            return json_ok(snap)
-        }
-        if rid == ROUTE_MESH_SELECT {
-            let body = try { req.json<flesh.mesh.PeerIdReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"machine_id\": \"...\"}"))
-            }
-            let snap = std.sync.Shared.with_mutex(mesh, { mut m =>
-                flesh.mesh.mesh_select_active(mut m, body.machine_id.clone())
-                flesh.mesh.mesh_snapshot(m)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_MESH_LINK {
-            let body = try { req.json<flesh.mesh.PeerLinkReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"from_id\": \"...\", \"to_id\": \"...\", \"access\": \"Full access\"|\"Read-only\"}"))
-            }
-            if !flesh.mesh.valid_access(body.access) {
-                return protected_response(http.Response.error_json(400u16, "bad_access", "Unknown access level"))
-            }
-            let snap = std.sync.Shared.with_mutex(mesh, { mut m =>
-                flesh.mesh.mesh_set_link(mut m, flesh.mesh.Link {
-                    from_id: body.from_id.clone()
-                    to_id: body.to_id.clone()
-                    transport: "Direct Peer"
-                    access: body.access.clone()
-                    active: true
-                })
-                flesh.mesh.mesh_snapshot(m)
-            })
-            sync_link_to_peers(mesh, body.from_id, body.to_id, body.access, true)
-            return json_ok(snap)
-        }
-        if rid == ROUTE_MESH_UNLINK {
-            let body = try { req.json<flesh.mesh.PeerUnlinkReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"from_id\": \"...\", \"to_id\": \"...\"}"))
-            }
-            let snap = std.sync.Shared.with_mutex(mesh, { mut m =>
-                flesh.mesh.mesh_remove_link(mut m, body.from_id, body.to_id)
-                flesh.mesh.mesh_snapshot(m)
-            })
-            sync_link_to_peers(mesh, body.from_id, body.to_id, "Full access", false)
-            return json_ok(snap)
-        }
-        if rid == ROUTE_MESH_LINK_SYNC {
-            let body_s = std.text.from_utf8_slice(req.body_bytes()) ?? ""
-            let sync_req = try { std.json.decode<flesh.mesh.PeerLinkSyncReq>(body_s)? } catch {
-                std.json.Bad { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid link sync payload"))
-            }
-            let applied = std.sync.Shared.with_mutex(mesh, { mut m => apply_peer_link(mut m, peer_id, sync_req) })
-            if !applied { return protected_response(http.Response.error_json(403u16, "forbidden", "Peers can only lower or revoke their own access")) }
-            return protected_response(http.Response.text(200u16, r#"{"ok":true}"#).with_content_type("application/json"))
-        }
-        if rid == ROUTE_MESH_REVOKE {
-            let body = try { req.json<flesh.mesh.PeerIdReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"machine_id\": \"...\"}"))
-            }
-            // Best-effort notify remote peer so both machines unlink cleanly
-            let (local_id, sp_opt) = std.sync.Shared.with_mutex(mesh, { m =>
-                (m.local.machine_id.clone(), flesh.mesh.mesh_find_stored_peer(m, body.machine_id.clone()))
-            })
-            if sp_opt is .Some(sp) {
-                let nbody = std.json.encode(flesh.mesh.PeerIdReq { machine_id: local_id.clone() })
-                let _ = send_signed_mesh_post(local_id, sp, "/api/mesh/revoke-notify", nbody)
-            }
-            let snap = std.sync.Shared.with_mutex(mesh, { mut m =>
-                flesh.mesh.mesh_revoke_peer(mut m, body.machine_id.clone())
-                flesh.mesh.mesh_snapshot(m)
-            })
-            return json_ok(snap)
-        }
-        if rid == ROUTE_MESH_REVOKE_NOTIFY {
-            std.sync.Shared.with_mutex(mesh, { mut m => flesh.mesh.mesh_revoke_peer(mut m, peer_id) })
-            return protected_response(http.Response.text(200u16, r#"{"ok":true}"#).with_content_type("application/json"))
-        }
-        if rid == ROUTE_MESH_SETTINGS_GET {
-            let pv = fetch_peer_settings(state, mesh, "")
-            return json_ok(pv)
-        }
-        if rid == ROUTE_MESH_SETTINGS_SYNC {
-            let body_s = std.text.from_utf8_slice(req.body_bytes()) ?? ""
-            let sync_req = try { std.json.decode<flesh.mesh.SettingsSyncReq>(body_s)? } catch {
-                std.json.Bad { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid settings sync payload"))
-            }
-            let incoming = try { std.json.decode<flesh.agents.HarnessSettings>(sync_req.settings_json)? } catch {
-                std.json.Bad { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid HarnessSettings JSON"))
-            }
-            std.sync.Shared.with_mutex(state, { mut o =>
-                let next_s = incoming.clone()
-                if sync_req.scope == "cluster" {
-                    // Preserve machine-local projects_base_dir on cluster-wide sync
-                    next_s.projects_base_dir = o.settings.projects_base_dir.clone()
-                }
-                flesh.agents.orchestrator_update_settings(mut o, next_s)
-            })
-            std.sync.Shared.with_mutex(mesh, { mut m =>
-                if sync_req.rev > m.settings_rev {
-                    m.settings_rev = sync_req.rev
-                }
-                if sync_req.scope == "machine" {
-                    m.local_settings_override = !sync_req.reset_to_cluster
-                } else if sync_req.reset_to_cluster {
-                    m.local_settings_override = false
-                }
-            })
-            let pv = fetch_peer_settings(state, mesh, "")
-            return json_ok(pv)
-        }
-        if rid == ROUTE_MESH_SETTINGS_FETCH {
-            let body = try { req.json<flesh.mesh.SettingsFetchReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"machine_id\": \"...\"}"))
-            }
-            let pv = fetch_peer_settings(state, mesh, body.machine_id)
-            return json_ok(pv)
-        }
-        if rid == ROUTE_MESH_SETTINGS_PUSH {
-            let body = try { req.json<flesh.mesh.SettingsPushReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"target_machine_id\", \"settings_json\"}"))
-            }
-            let resp = push_peer_settings(state, mesh, body)
-            return json_ok(resp)
-        }
-        if rid == ROUTE_MESH_SETTINGS_ALL {
-            let resp = fetch_all_cluster_settings(state, mesh)
-            return json_ok(resp)
-        }
-        if rid == ROUTE_MESH_SETTINGS_SYNC_FIELD {
-            let body = try { req.json<flesh.mesh.SyncFieldReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"field\", \"settings_json\"}"))
-            }
-            let resp = sync_single_setting_across_cluster(state, mesh, body)
-            return json_ok(resp)
-        }
-        if rid == ROUTE_MESH_SETTINGS_SYNC_FIELD_PEER {
-            let body_s = std.text.from_utf8_slice(req.body_bytes()) ?? ""
-            let sf_req = try { std.json.decode<flesh.mesh.SyncFieldReq>(body_s)? } catch {
-                std.json.Bad { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid sync-field payload"))
-            }
-            let incoming = try { std.json.decode<flesh.agents.HarnessSettings>(sf_req.settings_json)? } catch {
-                std.json.Bad { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid HarnessSettings JSON"))
-            }
-            let applied = std.sync.Shared.with_mutex(state, { mut o =>
-                let next = o.settings.clone()
-                let ok = apply_single_setting_field(mut next, incoming, sf_req.field)
-                if ok {
-                    flesh.agents.orchestrator_update_settings(mut o, move next)
-                }
-                ok
-            })
-            if !applied {
-                return protected_response(http.Response.error_json(400u16, "unknown_field", "unknown setting field"))
-            }
-            let pv = fetch_peer_settings(state, mesh, "")
-            return json_ok(pv)
-        }
-        if rid == ROUTE_MESH_LOCAL {
-            let body = try { req.json<flesh.mesh.LocalEnabledReq>()? } catch {
-                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"enabled\": true|false}"))
-            }
-            let snap = std.sync.Shared.with_mutex(mesh, { mut m =>
-                m.local_enabled = body.enabled
-                flesh.mesh.mesh_save(m)
-                flesh.mesh.mesh_snapshot(m)
-            })
-            return json_ok(snap)
-        }
-
-        if rid == ROUTE_INDEX {
-            return serve_static_file(web_root, "index.html")
-        }
-        if rid == ROUTE_STATIC_UIWEB {
-            let file = req.param(0) ?? "host.js"
-            return serve_static_file(web_root, "ui-web/$file")
-        }
-        if rid == ROUTE_STATIC_FONTS {
-            let file = req.param(0) ?? "fonts.css"
-            return serve_static_file(web_root, "fonts/$file")
-        }
-        if rid == ROUTE_STATIC_LOGOS {
-            let file = req.param(0) ?? "claude.svg"
-            return serve_static_file(web_root, "logos/$file")
-        }
-        if rid == ROUTE_STATIC_ICONS {
-            let file = req.param(0) ?? "icon-192.png"
-            return serve_static_file(web_root, "icons/$file")
-        }
-        if rid == ROUTE_STATIC_NODE {
-            let file = req.param(0) ?? "flesh-node.mjs"
-            return serve_static_file(scripts_dir_from_web_root(web_root), file)
-        }
-        if rid == ROUTE_STATIC {
-            let file = req.param(0) ?? "index.html"
-            if file == "join.sh" || file == "leave.sh" {
-                return serve_static_file(scripts_dir_from_web_root(web_root), file)
-            }
-            return serve_static_file(web_root, file)
-        }
-        protected_response(http.Response.error_json(404u16, "not_found", "route not found"))
-    }
-}
 
 priv fn try_write_stdout(msg: str) -> bool needs { std.sys.Stdio } {
     try {
@@ -2002,14 +898,36 @@ fn capture_base_env() -> Vec<(str, str)> needs { std.sys.Env } {
     std.sys.Env.vars()
 }
 
+fn scheduler_wait_ns(last: u64, now: u64) -> u64 {
+    1_000_000_000u64 - std.num.min(now - last, 1_000_000_000u64)
+}
+
+fn version_requested(args: Vec<str>) -> bool { args.len()==1 && args[0]=="--version" }
+
 pub fn main() -> u8 {
-    let base_env = provide { std.sys.Host } { capture_base_env() }
+    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+        if version_requested(std.os.args()) {
+            return if try_write_stdout("flesh-daemon ${flesh.agents.DAEMON_VERSION}\n") { 0 } else { 1 }
+        }
+        serve() catch { e => {
+            std.sys.Stdio.eprintln("flesh-daemon failed: $e")
+            1u8
+        }}
+    }
+}
+
+layer Shutdown(signals: std.sys.SignalWatcher): http.Ticker needs { std.sys.Signals } {
+    fn on_tick(_now: u64) -> http.TickAction {
+        if (std.sys.Signals.try_recv(signals) ?? .None).is_some() { .Stop } else { .Continue }
+    }
+}
+
+fn serve() -> u8 needs { pty.PtySys, std.os.Libc, std.tasks.Tasks, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { std.sys.IoError } {
+    let base_env = capture_base_env()
     provide {
-        std.sys.Host,
-        std.tasks.PoolTasks,
         http.DnsLookup,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-        flesh.agents.AgentRunner.Live(base_env),
+        http.Client.Reactor(mesh_client_config()),
+        http.SseHub.Memory(http.SseHubConfig { max_topics_per_conn: 32, max_pending_per_conn: 128 }),
         flesh.mesh.Crypto.Live,
     } {
         let args = std.os.args()
@@ -2019,11 +937,19 @@ pub fn main() -> u8 {
         let endpoint_override = ""
         let mesh_dir_override = ""
         let pair_uri = ""
+        let export_dir = ""
 
         let i: u64 = 0
         while i < args.len() {
             let a = args[i].clone()
-            if a == "--port" && i + 1 < args.len() {
+            if a == "--export-legacy-json" {
+                export_dir = "flesh-legacy-export"
+                if i+1<args.len() && !args[i+1].starts_with("--") {
+                    export_dir = args[i+1].clone()
+                    i += 1
+                }
+                i += 1
+            } else if a == "--port" && i + 1 < args.len() {
                 port = (std.num.parse_u64(args[i + 1].clone()) ?? 8787u64).to_u16()
                 i += 2
             } else if a == "--web-root" && i + 1 < args.len() {
@@ -2055,13 +981,65 @@ pub fn main() -> u8 {
             ".flesh-mesh"
         }
 
+        let listener = http.listen(if export_dir.is_empty() { port } else { 0 })?
+        defer { let _ = try std.sys.Net.close(move listener) }
+        let signals = std.sys.Signals.open([.Term,.Int])?
+        defer { let _ = try signals.close() }
+        let inbox = std.sync.Channel.new<Envelope>(128)
+        defer { std.sync.Channel.close_drain(move inbox) { move item => drop_envelope(move item) } }
+        let ready = std.sync.Channel.new<str>(1)
+        defer std.sync.Channel.release(move ready)
+        let cursor = std.sync.Shared.new_mutex(CursorState {})
+        defer std.sync.Shared.release_mutex(move cursor)
+        let shared = std.sync.Shared.new_mutex(flesh.agents.Orchestrator { projects: [] })
+        defer std.sync.Shared.release_mutex(move shared)
+        scope {
+            let owner = fork {
+                try {
+                    serve_store(home_dir,export_dir,shared,inbox,ready,cursor)?
+                    true
+                } catch {
+                    flesh.store.ImportError { file, reason } => {
+                        std.sys.Stdio.eprintln("Legacy import/export failed for $file: $reason")
+                        false
+                    }
+                    std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Database I/O failure")
+                        false }
+                    e => { std.sys.Stdio.eprintln("Database failure: $e")
+                        false }
+                }
+            }
+            let started = (try ready.recv()).is_ok()
+            let status = if !started || !export_dir.is_empty() {
+                0u8
+            } else {
+                let sessions = std.sync.Shared.new_mutex(flesh.agents.WarmSessionPool {})
+                defer { std.sync.Shared.release_mutex_with(move sessions,{ move pool => flesh.agents.close_session_pool(move pool) }) }
+                provide { StoreClient(inbox), RunEvents(cursor), flesh.agents.SessionCache.Live(sessions,shared), flesh.agents.AgentRunner.Live(base_env), Shutdown(signals) } {
+                    serve_live(port,listener,home_dir,mesh_dir,project_paths,endpoint_override,pair_uri,base_env,shared,cursor,web_root)
+                }
+            }
+            std.sync.Channel.close(inbox)
+            if owner.join_ok() { status } else { 1u8 }
+        }
+    }
+}
+
+fn serve_live(port: u16,listener: std.os.Fd,home_dir: str,mesh_dir: str,project_paths: Vec<str>,endpoint_override: str,pair_uri: str,
+    base_env: Vec<(str,str)>,shared: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,web_root: str,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, http.Client, http.SseHub, http.Ticker, flesh.agents.AgentRunner, flesh.mesh.Crypto, Store, pty.PtySys, std.os.Libc, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
         let now_boot = flesh.mesh.Crypto.now_unix_sec()
-        let orch = flesh.agents.orchestrator_new_with_home(project_paths, home_dir)
+        let _ = flesh.agents.sweep_claude_configs(base_env, now_boot)
+        let paths = Store.call(DbCommand { op: "paths" })
+        let saved = std.json.decode<Option<Vec<str>>>(paths.json) ?? return 1
+        let orch = flesh.agents.orchestrator_new_with_home(project_paths, home_dir, saved, paths.project_ids)
+        orch.daemon_url = "http://127.0.0.1:$port"
         let _ = flesh.agents.orchestrator_cleanup_expired_secrets(mut orch, now_boot)
         flesh.agents.orchestrator_refresh_usage(mut orch, now_boot)
         let local_agents_list = orch.available_agents.clone()
-        let shared = std.sync.Shared.new_mutex<flesh.agents.Orchestrator>(move orch)
-        defer std.sync.Shared.release_mutex(move shared)
+        std.sync.Shared.with_mutex(shared,{ mut o => o = orch.clone() })
+        if Store.call(DbCommand { op: "restore" }).status!=200 { return 1 }
+        if Store.call(DbCommand { op: "sync" }).status!=200 { return 1 }
 
         let mesh_state = flesh.mesh.mesh_init_live(mesh_dir, endpoint_override, port)
         let token = load_owner_token(mesh_dir)
@@ -2107,27 +1085,80 @@ pub fn main() -> u8 {
         let local_info = std.sync.Shared.with_mutex(shared_mesh, { m => m.local.clone() })
         let _ = try_write_stdout("flesh-daemon listening on http://127.0.0.1:$port (mesh: ${local_info.hostname} · fp:${local_info.fingerprint} · ${local_info.endpoint})\n")
 
+        let gate = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move gate)
+        let threads = std.sync.Channel.new<u64>(16)
+        defer std.sync.Channel.release(move threads)
+        let stop = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move stop)
+        let pool = http.WorkerPool.new(http.WorkerConfig { workers: 8, offload: http.OffloadOptions { max_in_flight: 64 } }) ?? return 1
+        defer pool.release()
+        let terminals = flesh.terminal.TerminalManager.new(8)
+        defer terminals.release()
+        let browser = std.sync.Shared.new_mutex(flesh.agents.BrowserState {})
+        defer { std.sync.Shared.release_mutex_with(move browser,{ move s => flesh.agents.close_browser(move s) }) }
+        let sidecar = std.path.join(scripts_dir_from_web_root(web_root),"flesh-browser-sidecar.mjs")
+        let shell = "/bin/sh"
+        for (k,v) in base_env {
+            if k=="FLESH_BROWSER_SIDECAR" && !v.is_empty() { sidecar = v.clone() }
+            if k=="SHELL" && v.starts_with("/") && (std.sys.Fs.exists(v) ?? false) { shell = v.clone() }
+        }
+        let fleet = std.sync.Shared.new_mutex(FleetCache { local: flesh.telemetry.MachineTelemetry {
+            machine_id: local_info.machine_id.clone(),hostname: local_info.hostname.clone(),is_local: true,state: "warming" } })
+        defer std.sync.Shared.release_mutex(move fleet)
+        let shots = std.path.join(home_dir,".cache/flesh/attachments")
+        provide { TerminalFrames, flesh.terminal.Sessions.Live(terminals), flesh.agents.Browser.Live(browser,sidecar,shots,base_env),
+            flesh.gitops.ForgeRunner.Live(base_env), DaemonWorker(fleet,shared,shared_mesh,cancel_gen,wakeup_sink,web_root,auth,cursor,base_env,gate), DaemonExchange(auth,cursor,shared_mesh), http.WorkerLane.FromPool(pool), http.PipeLane.Live(http.PipeConfig { client: mesh_client_config() }) } {
         scope {
+            let readers = fork { terminals.run(shell) }
+            defer { terminals.shutdown()
+                readers.join_ok() }
+            let health = fork { peer_health_loop(shared_mesh,stop) }
+            let sending = fork { outbox_loop(shared_mesh,stop) }
+            let inhibit = fork { sleep_loop(stop,base_env) }
+            let sampling = fork { fleet_loop(fleet,cursor,shared_mesh,home_dir,stop) }
+            let watches = fork { watch_loop(stop,wakeup_sink) }
+            let serving = fork { pool.run() }
+            let thread_a = fork { thread_worker(shared,threads,base_env) }
+            let thread_b = fork { thread_worker(shared,threads,base_env) }
+            let thread_c = fork { thread_worker(shared,threads,base_env) }
+            let thread_d = fork { thread_worker(shared,threads,base_env) }
+            let relay = fork { relay_loop(shared_mesh,stop) }
             // Wakeup router + 1s scheduler tick (routes tag 1 -> main+sub, 2 -> sub)
             let router = fork {
+                let last_tick = std.sys.Clock.now()
+                let last_sweep = last_tick
                 loop {
-                    match wakeup_ch.recv_timeout(1_000_000_000u64) {
+                    let wait = scheduler_wait_ns(last_tick, std.sys.Clock.now())
+                    match wakeup_ch.recv_timeout(wait) {
                         .Ok(tag) => {
+                            if tag == 3 { let _ = threads.try_send(1) }
                             if tag != 2u64 {
                                 let _ = main_wakeup_sink.try_send(1u64)
                             }
                             let _ = sub_wakeup_sink.try_send(1u64)
                         }
-                        .Err(std.sync.RecvTimeoutError.Timeout) => {
-                            let now_u = flesh.mesh.Crypto.now_unix_sec()
-                            std.sync.Shared.with_mutex(shared, { mut o =>
-                                let _ = flesh.agents.orchestrator_cleanup_expired_secrets(mut o, now_u)
-                                let _ = flesh.agents.orchestrator_tick_schedules(mut o, now_u)
-                            })
-                            let _ = main_wakeup_sink.try_send(1u64)
-                            let _ = sub_wakeup_sink.try_send(1u64)
-                        }
+                        .Err(std.sync.RecvTimeoutError.Timeout) => {}
                         .Err(std.sync.RecvTimeoutError.Closed) => break
+                    }
+                    let now = std.sys.Clock.now()
+                    if scheduler_wait_ns(last_tick, now) == 0u64 {
+                        last_tick = now
+                        if now-last_sweep>=15_000_000_000 {
+                            flesh.agents.AgentRunner.evict_sessions("",true)
+                            last_sweep = now
+                        }
+                        let save_failed = std.sync.Shared.with_mutex(shared_mesh, { mut m => std.mem.replace(mut m.save_failed, false) })
+                        if save_failed { std.sys.Stdio.eprintln("Could not save mesh peer state") }
+                        let now_u = flesh.mesh.Crypto.now_unix_sec()
+                        let fired = std.sync.Shared.with_mutex(shared, { mut o =>
+                            let _ = flesh.agents.orchestrator_cleanup_expired_secrets(mut o, now_u)
+                            flesh.agents.orchestrator_tick_schedules(mut o, now_u)
+                        })
+                        let _ = threads.try_send(1)
+                        if fired>0 { let _ = Store.call(DbCommand { op: "sync", event: "thread_update" }) }
+                        let _ = main_wakeup_sink.try_send(1u64)
+                        let _ = sub_wakeup_sink.try_send(1u64)
                     }
                 }
                 std.sync.Sink.close(main_wakeup_sink)
@@ -2140,7 +1171,7 @@ pub fn main() -> u8 {
                     let open = try { let _ = main_wakeup_ch.recv()?
                         true } catch { std.sync.ChannelClosed { .. } => false }
                     if !open { break }
-                    while run_one_main_job(shared, cancel_gen) {}
+                    while run_one_main_job(shared, cancel_gen,base_env) {}
                 }
             }
 
@@ -2150,11 +1181,11 @@ pub fn main() -> u8 {
             let sub_w3 = fork { run_subagent_worker(shared, sub_wakeup_ch, wakeup_sink) }
             let sub_w4 = fork { run_subagent_worker(shared, sub_wakeup_ch, wakeup_sink) }
 
-            let code = provide { DaemonApp(shared, shared_mesh, cancel_gen, wakeup_sink, web_root, auth) } {
+            let code = {
                 try {
                     // An 8 MiB attachment expands to nearly 11 MiB as base64 JSON.
-                    let options = http.ServeOptions { config: http.Config { max_body: 12582912u64 } }
-                    http.serve_with(port, options, { _ms => http.TickAction.Continue })?
+                    let options = http.ServeOptions { tick_ms: .Some(250), config: http.Config { max_body: 12582912u64 } }
+                    http.serve_exchange_on(listener,options)?
                     0u8
                 } catch {
                     std.sys.IoError { .. } => {
@@ -2168,14 +1199,44 @@ pub fn main() -> u8 {
                 }
             }
 
+            std.sync.Channel.close(threads)
+            std.sync.Shared.with_mutex(cursor,{ mut h => h.stopping = true })
+            std.sync.Channel.close(stop)
+            std.tasks.Task.cancel(move relay)
+            inhibit.join_ok()
+            sending.join_ok()
+            health.join_ok()
+            sampling.join_ok()
+            watches.join_ok()
+            pool.close()
+            serving.join_ok()
+            bump_cancel_gen(cancel_gen)
+            std.sync.Shared.with_mutex(shared,{ mut o => for n in mut o.subagents { n.cancel_gen += 1 } })
             std.sync.Sink.close(wakeup_sink)
+            thread_a.join_ok()
+            thread_b.join_ok()
+            thread_c.join_ok()
+            thread_d.join_ok()
             std.tasks.Task.join_ok(move router)
             std.tasks.Task.join_ok(move main_worker)
             std.tasks.Task.join_ok(move sub_w1)
             std.tasks.Task.join_ok(move sub_w2)
             std.tasks.Task.join_ok(move sub_w3)
             std.tasks.Task.join_ok(move sub_w4)
+            flesh.agents.AgentRunner.evict_sessions("",false)
             code
         }
     }
+}
+
+fn refresh_usage(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) needs { std.sys.Fs, flesh.mesh.Crypto } {
+    let (home,usage) = std.sync.Shared.with_mutex(state,{ o => (o.home_dir.clone(),o.usage.clone()) })
+    flesh.agents.probe_local_provider_usage(mut usage,home,flesh.mesh.Crypto.now_unix_sec())
+    let saved = std.sync.Shared.with_mutex(state,{ mut o =>
+        o.usage.windows = usage.windows.clone()
+        o.usage.updated_label = usage.updated_label.clone()
+        o.usage.allow_agent_access = o.settings.allow_agent_usage_access
+        o.usage.clone()
+    })
+    flesh.agents.save_usage_disk(home,saved)
 }

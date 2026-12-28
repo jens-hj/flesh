@@ -21,13 +21,13 @@ pub fn load_saved_approval_rules(home_dir: str) -> Vec<ApprovalRule> needs { std
     parsed.rules
 }
 
-fn save_approval_rules_disk(home_dir: str, rules: Vec<ApprovalRule>) needs { std.sys.Fs } {
+fn save_approval_rules_disk(home_dir: str, rules: Vec<ApprovalRule>) -> bool needs { std.sys.Fs } {
     let p = approvals_file_path(home_dir)
-    if p.is_empty() { return }
+    if p.is_empty() { return true }
     let dir = std.path.join(home_dir, ".config/flesh")
-    if !try_make_dir_all(dir) { return }
+    if !try_make_dir_all(dir) { return false }
     let body = std.json.encode(SavedApprovalRules { rules: rules.clone() })
-    let _ = try_write_text(p, body)
+    try_write_text(p, body)
 }
 
 fn normalize_approval_pattern(cmd: str) -> str {
@@ -172,7 +172,7 @@ fn create_approval_prompt_in(
         "workspace"
     }
 
-    let matched = orchestrator_check_approval_rule(o, prof.id, eff_cmd)
+    let matched: Option<ApprovalRule> = if source=="mcp_update" || source=="acp_write" { Option.None } else { orchestrator_check_approval_rule(o, prof.id, eff_cmd) }
     if source == "acp" && has_shell_operator(eff_cmd) {
         if matched is .Some(r) {
             if r.pattern != "*" && r.pattern != normalize_approval_pattern(eff_cmd) { matched = .None }
@@ -210,6 +210,7 @@ fn create_approval_prompt_in(
         id: id.clone()
         project_id: prof.id.clone()
         project_path: prof.path.clone()
+        provider_id: orchestrator_active_provider_id(o)
         agent_id: spec.agent_id.trim()
         agent_handle: handle
         kind: "approval"
@@ -240,7 +241,7 @@ pub fn orchestrator_resolve_approval(
     mut o: Orchestrator,
     req: RespondApprovalReq,
     now_unix: u64,
-) -> (Option<UserPromptItem>, bool) needs { std.sys.Fs, AgentRunner } {
+) -> (Option<UserPromptItem>, bool) needs { std.sys.Fs } {
     let idx_opt: Option<u64> = .None
     for i in 0..o.user_prompts.len() {
         if o.user_prompts[i].id == req.prompt_id && o.user_prompts[i].kind == "approval" {
@@ -250,7 +251,7 @@ pub fn orchestrator_resolve_approval(
     }
     let .Some(idx) = idx_opt else { return (.None, false) }
     // The agent stopped waiting or already has its answer: a late click must not save a rule
-    if o.user_prompts[idx].source == "acp" && o.user_prompts[idx].status != "pending" {
+    if (o.user_prompts[idx].source == "acp" || o.user_prompts[idx].source=="mcp_update" || o.user_prompts[idx].source=="acp_write") && o.user_prompts[idx].status != "pending" {
         return (.Some(o.user_prompts[idx].clone()), false)
     }
 
@@ -267,7 +268,7 @@ pub fn orchestrator_resolve_approval(
     o.user_prompts[idx].decision = dec_val.clone()
     let item = o.user_prompts[idx].clone()
 
-    if dec_val == "approved_always" {
+    if dec_val == "approved_always" && item.source!="mcp_update" && item.source!="acp_write" {
         let pat_raw = if !req.pattern.trim().is_empty() { req.pattern.trim() } else { item.command.clone() }
         let pat = normalize_approval_pattern(pat_raw)
         if !pat.is_empty() {
@@ -287,7 +288,7 @@ pub fn orchestrator_resolve_approval(
                     pattern: pat
                     created_at_unix: now_unix
                 })
-                save_approval_rules_disk(o.home_dir, o.approval_rules)
+                record_save(mut o.logs, "approval rules", save_approval_rules_disk(o.home_dir, o.approval_rules))
             }
         }
     }
@@ -296,7 +297,7 @@ pub fn orchestrator_resolve_approval(
     o.store.revision += 1u64
 
     // The runner is polling for this decision and answers the agent itself
-    if item.source == "acp" { return (.Some(move item), false) }
+    if item.source == "acp" || item.source=="mcp_update" || item.source=="acp_write" { return (.Some(move item), false) }
 
     let notice = if dec_val == "approved_once" {
         "[Approval GRANTED (once) for '${item.title}' (${item.id}): `${item.command}` — you may execute this command now.]"
@@ -315,10 +316,7 @@ pub fn orchestrator_resolve_approval(
             mode: "queue"
         })
     } else {
-        let _ = orchestrator_submit_message(mut o, PromptReq {
-            prompt: notice
-            mode: "queue"
-        })
+        enqueue_followup(mut o, item.project_id, item.provider_id, item.permission_ceiling, notice,false,item.thread_id)
     }
     (.Some(move item), true)
 }
@@ -335,7 +333,7 @@ pub fn orchestrator_revoke_approval_rule(mut o: Orchestrator, rule_id: str) -> b
     }
     if removed {
         o.approval_rules = move next
-        save_approval_rules_disk(o.home_dir, o.approval_rules)
+        record_save(mut o.logs, "approval rules", save_approval_rules_disk(o.home_dir, o.approval_rules))
         o.store.revision += 1u64
     }
     removed
@@ -362,13 +360,13 @@ pub fn load_saved_schedules(home_dir: str) -> Vec<ScheduledTask> needs { std.sys
     parsed.schedules
 }
 
-fn save_schedules_disk(home_dir: str, schedules: Vec<ScheduledTask>) needs { std.sys.Fs } {
+fn save_schedules_disk(home_dir: str, schedules: Vec<ScheduledTask>) -> bool needs { std.sys.Fs } {
     let p = schedules_file_path(home_dir)
-    if p.is_empty() { return }
+    if p.is_empty() { return true }
     let dir = std.path.join(home_dir, ".config/flesh")
-    if !try_make_dir_all(dir) { return }
+    if !try_make_dir_all(dir) { return false }
     let body = std.json.encode(SavedSchedules { schedules: schedules.clone() })
-    let _ = try_write_text(p, body)
+    try_write_text(p, body)
 }
 
 fn parse_u64_opt(s: str) -> Option<u64> {
@@ -524,6 +522,7 @@ pub fn orchestrator_create_schedule(
     mut o: Orchestrator,
     req: CreateScheduleReq,
     now_unix: u64,
+    caller: RunScope = RunScope {},
 ) -> Result<ScheduledTask, str> needs { std.sys.Fs } {
     let prompt = req.prompt.trim()
     if prompt.is_empty() {
@@ -571,6 +570,8 @@ pub fn orchestrator_create_schedule(
     let target = if req.target_agent.trim().is_empty() { "workspace" } else { req.target_agent.trim() }
     let created_by = if req.created_by.trim().is_empty() { "agent" } else { req.created_by.trim() }
     let task = ScheduledTask {
+        permission_ceiling: if caller.run_id == 0 { "full-access" } else { caller.effective_permission_mode.clone() }
+        provider_id: if caller.provider_id.is_empty() { orchestrator_active_provider_id(o) } else { caller.provider_id.clone() }
         id: id.clone()
         project_id: prof.id
         project_path: prof.path
@@ -588,7 +589,7 @@ pub fn orchestrator_create_schedule(
         created_by
     }
     o.schedules.push(task.clone())
-    save_schedules_disk(o.home_dir, o.schedules)
+    record_save(mut o.logs, "schedules", save_schedules_disk(o.home_dir, o.schedules))
     o.logs.push("⏰ Scheduled ($kind): $eff_title")
     o.store.revision += 1u64
     Result.Ok(move task)
@@ -599,7 +600,7 @@ pub fn orchestrator_cancel_schedule(mut o: Orchestrator, id: str) -> Result<Sche
         if o.schedules[i].id == id {
             o.schedules[i].status = "cancelled"
             let out = o.schedules[i].clone()
-            save_schedules_disk(o.home_dir, o.schedules)
+            record_save(mut o.logs, "schedules", save_schedules_disk(o.home_dir, o.schedules))
             o.logs.push("⏰ Cancelled schedule: ${out.title}")
             o.store.revision += 1u64
             return Result.Ok(move out)
@@ -620,7 +621,7 @@ pub fn orchestrator_list_schedules(o: Orchestrator, include_inactive: bool) -> V
 
 /// Checks all active schedules against `now_unix` and dispatches any due tasks
 /// into their target agent or project workspace queue. Returns the number fired.
-pub fn orchestrator_tick_schedules(mut o: Orchestrator, now_unix: u64) -> u64 needs { std.sys.Fs, AgentRunner } {
+pub fn orchestrator_tick_schedules(mut o: Orchestrator, now_unix: u64) -> u64 needs { std.sys.Fs } {
     if now_unix == 0u64 || o.schedules.is_empty() {
         return 0u64
     }
@@ -671,10 +672,7 @@ pub fn orchestrator_tick_schedules(mut o: Orchestrator, now_unix: u64) -> u64 ne
                 mode: "queue"
             })
         } else {
-            let _ = orchestrator_submit_message(mut o, PromptReq {
-                prompt: body
-                mode: "queue"
-            })
+            enqueue_followup(mut o, sc.project_id, sc.provider_id, sc.permission_ceiling, body)
         }
         let _ = orchestrator_notify_user(mut o, NotifyUserReq {
             title: "Scheduled: ${sc.title}"
@@ -687,7 +685,7 @@ pub fn orchestrator_tick_schedules(mut o: Orchestrator, now_unix: u64) -> u64 ne
     }
 
     if fired > 0u64 {
-        save_schedules_disk(o.home_dir, o.schedules)
+        record_save(mut o.logs, "schedules", save_schedules_disk(o.home_dir, o.schedules))
         o.store.revision += 1u64
     }
     fired

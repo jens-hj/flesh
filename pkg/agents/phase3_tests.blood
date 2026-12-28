@@ -1,0 +1,433 @@
+namespace flesh.agents
+
+test "capability contract and legacy planning preserve permission ceilings" {
+    let catalog = builtin_provider_catalog()
+    assert catalog.len()==20
+    for def in catalog {
+        let c = def.capabilities
+        assert c.enforces_permissions==def.enforces_permissions
+        if def.driver=="acp" { assert c.supports_acp_fs && c.supports_acp_terminal && c.supports_mid_turn_steer && c.supports_warm_session }
+        if def.id=="claude" { assert c.supports_image_blocks && c.model_options[1].key=="fast_mode" }
+        if def.id=="codex" { assert !c.supports_warm_session && c.model_options[1].key=="service_tier" }
+    }
+    let old = normalized_settings(std.json.decode<HarnessSettings>(r#"{"permission_mode":"plan"}"#)?)
+    assert old.interaction_mode=="plan" && old.runtime_mode=="supervised"
+    let modern = normalized_settings(HarnessSettings { interaction_mode: "plan", runtime_mode: "auto" })
+    assert modern.permission_mode=="plan" && modern.runtime_mode=="auto"
+    assert clamp_permission_mode("auto","supervised")=="supervised"
+    let r = AgentRequest { kind: .Claude, prompt: "go", cwd: "/tmp", runtime_mode: "supervised" }
+    normalize_request(mut r)
+    assert r.permission_mode=="supervised" && claude_boot_args(r).contains("default")
+}
+
+test "ACP config choices are negotiated and only changed options are sent" {
+    let req = acp_req("supervised")
+    req.model_options = [KeyValueOption { key: "thinking", value: "deep" }]
+    let t = acp_turn_new(req)
+    let wire = acp_talk(mut t,[
+        r#"{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true}}}}"#
+        r#"{"id":2,"result":{"sessionId":"a","configOptions":[{"id":"thinking","name":"Thinking","currentValue":"low","options":[{"name":"Deep","value":"deep"}]}]}}"#
+    ])
+    assert t.meta.can_image && wire.contains("session/set_config_option") && wire.contains("deep")
+    assert acp_talk(mut t,[r#"{"id":3,"result":{}}"#]).contains("session/prompt")
+    acp_choose_model(mut t)
+    assert !acp_talk(mut t,[]).contains("set_config_option")
+}
+
+const WARM_AGENT: str = r#"#!/usr/bin/env python3
+import json,sys,os
+def send(x): print(json.dumps(x),flush=True)
+for line in sys.stdin:
+    with open('frames','a') as f: f.write(line)
+    x=json.loads(line)
+    method=x.get("method")
+    if method=="initialize": send({"id":x["id"],"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":True}}}})
+    elif method=="session/new": send({"id":x["id"],"result":{"sessionId":"a"}})
+    elif method=="session/prompt":
+        rid=x["id"]
+        text=x["params"]["prompt"][0]["text"]
+        send({"method":"session/update","params":{"sessionId":"a","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}})
+        if text!="wait": send({"id":rid,"result":{"stopReason":"end_turn"}})
+    elif method=="session/cancel": send({"id":rid,"result":{"stopReason":"cancelled"}})
+    elif x.get("type")=="user":
+        assert "--replay-user-messages" in sys.argv and "--input-format" in sys.argv
+        send({"type":"result","result":"stale"})
+        send(x)
+        text=x["message"]["content"][-1]["text"]
+        if text=="fail":
+            send({"type":"result","is_error":True,"errors":["quota exceeded"]})
+            continue
+        send({"type":"assistant","message":{"content":[{"type":"text","text":text}]}})
+        if text!="wait": send({"type":"result","subtype":"success","result":text,"session_id":"abc"})
+    elif x.get("type")=="control_request":
+        assert x["request"]["subtype"]=="interrupt"
+        send({"type":"result","subtype":"interrupted","is_error":False})
+"#
+
+fn test_warm_turn(req: AgentRequest,steer: bool) -> (u32,AgentRunResult) needs { std.tasks.Tasks, AgentRunner } {
+    let ch = std.sync.Channel.new<RunMsg>(32)
+    defer std.sync.Channel.release(move ch)
+    let io = RunIo { sink: ch.sink(), cancel_gen: std.sync.Shared.new_atomic<u64>(0), expected_gen: 0 }
+    defer io.release()
+    scope {
+        let run = fork { AgentRunner.run_io(req,io) }
+        let pid: u32 = 0
+        loop {
+            let msg = ch.recv_timeout(3000000000) catch { std.sync.RecvTimeoutError.Timeout | std.sync.RecvTimeoutError.Closed => break }
+            if msg is .Spawned { pid: p, .. } { pid = p }
+            if msg is .Frame { text, final_frame, .. } {
+                if final_frame { break }
+                if steer && text.contains("wait") {
+                    std.sync.Shared.with(io.steer_inbox,{ a => a.store(1,std.sync.Ordering.Release) })
+                    std.sync.Shared.with(io.cancel_gen,{ a => a.store(1,std.sync.Ordering.Release) })
+                }
+            }
+        }
+        (pid,run.join_ok())
+    }
+}
+
+@timeout(ms: 30000)
+test "warm Claude and ACP steer on one PID, skip setup, transport image blocks and evict" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let dir = std.r#test.TempDir.with_prefix("warm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = dir.join("agent")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(script),.ReadWriteCreateNew,448u32)?
+        let saved = (try std.sys.Fs.write_all(fd,WARM_AGENT)).is_ok()
+        std.sys.Fs.close(move fd)?
+        assert saved
+        std.sys.write_text("$root/test.png","abc")?
+        let state = std.sync.Shared.new_mutex(Orchestrator { projects: [] })
+        defer std.sync.Shared.release_mutex(move state)
+        let pool = std.sync.Shared.new_mutex(WarmSessionPool {})
+        defer { std.sync.Shared.release_mutex_with(move pool,{ move p => close_session_pool(move p) }) }
+        provide { RunObserver.None, SessionCache.Live(pool,state), AgentRunner.Live(std.sys.Env.vars()) } {
+            for id in ["claude","test-acp"] {
+                let req = AgentRequest { kind: .Claude, provider_id: id.clone(), thread_id: "one", cwd: root.clone(),
+                    binary_command: script.clone(), acp_command: script.clone(), prompt: "wait", timeout_ms: 5000,
+                    attachments: [AttachmentRef { id: "img", name: "test.png", mime: "image/png", is_image: true, path: "$root/test.png" }] }
+                normalize_request(mut req)
+                let (epoch,_) = AgentRunner.prepare_session(req)
+                req.session_epoch = epoch
+                req.run_token = "unit-run-private"
+                let (pid,first) = test_warm_turn(req,true)
+                assert first.interrupted && pid>0 && AgentRunner.session_cached(req.run_token)
+                let (_,token) = AgentRunner.prepare_session(req)
+                assert token==req.run_token
+                req.prompt = "redirect"
+                let (pid2,result) = test_warm_turn(req,false)
+                assert result.ok && pid==pid2 && result.stdout=="redirect"
+                let _ = AgentRunner.prepare_session(req)
+                let (pid3,again) = test_warm_turn(req,false)
+                assert again.ok && pid3==pid
+                if id=="claude" {
+                    req.prompt = "fail"
+                    let _ = AgentRunner.prepare_session(req)
+                    let (_,failed) = test_warm_turn(req,false)
+                    assert !failed.ok && failed.stderr=="quota exceeded" && !AgentRunner.session_cached(req.run_token)
+                }
+                req.runtime_mode = "auto"
+                let (_,fresh) = AgentRunner.prepare_session(req)
+                assert fresh.is_empty() && !AgentRunner.session_cached(req.run_token)
+            }
+        }
+        let log = std.sys.Fs.read_text("$root/frames")?
+        assert log.split("initialize").len()==2 && log.split("session/new").len()==2
+        assert log.contains("session/cancel") && log.contains("flesh-int-1")
+        assert log.contains("media_type") && log.contains("mimeType") && log.contains("YWJj")
+    }
+}
+
+fn test_client(mut t: AcpTurn,mut terms: Vec<AcpTerminal>,method: str,fields: str,decision: str) -> str needs { std.sys.Fs,std.sys.Process } {
+    if !method.is_empty() {
+        let frame = "{\"id\":21,\"method\":\"$method\",\"params\":{\"sessionId\":\"s1\",$fields}}"
+        acp_turn_feed_line(mut t,frame)
+    }
+    acp_client_tick(mut t,mut terms,[],{ (p: AcpPermission) -> (str,str) =>
+        if p.title=="Approve file edit" { assert p.reason.contains("@@") && p.reason.contains("+new") }
+        ("prompt","")
+    },{ (_: str) -> str => decision.clone() })
+    acp_talk(mut t,[])
+}
+
+test "ACP files guard roots and symlinks, page reads and revalidate approved unified diffs" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let dir = std.r#test.TempDir.with_prefix("acp-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/repo")?
+        std.sys.Fs.make_dir_all("$root/link")?
+        std.sys.write_text("$root/repo/file","one\ntwo\nthree\n")?
+        let link = std.sys.command("ln")
+        link.args = ["-s","../link","$root/repo/escape"]
+        let _ = std.sys.Process.run(link)?
+        let t = acp_prompting("supervised")
+        t.cwd = "$root/repo"
+        t.workspace_dirs = ["$root/link"]
+        assert client_path(t,"$root/link/ok",false).is_some() && client_path(t,"$root/link",true).is_none()
+        let terms = Vec.new_linear<AcpTerminal>()
+        defer { for term in move terms { close_terminal(move term) } }
+        for path in ["../outside",".git/config",".ssh/key","hidden-secrets.env","escape/test"] {
+            assert test_client(mut t,mut terms,"fs/read_text_file","\"path\":\"$path\"","").contains("-32602")
+        }
+        assert test_client(mut t,mut terms,"fs/read_text_file",r#""path":"file","line":2,"limit":1"#,"").contains("two\\n")
+        let fields = r#""path":"file","content":"new\n""#
+        assert test_client(mut t,mut terms,"fs/write_text_file",fields,"").is_empty()
+        assert t.pending_ops.len()==1 && std.sys.Fs.read_text("$root/repo/file")?.starts_with("one")
+        assert test_client(mut t,mut terms,"","","approved_once").contains("result")
+        assert std.sys.Fs.read_text("$root/repo/file")?=="new\n" && t.parser.activities[0].kind=="edit"
+        t.permission_mode = "plan"
+        assert test_client(mut t,mut terms,"fs/write_text_file",fields,"").contains("-32001")
+    }
+}
+
+test "terminal wait returns immediately, kill resolves waiters and release frees the slot" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let t = acp_prompting("plan")
+        t.cwd = "/tmp"
+        let terms = Vec.new_linear<AcpTerminal>()
+        defer { for term in move terms { close_terminal(move term) } }
+        let cmd = r#""command":"sleep","args":["20"]"#
+        assert test_client(mut t,mut terms,"terminal/create",cmd,"").contains("-32001")
+        t.permission_mode = "accept-edits"
+        assert test_client(mut t,mut terms,"terminal/create",cmd,"").is_empty()
+        assert test_client(mut t,mut terms,"","","approved_once").contains("term-1")
+        let tid = r#""terminalId":"term-1""#
+        assert test_client(mut t,mut terms,"terminal/wait_for_exit",tid,"").is_empty()
+        assert test_client(mut t,mut terms,"terminal/output",tid,"").contains("truncated")
+        assert test_client(mut t,mut terms,"terminal/kill",tid,"").contains("exitCode")
+        assert test_client(mut t,mut terms,"terminal/release",tid,"").contains("result")
+        assert terms.is_empty_linear()
+    }
+}
+
+test "registry validates package specs and refuses unsigned binary entries" {
+    assert registry_spec_valid("npx","@agentclientprotocol/codex-acp@1.2.3")
+    assert registry_spec_valid("uvx","my-agent==1.0")
+    for bad in ["-c","./path","../dir","agent@https://bad","evil;sh","name with spaces","git+ssh://site","a@1@2","@/a","--yes","a@"] {
+        assert !registry_spec_valid("npx",bad) && !registry_spec_valid("uvx",bad)
+    }
+    let raw = r#"{"agents":[{"id":"demo","name":"Demo","version":"1.0","distribution":{"binary":{"linux-x86_64":{"cmd":"./agent","archive":"https://example.invalid/demo"}},"npx":{"package":"@scope/demo@1.0","args":["acp"]}}}]}"#
+    let entries = registry_parse(raw,"linux-x86_64")
+    assert entries.len()==1 && entries[0].distributions.len()==1
+    assert registry_search(offline_registry(),"cdx")[0].id=="codex-acp"
+    provide { std.sys.Host } {
+        let .Some(cfg) = registry_install("/tmp",entries[0],"npx") else { assert false }
+        assert cfg.id=="acp-demo" && cfg.command=="npx" && cfg.args[1]=="@scope/demo@1.0" && cfg.args[2]=="acp"
+    }
+}
+
+test "MCP project overrides, provider filters, private files and injection" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let http = McpServer { id: "docs", url: "https://example.invalid/mcp",
+            headers: [KeyValueOption { key: "Authorization", value: "Bearer $${secret:DOCS}" }] }
+        assert mcp_save(home,McpUpdate { server: .Some(http), secrets: [KeyValueOption { key: "DOCS", value: "private-token" }] })
+        let local = McpServer { id: "tools", command: "node", args: ["file.js"],
+            env: [KeyValueOption { key: "ACCESS_TOKEN", value: "secret-value" },KeyValueOption { key: "REGION", value: "$${env:REGION}" }] }
+        assert mcp_save(home,McpUpdate { project_id: "a", server: .Some(local) })
+        let env: Vec<(str,str)> = [("REGION","west")]
+        let config = std.sys.Fs.read_text("$home/.config/flesh/mcp-servers.json")?
+        assert !config.contains("private-token") && !config.contains("secret-value")
+        assert std.os.windows() || registry_run("stat",["-c","%a","$home/.config/flesh/mcp-secrets.json"],1024,2) == .Some("600\n")
+        assert effective_mcp_servers(home,"b","claude",env).len()==1
+        let servers = effective_mcp_servers(home,"a","codex",env)
+        assert servers.len()==2 && servers[0].headers[0].value=="Bearer private-token"
+        assert servers[1].env[0].value=="secret-value" && servers[1].env[1].value=="west"
+        let req = AgentRequest { kind: .Codex, cwd: home.clone(), prompt: "go", mcp_servers: servers.clone(), daemon_url: "http://localhost", run_token: "unit-run-private" }
+        let args = std.text.join(build_command(req).args," ")
+        assert !args.contains("secret-value") && !args.contains("private-token") && args.contains("env_http_headers") && args.contains("env_vars")
+        let .Some(child_env) = acp_child_env([],run_environment(req)) else { assert false }
+        assert child_env.contains("ACCESS_TOKEN=secret-value")
+        assert !redact_run(req,"Bearer private-token secret-value").contains("secret-value")
+        assert !redact_run(req,"private-token").contains("private-token")
+        req.kind = .Claude
+        assert mcp_config_body(req).contains("Bearer private-token") && mcp_config_body(req).contains("flesh")
+        let turn = acp_turn_new(req)
+        let frame = flesh.a2ui.json_encode_val(acp_session_params(turn,""))
+        assert frame.contains("tools") && !frame.contains("docs")
+        turn.meta.can_http_mcp = true
+        assert flesh.a2ui.json_encode_val(acp_session_params(turn,"")).contains("docs")
+        req.kind = .Antigravity
+        req.mcp_config = "/tmp/config"
+        assert build_command(req).args[1].contains("--settings") && mcp_config_body(req).contains("serverUrl")
+        assert mcp_save(home,McpUpdate { id: "docs", project_id: "a", action: "toggle", enabled: false })
+        assert effective_mcp_servers(home,"a","claude",env).len()==1 && effective_mcp_servers(home,"b","claude",env).len()==1
+        assert mcp_save(home,McpUpdate { id: "docs", action: "delete" })
+        assert effective_mcp_servers(home,"b","claude",env).is_empty()
+    }
+}
+
+test "MCP stdio probe initializes then counts tools" {
+    provide { std.sys.Host } {
+        let script = r#"
+import json,sys
+for method in ('initialize','notifications/initialized','tools/list'):
+    req=json.loads(sys.stdin.readline())
+    assert req['method']==method
+    if 'id' in req: print(json.dumps({'id':req['id'],'result':{'tools':[{},{}]}}),flush=True)
+"#
+        assert mcp_probe_stdio(McpServer { id: "demo", command: "python3", args: ["-c",script] },[])==.Some(2)
+    }
+}
+
+test "LRU evicts the oldest idle process, revokes its grant, and sweeps expired sessions" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let state = std.sync.Shared.new_mutex(Orchestrator { projects: [] })
+        defer std.sync.Shared.release_mutex(move state)
+        let pool = std.sync.Shared.new_mutex(WarmSessionPool {})
+        defer { std.sync.Shared.release_mutex_with(move pool,{ move p => close_session_pool(move p) }) }
+        provide { SessionCache.Live(pool,state) } {
+            for i in 0u64..17u64 {
+                let req = AgentRequest { kind: .Claude, provider_id: "claude", binary_command: "cat", prompt: "test",
+                    thread_id: "t$i", cwd: "/tmp", run_token: "unit-$i", session_epoch: 1 }
+                let child = acp_spawn("cat",[],.None,"/tmp")?
+                std.sync.Shared.with_mutex(state,{ mut o =>
+                    o.run_grants.push(RunGrant { token: req.run_token.clone(), scope: RunScope { thread_id: req.thread_id.clone() } })
+                })
+                park_session(WarmSession { key: session_key(req), fingerprint: session_fingerprint(req), child: move child,
+                    pipe: acp_pipe_new(), token: req.run_token.clone(), epoch: 1 })
+            }
+            assert !SessionCache.cached("unit-0") && SessionCache.cached("unit-1")
+            assert std.sync.Shared.with_mutex(state,{ o => o.run_grants.len() })==16
+            SessionCache.evict("t4",false)
+            assert !SessionCache.cached("unit-4") && SessionCache.cached("unit-5")
+            std.sync.Shared.with_mutex(pool,{ mut p => p.idle_ttl_ns = 0 })
+            SessionCache.evict("",true)
+            assert std.sync.Shared.with_mutex(state,{ o => o.run_grants.is_empty() })
+        }
+    }
+}
+
+test "ACP mediated modes honor local settings while restricted prompts stay blocked" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new(["/work"])
+        o.settings.runtime_mode = "supervised"
+        let prompt = PromptReq { agent: "goose", prompt: "inspect" }
+        assert !restricted_prompt_allowed(o,prompt)
+        let _ = orchestrator_submit_message(mut o,prompt)
+        let .Some(job) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert job.req.permission_mode=="supervised" && job.req.interaction_mode=="default"
+    }
+}
+
+test "binary registry extraction verifies SHA-256 and ignores unrelated archive paths" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let dir = std.r#test.TempDir.with_prefix("acp-archive")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        // Replace only the HTTPS download with a local zip fixture.
+        let fixture = r#"
+import hashlib,io,sys,subprocess,zipfile
+data=io.BytesIO()
+with zipfile.ZipFile(data,'w') as archive:
+    archive.writestr('agent',b'test-content')
+    archive.writestr('../escape',b'unsafe')
+def download(args,**kwargs):
+    with open(args[args.index('-o')+1],'wb') as f: f.write(data.getvalue())
+subprocess.run=download
+sys.argv[5]=hashlib.sha256(data.getvalue()).hexdigest() if sys.argv[5]=='ok' else '0'*64
+"#
+        let base = "$home/.local/share/flesh/acp"
+        for check in ["wrong","ok"] {
+            let cmd = std.sys.command("python3")
+            cmd.args = ["-I","-c","$fixture\n$REGISTRY_EXTRACT",base.clone(),"demo","1","https://example.invalid",check.clone(),"./agent"]
+            let res = std.sys.run_bytes(cmd,65536)?
+            assert (exit_code_of(res.status)==0)==(check=="ok")
+            assert std.sys.Fs.exists("$base/demo/1/agent")? == (check=="ok")
+        }
+        assert std.sys.Fs.read_text("$base/demo/1/agent")?=="test-content"
+        assert !std.sys.Fs.exists("$base/demo/escape")? && !std.sys.Fs.exists("$base/demo/1/escape")?
+        assert registry_uninstall(home,"demo") && !std.sys.Fs.exists("$base/demo")?
+    }
+}
+
+test "wire decoding precedes redaction, Claude waits for replay and reports errors" {
+    let req = AgentRequest { kind: .Claude, cwd: "/tmp", prompt: "go", mcp_servers: [
+        McpServer { id: "local", command: "node", env: [
+            KeyValueOption { key: "DEBUG", value: "false" }, KeyValueOption { key: "NODE_ENV", value: "production" }
+        ] }
+    ] }
+    assert redact_run(req,"false production")=="false production"
+    let pipe = acp_pipe_new()
+    let t = AcpTurn { parser: stream_parser_for(req), claude: true, replay: "turn2", private_env: mcp_private_env(req) }
+    acp_feed_bytes(mut pipe,mut t,"{\"type\":\"result\",\"result\":\"old\"}\n{\"type\":\"user\",\"uuid\":\"turn2\"}\n")
+    assert t.step!=.Done && t.parser.stream_text.is_empty()
+    acp_feed_bytes(mut pipe,mut t,"{\"type\":\"result\",\"is_error\":false,\"result\":\"production\"}\n")
+    assert t.step==.Done && t.parser.run_error.is_empty() && t.parser.stream_text=="production"
+    stream_parser_feed_line(mut t.parser,r#"{"type":"result","is_error":true,"errors":["quota"]}"#)
+    assert t.parser.run_error=="quota"
+    let a = acp_prompting("supervised")
+    a.private_env = [AcpEnvVar { name: "TOKEN", value: "production", sensitive: true }]
+    acp_feed_bytes(mut pipe,mut a,"{\"id\":2,\"method\":\"fs/write_text_file\",\"params\":{\"sessionId\":\"s1\",\"content\":\"production\"}}\n")
+    assert jv_obj_str(acp_sub(a.client_requests[0],"params"),"content")=="production"
+}
+
+test "ACP cancellation settles pending client calls and terminal waiters" {
+    provide { std.sys.Host } {
+        let t = acp_prompting("auto")
+        let terms = Vec.new_linear<AcpTerminal>()
+        terms.push_linear(AcpTerminal { id: "one", child: .None, waiters: [.Int(123)] })
+        acp_turn_feed_line(mut t,r#"{"id":2,"method":"fs/write_text_file","params":{"sessionId":"s1"}}"#)
+        t.pending_ops.push(AcpPending { frame: acp_obj([acp_field("id",.Int(3))]), prompt_id: "p", original: "" })
+        acp_turn_cancel(mut t)
+        cancel_terminals(mut t,mut terms)
+        let wire = acp_talk(mut t,[r#"{"id":4,"method":"terminal/release","params":{"sessionId":"s1"}}"#])
+        assert t.pending_ops.is_empty() && t.client_requests.is_empty() && terms.is_empty_linear()
+        assert wire.contains("137") && wire.contains("123") && wire.contains("Cancelled") && wire.contains("\"id\":4")
+        for term in move terms { close_terminal(move term) }
+    }
+}
+
+test "ACP respects canonical roots and preserves private and executable file modes" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.with_prefix("acp-mode")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/real/repo")?
+        let link = std.sys.command("ln")
+        link.args = ["-s","real","$root/alias"]
+        let _ = std.sys.Process.run(link)?
+        let t = acp_prompting("auto")
+        t.cwd = "$root/alias/repo"
+        let terms = Vec.new_linear<AcpTerminal>()
+        defer { for term in move terms { close_terminal(move term) } }
+        for mode in [0o600u32,0o755] {
+            let path = "$root/real/repo/test"
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.ReadWriteCreateNew,mode)?
+            std.sys.Fs.close(move fd)?
+            assert test_client(mut t,mut terms,"fs/write_text_file",r#""path":"test","content":"production""#,"").contains("result")
+            assert std.sys.Fs.read_text(path)?=="production"
+            assert (std.sys.Fs.stat(path)?.mode & 0o777u16).to_u32()==mode
+            std.sys.Fs.remove(path)?
+        }
+    }
+}
+
+test "MCP env templates protect mixed literals and plain settings remain public" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mixed-env")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let server = McpServer { id: "local",command: "node",env: [
+            KeyValueOption { key: "DEBUG",value: "false" },KeyValueOption { key: "NODE_ENV",value: "production" },
+            KeyValueOption { key: "HEADER",value: "prefix-$${env:KEY}" }
+        ] }
+        assert mcp_save(home,McpUpdate { server: .Some(server) })
+        assert !std.sys.Fs.read_text("$home/.config/flesh/mcp-servers.json")?.contains("prefix-")
+        let servers = effective_mcp_servers(home,"","claude",[("KEY","value")])
+        assert servers.len()==1 && servers[0].sensitive_keys==["HEADER"] && servers[0].env[2].value=="prefix-value"
+        assert mcp_save(home,McpUpdate { id: "local",action: "delete" })
+        assert std.sys.Fs.read_text("$home/.config/flesh/mcp-secrets.json")?.trim()=="[]"
+    }
+}

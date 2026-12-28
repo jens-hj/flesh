@@ -1,0 +1,65 @@
+namespace flesh.terminal
+
+test "VT dirty rows include packed style and client generation" {
+    let t = vt.Terminal.new(3,40)
+    let s = vt.Snapshot.empty()
+    t.feed_str("keep")
+    t.snapshot_into(mut s)
+    assert screen_json(s,"title",false,1,true).contains("\"lines\":[")
+    t.clear_dirty()
+    t.feed_str("\r\n\u{1b}[31;44;4mnew")
+    t.snapshot_into(mut s)
+    let delta = screen_json(s,"",true,2,false)
+    assert delta.contains("\"prev_gen\":1") && delta.contains("\"pwd\":true")
+    assert delta.contains("\"i\":1") && !delta.contains("keep")
+    assert delta.contains("\"new\"") && delta.contains("\"bg\":[[0,3,")
+    let _ = flesh.a2ui.parse_json_val(delta)?
+    let req = flesh.a2ui.parse_json_val(r#"{"key":{"key":"c","mods":{"ctrl":true},"action":"press"}}"#)?
+    let .Some(.Key(ev)) = command("input",req) else { assert false
+        return }
+    assert t.encode_key(ev,.Both).view_of()[0]==3
+    assert command("input",flesh.a2ui.parse_json_val(r#"{"data_b64":"!!!"}"#)?).is_none()
+    assert command("resize",flesh.a2ui.parse_json_val(r#"{"rows":0,"cols":100}"#)?).is_none()
+}
+
+layer TestFrames(out: std.sync.Channel<str>): Frames {
+    fn send(id: str,event: str,data: str) { let _ = out.try_send("$id/$event $data") }
+}
+
+fn next_frame(out: std.sync.Channel<str>,match_text: str) -> str {
+    for _i in 0..50 {
+        if out.recv_timeout(100000000) is .Ok(frame) && frame.contains(match_text) { return frame }
+    }
+    ""
+}
+
+test "real PTY reader resizes, echoes, masks canonical password entry and reaps on exit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+        if std.os.windows() { return }
+        let m = TerminalManager.new(2)
+        defer m.release()
+        let out = std.sync.Channel.new<str>(64)
+        defer std.sync.Channel.release(move out)
+        provide { TestFrames(out), Sessions.Live(m) } {
+            let args = flesh.a2ui.parse_json_val(r#"{"rows":4,"cols":50,"command":"echo ready; read a; stty size; stty -echo; echo password; read b; stty echo; echo done"}"#)?
+            scope {
+                let readers = fork { m.run("/bin/sh") }
+                defer { m.shutdown()
+                    readers.join_ok() }
+                assert Sessions.open("a","t","/tmp",args)==200
+                assert next_frame(out,"ready").contains("a/full")
+                assert Sessions.send("a",.Resize(pty.WinSize.new(8,60)))==200
+                assert Sessions.send("a",.Write(std.bytes.of_str("hello\n")))==200
+                let prompt = next_frame(out,"\"pwd\":true")
+                assert prompt.contains("8 60") && prompt.contains("hello")
+                assert Sessions.send("a",.Write(std.bytes.of_str("secret-value\n")))==200
+                let last = next_frame(out,"done")
+                assert !last.is_empty() && !last.contains("secret-value")
+                assert next_frame(out,"a/exit").contains("\"exit_code\":0")
+                Sessions.refresh("a")
+                assert next_frame(out,"a/full").contains("done")
+                assert Sessions.list()=="[]"
+            }
+        }
+    }
+}

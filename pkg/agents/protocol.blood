@@ -1,5 +1,24 @@
 namespace flesh.agents
 
+pub const DAEMON_VERSION: str = "0.1.7"
+
+/// Never serialized. Only the daemon issues and revokes these capabilities.
+@derive(Eq)
+pub struct RunScope {
+    pub thread_id: str = ""
+    pub run_id: u64 = 0
+    pub provider_id: str = ""
+    pub project_id: str = ""
+    pub agent_id: str = ""
+    pub effective_permission_mode: str = "plan"
+    pub expires_at: u64 = 0
+}
+
+pub struct RunGrant {
+    pub token: str
+    pub scope: RunScope
+}
+
 @derive(Copy, Eq)
 pub enum AgentKind {
     Claude
@@ -137,6 +156,9 @@ pub struct HarnessSettings {
     pub opencode_models: Vec<ModelOption> = []
     pub effort_level: str = "high"
     pub permission_mode: str = "plan"
+    pub interaction_mode: str = "default"
+    pub runtime_mode: str = ""
+    pub model_options: Vec<KeyValueOption> = []
     pub pipe_slash_commands: bool = true
     pub inject_a2ui_prompt: bool = true
     pub body_font: str = "ibm-plex-sans"
@@ -177,6 +199,7 @@ pub fn effort_label(level: str) -> str {
 pub fn permission_short_label(mode: str) -> str {
     match mode {
         "plan" => "Plan"
+        "supervised" => "Supervised"
         "accept-edits" => "Accept edits"
         "auto" => "Auto"
         "full-access" => "Full access"
@@ -451,6 +474,21 @@ pub struct UploadAttachmentReq {
 
 @derive(Eq)
 pub struct AgentRequest {
+    pub warm_prompt: Option<str> = .None
+    pub history: Vec<ChatTurn> = []
+    pub run_id: str = ""
+    pub thread_id: str = ""
+    pub daemon_url: str = ""
+    pub run_token: str = ""
+    pub project_id: str = ""
+    pub agent_id: str = ""
+    pub mcp_config: str = ""
+    pub attachment_dir: str = ""
+    pub workspace_dirs: Vec<str> = []
+    pub mcp_servers: Vec<McpServer> = []
+    pub binary_command: str = "claude"
+    pub session_epoch: u64 = 0
+    pub isolated_session: bool = false
     pub kind: AgentKind
     pub cwd: str
     pub prompt: str
@@ -458,6 +496,9 @@ pub struct AgentRequest {
     pub model: str = ""
     pub effort_level: str = "high"
     pub permission_mode: str = "plan"
+    pub interaction_mode: str = "default"
+    pub runtime_mode: str = ""
+    pub model_options: Vec<KeyValueOption> = []
     pub pipe_slash_commands: bool = true
     pub timeout_ms: u64 = 0
     pub attachments: Vec<AttachmentRef> = []
@@ -508,6 +549,7 @@ pub struct SetGoalReq {
 
 @derive(std.Json, Eq)
 pub struct ProjectLink {
+    pub owner_root: bool = false
     pub id: str
     pub label: str
     /// "dir" (local directory) | "repo" (remote git repo) | "url" (web/docs/API) | "ref" (other external source)
@@ -542,6 +584,12 @@ pub struct ActivityItem {
 
 @derive(std.Json, Eq)
 pub struct CitationRef {
+    pub kind: str = "text"
+    pub path: str = ""
+    pub line_start: u64 = 0
+    pub line_end: u64 = 0
+    pub side: str = ""
+    pub rev: str = ""
     pub id: str
     pub source: str = "agent"
     pub text: str
@@ -550,6 +598,11 @@ pub struct CitationRef {
 
 @derive(std.Json, Eq)
 pub struct QueuedMessage {
+    /// Bound once at enqueue. Only legacy records may omit it.
+    pub project_id: str = ""
+    /// Fixed on dequeue so a settings change cannot attach an isolated result.
+    pub isolated_session: bool = false
+    pub private_delivery: bool = false
     pub permission_ceiling: str = "full-access"
     pub id: u64
     pub prompt: str
@@ -602,6 +655,10 @@ pub struct QuestionAnswer {
 /// Secret plaintext is NEVER stored in this struct, logs, chat history, or WorkspaceSnapshot.
 @derive(std.Json, Eq)
 pub struct UserPromptItem {
+    pub thread_id: str = ""
+    pub run_id: u64 = 0
+    pub permission_ceiling: str = "full-access"
+    pub provider_id: str = ""
     pub id: str
     pub project_id: str = ""
     pub project_path: str = ""
@@ -656,6 +713,8 @@ pub struct RevokeApprovalRuleReq {
 
 @derive(std.Json, Eq)
 pub struct ScheduledTask {
+    pub permission_ceiling: str = "full-access"
+    pub provider_id: str = ""
     pub id: str
     pub project_id: str = ""
     pub project_path: str = ""
@@ -749,6 +808,12 @@ pub struct AgentRunResult {
 }
 
 pub shareable service AgentRunner {
+    fn mcp_servers(_home: str,_req: AgentRequest) -> Vec<McpServer> { [] }
+    fn prepare_session(_req: AgentRequest) -> (u64,str) { (0,"") }
+    fn abandon_session(_req: AgentRequest) {}
+    fn evict_sessions(_thread: str, _sweep: bool) {}
+    fn session_cached(_token: str) -> bool { false }
+    fn run_io(req: AgentRequest, io: RunIo) -> AgentRunResult
     fn run(req: AgentRequest) -> AgentRunResult
     fn run_cancelable(
         req: AgentRequest,
@@ -781,7 +846,7 @@ pub shareable service AgentRunner {
         auth_method_id: str,
     ) -> ProviderProbeResp
     fn list_models(kind: AgentKind) -> Vec<ModelOption>
-    fn create_worktree(repo_hint: str, wt_path: str, branch: str) -> Result<str, str>
+    fn create_worktree(repo_hint: str, wt_path: str, branch: str, base_ref: str) -> Result<str, str>
 }
 
 fn stub_run_result(req: AgentRequest) -> AgentRunResult {
@@ -826,6 +891,9 @@ fn stub_run_cancelable(
 }
 
 pub layer AgentRunner.Stub: AgentRunner {
+    fn run_io(req: AgentRequest, io: RunIo) -> AgentRunResult {
+        stub_run_cancelable(req, io.cancel_gen, io.expected_gen)
+    }
     fn run(req: AgentRequest) -> AgentRunResult {
         stub_run_result(req)
     }
@@ -882,5 +950,101 @@ pub layer AgentRunner.Stub: AgentRunner {
         }
     }
     fn list_models(kind: AgentKind) -> Vec<ModelOption> { models_for_agent(kind) }
-    fn create_worktree(_repo_hint: str, wt_path: str, _branch: str) -> Result<str, str> { .Ok(wt_path.clone()) }
+    fn create_worktree(_repo_hint: str, wt_path: str, _branch: str, _base_ref: str) -> Result<str, str> { .Ok(wt_path.clone()) }
+}
+
+@derive(std.Json, Eq)
+pub struct KeyValueOption {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json, Eq)
+pub struct ModelOptionChoice {
+    pub value: str
+    pub label: str
+}
+
+@derive(std.Json, Eq)
+pub struct ModelOptionSchema {
+    pub key: str
+    pub label: str
+    pub choices: Vec<ModelOptionChoice> = []
+    pub current_value: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct ProviderCapabilities {
+    pub supports_warm_session: bool = false
+    pub supports_mid_turn_steer: bool = false
+    pub supports_native_resume: bool = false
+    pub supports_acp_fs: bool = false
+    pub supports_acp_terminal: bool = false
+    pub supports_image_blocks: bool = false
+    pub supports_mcp_injection: bool = false
+    pub enforces_permissions: bool = false
+    pub model_options: Vec<ModelOptionSchema> = []
+}
+
+fn option_schema(key: str, label: str, values: Vec<str>) -> ModelOptionSchema {
+    let schema = ModelOptionSchema { key: key.clone(), label: label.clone() }
+    for value in values { schema.choices.push(ModelOptionChoice { value: value.clone(), label: value.clone() }) }
+    schema
+}
+
+fn driver_capabilities(driver: str) -> ProviderCapabilities {
+    let acp = driver=="acp"
+    let claude = driver=="claude_cli"
+    let managed = claude || driver=="codex_cli" || driver=="agy_cli"
+    let options: Vec<ModelOptionSchema> = []
+    if managed || driver=="pi_cli" {
+        options.push(option_schema("effort","Reasoning effort",["low","medium","high","xhigh"]))
+    }
+    if claude { options.push(option_schema("fast_mode","Fast mode",["false","true"])) }
+    if driver=="codex_cli" { options.push(option_schema("service_tier","Service tier",["default","fast","flex"])) }
+    ProviderCapabilities {
+        supports_warm_session: acp || claude
+        supports_mid_turn_steer: acp || claude
+        supports_native_resume: managed || driver=="pi_cli" || driver=="opencode_cli" || driver=="amp_cli"
+        supports_acp_fs: acp
+        supports_acp_terminal: acp
+        supports_image_blocks: claude
+        supports_mcp_injection: managed || acp
+        enforces_permissions: managed
+        model_options: options
+    }
+}
+
+fn model_option(options: Vec<KeyValueOption>, key: str) -> str {
+    for opt in options { if opt.key==key { return opt.value.clone() } }
+    ""
+}
+
+// Empty runtime selects the legacy wire contract. Unknown modes fail closed.
+fn legacy_mode(interaction: str, runtime: str, legacy: str) -> str {
+    let mode = if runtime.is_empty() { legacy.clone() } else { runtime.clone() }
+    if interaction!="default" || permission_rank(mode)==0 { "plan" } else { mode }
+}
+
+pub fn normalized_settings(settings: HarnessSettings) -> HarnessSettings {
+    let s = settings.clone()
+    s.permission_mode = legacy_mode(s.interaction_mode,s.runtime_mode,s.permission_mode)
+    if s.permission_mode=="plan" {
+        s.interaction_mode = "plan"
+        if permission_rank(s.runtime_mode)==0 { s.runtime_mode = "supervised" }
+    } else { s.runtime_mode = s.permission_mode.clone() }
+    s
+}
+
+pub fn normalize_request(mut req: AgentRequest) {
+    let mode = legacy_mode(req.interaction_mode,req.runtime_mode,req.permission_mode)
+    req.permission_mode = if req.permission_mode!="plan" && permission_rank(req.permission_mode)<permission_rank(mode) {
+        req.permission_mode.clone()
+    } else { mode }
+    if req.permission_mode=="plan" {
+        req.interaction_mode = "plan"
+        if permission_rank(req.runtime_mode)==0 { req.runtime_mode = "supervised" }
+    } else { req.runtime_mode = req.permission_mode.clone() }
+    let effort = model_option(req.model_options,"effort")
+    if !cli_effort_flag(effort).is_empty() { req.effort_level = effort }
 }

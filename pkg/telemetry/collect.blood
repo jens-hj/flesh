@@ -1,0 +1,165 @@
+namespace flesh.telemetry
+
+pub struct Collector {
+    cpu: Cpu = Cpu {}
+    procs: Map<i64,Proc> = Map.new()
+    disk_at: i64 = 0
+    disk_total: i64 = -1
+    disk_used: i64 = -1
+    nvidia_at: i64 = 0
+    page: i64 = 0
+    branches: Map<str,(i64,str,bool)> = Map.new()
+}
+
+pub struct RunProc {
+    pub id: str
+    pub pid: u32 = 0
+    pub path: str = ""
+}
+
+fn read(path: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text(path) ?? "").trim() }
+
+fn cmd(program: str,args: Vec<str>) -> str needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.timeout_ns = 1000000000
+    let out = std.sys.run_bytes(c,1048576) ?? return ""
+    if out.status!=(std.sys.Exit.Code { code: 0 }) { return "" }
+    (std.text.from_utf8(out.stdout) ?? "").trim()
+}
+
+fn scaled(path: str,scale: i64) -> i64 needs { std.sys.Fs } {
+    let n = number(read(path))
+    if n<0 { -1 } else { n/scale }
+}
+
+pub fn sensors(mut h: HostMetrics,root: str) needs { std.sys.Fs } {
+    for card in std.sys.Fs.list("$root/drm") ?? [] {
+        if !card.name.starts_with("card") || card.name.contains("-") { continue }
+        let dev = "$root/drm/${card.name}/device"
+        let total = scaled("$dev/mem_info_vram_total",1048576)
+        if total<=h.vram_total_mib { continue }
+        h.vram_total_mib = total
+        h.gpu_name = "AMD ${card.name}"
+        h.vram_used_mib = scaled("$dev/mem_info_vram_used",1048576)
+        let busy = number(read("$dev/gpu_busy_percent"))
+        h.gpu_pm = if busy<0 { -1 } else { busy*10 }
+        h.gpu_temp_c = -1
+        h.gpu_power_w = -1
+        for hw in std.sys.Fs.list("$dev/hwmon") ?? [] {
+            let base = "$dev/hwmon/${hw.name}"
+            h.gpu_temp_c = scaled("$base/temp1_input",1000)
+            h.gpu_power_w = scaled("$base/power1_average",1000000)
+        }
+    }
+    for hw in std.sys.Fs.list("$root/hwmon") ?? [] {
+        let base = "$root/hwmon/${hw.name}"
+        let name = read("$base/name")
+        if name=="coretemp" || name=="k10temp" || name=="x86_pkg_temp" {
+            h.cpu_temp_c = std.num.max(h.cpu_temp_c,scaled("$base/temp1_input",1000))
+        }
+    }
+}
+
+fn nvidia(mut h: HostMetrics) -> bool needs { std.sys.Process } {
+    let raw = cmd("nvidia-smi",["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw","--format=csv,noheader,nounits"])
+    for line in raw.lines() {
+        let f = line.split(",")
+        if f.len()!=6 || number(f[3])<=h.vram_total_mib { continue }
+        h.gpu_name = f[0].trim()
+        h.gpu_pm = if number(f[1])<0 { -1 } else { number(f[1])*10 }
+        h.vram_used_mib = number(f[2])
+        h.vram_total_mib = number(f[3])
+        h.gpu_temp_c = number(f[4])
+        h.gpu_power_w = number(f[5].split(".")[0])
+    }
+    !h.gpu_name.is_empty()
+}
+
+fn mac_host(mut h: HostMetrics) needs { std.sys.Process } {
+    let mem = number(cmd("sysctl",["-n","hw.memsize"]))
+    if mem>0 { h.ram_total_mib = mem/1048576 }
+    let page = number(cmd("sysctl",["-n","hw.pagesize"]))
+    let free: i64 = 0
+    for line in cmd("vm_stat",[]).lines() {
+        if line.starts_with("Pages free:") || line.starts_with("Pages inactive:") {
+            free += number(line.split(":")[1].replace(".",""))
+        }
+    }
+    if page>0 && free>0 && mem>=page*free { h.ram_used_mib = (mem-page*free)/1048576 }
+    h.unified_memory = cmd("sysctl",["-n","hw.optional.arm64"])=="1"
+    let stats = cmd("ioreg",["-r","-c","IOAccelerator","-l"]).split("\"Device Utilization %\"=")
+    if stats.len()>1 {
+        let pct = number(stats[1].split(",")[0])
+        if pct>=0 { h.gpu_pm = pct*10 }
+    }
+}
+
+fn branch(mut c: Collector,path: str,now: i64) -> (str,bool) needs { std.sys.Fs } {
+    if path.is_empty() { return ("",false) }
+    if c.branches.lookup(path) is .Some((until,name,wt)) && until>now { return (name,wt) }
+    let dir = "$path/.git"
+    let link = (std.sys.Fs.read_regular_bounded_nofollow(dir,4096) ?? std.bytes.Bytes.new()).to_str() ?? ""
+    let wt = link.starts_with("gitdir: ")
+    if wt {
+        dir = link[8..link.len()].trim()
+        if !dir.starts_with("/") { dir = std.path.join(path,dir) }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/HEAD",4096) ?? std.bytes.Bytes.new()
+    let name = (bytes.to_str() ?? "").trim().replace("ref: refs/heads/","")
+    c.branches.insert(path.clone(),(now+10000,name.clone(),wt))
+    (name,wt)
+}
+
+pub fn sample(mut c: Collector,mut m: MachineTelemetry,home: str,now: i64,runs: Vec<RunProc>) needs { std.sys.Process,std.sys.Fs } {
+    let h = HostMetrics {}
+    if std.os.linux() {
+        let cpu = cpu_stat(read("/proc/stat"))
+        h.cpu_pm = utilization(c.cpu,cpu)
+        meminfo(mut h,read("/proc/meminfo"))
+        if c.nvidia_at<=now && !nvidia(mut h) { c.nvidia_at = now+600000 }
+        sensors(mut h,"/sys/class")
+        let rows: Map<i64,Proc> = Map.new()
+        if !runs.is_empty() {
+            if c.page==0 { c.page = number(cmd("getconf",["PAGESIZE"]))
+                if c.page<=0 { c.page = 4096 } }
+            for entry in std.sys.Fs.list("/proc") ?? [] {
+                if number(entry.name)<=0 { continue }
+                if proc_stat(read("/proc/${entry.name}/stat")) is .Some(p) { rows.insert(p.pid,p) }
+            }
+            for w in mut m.workloads {
+                for r in runs {
+                    if r.id!=w.id { continue }
+                    let (pm,ram) = proc_tree(r.pid.to_i64(),rows,c.procs,cpu.total-c.cpu.total,cpu.cores,c.page)
+                    w.cpu_pm = pm
+                    w.ram_mib = ram
+                }
+            }
+        }
+        c.cpu = cpu
+        c.procs = move rows
+    } else if std.os.macos() { mac_host(mut h) }
+    if !std.os.windows() && c.disk_at<=now {
+        c.disk_at = now+30000
+        let lines = cmd("df",["-Pk",home.clone()]).lines()
+        if lines.len()>1 {
+            let f = fields(lines[1])
+            if f.len()>=5 && number(f[1])>0 {
+                c.disk_total = number(f[1])/1024
+                c.disk_used = number(f[2])/1024
+            }
+        }
+    }
+    h.disk_total_mib = c.disk_total
+    h.disk_used_mib = c.disk_used
+    for w in mut m.workloads {
+        for r in runs {
+            if r.id==w.id {
+                let (name,wt) = branch(mut c,r.path,now)
+                w.branch = name
+                w.worktree = wt
+            }
+        }
+    }
+    m.host = h
+}

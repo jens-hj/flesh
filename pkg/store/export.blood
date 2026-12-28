@@ -1,0 +1,139 @@
+namespace flesh.store
+
+@derive(sql.Row)
+priv struct SourceFile {
+    pub key: str
+    pub value: str
+}
+
+priv fn prepare_export(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Refuse to overwrite the input directory or an earlier backup.
+    std.sys.Fs.create_dir_mode(dir,0o700)?
+    std.sys.Fs.create_dir_mode(std.path.join(dir,"workspaces"),0o700)?
+}
+
+/// Restore the exact input files, including unrecognized legacy fields.
+pub fn export_original(dir: str) needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    if sql.scalar_opt<str>("SELECT value FROM kv WHERE key='import_json_v1'",[])?.is_none() { fail sql.Error.NotFound }
+    prepare_export(dir)?
+    let files = sql.query_as<SourceFile>("SELECT key,value FROM kv WHERE key LIKE 'legacy/%'",[])?
+    for f in files {
+        let path = f.key[7..f.key.len()].clone()
+        let leaf = if path.starts_with("workspaces/") { path[11..path.len()].clone() } else { path.clone() }
+        if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.contains("/") || leaf.contains("\\") || leaf.contains(":") {
+            fail sql.Error.Usage
+        }
+        std.sys.write_text(std.path.join(dir,path),f.value)?
+    }
+}
+
+priv fn export_config(p: Project) -> flesh.agents.ProjectConfig needs { sql.Db } fails { sql.Error, ImportError } {
+    let key = "root/${p.id}"
+    let cfg = flesh.agents.ProjectConfig {
+        project_id: p.id.clone(), name: p.name.clone(),
+        root_override: sql"SELECT value FROM kv WHERE key=$key".scalar_opt<str>()? ?? ""
+    }
+    if p.settings_override is .Some(settings) {
+        cfg.settings_override = .Some(decode_file<flesh.agents.HarnessSettings>("project-configs.json",settings)?)
+    }
+    for l in links(p.id)? {
+        cfg.links.push(flesh.agents.ProjectLink {
+            owner_root: l.owner_root, id: l.id.clone(), label: l.label.clone(), kind: l.kind.clone(), target: l.target.clone(), notes: l.notes.clone()
+        })
+    }
+    cfg
+}
+
+priv fn export_agent(p: Project, t: Thread) -> flesh.agents.AgentNode needs { sql.Db } fails { sql.Error, ImportError } {
+    let a = if t.agent_json is .Some(raw) {
+        decode_file<flesh.agents.AgentNode>("agents.json",raw)?
+    } else {
+        flesh.agents.AgentNode {
+            id: t.id.clone(), handle: t.handle.clone(), title: t.title.clone(),
+            project_id: p.id.clone(), project_path: p.path.clone()
+        }
+    }
+    a.title = t.title.clone()
+    a.handle = t.handle.clone()
+    a.harness = t.harness.clone()
+    a.model = t.model.clone()
+    a.effort = t.effort.clone()
+    a.permission_mode = t.permission_ceiling.clone()
+    a.isolation = t.isolation.clone()
+    a.worktree_pending = t.worktree_pending
+    a.worktree_path = t.worktree_path.clone()
+    a.status = if t.archived_at.is_some() { "archived" } else { t.status.clone() }
+    a.depth = t.depth.to_u64()
+    a.parent_id = if t.parent_thread_id == p.default_thread_id { "" } else { t.parent_thread_id.clone() ?? "" }
+    a.worker_busy = false
+    a.session_id = ""
+    for s in sessions(t.id)? { if s.harness == t.harness { a.session_id = s.session_id.clone() } }
+    a.message_queue = []
+    for item in queue(t.id)? {
+        if item.state == "queued" { a.message_queue.push(decode_file<flesh.agents.AgentMessage>("agents.json",item.message_json)?) }
+    }
+    a
+}
+
+/// Project current state onto the old one-main-thread-per-project layout.
+/// Extra main threads have no legacy representation. Refuse a lossy export.
+pub fn export_legacy(dir: str) needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError, ImportError } {
+    let paths: Vec<str> = []
+    let archived: Vec<str> = []
+    let configs: Vec<flesh.agents.ProjectConfig> = []
+    let goals: Vec<flesh.agents.ProjectGoal> = []
+    let agents: Vec<flesh.agents.AgentNode> = []
+    let chat = LegacyChat { turns: [] }
+    let tasks = LegacySchedules { schedules: [] }
+    let by_thread: Map<str,str> = Map.new()
+    let workspaces: Map<str,Thread> = Map.new()
+    for p in projects()? {
+        paths.push(p.path.clone())
+        if p.archived_at.is_some() { archived.push(p.path.clone()) }
+        configs.push(export_config(p)?)
+        for t in threads(p.id)? {
+            if t.kind == "agent" {
+                agents.push(export_agent(p,t)?)
+                continue
+            }
+            let key = flesh.agents.sanitize_workspace_id(p.id)
+            if workspaces.contains(key) { fail ImportError { file: "workspaces/$key.jsonl", reason: "multiple threads map to one legacy workspace" } }
+            workspaces.insert(key,t.clone())
+            by_thread.insert(t.id.clone(),p.id.clone())
+            if t.goal_json is .Some(raw) { goals.push(decode_file<flesh.agents.ProjectGoal>("goals.json",raw)?) }
+            for s in sessions(t.id)? {
+                chat.sessions.push(flesh.agents.HarnessSession {
+                    project_id: p.id.clone(), harness: s.harness.clone(), session_id: s.session_id.clone(),
+                    synced_turn_count: s.synced_turn_count.to_u64()
+                })
+            }
+        }
+    }
+    for m in sql.query_as<Message>("SELECT * FROM messages ORDER BY created_at,rowid",[])? {
+        let .Some(project) = by_thread.lookup(m.thread_id) else {
+            fail ImportError { file: "chat-history.json", reason: "agent messages have no legacy main thread" }
+        }
+        chat.turns.push(flesh.agents.ChatTurn {
+            project_id: project, role: m.role.clone(), agent: m.agent.clone(), model: m.model.clone(), text: m.text.clone()
+        })
+    }
+    for s in schedules()? {
+        let task = decode_file<flesh.agents.ScheduledTask>("schedules.json",s.spec_json)?
+        task.next_run_unix = s.next_run_at.to_u64() / 1000
+        if s.enabled { task.status = "active" } else if task.status == "active" { task.status = "cancelled" }
+        tasks.schedules.push(move task)
+    }
+    prepare_export(dir)?
+    std.sys.write_text("$dir/projects.json",std.json.encode(paths))?
+    std.sys.write_text("$dir/archived_projects.json",std.json.encode(archived))?
+    std.sys.write_text("$dir/project-configs.json",std.json.encode(configs))?
+    std.sys.write_text("$dir/chat-history.json",std.json.encode(chat))?
+    std.sys.write_text("$dir/agents.json",std.json.encode(agents))?
+    std.sys.write_text("$dir/goals.json",std.json.encode(goals))?
+    std.sys.write_text("$dir/schedules.json",std.json.encode(tasks))?
+    for key in workspaces.keys_view() {
+        let .Some(t) = workspaces.get_view(key) else { fail sql.Error.Internal }
+        if !t.a2ui_jsonl.is_empty() { std.sys.write_text("$dir/workspaces/$key.jsonl",t.a2ui_jsonl)? }
+        std.sys.write_text("$dir/workspaces/$key.meta.json",t.curation)?
+    }
+}

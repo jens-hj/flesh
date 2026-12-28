@@ -1,0 +1,88 @@
+namespace flesh.gitops
+
+@derive(std.Json, Eq)
+pub struct PrSnapshot {
+    pub number: i64 = 0
+    pub url: str = ""
+    pub title: str = ""
+    pub head: str = ""
+    pub ci: str = ""
+    pub digest: str = ""
+    pub reviews: i64 = 0
+    pub comment: str = ""
+    pub mergeable: str = ""
+    pub state: str = ""
+}
+
+pub fn PrSnapshot.settled(s: PrSnapshot) -> bool { s.state=="MERGED" || s.state=="CLOSED" }
+
+pub fn poll_delay_ms(ci: str, failures: i64) -> i64 {
+    if failures<=0 { return if ci=="pending" { 30000 } else { 90000 } }
+    let delay: i64 = 30000
+    for _i in 1..std.num.min(failures,6) { delay *= 2 }
+    std.num.min(delay,900000)
+}
+
+fn ci_summary(checks: Vec<flesh.a2ui.JsonVal>) -> (str,str) {
+    let ids: Vec<str> = []
+    let pending = false
+    let failed = false
+    for check in checks {
+        let v = value(check,"conclusion")
+        if v.is_empty() { v = value(check,"state") }
+        if v.is_empty() { v = value(check,"status") }
+        match v {
+            "SUCCESS" | "NEUTRAL" | "SKIPPED" => {}
+            "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED" | "STALE" => failed = true
+            _ => pending = true
+        }
+        let fields: Vec<str> = [value(check,"name"),value(check,"context"),value(check,"detailsUrl"),value(check,"targetUrl"),value(check,"startedAt"),v]
+        ids.push(std.json.encode(fields))
+    }
+    ids.sort()
+    let ci = if failed { "fail" } else if pending { "pending" } else if checks.is_empty() { "none" } else { "pass" }
+    (ci.clone(),"$ci:${std.enc.hex_32(std.hash.blake3(std.json.encode(ids)))}")
+}
+
+pub fn snapshot(raw: str) -> Option<PrSnapshot> {
+    let a = flesh.a2ui.parse_json_val(raw) ?? return .None
+    let s = PrSnapshot { number: forge_number(a,false).to_i64(),url: value(a,"url"),title: value(a,"title"),
+        head: value(a,"headRefOid"),mergeable: value(a,"mergeable"),state: value(a,"state") }
+    if s.number<=0 || s.url.is_empty() || s.head.is_empty() || (s.state!="OPEN" && !s.settled()) { return .None }
+    let .Some(.Arr(checks)) = flesh.a2ui.json_get_path(a,"/statusCheckRollup") else { return .None }
+    let .Some(.Arr(reviews)) = flesh.a2ui.json_get_path(a,"/reviews") else { return .None }
+    let .Some(.Arr(comments)) = flesh.a2ui.json_get_path(a,"/comments") else { return .None }
+    let (ci,digest) = ci_summary(checks)
+    s.ci = ci
+    s.digest = digest
+    s.reviews = reviews.len().to_i64()
+    if !comments.is_empty() { s.comment = value(comments[comments.len()-1],"id") }
+    .Some(s)
+}
+
+// Only compare complete observations. Baselines are created explicitly and
+// restored from SQLite, never inferred from an empty or failed response.
+pub fn transitions(last: PrSnapshot, current: PrSnapshot) -> Vec<str> {
+    let result: Vec<str> = []
+    if last.state.is_empty() || last.settled() { return result }
+    if current.digest!=last.digest || current.head!=last.head {
+        if current.ci=="fail" { result.push("ci_fail") }
+        if current.ci=="pass" { result.push("ci_pass") }
+    }
+    if current.reviews>last.reviews { result.push("review") }
+    if !current.comment.is_empty() && current.comment!=last.comment { result.push("comment") }
+    if current.mergeable=="CONFLICTING" && last.mergeable!="CONFLICTING" { result.push("conflict") }
+    if current.state=="MERGED" { result.push("merged") }
+    if current.state=="CLOSED" { result.push("closed") }
+    result
+}
+
+pub fn event_key(pr_id: str, kind: str, s: PrSnapshot) -> str {
+    let detail = match kind {
+        "ci_pass" | "ci_fail" => "${s.head}/${s.digest}"
+        "review" => "${s.reviews}"
+        "comment" => s.comment.clone()
+        _ => s.head.clone()
+    }
+    "$pr_id/$kind/${std.enc.hex_32(std.hash.blake3(detail))}"
+}

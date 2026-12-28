@@ -1,0 +1,373 @@
+namespace flesh.agents
+
+pub const MAX_WARM_SESSIONS: u64 = 16
+
+@derive(Eq)
+pub struct SessionKey {
+    pub thread_id: str
+    pub provider_id: str
+}
+
+@derive(Eq)
+pub struct SessionFingerprint {
+    pub cwd: str
+    pub interaction_mode: str
+    pub runtime_mode: str
+    pub mcp_config_hash: str
+    pub model_boot_flags: str
+    pub binary_command: str
+}
+
+fn session_key(req: AgentRequest) -> SessionKey {
+    SessionKey { thread_id: req.thread_id.clone(), provider_id: req.provider_id.clone() }
+}
+
+fn encode_parts(parts: Vec<str>) -> str { std.json.encode(parts) }
+
+fn session_fingerprint(req: AgentRequest) -> SessionFingerprint {
+    let acp = request_driver(req)==.Acp
+    let private = encode_parts([std.json.encode(req.mcp_servers),std.json.encode(req.acp_env),std.json.encode(req.workspace_dirs),req.acp_auth_method_id.clone()])
+    SessionFingerprint {
+        cwd: req.cwd.clone(), interaction_mode: req.interaction_mode.clone(), runtime_mode: req.runtime_mode.clone()
+        mcp_config_hash: std.enc.hex_32(std.hash.blake3(private))
+        model_boot_flags: if acp { "" } else { encode_parts([req.model.clone(),req.effort_level.clone(),std.json.encode(req.model_options)]) }
+        binary_command: if acp { encode_parts([req.acp_command.clone(),std.json.encode(req.acp_args)]) } else { req.binary_command.clone() }
+    }
+}
+
+pub struct AcpSessionMeta {
+    cumulative_cost: f64 = 0.0
+    synced: u64 = 0
+    pub session_id: str = ""
+    last_id: i64 = 0
+    can_load: bool = false
+    can_resume: bool = false
+    can_http_mcp: bool = false
+    can_image: bool = false
+    models: Vec<ModelOption> = []
+    current_model: str = ""
+    model_config_id: str = ""
+    modes: Vec<str> = []
+    current_mode: str = ""
+    mode_config_id: str = ""
+    options: Vec<ModelOptionSchema> = []
+    terminal_seq: u64 = 0
+}
+
+struct WarmSession {
+    key: SessionKey
+    fingerprint: SessionFingerprint
+    epoch: u64
+    last_used: u64 = 0
+    token: str
+    child: std.sys.IoChild
+    pipe: AcpPipe
+    meta: AcpSessionMeta = AcpSessionMeta {}
+    terminals: Vec<AcpTerminal> = Vec.new_linear<AcpTerminal>()
+}
+
+pub struct WarmSessionPool {
+    pub idle_ttl_ns: u64 = 900_000_000_000
+    epoch: u64 = 1
+    // A targeted archive must not discard another thread's in-flight turn.
+    floor: u64 = 1
+    retired_threads: Vec<(str,u64)> = []
+    // Ordered oldest first. Checked-out handles live exclusively on the runner stack.
+    claimed: Vec<WarmSession> = Vec.new_linear<WarmSession>()
+    idle: Vec<WarmSession> = Vec.new_linear<WarmSession>()
+}
+
+fn session_valid(p: WarmSessionPool,thread: str,epoch: u64) -> bool {
+    if epoch<p.floor { return false }
+    for (id,cutoff) in p.retired_threads {
+        if id==thread && epoch<cutoff { return false }
+    }
+    true
+}
+
+fn dispose_session(move s: WarmSession) needs { std.sys.Process } {
+    for term in move s.terminals { close_terminal(move term) }
+    std.sys.IoChild.abort(move s.child)
+}
+
+pub fn close_session_pool(move pool: WarmSessionPool) needs { std.sys.Process } {
+    for session in move pool.claimed { dispose_session(move session) }
+    for session in move pool.idle { dispose_session(move session) }
+}
+
+pub shareable service SessionCache default SessionCache.Off {
+    fn prepare(_req: AgentRequest) -> (u64,str) { (0,"") }
+    fn cached(_token: str) -> bool { false }
+    fn evict(_thread: str, _sweep: bool) {}
+    fn take(_req: AgentRequest) -> Option<WarmSession> { .None }
+    fn put(mut _slot: Option<WarmSession>) {}
+}
+
+pub layer SessionCache.Off: SessionCache {}
+
+fn release_claim(req: AgentRequest) needs { SessionCache,std.sys.Process } {
+    if req.session_epoch!=0 {
+        if move SessionCache.take(req) is .Some(unused) { dispose_session(move unused) }
+    }
+}
+
+fn park_session(move s: WarmSession) needs { SessionCache, std.sys.Process, std.sys.Clock } {
+    s.last_used = std.sys.Clock.now()
+    let slot = Option.Some(move s)
+    SessionCache.put(mut slot)
+    if move slot is .Some(rejected) { dispose_session(move rejected) }
+}
+
+// Never enter the orchestrator or touch pipes inside the pool critical section.
+fn retire_sessions(state: std.sync.Shared<std.sync.Mutex<Orchestrator>>, move retired: Vec<WarmSession>) needs { std.sys.Process } {
+    for s in move retired {
+        std.sync.Shared.with_mutex(state,{ mut o =>
+            o.run_grants = o.run_grants.filter { g => g.token!=s.token }
+        })
+        dispose_session(move s)
+    }
+}
+
+pub layer SessionCache.Live(
+    pool: std.sync.Shared<std.sync.Mutex<WarmSessionPool>>,
+    state: std.sync.Shared<std.sync.Mutex<Orchestrator>>,
+): SessionCache needs { std.sys.Process, std.sys.Clock } {
+    fn prepare(req: AgentRequest) -> (u64,str) {
+        if req.isolated_session || req.thread_id.is_empty() || (request_driver(req)!=.ClaudeCli && request_driver(req)!=.Acp) { return (0,"") }
+        let key = session_key(req)
+        let fp = session_fingerprint(req)
+        let now = std.sys.Clock.now()
+        let (epoch,token,retired) = std.sync.Shared.with_mutex(pool,{ mut p =>
+            let stale = Vec.new_linear<WarmSession>()
+            let token = ""
+            for s in move std.mem.replace(mut p.idle,Vec.new_linear<WarmSession>()) {
+                if s.key==key && (s.fingerprint!=fp || now>=s.last_used && now-s.last_used>=p.idle_ttl_ns) {
+                    stale.push_linear(move s)
+                } else {
+                    if s.key==key {
+                        token = s.token.clone()
+                        s.epoch = p.epoch
+                        p.claimed.push_linear(move s)
+                    } else { p.idle.push_linear(move s) }
+                }
+            }
+            (p.epoch,token,move stale)
+        })
+        retire_sessions(state,move retired)
+        (epoch,token)
+    }
+    fn cached(token: str) -> bool {
+        std.sync.Shared.with_mutex(pool,{ p =>
+            for s in p.idle.view_linear() { if s.token==token { return true } }
+            false
+        })
+    }
+    fn evict(thread: str, sweep: bool) {
+        let now = std.sys.Clock.now()
+        let retired = std.sync.Shared.with_mutex(pool,{ mut p =>
+            if !sweep {
+                p.epoch += 1
+                if thread.is_empty() {
+                    p.floor = p.epoch
+                    p.retired_threads = []
+                } else {
+                    if p.retired_threads.len()>=64 {
+                        let (_,oldest) = p.retired_threads[0]
+                        p.floor = oldest
+                        p.retired_threads = p.retired_threads.slice(1,p.retired_threads.len())
+                    }
+                    p.retired_threads.push((thread.clone(),p.epoch))
+                }
+            }
+            let stale = Vec.new_linear<WarmSession>()
+            for s in move std.mem.replace(mut p.idle,Vec.new_linear<WarmSession>()) {
+                let drop = if sweep { now>=s.last_used && now-s.last_used>=p.idle_ttl_ns } else { thread.is_empty() || thread==s.key.thread_id }
+                if drop { stale.push_linear(move s) } else { p.idle.push_linear(move s) }
+            }
+            move stale
+        })
+        retire_sessions(state,move retired)
+    }
+    fn take(req: AgentRequest) -> Option<WarmSession> {
+        let key = session_key(req)
+        let fp = session_fingerprint(req)
+        std.sync.Shared.with_mutex(pool,{ mut p =>
+            let hit: Option<WarmSession> = .None
+            for s in move std.mem.replace(mut p.claimed,Vec.new_linear<WarmSession>()) {
+                if hit.is_none() && s.key==key && s.fingerprint==fp && s.token==req.run_token {
+                    s.epoch = req.session_epoch
+                    if move std.mem.replace(mut hit,Option.Some(move s)) is .Some(prev) {
+                        p.claimed.push_linear(move prev)
+                    }
+                } else { p.claimed.push_linear(move s) }
+            }
+            move hit
+        })
+    }
+    fn put(mut slot: Option<WarmSession>) {
+        if slot is .Some(session) {
+            if !session.meta.session_id.is_empty() {
+                let caps = driver_capabilities("acp")
+                caps.supports_image_blocks = session.meta.can_image
+                caps.supports_native_resume = session.meta.can_resume || session.meta.can_load
+                caps.model_options = session.meta.options.clone()
+                std.sync.Shared.with_mutex(state,{ mut o =>
+                    for probe in mut o.provider_probes {
+                        if probe.id==session.key.provider_id { probe.negotiated = .Some(caps.clone()) }
+                    }
+                })
+            }
+        }
+        let retired = std.sync.Shared.with_mutex(pool,{ mut p =>
+            let stale = Vec.new_linear<WarmSession>()
+            if move std.mem.replace(mut slot,Option.None) is .Some(s) {
+                if !session_valid(p,s.key.thread_id,s.epoch) { stale.push_linear(move s) }
+                else {
+                    for old in move std.mem.replace(mut p.idle,Vec.new_linear<WarmSession>()) {
+                        if old.key==s.key { stale.push_linear(move old) } else { p.idle.push_linear(move old) }
+                    }
+                    if p.idle.len_linear()>=MAX_WARM_SESSIONS {
+                        let first = true
+                        for old in move std.mem.replace(mut p.idle,Vec.new_linear<WarmSession>()) {
+                            if first { first = false
+                                stale.push_linear(move old) } else { p.idle.push_linear(move old) }
+                        }
+                    }
+                    p.idle.push_linear(move s)
+                }
+            }
+            move stale
+        })
+        retire_sessions(state,move retired)
+    }
+}
+
+fn prompt_images(req: AgentRequest, claude: bool) -> Vec<flesh.a2ui.JsonVal> needs { std.sys.Fs } {
+    let out: Vec<flesh.a2ui.JsonVal> = []
+    for att in req.attachments {
+        if !att.is_image || att.size>8388608 || !att.mime.starts_with("image/") { continue }
+        if !req.attachment_dir.is_empty() {
+            if !att.id.starts_with("att-") || att.id.contains("/") || att.id.contains("\\") { continue }
+            let expected = std.path.join(req.attachment_dir,"${att.id}-${sanitize_filename(att.name)}")
+            if expected!=att.path { continue }
+        }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(att.path,8388608) ?? continue
+        let data = std.enc.base64_str(bytes.view_of(),.Standard)
+        if claude {
+            let source = acp_obj([acp_str_field("type","base64"),acp_str_field("media_type",att.mime),acp_str_field("data",data)])
+            out.push(acp_obj([acp_str_field("type","image"),acp_field("source",move source)]))
+        } else {
+            out.push(acp_obj([acp_str_field("type","image"),acp_str_field("mimeType",att.mime),acp_str_field("data",data)]))
+        }
+    }
+    out
+}
+
+fn claude_user_frame(req: AgentRequest,uuid: str) -> str needs { std.sys.Fs } {
+    let blocks = prompt_images(req,true)
+    blocks.push(acp_obj([acp_str_field("type","text"),acp_str_field("text",compose_prompt(req))]))
+    let msg = acp_obj([acp_str_field("role","user"),acp_field("content",.Arr(move blocks))])
+    flesh.a2ui.json_encode_val(acp_obj([acp_str_field("type","user"),acp_str_field("uuid",uuid),acp_field("message",move msg)]))
+}
+
+fn claude_boot_args(req: AgentRequest) -> Vec<str> {
+    let args: Vec<str> = ["-p","--input-format","stream-json","--output-format","stream-json","--verbose",
+        "--include-partial-messages","--replay-user-messages","--permission-mode",claude_perm_flag(req.permission_mode)]
+    if req.permission_mode=="full-access" { args.push("--dangerously-skip-permissions") }
+    if !req.model.is_empty() { args.push("--model")
+        args.push(req.model.clone()) }
+    if !req.session_id.is_empty() { args.push("--resume")
+        args.push(req.session_id.clone()) }
+    for flag in claude_effort_flag(req.effort_level).trim().split(" ") {
+        if !flag.is_empty() { args.push(flag.clone()) }
+    }
+    let fast = model_option(req.model_options,"fast_mode")
+    if fast=="true" || fast=="false" {
+        args.push("--settings")
+        args.push("{\"fastMode\":$fast}")
+    }
+    if !req.mcp_config.is_empty() {
+        if req.permission_mode!="full-access" { args.push("--allowedTools")
+            args.push("mcp__flesh") }
+        args.push("--mcp-config")
+        args.push(req.mcp_config.clone())
+    }
+    args
+}
+
+fn open_session(req: AgentRequest, base_env: Vec<(str,str)>, claude: bool) -> WarmSession needs { SessionCache, std.sys.Process } fails { std.sys.IoError } {
+    if req.session_epoch!=0 {
+        if move SessionCache.take(req) is .Some(hit) {
+            // Check liveness only after transferring the handle out of the mutex.
+            if (try hit.child.try_wait()).ok() is .Some(.None) { return move hit }
+            dispose_session(move hit)
+        }
+    }
+    let program = if claude { req.binary_command.clone() } else { req.acp_command.clone() }
+    let args = if claude { claude_boot_args(req) } else { req.acp_args.clone() }
+    let child = acp_spawn(program,args,acp_child_env(base_env,run_environment(req)),acp_abs_cwd(req.cwd,base_env))?
+    WarmSession { key: session_key(req), fingerprint: session_fingerprint(req), epoch: req.session_epoch,
+        token: req.run_token.clone(), child: move child, pipe: acp_pipe_new() }
+}
+
+fn run_warm_claude(req: AgentRequest, base_env: Vec<(str,str)>, io: RunIo) -> AgentRunResult
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, SessionCache } {
+    if io.cancelled() {
+        let res = acp_failed_result(req,"Cancelled before launch")
+        res.interrupted = true
+        res.exit_code = -2
+        return res
+    }
+    let seed = std.enc.hex_32(std.hash.blake3("${req.run_token}:${std.sys.Clock.now()}"))
+    let uuid = "${seed[0..8]}-${seed[8..12]}-4${seed[13..16]}-8${seed[17..20]}-${seed[20..32]}"
+    let s = open_session(req,base_env,true) ?? return acp_failed_result(req,"Could not start Claude")
+    let _ = io.sink.send(.Spawned { run_id: req.run_id.clone(), pid: s.child.pid() })
+    let t = AcpTurn { parser: stream_parser_for(req), claude: true, run_token: req.run_token.clone(),
+        private_env: run_environment(req), replay: uuid.clone(), outbox: [claude_user_frame(req,uuid)], step: .Prompt }
+    for entry in mcp_private_env(req) { t.private_env.push(entry.clone()) }
+    let start = std.sys.Clock.now()
+    let deadline: u64 = 0
+    let timeout = false
+    while t.step!=.Done && !s.pipe.eof && !s.pipe.write_failed {
+        let now = std.sys.Clock.now()
+        if io.cancelled() {
+            if !io.steering() { break }
+            if deadline==0 {
+                deadline = now+1_750_000_000
+                s.meta.last_id += 1
+                t.outbox.push("{\"type\":\"control_request\",\"request_id\":\"flesh-int-${s.meta.last_id}\",\"request\":{\"subtype\":\"interrupt\"}}")
+            } else if now>=deadline { break }
+        } else if req.timeout_ms!=0 && (now-start)/1000000>=req.timeout_ms {
+            timeout = true
+            break
+        }
+        acp_pump(mut s.child,mut s.pipe,mut t)
+        if t.parser.dirty { t.parser.dirty = false
+            emit_frame(req,io,t.parser,t.parser.stream_text,false) }
+    }
+    let interrupted = io.cancelled()
+    let done = t.step==.Done
+    let tail = redact_run(req,std.text.from_utf8_lossy(s.pipe.err_tail.view_of())).trim()
+    s.pipe.err_tail.clear()
+    let cost = t.parser.usage_delta.cost_usd
+    if cost>0.0 {
+        t.parser.usage_delta.cost_usd = if cost>=s.meta.cumulative_cost { cost-s.meta.cumulative_cost } else { cost }
+        s.meta.cumulative_cost = cost
+    }
+    redact_display(req,mut t.parser)
+    if req.session_epoch!=0 && done && t.parser.run_error.is_empty() && !s.pipe.eof && !s.pipe.write_failed && (!interrupted || io.steering()) {
+        park_session(move s)
+    } else { dispose_session(move s) }
+    finish_all_activities(mut t.parser)
+    let text = redact_run(req,stream_parser_final_text(t.parser))
+    emit_frame(req,io,t.parser,text,true)
+    let err = if interrupted { "" } else if timeout { "timed out after ${req.timeout_ms} ms" }
+        else if !done { "Claude closed the stream before result\n$tail" } else { t.parser.run_error.clone() }
+    let ok = !interrupted && err.is_empty()
+    AgentRunResult {
+        ok, interrupted, exit_code: if interrupted { -2 } else if ok { 0 } else { -1 },
+        extracted_a2ui: if ok { flesh.a2ui.extract_a2ui_lines(text) } else { [] },
+        stdout: text, stderr: err, session_id: t.parser.session_id.clone(), detected_questions: t.parser.detected_questions.clone(),
+        summary: if interrupted { "Claude interrupted" } else if ok { "Claude finished" } else { "Claude failed" }
+    }
+}

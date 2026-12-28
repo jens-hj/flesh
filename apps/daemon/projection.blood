@@ -1,0 +1,283 @@
+namespace flesh.daemon
+
+// This is the boundary between the legacy in-memory workspace and the owner.
+// Never serialize Orchestrator (it owns provider secrets and bearer grants).
+fn save_workspace(mut changed: Vec<str>, id: str, jsonl: str, meta: flesh.agents.SavedWorkspaceMeta) needs { sql.Db } fails { sql.Error } {
+    let curation = std.json.encode(meta)
+    let count = sql"UPDATE threads SET a2ui_jsonl=$jsonl,curation=$curation,a2ui_rev=a2ui_rev+1 WHERE id=$id AND (a2ui_jsonl<>$jsonl OR curation<>$curation)".exec()?
+    if count>0 { changed.push(id.clone()) }
+}
+
+fn save_projects(mut changed: Vec<str>,s: flesh.agents.WorkspaceSnapshot, workspaces: Vec<flesh.agents.ProjectWorkspaceState>, now: i64) needs { sql.Db } fails { sql.Error } {
+    for i in 0..s.projects.len() {
+        let p = s.projects[i]
+        let stored = sql"SELECT id FROM projects WHERE path=${p.path}".scalar_opt<str>()?
+        p.id = stored ?? p.id.clone()
+        let id = "main/${p.id}"
+        let archived: Option<i64> = if s.archived_paths.contains(p.path) { .Some(now) } else { .None }
+        let settings: Option<str> = .None
+        if flesh.agents.find_project_config_idx(s.project_configs,p.id) is .Some(idx) {
+            if s.project_configs[idx].settings_override is .Some(value) { settings = .Some(std.json.encode(value)) }
+        }
+        let pos = i.to_i64()
+        let _ = sql"INSERT INTO projects(id,name,path,kind,position,default_thread_id,settings_override,archived_at,created_at,updated_at) VALUES(${p.id},${p.name},${p.path},${p.stack},$pos,$id,$settings,$archived,$now,$now) ON CONFLICT(id) DO UPDATE SET name=excluded.name,path=excluded.path,kind=excluded.kind,position=excluded.position,settings_override=excluded.settings_override,archived_at=CASE WHEN excluded.archived_at IS NULL THEN NULL ELSE coalesce(projects.archived_at,excluded.archived_at) END,updated_at=excluded.updated_at".exec()?
+        let root = "root/${p.id}"
+        let _ = sql"INSERT OR REPLACE INTO kv(key,value) VALUES($root,${p.root_override})".exec()?
+        if flesh.store.Thread.find(id)?.is_none() {
+            let _ = flesh.store.Thread.insert(flesh.store.Thread { id: id.clone(), permission_ceiling: "full-access", project_id: p.id.clone(), title: p.name.clone(), created_at: now, last_activity_at: now })?
+        }
+        let _ = sql"DELETE FROM project_links WHERE project_id=${p.id}".exec()?
+        let keys: Set<str> = Set.new()
+        for j in 0..p.links.len() {
+            let l = p.links[j]
+            l.kind = l.kind.trim().lower()
+            l.target = flesh.agents.normalized_target(l.kind,l.target,"")
+            if !keys.insert(std.json.encode<Vec<str>>([l.kind.clone(),l.target.clone()])) { continue }
+            let _ = flesh.store.ProjectLink.insert(flesh.store.ProjectLink { owner_root: l.owner_root, id: l.id, project_id: p.id.clone(), label: l.label, kind: l.kind, target: l.target, notes: l.notes, position: j.to_i64() })?
+        }
+        if p.id == s.project_id {
+            save_workspace(mut changed,id,s.a2ui_jsonl,flesh.agents.SavedWorkspaceMeta { active_template: s.active_template.clone(), ui_prefs: s.ui_prefs.clone(), removed_ui_ids: s.removed_ui_ids.clone() })?
+            let _ = sql"UPDATE threads SET permission_ceiling='full-access',harness=${s.active_provider_id},model=${s.active_model} WHERE id=$id".exec()?
+        } else {
+            for w in workspaces {
+                if w.project_id==p.id {
+                    save_workspace(mut changed,id,w.a2ui_jsonl,flesh.agents.SavedWorkspaceMeta { active_template: w.active_template.clone(), ui_prefs: w.ui_prefs.clone(), removed_ui_ids: w.removed_ui_ids.clone() })?
+                }
+            }
+        }
+        let goal: Option<str> = .None
+        for g in s.goals { if g.project_id==p.id { goal = .Some(std.json.encode(g)) } }
+        let _ = sql"UPDATE threads SET permission_ceiling='full-access',goal_json=$goal WHERE id=$id".exec()?
+    }
+}
+
+fn save_agents(s: flesh.agents.WorkspaceSnapshot, now: i64) needs { sql.Db } fails { sql.Error } {
+    for node in s.subagents {
+        let a = node.clone()
+        if flesh.store.Project.find(a.project_id)?.is_none() { continue }
+        for m in mut a.message_queue { if m.private_delivery { m.body = "[Private reply]"
+            m.prev_prompt = "" } }
+        for m in mut a.inbox { if m.private_delivery { m.body = "[Private reply]"
+            m.prev_prompt = "" } }
+        a.pending_prompt = ""
+        a.live_stream_text = ""
+        a.live_activities = []
+        let status = match a.status { "running" | "failed" | "waiting" | "settled" => a.status.clone()
+            _ => "idle" }
+        let parent = if !a.parent_id.is_empty() && flesh.store.Thread.find(a.parent_id)?.is_some() { a.parent_id.clone() } else if !a.workspace_thread_id.is_empty() && flesh.store.Thread.find(a.workspace_thread_id)?.is_some() { a.workspace_thread_id.clone() } else { "main/${a.project_id}" }
+        let prior = flesh.store.Thread.find(a.id)?
+        let t = prior.clone() ?? flesh.store.Thread { id: a.id.clone(), kind: "agent", project_id: a.project_id.clone(), created_at: now, last_activity_at: now }
+        if t.project_id!=a.project_id || t.kind!="agent" { fail sql.Error.Usage }
+        t.parent_thread_id = .Some(parent)
+        t.agent_json = .Some(std.json.encode(a))
+        t.title = a.title.clone()
+        t.depth = a.depth.to_i64()
+        t.handle = a.handle.clone()
+        t.status = status
+        t.harness = a.harness.clone()
+        t.model = a.model.clone()
+        t.permission_ceiling = a.permission_mode.clone()
+        t.worktree_path = a.worktree_path.clone()
+        t.worktree_pending = a.worktree_pending
+        t.isolation = a.isolation.clone()
+        t.archived_at = if a.status=="archived" { .Some(t.archived_at ?? now) } else { .None }
+        if prior.is_none() { let _ = flesh.store.Thread.insert(t)? }
+        else { let _ = flesh.store.Thread.update(t)? }
+        if !a.session_id.is_empty() { flesh.store.save_session(flesh.store.HarnessSession { thread_id: a.id.clone(), harness: a.harness.clone(), session_id: a.session_id.clone() })? }
+        for i in 0..a.message_queue.len() {
+            let m = a.message_queue[i]
+            let _ = flesh.store.QueueItem.insert(flesh.store.QueueItem { id: "${a.id}/${m.id}", thread_id: a.id.clone(), position: i.to_i64(), mode: m.mode.clone(), message_json: std.json.encode(m), created_at: now })?
+        }
+    }
+}
+
+fn save_requests(s: flesh.agents.WorkspaceSnapshot, now: i64) needs { sql.Db } fails { sql.Error } {
+    for item in s.user_prompts {
+        let thread = if !item.thread_id.is_empty() { item.thread_id.clone() } else if item.agent_id.is_empty() || item.agent_id=="workspace" { "main/${item.project_id}" } else { item.agent_id.clone() }
+        if flesh.store.Thread.find(thread)?.is_none() { continue }
+        let kind = if item.kind=="async_question" { "question" } else { item.kind.clone() }
+        let status = match item.status {
+            "pending" => "pending"
+            "expired" => "expired"
+            "declined" => "canceled"
+            _ => "resolved"
+        }
+        let raw = if kind=="secret" { "{}" } else { std.json.encode(item) }
+        let _ = sql"INSERT INTO pending_requests(id,thread_id,kind,status,request_json,created_at) VALUES(${item.id},$thread,$kind,$status,$raw,$now) ON CONFLICT(id) DO UPDATE SET status=excluded.status,request_json=excluded.request_json".exec()?
+    }
+    for task in s.schedules {
+        let project: Option<str> = if flesh.store.Project.find(task.project_id)?.is_some() { .Some(task.project_id.clone()) } else { .None }
+        let thread: Option<str> = .None
+        if project is .Some(pid) { thread = .Some("main/$pid") }
+        if flesh.agents.find_agent_idx(s.subagents,task.target_agent) is .Some(idx) { thread = .Some(s.subagents[idx].id.clone()) }
+        let raw = std.json.encode(task)
+        let due = std.num.min(task.next_run_unix,9_223_372_036_854_775u64).to_i64()*1000
+        let enabled = task.status=="active"
+        let _ = sql"INSERT INTO schedules(id,project_id,thread_id,enabled,next_run_at,spec_json,created_at) VALUES(${task.id},$project,$thread,$enabled,$due,$raw,$now) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,next_run_at=excluded.next_run_at,spec_json=excluded.spec_json".exec()?
+    }
+}
+
+fn sync_state(c: DbCommand, state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, now: i64) -> DbReply needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let (snap,ws,sessions,followups) = std.sync.Shared.with_mutex(state,{ o => (flesh.agents.orchestrator_snapshot(o),o.project_workspaces.clone(),o.harness_sessions.clone(),o.thread_followups.clone()) })
+    let changed: Vec<str> = []
+    save_projects(mut changed,snap,ws,now)?
+    let paths: Vec<str> = []
+    for p in snap.projects { paths.push(p.path.clone()) }
+    let raw_paths = std.json.encode(paths)
+    let paused = std.json.encode(snap.queue_paused)
+    let _ = sql"INSERT OR REPLACE INTO kv(key,value) VALUES('open_paths',$raw_paths),('paused',$paused)".exec()?
+    let _ = sql.exec("DELETE FROM queue_items WHERE state='queued' AND (thread_id LIKE 'main/%' OR thread_id IN (SELECT id FROM threads WHERE kind='agent'))",[])?
+    save_agents(snap,now)?
+    save_requests(snap,now)?
+    let _ = sql.exec("DELETE FROM harness_sessions WHERE thread_id LIKE 'main/%'",[])?
+    for h in sessions {
+        let id = "main/${h.project_id}"
+        if flesh.store.Thread.find(id)?.is_some() {
+            flesh.store.save_session(flesh.store.HarnessSession { thread_id: id, harness: h.harness.clone(), session_id: h.session_id.clone(), synced_turn_count: h.synced_turn_count.to_i64() })?
+        }
+    }
+    for i in 0..snap.queue.len() {
+        let m = snap.queue[i]
+        if m.private_delivery { continue }
+        let thread = "main/${m.project_id}"
+        if flesh.store.Thread.find(thread)?.is_none() { continue }
+        let _ = flesh.store.QueueItem.insert(flesh.store.QueueItem { id: "$thread/${m.id}", thread_id: thread, position: i.to_i64(), mode: m.mode.clone(), message_json: std.json.encode(m), created_at: now })?
+    }
+    let thread = if c.thread.is_empty() { "main/${snap.project_id}" } else { c.thread.clone() }
+    let out = DbReply { thread: thread.clone(), event: c.event.clone(), run: c.run.clone(), json: c.payload.clone() }
+    if !c.event.is_empty() { out.changed = move changed }
+    for pair in followups {
+        let (target,m) = pair.clone()
+        let key = db_uuid()?
+        if m.private_delivery {
+            out.private_jobs.insert(key.clone(),m.prompt.clone())
+            m.prompt = "[Private reply]"
+        }
+        let pos = sql"SELECT coalesce(max(position),0)+1 FROM queue_items WHERE thread_id=$target".scalar<i64>()?
+        let _ = flesh.store.QueueItem.insert(flesh.store.QueueItem { id: key, thread_id: target.clone(), position: pos, message_json: std.json.encode(m), created_at: now })?
+        let _ = sql"UPDATE threads SET status=CASE WHEN status='running' THEN status ELSE 'queued' END,last_activity_at=$now,settled_at=NULL WHERE id=$target".exec()?
+        out.delivered += 1
+    }
+    if c.op=="start" {
+        let run = db_uuid()?
+        let queue = "claim/$run"
+        if c.job is .Some(m) {
+            let raw = if m.private_delivery { "{}" } else { std.json.encode(m) }
+            let _ = flesh.store.QueueItem.insert(flesh.store.QueueItem { id: queue.clone(), thread_id: thread.clone(), mode: m.mode.clone(), state: "claimed", message_json: raw, created_at: now })?
+            let _ = flesh.store.Run.insert(flesh.store.Run { id: run.clone(), thread_id: thread.clone(), turn_id: run.clone(), queue_item_id: .Some(queue), started_at: now, harness: m.agent.clone(), model: m.model.clone(), permission_mode: m.permission_ceiling.clone() })?
+            let text = if m.private_delivery { "[Private reply]" } else { m.prompt.clone() }
+            let _ = flesh.store.Message.insert(flesh.store.Message { id: "$run/user", thread_id: thread.clone(), run_id: .Some(run.clone()), role: "user", text, meta_json: if m.private_delivery { "{}" } else { std.json.encode(m.attachments) }, agent: m.agent.clone(), model: m.model.clone(), created_at: now })?
+        }
+        let _ = sql"UPDATE threads SET status='running',settled_at=NULL,last_activity_at=$now WHERE id=$thread".exec()?
+        out.run = run
+    }
+    if c.finish is .Some(f) { end_run(thread,c.run,f,now)? }
+    if out.event=="a2ui_delta" { out.event = "" }
+    if out.event=="notify" {
+        out.data = "{\"notifications\":${std.json.encode(snap.notifications)}}"
+    } else if out.event=="prompt_event" {
+        let pending: Vec<str> = []
+        for prompt in snap.user_prompts { if prompt.status=="pending" && (prompt.thread_id.is_empty() || prompt.thread_id==thread) { pending.push(prompt.id.clone()) } }
+        out.data = "{\"pending_ids\":${std.json.encode(pending)}}"
+    } else { out.data = "{\"revision\":${snap.revision}}" }
+    out
+}
+
+fn end_run(thread: str, run: str, f: flesh.store.RunFinish, now: i64) needs { sql.Db } fails { sql.Error } {
+    let status = if f.status=="failed" { "failed" } else { "idle" }
+    let _ = sql"UPDATE runs SET status=${f.status},ended_at=$now,final_text=${f.final_text},activities_json=${f.activities_json},error=${f.error} WHERE id=$run AND thread_id=$thread AND status='running'".exec()?
+    let _ = sql"UPDATE threads SET status=$status,last_activity_at=$now WHERE id=$thread".exec()?
+    let _ = sql"DELETE FROM queue_items WHERE id=(SELECT queue_item_id FROM runs WHERE id=$run)".exec()?
+    if !f.final_text.is_empty() {
+        let _ = flesh.store.Message.insert(flesh.store.Message { id: "$run/assistant", thread_id: thread.clone(), run_id: .Some(run.clone()), role: "assistant", text: f.final_text.clone(), created_at: now })?
+    }
+}
+
+// Called once before any producers are started. Claimed rows are only ever
+// exposed by bootstrap. A restart cannot convert one into a new submission.
+fn restore_state(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply needs { sql.Db } fails { sql.Error } {
+    let o = std.sync.Shared.with_mutex(state,{ current => current.clone() })
+    let paths = sql.scalar_opt<str>("SELECT value FROM kv WHERE key='open_paths'",[])?
+    let previous = paths.is_some()
+    o.harness_sessions = []
+    o.chat_history = []
+    o.project_workspaces = []
+    o.project_goals = []
+    if previous { o.subagents = []
+        o.archived_paths = [] }
+    for row in sql.query_as<flesh.store.Thread>("SELECT * FROM threads WHERE kind='agent'",[])? {
+        o.next_agent_seq = flesh.agents.next_after_id(o.next_agent_seq,row.id)
+    }
+    for p in flesh.store.projects()? {
+        let .Some(idx) = flesh.agents.project_index(o,p.id) else { continue }
+        if idx>=o.projects.len() { continue }
+        let id = "main/${p.id}"
+        let .Some(t) = flesh.store.Thread.find(id)? else { continue }
+        if previous {
+            o.projects[idx].name = p.name.clone()
+            if p.archived_at.is_some() { o.archived_paths.push(p.path.clone()) }
+            let key = "root/${p.id}"
+            let cfg = flesh.agents.ProjectConfig {
+                project_id: p.id.clone(), name: p.name.clone(),
+                root_override: sql"SELECT value FROM kv WHERE key=$key".scalar_opt<str>()? ?? ""
+            }
+            if p.settings_override is .Some(raw) { cfg.settings_override = .Some(std.json.decode<flesh.agents.HarnessSettings>(raw) ?? fail sql.Error.Decode) }
+            for l in flesh.store.links(p.id)? {
+                cfg.links.push(flesh.agents.ProjectLink { owner_root: l.owner_root, id: l.id.clone(), label: l.label.clone(), kind: l.kind.clone(), target: l.target.clone(), notes: l.notes.clone() })
+                o.next_link_seq = flesh.agents.next_after_id(o.next_link_seq,l.id)
+            }
+            if flesh.agents.find_project_config_idx(o.project_configs,p.id) is .Some(i) { o.project_configs[i] = cfg } else { o.project_configs.push(cfg) }
+            for agent in flesh.store.threads(p.id)? {
+                if agent.kind!="agent" { continue }
+                let .Some(raw) = agent.agent_json else { continue }
+                let n = std.json.decode<flesh.agents.AgentNode>(raw) ?? fail sql.Error.Decode
+                n.worker_busy = false
+                if n.environment_id.is_empty() && n.status=="running" { n.status = "failed"
+                    n.active_prompt = "" }
+                n.message_queue = n.message_queue.filter { m => !m.private_delivery }
+                o.next_agent_seq = flesh.agents.next_after_id(o.next_agent_seq,n.id)
+                for m in n.message_queue { if m.id<std.u64.MAX { o.next_queue_id = std.num.max(o.next_queue_id,m.id+1) } }
+                o.subagents.push(move n)
+            }
+        }
+        if !t.a2ui_jsonl.is_empty() {
+            let meta = std.json.decode<flesh.agents.SavedWorkspaceMeta>(t.curation) ?? fail sql.Error.Decode
+            o.project_workspaces.push(flesh.agents.ProjectWorkspaceState {
+                project_id: p.id.clone(), a2ui_jsonl: t.a2ui_jsonl, active_template: meta.active_template,
+                ui_prefs: meta.ui_prefs, removed_ui_ids: meta.removed_ui_ids
+            })
+            if idx==o.active_idx { flesh.agents.restore_or_init_workspace_mem(mut o,"Ready") }
+        }
+        if t.goal_json is .Some(raw) { o.project_goals.push(std.json.decode<flesh.agents.ProjectGoal>(raw) ?? fail sql.Error.Decode) }
+        for h in flesh.store.sessions(id)? {
+            o.harness_sessions.push(flesh.agents.HarnessSession { project_id: p.id.clone(), harness: h.harness.clone(), session_id: h.session_id.clone(), synced_turn_count: h.synced_turn_count.to_u64() })
+        }
+        let rows = sql"SELECT * FROM messages WHERE thread_id=$id ORDER BY rowid".query_as<flesh.store.Message>()?
+        for m in rows {
+            o.chat_history.push(flesh.agents.ChatTurn { project_id: p.id.clone(), role: m.role.clone(), agent: m.agent.clone(), model: m.model.clone(), text: m.text.clone() })
+        }
+    }
+    let queue = sql.query_as<flesh.store.QueueItem>("SELECT * FROM queue_items WHERE thread_id LIKE 'main/%' AND state='queued' ORDER BY position,rowid",[])?
+    for item in queue {
+        let m = std.json.decode<flesh.agents.QueuedMessage>(item.message_json) ?? fail sql.Error.Decode
+        if m.id<std.u64.MAX { o.next_queue_id = std.num.max(o.next_queue_id,m.id+1) }
+        o.message_queue.push(move m)
+    }
+    o.queue_paused = sql.scalar_opt<str>("SELECT value FROM kv WHERE key='paused'",[])? == .Some("true")
+    o.schedules = []
+    for s in flesh.store.schedules()? {
+        let task = std.json.decode<flesh.agents.ScheduledTask>(s.spec_json) ?? fail sql.Error.Decode
+        o.next_schedule_seq = flesh.agents.next_after_id(o.next_schedule_seq,task.id)
+        o.schedules.push(move task)
+    }
+    let prompts = sql.query_as<flesh.store.PendingRequest>("SELECT * FROM pending_requests",[])?
+    for r in prompts {
+        o.next_prompt_seq = flesh.agents.next_after_id(o.next_prompt_seq,r.id)
+        if r.kind!="secret" && r.status=="pending" {
+            let item = std.json.decode<flesh.agents.UserPromptItem>(r.request_json) ?? fail sql.Error.Decode
+            if item.run_id==0 && item.source!="acp" { o.user_prompts.push(move item) }
+        }
+    }
+    std.sync.Shared.with_mutex(state,{ mut current => current = o.clone() })
+    DbReply {}
+}

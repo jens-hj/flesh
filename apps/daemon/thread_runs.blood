@@ -1,0 +1,199 @@
+namespace flesh.daemon
+
+struct ThreadJob {
+    t: flesh.store.Thread
+    job: flesh.agents.QueuedMessage
+    history: Vec<flesh.agents.ChatTurn> = []
+    sessions: Vec<flesh.agents.HarnessSession> = []
+}
+
+fn queue_thread(c: DbCommand, now: i64) -> DbReply needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let id = arg(c.args,"thread_id")
+    let .Some(t) = flesh.store.Thread.find(id)? else { return db_error(404,"unknown thread") }
+    if t.kind!="main" || id.starts_with("main/") { return db_error(400,"use the workspace or agent queue") }
+    let active = sql"SELECT id FROM runs WHERE thread_id=$id AND status='running'".scalar_opt<str>()? ?? ""
+    let out = thread_result(t)
+    if c.route==ROUTE_CANCEL {
+        out.interrupt = active
+        let _ = sql"UPDATE threads SET status='idle' WHERE id=$id AND status='queued'".exec()?
+        let _ = sql"DELETE FROM queue_items WHERE thread_id=$id AND state='queued'".exec()?
+        return out
+    }
+    let req = std.json.decode<flesh.agents.PromptReq>(flesh.a2ui.json_encode_val(c.args)) ?? return db_error(400,"invalid prompt")
+    if t.archived_at.is_some() || (req.prompt.trim().is_empty() && req.attachments.is_empty() && req.citations.is_empty()) { return db_error(400,"archived thread or empty prompt") }
+    let steer = req.mode=="steer"
+    if steer { out.interrupt = active.clone() }
+    let qid = db_uuid()?
+    let mode = if steer { "steer" } else { "queue" }
+    let number = sql.scalar<i64>("SELECT coalesce(max(rowid),0)+1 FROM queue_items",[])?
+    let msg = flesh.agents.QueuedMessage {
+        project_id: t.project_id.clone(), id: number.to_u64(), prompt: req.prompt, permission_ceiling: t.permission_ceiling,
+        agent: if req.agent.is_empty() { t.harness } else { req.agent },
+        model: if req.model.is_empty() { t.model } else { req.model }, mode: mode.clone(),
+        attachments: req.attachments, citations: req.citations
+    }
+    let pos = if steer { sql"SELECT coalesce(min(position),0)-1 FROM queue_items WHERE thread_id=$id".scalar<i64>()? }
+        else { sql"SELECT coalesce(max(position),0)+1 FROM queue_items WHERE thread_id=$id".scalar<i64>()? }
+    let _ = flesh.store.QueueItem.insert(flesh.store.QueueItem { id: qid, thread_id: id.clone(), message_json: std.json.encode(msg), mode, position: pos, created_at: now })?
+    let _ = sql"UPDATE threads SET status=CASE WHEN status='running' THEN status ELSE 'queued' END,last_activity_at=$now,settled_at=NULL WHERE id=$id".exec()?
+    out.json = "{\"thread_id\":${std.json.encode(id)},\"queued\":true}"
+    out
+}
+
+fn claim_thread(now: i64) -> DbReply needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let .Some(item) = sql.query_opt<flesh.store.QueueItem>("SELECT q.* FROM queue_items q JOIN threads t ON t.id=q.thread_id WHERE t.kind='main' AND t.id NOT LIKE 'main/%' AND t.status='queued' AND t.archived_at IS NULL AND q.state='queued' ORDER BY q.position,q.rowid LIMIT 1",[])? else { return DbReply {} }
+    let t = flesh.store.Thread.find(item.thread_id)? ?? fail sql.Error.NotFound
+    let key = "rollback/${checkout_path(t)?}"
+    if sql"SELECT value FROM kv WHERE key=$key".scalar_opt<str>()?.is_some() { return DbReply {} }
+    let m = std.json.decode<flesh.agents.QueuedMessage>(item.message_json) ?? fail sql.Error.Decode
+    let work = ThreadJob { t: t.clone(), job: m.clone() }
+    for h in flesh.store.sessions(t.id)? {
+        work.sessions.push(flesh.agents.HarnessSession { project_id: t.project_id.clone(), harness: h.harness.clone(), session_id: h.session_id.clone(), synced_turn_count: h.synced_turn_count.to_u64() })
+    }
+    let rows = sql"SELECT * FROM messages WHERE thread_id=${t.id} ORDER BY rowid".query_as<flesh.store.Message>()?
+    for row in rows {
+        work.history.push(flesh.agents.ChatTurn { project_id: t.project_id.clone(), role: row.role.clone(), text: row.text.clone(), agent: row.agent.clone(), model: row.model.clone() })
+    }
+    let run = db_uuid()?
+    let _ = sql"UPDATE queue_items SET state='claimed' WHERE id=${item.id}".exec()?
+    let _ = sql"UPDATE threads SET status='running' WHERE id=${t.id}".exec()?
+    let _ = flesh.store.Run.insert(flesh.store.Run { id: run.clone(), thread_id: t.id.clone(), turn_id: run.clone(), queue_item_id: .Some(item.id.clone()), started_at: now, permission_mode: t.permission_ceiling.clone(), harness: m.agent.clone(), model: m.model.clone() })?
+    let _ = flesh.store.Message.insert(flesh.store.Message { id: "$run/user", thread_id: t.id.clone(), run_id: .Some(run.clone()), role: "user", meta_json: if m.private_delivery { "{}" } else { std.json.encode(m.attachments) }, text: m.prompt, agent: m.agent, model: m.model, created_at: now })?
+    DbReply { claimed: if m.private_delivery { item.id } else { "" }, thread: t.id, event: "thread_update", run, work: .Some(move work) }
+}
+
+fn complete_thread(c: DbCommand,now: i64) -> DbReply needs { sql.Db } fails { sql.Error } {
+    let id = c.thread.clone()
+    let .Some(f) = c.finish else { fail sql.Error.Usage }
+    end_run(id,c.run,f,now)?
+    let _ = sql"UPDATE threads SET status='queued' WHERE id=$id AND EXISTS (SELECT 1 FROM queue_items WHERE thread_id=$id AND state='queued')".exec()?
+    let changed: Vec<str> = []
+    if c.saved is .Some(t) {
+        let _ = sql"UPDATE threads SET worktree_path=${t.worktree_path},worktree_pending=${t.worktree_pending},branch=${t.branch},harness=${t.harness},model=${t.model} WHERE id=$id".exec()?
+        if sql"UPDATE threads SET a2ui_jsonl=${t.a2ui_jsonl},a2ui_rev=a2ui_rev+1 WHERE id=$id AND a2ui_rev=${t.a2ui_rev} AND a2ui_jsonl<>${t.a2ui_jsonl}".exec()?>0 { changed.push(id.clone()) }
+        let _ = sql"UPDATE runs SET harness=${t.harness},model=${t.model} WHERE id=${c.run}".exec()?
+        if !c.session.is_empty() {
+            let count = sql"SELECT count(*) FROM messages WHERE thread_id=$id".scalar<i64>()?
+            flesh.store.save_session(flesh.store.HarnessSession { thread_id: id.clone(), harness: t.harness, session_id: c.session.clone(), synced_turn_count: count })?
+        }
+    }
+    DbReply { changed, thread: id, run: c.run.clone(), event: "thread_update" }
+}
+
+fn execute_thread(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, run: str, work: ThreadJob, env: Vec<(str,str)>) needs { std.sys.Process, std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto, Store } {
+    let t = work.t.clone()
+    let o = std.sync.Shared.with_mutex(state,{ current => current.clone() })
+    let completion = DbCommand { op: "complete", thread: t.id.clone(), run: run.clone() }
+    let failure = "Project or provider unavailable"
+    let slot = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move slot)
+    if flesh.agents.project_index(o,t.project_id) is .Some(idx) {
+        o.active_idx = idx
+        o.store = flesh.a2ui.store_new()
+        let _ = flesh.a2ui.store_apply_jsonl(mut o.store,t.a2ui_jsonl)
+        let meta = std.json.decode<flesh.agents.SavedWorkspaceMeta>(t.curation) ?? flesh.agents.SavedWorkspaceMeta {}
+        o.ui_prefs = meta.ui_prefs
+        o.removed_ui_ids = meta.removed_ui_ids
+        o.active_template = meta.active_template
+        o.project_goals = []
+        if t.goal_json is .Some(raw) {
+            if (try std.json.decode<flesh.agents.ProjectGoal>(raw)).ok() is .Some(goal) { o.project_goals.push(goal) }
+        }
+        o.chat_history = work.history.clone()
+        o.harness_sessions = work.sessions.clone()
+        o.message_queue = [work.job.clone()]
+        o.command_pending = false
+        o.queue_paused = false
+        o.is_running = false
+        o.active_prompt = ""
+        o.active_job_project_id = ""
+        if t.worktree_pending {
+            let p = o.projects[idx]
+            let base = std.path.join(flesh.agents.orchestrator_managed_root_for(o,p),"worktrees")
+            let branch = if t.branch.is_empty() { "flesh/${t.id}" } else { t.branch.clone() }
+            let _ = try std.sys.Fs.make_dir_all(base)
+            let candidates: Vec<str> = [p.path.clone()]
+            for link in flesh.agents.orchestrator_project_config_for(o,p).links {
+                if link.kind=="dir" && link.target!=p.path { candidates.push(link.target.clone()) }
+            }
+            for repo in candidates {
+                match flesh.agents.AgentRunner.create_worktree(repo,std.path.join(base,t.id),branch,if t.base_ref.is_empty() { "HEAD" } else { t.base_ref.clone() }) {
+                    .Ok(path) => {
+                        t.worktree_path = path
+                        t.branch = branch.clone()
+                        if t.base_ref.is_empty() { t.base_ref = "HEAD" }
+                        t.worktree_pending = false
+                        if Store.call(DbCommand { op: "worktree", thread: t.id.clone(), saved: .Some(t.clone()) }).status!=200 {
+                            failure = "Could not persist worktree"
+                            t.worktree_pending = true
+                        }
+                        break
+                    }
+                    .Err(err) => { failure = err }
+                }
+            }
+        }
+        if !t.worktree_pending && (!work.job.private_delivery || !work.job.prompt.is_empty()) && flesh.agents.orchestrator_begin_next_job(mut o) is .Some(prep) {
+            let req = prep.req.clone()
+            req.thread_id = t.id.clone()
+            req.run_id = run.clone()
+            if !t.worktree_path.is_empty() { req.cwd = t.worktree_path.clone() }
+            capture_run(t.id,run,"start",env)
+            let result = if start_run(state,mut req) { flesh.agents.AgentRunner.run_streaming(req,slot,0,state) } else { run_auth_failure() }
+            if !flesh.agents.AgentRunner.session_cached(req.run_token) {
+                std.sync.Shared.with_mutex(state,{ mut current => revoke_run(mut current,req.run_token) })
+            }
+            capture_run(t.id,run,"end",env)
+            if t.goal_json.is_some() && req.kind!=.Shell && flesh.agents.extract_goal_achieved_summary(result.stdout) is .Some(note) {
+                let _ = Store.call(DbCommand { op: "thread_goal", thread: t.id.clone(), scope_id: t.project_id.clone(), payload: note })
+            }
+            if !result.detected_questions.is_empty() {
+                std.sync.Shared.with_mutex(state,{ mut current =>
+                    let pi = flesh.agents.project_index(current,t.project_id) ?? return
+                    let prev = flesh.agents.enter_project(mut current,pi)
+                    let _ = flesh.agents.orchestrator_create_question_prompt(mut current,flesh.agents.QuestionPromptSpec {
+                        title: "${req.provider_id} Questions", reason: "Answer below to continue the plan.", agent_id: "workspace",
+                        agent_handle: req.provider_id.clone(), blocking: false, source: "native_plan", questions: result.detected_questions.clone()
+                    })
+                    let last = current.user_prompts.len()-1
+                    current.user_prompts[last].thread_id = t.id.clone()
+                    current.user_prompts[last].provider_id = req.provider_id.clone()
+                    current.user_prompts[last].permission_ceiling = req.permission_mode.clone()
+                    flesh.agents.leave_project(mut current,move prev)
+                })
+                let _ = Store.call(DbCommand { op: "sync", event: "prompt_event", thread: t.id.clone(), run: run.clone() })
+            }
+            if Store.call(DbCommand { op: "checkout", thread: t.id.clone() }).saved is .Some(latest) {
+                if latest.a2ui_rev!=t.a2ui_rev {
+                    o.store = flesh.a2ui.store_new()
+                    let _ = flesh.a2ui.store_apply_jsonl(mut o.store,latest.a2ui_jsonl)
+                    t.a2ui_rev = latest.a2ui_rev
+                }
+            }
+            let locks = flesh.agents.orchestrator_locked_keys(o)
+            let likes = flesh.agents.orchestrator_liked_keys(o)
+            let _ = flesh.agents.apply_agent_result_with_curation(mut o.store,req.provider_id,result,mut o.logs,locks,likes)
+            t.a2ui_jsonl = flesh.a2ui.store_export_jsonl(o.store)
+            t.harness = req.provider_id
+            t.model = req.model
+            completion.finish = .Some(run_finish(result))
+            completion.session = result.session_id
+        }
+    }
+    if completion.finish.is_none() {
+        completion.finish = .Some(flesh.store.RunFinish { status: "failed", error: failure, ended_at: 0 })
+    }
+    completion.saved = .Some(t)
+    let _ = Store.call(move completion)
+}
+
+fn thread_worker(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, jobs: std.sync.Channel<u64>, env: Vec<(str,str)>) needs { std.sys.Process, std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto, Store } {
+    loop {
+        let _ = jobs.recv() ?? break
+        while !jobs.is_closed() {
+            let picked = Store.call(DbCommand { op: "claim" })
+            let .Some(work) = picked.work else { break }
+            execute_thread(state,picked.run,work,env)
+        }
+    }
+}

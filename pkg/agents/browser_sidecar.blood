@@ -1,0 +1,96 @@
+namespace flesh.agents
+
+// Only this lane owns the stdio child. No orchestrator lock is held during RPC.
+pub struct BrowserState {
+    child: Option<std.sys.IoChild> = .None
+    next: u64 = 1
+}
+
+pub fn close_browser(move state: BrowserState) needs { std.sys.Process } {
+    if move state.child is .Some(child) { let _ = acp_shutdown(move child) }
+}
+
+pub shareable service Browser default Browser.Off {
+    fn call(_method: str, _params: flesh.a2ui.JsonVal) -> Result<str,str> { .Err("Browser unavailable") }
+}
+
+pub layer Browser.Off: Browser {}
+
+pub layer Browser.Live(state: std.sync.Shared<std.sync.Mutex<BrowserState>>, path: str, shots: str, env: Vec<(str,str)>): Browser
+    needs { std.sys.Process, std.sys.Clock } {
+    fn call(method: str, params: flesh.a2ui.JsonVal) -> Result<str,str> {
+        std.sync.Shared.try_with_mutex(state,{ mut s => browser_call(mut s,path,shots,env,method,params) }) ?? .Err("Browser busy")
+    }
+}
+
+fn browser_call(mut s: BrowserState, path: str, shots: str, env: Vec<(str,str)>, method: str, params: flesh.a2ui.JsonVal)
+    -> Result<str,str> needs { std.sys.Process, std.sys.Clock } {
+    let ms = if method=="preview/open" { 25000u64 } else { 15000u64 }
+    let body = flesh.a2ui.json_obj_set(params.clone(),"timeout_ms",.Int(ms.to_i64()))
+    let id = s.next
+    s.next += 1
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${std.json.encode(method)},\"params\":${flesh.a2ui.json_encode_val(body)}}\n"
+    if line.len()>1048576 { return .Err("Browser request too large") }
+    let child = match move std.mem.replace(mut s.child,Option.None) {
+        .Some(existing) => move existing
+        .None => {
+            let vars = acp_child_env(env,[AcpEnvVar { name: "FLESH_SCREENSHOT_DIR", value: shots.clone() }])
+            acp_spawn("node",[path.clone()],move vars,"") ?? return .Err("Could not start browser sidecar")
+        }
+    }
+    let reply = browser_exchange(mut child,line,id,(ms+3000)*1000000)
+    if move reply is .Some(result) {
+        if move std.mem.replace(mut s.child,Option.Some(move child)) is .Some(old) { let _ = acp_shutdown(move old) }
+        return result
+    }
+    // Never replay a mutation or let a late response satisfy another request.
+    let _ = acp_shutdown(move child)
+    .Err("Browser sidecar timeout, EOF or invalid response")
+}
+
+fn browser_exchange(mut child: std.sys.IoChild,line: str,id: u64,limit: u64) -> Option<Result<str,str>> needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let bytes = std.bytes.of_str(line)
+    let pos: u64 = 0
+    let chunk = std.bytes.Bytes.new()
+    let reply = std.bytes.Bytes.new()
+    while std.sys.Clock.now()-start<limit {
+        if pos<bytes.len() {
+            let n = child.write_some(bytes.view_of()[pos..bytes.len()]) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0u64
+                std.sys.IoError { .. } => return .None
+            }
+            pos += n
+        }
+        let _ = acp_read(mut child,mut chunk,true,0)
+        let n = acp_read(mut child,mut chunk,false,if pos<bytes.len() { 1000000 } else { 50000000 }) ?? continue
+        if n==0 || reply.len()+n>1048576 { return .None }
+        reply.push_bytes(chunk.view_of())
+        if chunk.view_of()[n-1]!='\n' { continue }
+        let frame = flesh.a2ui.parse_json_val(reply.to_str() ?? return .None) ?? return .None
+        if jv_obj_str(frame,"jsonrpc")!="2.0" || jv_obj_u64(frame,"id")!=id { return .None }
+        if flesh.a2ui.json_get_path(frame,"/error") is .Some(err) { return .Some(.Err(flesh.a2ui.json_encode_val(err))) }
+        let result = flesh.a2ui.json_get_path(frame,"/result") ?? return .None
+        return .Some(.Ok(flesh.a2ui.json_encode_val(result)))
+    }
+    .None
+}
+
+test "browser bridge starts lazily and reuses a real JSON-RPC sidecar across errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("browser-bridge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.sys.Fs.resolve("scripts/flesh-browser-sidecar.mjs") ?? std.sys.Fs.resolve("../../scripts/flesh-browser-sidecar.mjs")?
+        let state = std.sync.Shared.new_mutex(BrowserState {})
+        defer { std.sync.Shared.release_mutex_with(move state,{ move s => close_browser(move s) }) }
+        let env = std.sys.Env.vars().filter { pair => pair.0!="FLESH_BROWSER_CDP_URL" }
+        provide { Browser.Live(state,path,tmp.path(),env) } {
+            assert std.sync.Shared.with_mutex(state,{ s => s.child.is_none() })
+            let status = Browser.call("preview/status",.Obj([])).ok() ?? ""
+            assert status.contains("\"available\"") && status.contains("\"tabs\"")
+            assert Browser.call("preview/open",.Obj([])).is_err()
+            assert Browser.call("preview/close",.Obj([])).is_ok()
+            assert std.sync.Shared.with_mutex(state,{ s => s.next==4 && s.child.is_some() })
+        }
+    }
+}

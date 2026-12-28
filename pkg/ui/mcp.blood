@@ -1,0 +1,883 @@
+namespace flesh.ui
+
+// ============================================================================
+// PHASE 3 / 4 / 5 UI MODULES:
+//   - Settings -> MCP Servers tab
+//   - Settings -> Harnesses -> ACP Registry search & managed install
+//   - Settings -> Per-device Notifications & Sound card
+//   - Composer orthogonal modes (interaction_mode x runtime_mode) & model_options
+//   - Machine version helpers & 1-click Remote Self-Update confirm modal
+// ============================================================================
+
+@derive(std.Json, Eq)
+pub struct McpProbeEntry {
+    pub id: str = ""
+    pub ok: bool = false
+    pub tool_count: u64 = 0
+    pub latency_ms: u64 = 0
+    pub error: str = ""
+}
+
+@derive(Eq)
+pub struct McpDraftRow {
+    pub key: str = ""
+    pub value: str = ""
+    pub sensitive: bool = false
+    pub saved_ref: str = ""
+}
+
+@derive(Eq)
+pub struct McpServerDraft {
+    pub editing_id: str = ""
+    pub name: str = ""
+    pub id: str = ""
+    /// "stdio" | "http" | "sse"
+    pub transport: str = "stdio"
+    pub command: str = ""
+    pub args_text: str = ""
+    pub url: str = ""
+    pub env: Vec<McpDraftRow> = []
+    pub headers: Vec<McpDraftRow> = []
+    pub enabled: bool = true
+}
+
+@derive(std.Json)
+pub struct McpTestReq {
+    pub id: str
+    pub project_id: str = ""
+}
+
+@derive(std.Json)
+pub struct McpTestResp {
+    pub id: str = ""
+    pub ok: bool = false
+    pub tool_count: u64 = 0
+    pub latency_ms: u64 = 0
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct RegistryInstallReq {
+    pub id: str
+    pub distribution: str = ""
+}
+
+@derive(std.Json)
+pub struct RegistryUninstallReq {
+    pub id: str
+}
+
+@derive(std.Json, Eq)
+pub struct AttentionPrefsDto {
+    pub sound: bool = false
+    pub notify: bool = false
+    pub permission: str = "default"
+}
+
+@derive(std.Json)
+pub struct SelfUpdateReq {
+    pub environment_id: str
+    pub version: str
+    pub confirm: str
+    pub when_busy: str = "refuse"
+}
+
+@derive(Eq)
+pub struct SelfUpdateTarget {
+    pub machine_id: str = ""
+    pub hostname: str = ""
+    pub current_version: str = ""
+    pub target_version: str = ""
+}
+
+@derive(std.Json)
+pub struct SelfUpdateResultDto {
+    pub machine_id: str = ""
+    pub ok: bool = false
+    pub unsupported: bool = false
+    pub message: str = ""
+}
+
+// ----------------------------------------------------------------------------
+// Orthogonal Modes & Dynamic Model Options helpers
+// ----------------------------------------------------------------------------
+
+pub fn ui_effective_interaction_mode(hs: flesh.agents.HarnessSettings) -> str {
+    let norm = flesh.agents.normalized_settings(hs)
+    if norm.interaction_mode == "plan" { "plan" } else { "default" }
+}
+
+pub fn ui_effective_runtime_mode(hs: flesh.agents.HarnessSettings) -> str {
+    let norm = flesh.agents.normalized_settings(hs)
+    match norm.runtime_mode {
+        "accept-edits" => "accept-edits"
+        "auto" => "auto"
+        "full-access" => "full-access"
+        _ => "supervised"
+    }
+}
+
+pub fn runtime_mode_index(mode: str) -> u64 {
+    match mode {
+        "accept-edits" => 1u64
+        "auto" => 2u64
+        "full-access" => 3u64
+        _ => 0u64
+    }
+}
+
+pub fn ui_active_model_option_schemas(o: flesh.agents.Orchestrator) -> Vec<flesh.agents.ModelOptionSchema> {
+    let id = flesh.agents.orchestrator_active_provider_id(o)
+    if provider_index(o, id) is .Some(i) {
+        let opts = o.provider_states[i].capabilities.model_options.clone()
+        if !opts.is_empty() { return opts }
+    }
+    if id == "shell" {
+        return []
+    }
+    // Fallback before first daemon snapshot / legacy daemon
+    [flesh.agents.ModelOptionSchema {
+        key: "effort"
+        label: "Reasoning effort"
+        choices: [
+            flesh.agents.ModelOptionChoice { value: "low", label: "Low" },
+            flesh.agents.ModelOptionChoice { value: "medium", label: "Medium" },
+            flesh.agents.ModelOptionChoice { value: "high", label: "High" },
+            flesh.agents.ModelOptionChoice { value: "xhigh", label: "Extra" },
+        ]
+        current_value: o.settings.effort_level.clone()
+    }]
+}
+
+pub fn ui_model_option_value(hs: flesh.agents.HarnessSettings, schema: flesh.agents.ModelOptionSchema) -> str {
+    for i in 0..hs.model_options.len() {
+        if hs.model_options[i].key == schema.key && !hs.model_options[i].value.is_empty() {
+            return hs.model_options[i].value.clone()
+        }
+    }
+    if schema.key == "effort" && !hs.effort_level.is_empty() {
+        return hs.effort_level.clone()
+    }
+    if !schema.current_value.is_empty() {
+        return schema.current_value.clone()
+    }
+    if !schema.choices.is_empty() {
+        return schema.choices[0].value.clone()
+    }
+    ""
+}
+
+pub fn ui_set_model_option(mut hs: flesh.agents.HarnessSettings, key: str, value: str) {
+    let found = false
+    for i in 0..hs.model_options.len() {
+        if hs.model_options[i].key == key {
+            hs.model_options[i].value = value.clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        hs.model_options.push(flesh.agents.KeyValueOption { key: key.clone(), value: value.clone() })
+    }
+    if key == "effort" {
+        hs.effort_level = value.clone()
+    }
+}
+
+pub fn ui_model_option_choice_label(key: str, choice: flesh.agents.ModelOptionChoice) -> str {
+    if key == "effort" {
+        return flesh.agents.effort_label(choice.value)
+    }
+    if key == "fast_mode" {
+        return if choice.value == "true" { "On" } else { "Off" }
+    }
+    if key == "service_tier" {
+        return match choice.value {
+            "fast" => "Fast"
+            "flex" => "Flex"
+            _ => "Default"
+        }
+    }
+    if !choice.label.is_empty() { choice.label.clone() } else { choice.value.clone() }
+}
+
+// ----------------------------------------------------------------------------
+// Machine Version & Remote Self-Update helpers
+// ----------------------------------------------------------------------------
+
+pub fn version_strip_v(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("v") || t.starts_with("V") {
+        t[1u64..t.len()].clone()
+    } else {
+        t
+    }
+}
+
+fn version_parse_parts(raw: str) -> Option<(u64, u64, u64)> {
+    let clean = version_strip_v(raw)
+    if clean.is_empty() { return .None }
+    let parts = clean.split(".")
+    if parts.len() != 3u64 { return .None }
+    let a = std.num.parse_u64(parts[0]) ?? return .None
+    let b = std.num.parse_u64(parts[1]) ?? return .None
+    let c = std.num.parse_u64(parts[2]) ?? return .None
+    .Some((a, b, c))
+}
+
+pub fn version_is_older(peer_ver: str, latest_ver: str) -> bool {
+    let .Some((a1, b1, c1)) = version_parse_parts(peer_ver) else { return false }
+    let .Some((a2, b2, c2)) = version_parse_parts(latest_ver) else { return false }
+    if a1 != a2 { return a1 < a2 }
+    if b1 != b2 { return b1 < b2 }
+    c1 < c2
+}
+
+pub fn local_daemon_version(s: FleshState) -> str {
+    for i in 0..s.fleet_snapshot.machines.len() {
+        if s.fleet_snapshot.machines[i].is_local {
+            let fv = version_strip_v(s.fleet_snapshot.machines[i].version)
+            if !fv.is_empty() { return fv }
+        }
+    }
+    for i in 0..s.mesh.peers.len() {
+        if s.mesh.peers[i].is_local {
+            let pv = version_strip_v(s.mesh.peers[i].version)
+            if !pv.is_empty() { return pv }
+        }
+    }
+    flesh.agents.DAEMON_VERSION
+}
+
+pub fn peer_raw_version(s: FleshState, machine_id: str, peer_ver: str, is_local: bool) -> str {
+    let v = version_strip_v(peer_ver)
+    if !v.is_empty() { return v }
+    for i in 0..s.fleet_snapshot.machines.len() {
+        if s.fleet_snapshot.machines[i].machine_id == machine_id {
+            let fv = version_strip_v(s.fleet_snapshot.machines[i].version)
+            if !fv.is_empty() { return fv }
+        }
+    }
+    if is_local { return local_daemon_version(s) }
+    ""
+}
+
+pub fn peer_display_version(s: FleshState, machine_id: str, peer_ver: str, is_local: bool) -> str {
+    let v = peer_raw_version(s, machine_id, peer_ver, is_local)
+    if v.is_empty() { "unknown" } else { "v$v" }
+}
+
+pub fn latest_mesh_version(s: FleshState) -> str {
+    let best = local_daemon_version(s)
+    for i in 0..s.mesh.peers.len() {
+        let pv = version_strip_v(s.mesh.peers[i].version)
+        if !pv.is_empty() && version_is_older(best, pv) {
+            best = pv
+        }
+    }
+    for i in 0..s.fleet_snapshot.machines.len() {
+        let fv = version_strip_v(s.fleet_snapshot.machines[i].version)
+        if !fv.is_empty() && version_is_older(best, fv) {
+            best = fv
+        }
+    }
+    best
+}
+
+pub fn peer_can_self_update(s: FleshState, machine_id: str, peer_ver: str, status: str, is_local: bool) -> bool {
+    if status == "offline" || s.update_unsupported_peers.contains(machine_id) {
+        return false
+    }
+    let raw = peer_raw_version(s, machine_id, peer_ver, is_local)
+    if raw.is_empty() { return false }
+    let latest = latest_mesh_version(s)
+    version_is_older(raw, latest)
+}
+
+/// Crisp cel-shaded confirm modal for 1-click remote/local daemon self-update.
+pub fn draw_self_update_modal(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
+    let .Some(target) = s.self_update_modal.clone() else { return }
+    let vp_w = if v.width() > 1.0f32 { v.width() } else { 1280.0f32 }
+    let vp_h = if v.height() > 1.0f32 { v.height() } else { 800.0f32 }
+    let is_mobile = vp_w < 780.0f32
+    let card_w = if is_mobile { std.f32.clamp(vp_w - 28.0f32, 260.0f32, 420.0f32) } else { 440.0f32 }
+
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(ui.Color.with_alpha(th.bg_app, 0.72f32))
+        overlay: true
+    })
+    // Concentric outer radius: button R=8 + card pad 16 -> outer R=24
+    let card_st = v.style(ui.Style {
+        bg: .Some(th.bg_overlay)
+        border: .Some(th.border_strong)
+        border_w: 1.0
+        radius: 24.0
+        pad: ui.Insets.all(16.0)
+        shadow_blur: 0.0
+        shadow_dy: 6.0
+        shadow_alpha: theme_shadow(th, 0.42f32)
+    })
+    let title_st = style_card_title(mut v, th)
+    let body_st = style_body(mut v, th)
+    let muted_st = style_muted(mut v, th)
+    let code_st = style_code(mut v, th)
+
+    let host_lbl = if target.hostname.is_empty() { target.machine_id.clone() } else { target.hostname.clone() }
+    v.row("su_modal_scrim", ui.Box { w: .Fixed(vp_w), h: .Fixed(vp_h), align: .Center, justify: .Center, style: scrim_st }) { mut v =>
+        v.col("su_modal_card", ui.Box { w: .Fixed(card_w), gap: 12.0, style: card_st }) { mut v =>
+            v.row("su_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                v.row("su_hl", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    flesh_inline_icon(mut v, "su_ic", "update", th.fg_primary)
+                    v.text_box("su_title", "Update $host_lbl to v${target.target_version}?", .Fill, .Hug, title_st)
+                }
+                flesh_icon_button(mut v, th, "su_x", "close", "Cancel update", false, "ghost", 28.0, Msg.SelfUpdateCancel)
+            }
+            v.text_box(
+                "su_desc",
+                "Sends a signed update request to $host_lbl (currently v${target.current_version}). The daemon will refuse if any agent run is active.",
+                .Fill,
+                .Hug,
+                body_st,
+            )
+            v.text_box("su_confirm_code", "confirm: ${target.machine_id}:${target.target_version}", .Fill, .Hug, code_st)
+            if !s.self_update_busy.is_empty() {
+                v.text_box("su_busy", "Sending update request…", .Fill, .Hug, muted_st)
+            }
+            v.row("su_acts", ui.Box { w: .Fill, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+                flesh_button(mut v, th, "su_cancel", "Cancel", "ghost", Msg.SelfUpdateCancel)
+                flesh_button(mut v, th, "su_go", "Update to v${target.target_version}", "primary", Msg.SelfUpdateConfirm)
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Settings -> MCP Servers Tab
+// ----------------------------------------------------------------------------
+
+pub fn mcp_server_transport(srv: flesh.agents.McpServer) -> str {
+    if srv.url.is_empty() {
+        "stdio"
+    } else if srv.url.lower().contains("/sse") {
+        "sse"
+    } else {
+        "http"
+    }
+}
+
+fn mcp_key_looks_sensitive(key: str) -> bool {
+    let low = key.lower()
+    low.contains("key") || low.contains("token") || low.contains("secret") || low.contains("passw") || low.contains("credential") || low.contains("auth")
+}
+
+pub fn mcp_draft_from_server(srv: flesh.agents.McpServer) -> McpServerDraft {
+    let env_rows: Vec<McpDraftRow> = []
+    for i in 0..srv.env.len() {
+        let p = srv.env[i].clone()
+        let is_ref = p.value.contains("$${secret:")
+        env_rows.push(McpDraftRow {
+            key: p.key.clone()
+            value: if is_ref { "" } else { p.value.clone() }
+            sensitive: is_ref || mcp_key_looks_sensitive(p.key)
+            saved_ref: if is_ref { p.value } else { "" }
+        })
+    }
+    let hdr_rows: Vec<McpDraftRow> = []
+    for i in 0..srv.headers.len() {
+        let p = srv.headers[i].clone()
+        let is_ref = p.value.contains("$${secret:")
+        hdr_rows.push(McpDraftRow {
+            key: p.key.clone()
+            value: if is_ref { "" } else { p.value.clone() }
+            sensitive: true
+            saved_ref: if is_ref { p.value } else { "" }
+        })
+    }
+    McpServerDraft {
+        editing_id: srv.id.clone()
+        name: srv.id.clone()
+        id: srv.id.clone()
+        transport: mcp_server_transport(srv)
+        command: srv.command.clone()
+        args_text: std.text.join(srv.args.clone(), " ")
+        url: srv.url.clone()
+        env: move env_rows
+        headers: move hdr_rows
+        enabled: srv.enabled
+    }
+}
+
+pub fn mcp_server_from_draft(d: McpServerDraft) -> flesh.agents.McpServer {
+    let raw_id = if !d.id.trim().is_empty() {
+        d.id.trim().lower()
+    } else {
+        flesh.agents.slugify_project_name(d.name.trim())
+    }
+    let is_stdio = d.transport == "stdio"
+    let args: Vec<str> = []
+    if is_stdio {
+        let parts = d.args_text.trim().split(" ")
+        for i in 0..parts.len() {
+            let tok = parts[i].trim()
+            if !tok.is_empty() { args.push(tok) }
+        }
+    }
+    let env: Vec<flesh.agents.KeyValueOption> = []
+    if is_stdio {
+        for i in 0..d.env.len() {
+            let r = d.env[i].clone()
+            let k = r.key.trim()
+            if k.is_empty() { continue }
+            let val = if !r.value.is_empty() { r.value } else { r.saved_ref }
+            env.push(flesh.agents.KeyValueOption { key: k, value: val })
+        }
+    }
+    let headers: Vec<flesh.agents.KeyValueOption> = []
+    if !is_stdio {
+        for i in 0..d.headers.len() {
+            let r = d.headers[i].clone()
+            let k = r.key.trim()
+            if k.is_empty() { continue }
+            let val = if !r.value.is_empty() { r.value } else { r.saved_ref }
+            headers.push(flesh.agents.KeyValueOption { key: k, value: val })
+        }
+    }
+    flesh.agents.McpServer {
+        id: raw_id
+        enabled: d.enabled
+        url: if is_stdio { "" } else { d.url.trim() }
+        command: if is_stdio { d.command.trim() } else { "" }
+        args: move args
+        env: move env
+        headers: move headers
+    }
+}
+
+fn find_mcp_probe(results: Vec<McpProbeEntry>, id: str) -> Option<McpProbeEntry> {
+    for i in 0..results.len() {
+        if results[i].id == id { return .Some(results[i].clone()) }
+    }
+    .None
+}
+
+fn mcp_field(mut v: ui.View<Msg>, th: Theme, field: str, index: u64, hint: str, value: str) {
+    flesh_plain_field(mut v, th, field, hint, value, { move txt =>
+        Msg.McpDraftInput { field: field.clone(), index, value: move txt }
+    })
+}
+
+fn draw_mcp_editor(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobile: bool) {
+    let d = s.mcp_draft.clone()
+    let title = if d.editing_id.is_empty() { "Add MCP Server" } else { "Edit MCP Server · ${d.editing_id}" }
+    let body = style_body(mut v, th)
+    let muted = style_muted(mut v, th)
+    let line = style_hairline(mut v, th)
+    let is_stdio = d.transport == "stdio"
+    let tr_idx: u64 = if d.transport == "http" { 1u64 } else if d.transport == "sse" { 2u64 } else { 0u64 }
+
+    flesh_card(mut v, th, "mcp_editor_card", title, "Injected into supported harnesses; sensitive env/header secrets are stored in 0600 mcp-secrets.json.") { mut v =>
+        v.row("mcpe_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.text("mcpe_tr_l", "Transport", body)
+            v.row("mcpe_top_r", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                flesh_sliding_pill(
+                    mut v,
+                    th,
+                    "mcpe_tr_seg",
+                    ["stdio", "http", "sse"],
+                    tr_idx,
+                    tr_idx.to_f32(),
+                    if is_mobile { 56.0f32 } else { 68.0f32 },
+                    25.0f32,
+                    false,
+                    { idx =>
+                        let next_tr = if idx == 1u64 { "http" } else if idx == 2u64 { "sse" } else { "stdio" }
+                        Msg.McpDraftSetTransport(next_tr)
+                    },
+                )
+                flesh_icon_button(mut v, th, "mcpe_close", "close", "Cancel changes", false, "ghost", 28.0, Msg.McpCloseEditor)
+            }
+        }
+
+        v.row("mcpe_id_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.col("mcpe_n_col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("mcpe_nl", "Name", body)
+                mcp_field(mut v, th, "name", 0u64, "Display name (e.g. GitHub)", d.name)
+            }
+            v.col("mcpe_i_col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("mcpe_il", "Server ID", body)
+                mcp_field(mut v, th, "id", 0u64, "Slug ID (e.g. github)", d.id)
+            }
+        }
+
+        if is_stdio {
+            v.text("mcpe_cmd_l", "Command", body)
+            mcp_field(mut v, th, "command", 0u64, "Executable (e.g. npx or uvx)", d.command)
+            v.text("mcpe_args_l", "Arguments (space-separated)", body)
+            mcp_field(mut v, th, "args", 0u64, "-y @modelcontextprotocol/server-filesystem .", d.args_text)
+            v.rect("mcpe_env_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
+            v.row("mcpe_env_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("mcpe_env_t", "Environment Variables", body)
+                flesh_icon_button(mut v, th, "mcpe_add_env", "plus", "Add environment variable", false, "ghost", 28.0, Msg.McpDraftAddEnv)
+            }
+            for i in 0..d.env.len() {
+                let row = d.env[i].clone()
+                let is_saved = !row.saved_ref.is_empty()
+                let mask_hint = if is_saved { "•••• (saved secret — leave blank to keep)" } else if row.sensitive { "Secret value (stored masked)" } else { "Value" }
+                v.col("mcpe_env_${i}", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.row("mcpe_er_k", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        mcp_field(mut v, th, "env_key", i, "ENV_NAME", row.key)
+                        if row.sensitive || is_saved {
+                            flesh_badge(mut v, th, "mcpe_es", "MASKED", "accent")
+                        }
+                        flesh_icon_button(mut v, th, "mcpe_rm_env", "remove", "Remove env variable", false, "ghost", 28.0, Msg.McpDraftRemoveEnv(i))
+                    }
+                    mcp_field(mut v, th, "env_val", i, mask_hint, row.value)
+                }
+            }
+        } else {
+            v.text("mcpe_url_l", "Endpoint URL (${d.transport.upper()})", body)
+            mcp_field(mut v, th, "url", 0u64, if d.transport == "sse" { "https://mcp.example.com/sse" } else { "https://mcp.example.com/mcp" }, d.url)
+            v.rect("mcpe_hdr_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
+            v.row("mcpe_hdr_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("mcpe_hdr_t", "HTTP Headers (values stored masked)", body)
+                flesh_icon_button(mut v, th, "mcpe_add_hdr", "plus", "Add header", false, "ghost", 28.0, Msg.McpDraftAddHeader)
+            }
+            for i in 0..d.headers.len() {
+                let row = d.headers[i].clone()
+                let is_saved = !row.saved_ref.is_empty()
+                let mask_hint = if is_saved { "•••• (saved secret — leave blank to keep)" } else { "Header value (stored masked)" }
+                v.col("mcpe_hdr_${i}", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.row("mcpe_hr_k", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        mcp_field(mut v, th, "hdr_key", i, "Authorization", row.key)
+                        flesh_badge(mut v, th, "mcpe_hs", "MASKED", "accent")
+                        flesh_icon_button(mut v, th, "mcpe_rm_hdr", "remove", "Remove header", false, "ghost", 28.0, Msg.McpDraftRemoveHeader(i))
+                    }
+                    mcp_field(mut v, th, "hdr_val", i, mask_hint, row.value)
+                }
+            }
+        }
+
+        if !s.mcp_error.is_empty() {
+            provider_notice(mut v, th, s.mcp_error, true)
+        }
+        v.row("mcpe_acts", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            flesh_button(mut v, th, "mcpe_cancel", "Cancel", "ghost", Msg.McpCloseEditor)
+            flesh_button(mut v, th, "mcpe_save", if s.mcp_busy { "Saving…" } else { "Save Server" }, "primary", Msg.McpSaveServer)
+        }
+    }
+}
+
+pub fn draw_mcp_servers_tab(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobile: bool) {
+    let body_st = style_body(mut v, th)
+    let muted_st = style_muted(mut v, th)
+    let code_st = style_code(mut v, th)
+
+    if s.mcp_editor_open {
+        draw_mcp_editor(s, mut v, th, is_mobile)
+        return
+    }
+
+    flesh_card_with_right(
+        mut v,
+        th,
+        "card_mcp_servers",
+        "MCP Servers (${s.mcp_config.servers.len()})",
+        "External Model Context Protocol tool servers injected into supported harnesses.",
+        { mut v =>
+            v.row("mcp_hdr_acts", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                flesh_icon_button(mut v, th, "mcp_ref_btn", "refresh", "Refresh MCP servers", false, "ghost", 30.0, Msg.McpRefresh)
+                flesh_button(mut v, th, "mcp_add_btn", "+ Add Server", "primary", Msg.McpEditServer(""))
+            }
+        },
+    ) { mut v =>
+        if !s.mcp_error.is_empty() {
+            provider_notice(mut v, th, s.mcp_error, true)
+        }
+        if s.mcp_loading {
+            v.text_box("mcp_loading", "Loading MCP server configuration…", .Fill, .Hug, muted_st)
+        } else if s.mcp_config.servers.is_empty() {
+            v.text_box("mcp_empty", "No external MCP servers configured yet. Click + Add Server to register a stdio, HTTP, or SSE tool server.", .Fill, .Hug, muted_st)
+        } else {
+            // Concentric row card: 26px pill (r=13) + 8px pad -> r=21 (or 14px row with 24px pill)
+            let row_st = v.style(ui.Style {
+                bg: .Some(th.bg_code)
+                border: .Some(th.border_soft)
+                border_w: 1.0
+                radius: 16.0
+                pad: ui.Insets.xy(12.0, 10.0)
+            })
+            for i in 0..s.mcp_config.servers.len() {
+                let srv = s.mcp_config.servers[i].clone()
+                let sid = srv.id.clone()
+                let tr = mcp_server_transport(srv)
+                let tr_tone = if tr == "stdio" { "bone" } else if tr == "sse" { "warn" } else { "accent" }
+                let detail = if srv.url.is_empty() {
+                    if srv.args.is_empty() { srv.command.clone() } else { "${srv.command} ${std.text.join(srv.args.clone(), " ")}" }
+                } else {
+                    srv.url.clone()
+                }
+                let probe = find_mcp_probe(s.mcp_test_results, sid)
+                let testing_this = s.mcp_testing_id == sid
+                let en_idx: u64 = if srv.enabled { 1u64 } else { 0u64 }
+                let sid_t = sid.clone()
+
+                v.col_ix(i, ui.Box { w: .Fill, gap: 6.0, style: row_st }) { mut v =>
+                    v.row("ms_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                        v.row("ms_tl", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                            flesh_inline_icon(mut v, "ms_ic", "mcp", if srv.enabled { th.fg_primary } else { th.fg_dim })
+                            v.text("ms_id", sid.clone(), body_st)
+                            flesh_badge(mut v, th, "ms_tr", tr, tr_tone)
+                            if testing_this {
+                                flesh_badge(mut v, th, "ms_prb_run", "Testing…", "muted")
+                            } else if probe is .Some(pr) {
+                                if pr.ok {
+                                    flesh_badge(mut v, th, "ms_prb_ok", "OK · ${pr.tool_count} tools · ${pr.latency_ms}ms", "ok")
+                                } else {
+                                    let elbl = if pr.error.is_empty() { "Probe failed" } else { settings_truncate_label(pr.error, 28u64) }
+                                    flesh_badge(mut v, th, "ms_prb_err", elbl, "danger")
+                                }
+                            }
+                        }
+                        v.row("ms_tr_acts", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            flesh_sliding_pill(
+                                mut v,
+                                th,
+                                "ms_en_${i}",
+                                ["Off", "On"],
+                                en_idx,
+                                en_idx.to_f32(),
+                                38.0f32,
+                                24.0f32,
+                                false,
+                                { idx => Msg.McpToggleServer { id: sid_t.clone(), enabled: idx == 1u64 } },
+                            )
+                            flesh_icon_button(mut v, th, "ms_test_${i}", "runs", "Test MCP server ${sid}", testing_this, "ghost", 28.0, Msg.McpTestServer(sid.clone()))
+                            flesh_icon_button(mut v, th, "ms_edit_${i}", "pen", "Edit MCP server ${sid}", false, "ghost", 28.0, Msg.McpEditServer(sid.clone()))
+                            flesh_icon_button(mut v, th, "ms_del_${i}", "remove", "Delete MCP server ${sid}", false, "danger_round", 28.0, Msg.McpDeleteServer(sid.clone()))
+                        }
+                    }
+                    v.text_box("ms_det", detail, .Fill, .Hug, code_st)
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Settings -> Harnesses -> Collapsible ACP Registry Search & Managed Install
+// ----------------------------------------------------------------------------
+
+fn registry_selected_dist(s: FleshState, entry: flesh.agents.RegistryEntry) -> str {
+    for i in 0..s.registry_dist_picks.len() {
+        let (eid, dist) = s.registry_dist_picks[i].clone()
+        if eid == entry.id {
+            for j in 0..entry.distributions.len() {
+                if entry.distributions[j].kind == dist { return dist }
+            }
+        }
+    }
+    if !entry.distributions.is_empty() { entry.distributions[0].kind.clone() } else { "" }
+}
+
+pub fn draw_acp_registry_section(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobile: bool) {
+    let body_st = style_body(mut v, th)
+    let muted_st = style_muted(mut v, th)
+    let sec_st = style_section_label(mut v, th)
+    let open = s.registry_open
+    let card_st = style_card(mut v, th)
+    let title_st = style_card_title(mut v, th)
+    let hdr_st = v.style(ui.Style {
+        hover_bg: .Some(ui.Color.with_alpha(th.fg_primary, 0.04f32))
+        pressed_bg: .Some(ui.Color.with_alpha(th.fg_primary, 0.08f32))
+        radius: 8.0
+        pad: ui.Insets { left: 0.0, right: 6.0, top: 6.0, bottom: 6.0 }
+    })
+
+    v.col("acp_registry_card", ui.Box { w: .Fill, style: card_st }) { mut v =>
+        v.row("reg_hdr", ui.Box { w: .Fill, align: .Center, gap: 9.0, style: hdr_st }) { mut v =>
+            v.on_click(Msg.ToggleRegistryPanel)
+            v.describe(0u8, if open { "Collapse ACP registry" } else { "Expand ACP registry" })
+            flesh_bone_notch(mut v, th, "reg_notch", 32.0f32)
+            v.col("reg_ht", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text_box("reg_t", "Install from ACP Registry", .Fill, .Hug, title_st)
+                v.text_box("reg_sub", "Search verified ACP agents and install via binary, npx, or uvx", .Fill, .Hug, muted_st)
+            }
+            flesh_inline_icon(mut v, "reg_chev", if open { "chevron_down" } else { "chevron_right" }, th.fg_primary)
+        }
+
+        if open {
+            v.col("reg_body", ui.Box { w: .Fill, gap: 10.0, pad: ui.Insets { top: 10.0, bottom: 0.0, left: 0.0, right: 0.0 } }) { mut v =>
+                flesh_divider(mut v, th, "reg_div")
+                v.row("reg_search_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    flesh_field(
+                        mut v,
+                        th,
+                        "reg_search",
+                        "Search ACP registry (e.g. claude, codex, pi, gemini)...",
+                        s.registry_search_field,
+                        { move ch => Msg.RegistrySearchInput(move ch) },
+                    )
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.RegistryFetch)
+                    flesh_icon_button(mut v, th, "reg_go", "search", "Search ACP registry", s.registry_loading, "secondary", 34.0, Msg.RegistryFetch)
+                }
+                if !s.registry_error.is_empty() {
+                    provider_notice(mut v, th, s.registry_error, true)
+                }
+                if s.registry_loading {
+                    v.text_box("reg_ld", "Querying ACP registry…", .Fill, .Hug, muted_st)
+                } else if s.registry_entries.is_empty() {
+                    v.text_box("reg_none", "No registry agents found.", .Fill, .Hug, muted_st)
+                } else {
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(th.bg_code)
+                        border: .Some(th.border_soft)
+                        border_w: 1.0
+                        radius: 14.0
+                        pad: ui.Insets.xy(12.0, 9.0)
+                    })
+                    let lim = if s.registry_entries.len() > 24u64 { 24u64 } else { s.registry_entries.len() }
+                    for i in 0..lim {
+                        let e = s.registry_entries[i].clone()
+                        let installed = provider_index(s.orch, "acp-${e.id}").is_some()
+                        let busy_this = s.registry_busy_id == e.id
+                        let sel_dist = registry_selected_dist(s, e)
+                        let dist_labels: Vec<str> = []
+                        let dist_idx: u64 = 0u64
+                        for di in 0..e.distributions.len() {
+                            let dk = e.distributions[di].kind.clone()
+                            if dk == sel_dist { dist_idx = di }
+                            dist_labels.push(dk)
+                        }
+                        let eid_c = e.id.clone()
+                        let dists_c = dist_labels.clone()
+
+                        v.col_ix(i, ui.Box { w: .Fill, gap: 5.0, style: row_st }) { mut v =>
+                            v.row("re_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                                v.row("re_tl", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                                    v.text("re_nm", if e.name.is_empty() { e.id.clone() } else { e.name.clone() }, body_st)
+                                    flesh_badge(mut v, th, "re_v", "v${e.version}", "muted")
+                                    if installed {
+                                        flesh_badge(mut v, th, "re_inst", "Installed", "ok")
+                                    }
+                                }
+                                v.row("re_tr", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                    if installed {
+                                        flesh_icon_button(
+                                            mut v,
+                                            th,
+                                            "re_uninst_${i}",
+                                            "remove",
+                                            "Uninstall ${e.name}",
+                                            busy_this,
+                                            "danger_round",
+                                            28.0,
+                                            Msg.RegistryUninstall(e.id.clone()),
+                                        )
+                                    } else {
+                                        if dist_labels.len() > 1u64 {
+                                            flesh_sliding_pill(
+                                                mut v,
+                                                th,
+                                                "re_dist_${i}",
+                                                dist_labels.view_of(),
+                                                dist_idx,
+                                                dist_idx.to_f32(),
+                                                if is_mobile { 48.0f32 } else { 54.0f32 },
+                                                24.0f32,
+                                                false,
+                                                { idx =>
+                                                    let picked = if idx < dists_c.len() { dists_c[idx].clone() } else { "" }
+                                                    Msg.RegistryPickDist { id: eid_c.clone(), distribution: picked }
+                                                },
+                                            )
+                                        } else if !sel_dist.is_empty() {
+                                            flesh_badge(mut v, th, "re_d1", sel_dist.clone(), "muted")
+                                        }
+                                        flesh_button(
+                                            mut v,
+                                            th,
+                                            "re_go_${i}",
+                                            if busy_this { "Installing…" } else { "Install" },
+                                            "primary",
+                                            Msg.RegistryInstall { id: e.id.clone(), distribution: sel_dist },
+                                        )
+                                    }
+                                }
+                            }
+                            if !e.description.is_empty() {
+                                v.text_box("re_desc", e.description, .Fill, .Hug, muted_st)
+                            }
+                        }
+                    }
+                    if s.registry_entries.len() > lim {
+                        v.text_box("reg_more", "+ ${s.registry_entries.len() - lim} more — refine search above", .Fill, .Hug, sec_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Settings -> Per-Device Notifications & Sound card (localStorage only)
+// ----------------------------------------------------------------------------
+
+pub fn draw_attention_prefs_card(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobile: bool) {
+    let body_st = style_body(mut v, th)
+    let muted_st = style_muted(mut v, th)
+    let cell_w = if is_mobile { 56.0f32 } else { 64.0f32 }
+    let snd_idx: u64 = if s.attn_sound { 1u64 } else { 0u64 }
+    let ntf_idx: u64 = if s.attn_notify { 1u64 } else { 0u64 }
+
+    flesh_card(
+        mut v,
+        th,
+        "card_attention",
+        "Notifications & Sound",
+        "Saved on this device only (localStorage) — never synced across cluster machines.",
+    ) { mut v =>
+        v.row("att_snd_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            v.col("att_snd_l", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text_box("att_snd_t", "Attention sounds", .Fill, .Hug, body_st)
+                v.text_box("att_snd_d", "Synthesized tones when an agent finishes, fails, or needs input", .Fill, .Hug, muted_st)
+            }
+            flesh_sliding_pill(
+                mut v,
+                th,
+                "att_snd_seg",
+                ["Off", "On"],
+                snd_idx,
+                snd_idx.to_f32(),
+                cell_w,
+                26.0f32,
+                false,
+                { idx => Msg.AttentionSetSound(idx == 1u64) },
+            )
+        }
+        v.row("att_ntf_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            v.col("att_ntf_l", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.row("att_ntf_h", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("att_ntf_t", "Desktop notifications", body_st)
+                    if s.attn_perm == "denied" {
+                        flesh_badge(mut v, th, "att_den", "Blocked by browser", "danger")
+                    } else if s.attn_perm == "granted" {
+                        flesh_badge(mut v, th, "att_ok", "Allowed", "ok")
+                    }
+                }
+                v.text_box("att_ntf_d", "System alerts while this tab is in the background", .Fill, .Hug, muted_st)
+            }
+            flesh_sliding_pill(
+                mut v,
+                th,
+                "att_ntf_seg",
+                ["Off", "On"],
+                ntf_idx,
+                ntf_idx.to_f32(),
+                cell_w,
+                26.0f32,
+                false,
+                { idx => Msg.AttentionSetNotify(idx == 1u64) },
+            )
+        }
+    }
+}

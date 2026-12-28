@@ -1,0 +1,67 @@
+namespace flesh.daemon
+
+fn release_parts(v: str) -> Option<Vec<u64>> {
+    let parts: Vec<u64> = []
+    for field in v.split(".") {
+        let n = std.num.parse_u64(field) ?? return .None
+        if "$n"!=field { return .None }
+        parts.push(n)
+    }
+    if parts.len()!=3 { return .None }
+    .Some(parts)
+}
+
+fn update_allowed(args: flesh.a2ui.JsonVal,machine: str,current: str,managed: bool,busy: bool) -> bool {
+    let version = arg(args,"version")
+    if !managed || machine.is_empty() || arg(args,"confirm")!="$machine:$version" { return false }
+    let .Obj(fields) = args else { return false }
+    let keys: Vec<str> = ["version","confirm","when_busy","machine_id","environment_id"]
+    for f in fields {
+        if !keys.contains(f.key) { return false }
+    }
+    if busy || (!arg(args,"when_busy").is_empty() && arg(args,"when_busy")!="refuse") { return false }
+    let next = release_parts(version) ?? return false
+    let old = release_parts(current) ?? return false
+    for i in 0..3u64 { if old[i]!=next[i] { return next[i]>old[i] } }
+    false
+}
+
+fn self_update(args: flesh.a2ui.JsonVal,machine: str,home: str,web: str,env: Vec<(str,str)>) -> DbReply
+    needs { std.sys.Fs,std.sys.Process,Store } {
+    let root = std.path.join(home,".flesh")
+    let marker = (std.sys.Fs.read_text(std.path.join(root,".version")) ?? "").trim()
+    let managed = (marker==flesh.agents.DAEMON_VERSION || marker=="v${flesh.agents.DAEMON_VERSION}") &&
+        (web==std.path.join(root,"web") || (std.os.macos() && (web=="/Applications/FLESH.app/Contents/Resources/web" || web=="$home/Applications/FLESH.app/Contents/Resources/web")))
+    if !update_allowed(args,machine,flesh.agents.DAEMON_VERSION,managed,Store.call(DbCommand { op: "busy" }).json!="0") {
+        return db_error(409,"requires a managed idle daemon, a newer release and exact confirmation")
+    }
+    let version = arg(args,"version")
+    let cli = "$home/.local/bin/flesh"
+    let command = std.sys.command(if std.os.windows() { "powershell.exe" } else if std.os.linux() { "systemd-run" } else { cli.clone() })
+    if std.os.linux() {
+        command.args = ["--user","--collect","--quiet","--","/usr/bin/env","-u","FLESH_REPO","-u","FLESH_INSTALL_URL",cli]
+    } else if std.os.windows() { command.args = ["-NoProfile","-ExecutionPolicy","Bypass","-File",std.path.join(root,"lib/flesh.ps1")] }
+    for a in ["update","--managed","--version",version.clone()] { command.args.push(a.clone()) }
+    let clean: Vec<str> = []
+    for (name,value) in env {
+        if name.lower()!="flesh_repo" && name.lower()!="flesh_install_url" { clean.push("$name=$value") }
+    }
+    command.env = .Some(clean)
+    if std.os.linux() {
+        command.timeout_ns = 5000000000
+        let result = std.sys.Process.run(command) ?? return db_error(503,"systemd-run unavailable")
+        if result.status!=(std.sys.Exit.Code { code: 0 }) { return db_error(503,"could not start update") }
+    } else {
+        let child = std.sys.spawn_io(command,std.sys.SpawnOptions { stdin: .Null,stdout: .Inherit,stderr: .Inherit,own_group: true,reset_sigpipe: true,detached: true }) ?? return db_error(503,"could not launch updater")
+        let detached = std.sys.IoChild.detach(move child)
+        match move detached {
+            .Ok(_) => {}
+            .Err(err) => {
+                let std.sys.IoDetachError { child: failed, error: _ } = move err
+                std.sys.IoChild.abort(move failed)
+                return db_error(503,"detach failed")
+            }
+        }
+    }
+    DbReply { status: 202,json: "{\"updating\":true}" }
+}

@@ -6,6 +6,7 @@ pub const MAX_ACTIVE_SUBAGENTS: u64 = 16u64
 @derive(std.Json, Eq)
 pub struct AgentMessage {
     pub id: u64
+    pub private_delivery: bool = false
     pub from_id: str = ""
     pub from_handle: str = "user"
     pub body: str
@@ -17,6 +18,9 @@ pub struct AgentMessage {
 
 @derive(std.Json, Eq)
 pub struct AgentNode {
+    pub environment_id: str = ""
+    pub remote_id: str = ""
+    pub remote_origin: str = ""
     pub id: str
     pub handle: str
     pub title: str
@@ -24,12 +28,15 @@ pub struct AgentNode {
     pub project_path: str
     pub parent_id: str = ""
     pub depth: u64 = 1
+    pub workspace_provider_id: str = ""
+    pub workspace_thread_id: str = ""
     pub harness: str = "claude"
     pub model: str = ""
     pub effort: str = "high"
     pub permission_mode: str = "plan"
     pub isolation: str = "shared"
     pub worktree_path: str = ""
+    pub worktree_pending: bool = false
     pub status: str = "idle"
     pub is_thinking: bool = false
     pub active_phase: str = ""
@@ -67,6 +74,7 @@ pub struct SpawnAgentReq {
 pub struct MessageAgentReq {
     pub target: str
     pub message: str
+    pub private_delivery: bool = false
     pub from_id: str = ""
     pub from_handle: str = ""
     pub mode: str = "steer"
@@ -99,23 +107,21 @@ pub struct ReadAgentReq {
 pub fn permission_rank(mode: str) -> u64 {
     match mode {
         "plan" => 0u64
-        "accept-edits" => 1u64
-        "auto" => 2u64
-        "full-access" => 3u64
+        "supervised" => 1u64
+        "accept-edits" => 2u64
+        "auto" => 3u64
+        "full-access" => 4u64
         _ => 0u64
     }
 }
 
 /// Ensures a spawned subagent never exceeds its parent's permission ceiling.
 pub fn clamp_permission_mode(requested: str, ceiling: str) -> str {
-    if requested.is_empty() {
-        return ceiling.clone()
-    }
-    if permission_rank(requested) > permission_rank(ceiling) {
-        ceiling.clone()
-    } else {
-        requested.clone()
-    }
+    let mode = requested.trim()
+    let limit = ceiling.trim()
+    if permission_rank(limit) == 0 { return "plan" }
+    if mode.is_empty() || permission_rank(mode) > permission_rank(limit) { return limit }
+    if permission_rank(mode) == 0 { "plan" } else { mode }
 }
 
 fn sanitize_handle_slug(raw: str) -> str {
@@ -159,6 +165,7 @@ pub fn unique_agent_handle(raw: str, existing: Vec<AgentNode>, fallback_num: u64
     if base.is_empty() {
         base = "agent-$fallback_num"
     }
+    if base == "user" || is_workspace_target(base) { base = "agent-$base" }
     if !handle_is_taken(existing, base) {
         return base
     }
@@ -180,8 +187,12 @@ pub fn find_agent_idx(agents: Vec<AgentNode>, target: str) -> Option<u64> {
         return .None
     }
     let low = clean.lower()
+    // A user-chosen handle must never shadow the canonical id used for auth.
     for i in 0..agents.len() {
-        if agents[i].id == clean || agents[i].handle.lower() == low {
+        if agents[i].id == clean { return .Some(i) }
+    }
+    for i in 0..agents.len() {
+        if agents[i].handle.lower() == low {
             return .Some(i)
         }
     }
@@ -236,28 +247,62 @@ fn finish_subagent_activity(mut node: AgentNode) {
     }
 }
 
+fn isolation_ready(node: AgentNode) -> bool needs { std.sys.Fs } {
+    if node.worktree_pending { return false }
+    if node.isolation != "worktree" { return true }
+    !node.worktree_path.is_empty() && node.worktree_path != node.project_path
+        && (std.sys.Fs.exists(std.path.join(node.worktree_path, ".git")) ?? false)
+}
+
+fn fail_isolation(mut node: AgentNode) {
+    finish_subagent_activity(mut node)
+    node.status = "failed"
+    node.result_summary = "Isolation failed: worktree setup incomplete or checkout missing. Spawn a new isolated agent."
+    node.result_details = ""
+    node.logs.push(node.result_summary.clone())
+    node.message_queue = []
+    node.pending_prompt = ""
+    node.active_prompt = ""
+}
+
 pub fn load_saved_agents(home_dir: str) -> Vec<AgentNode> needs { std.sys.Fs } {
+    let failures: Vec<u64> = []
+    recover_agents(home_dir, mut failures)
+}
+
+fn recover_agents(home_dir: str, mut failures: Vec<u64>) -> Vec<AgentNode> needs { std.sys.Fs } {
     let p = agents_disk_path(home_dir)
     if p.is_empty() { return [] }
     let .Some(raw) = try_read_text(p) else { return [] }
     let list = try { std.json.decode<Vec<AgentNode>>(raw)? } catch { std.json.Bad { .. } => return [] }
-    for i in 0..list.len() {
-        list[i].worker_busy = false
-        if list[i].status == "running" {
-            list[i].status = "idle"
-            finish_subagent_activity(mut list[i])
+    let idx = 0u64
+    for node in mut list {
+        node.worker_busy = false
+        if node.status != "archived" && node.status != "failed" && !isolation_ready(node) {
+            fail_isolation(mut node)
+            failures.push(idx)
+        } else if node.environment_id.is_empty() && node.status == "running" {
+            node.status = "idle"
+            finish_subagent_activity(mut node)
         }
+        idx += 1u64
     }
     list
 }
 
+/// Compatibility entry point for callers without an orchestrator log.
+/// Daemon writes use the checked variant and report failures.
 pub fn save_agents_disk(home_dir: str, agents: Vec<AgentNode>) needs { std.sys.Fs } {
+    let _ = try_save_agents_disk(home_dir, agents)
+}
+
+fn try_save_agents_disk(home_dir: str, agents: Vec<AgentNode>) -> bool needs { std.sys.Fs } {
     let p = agents_disk_path(home_dir)
-    if p.is_empty() { return }
+    if p.is_empty() { return true }
     let dir = std.path.join(home_dir, ".config/flesh")
-    if !try_make_dir_all(dir) { return }
+    if !try_make_dir_all(dir) { return false }
     let body = std.json.encode(agents)
-    let _ = try_write_text(p, body)
+    try_write_text(p, body)
 }
 
 fn derive_title_from_task(task: str, handle: str) -> str {
@@ -279,6 +324,7 @@ fn derive_title_from_task(task: str, handle: str) -> str {
 fn resolve_target_project(o: Orchestrator, proj_hint: str, parent_id: str) -> flesh.project.Profile {
     let hint = proj_hint.trim()
     if !hint.is_empty() {
+        for p in o.projects { if p.id == hint { return p.clone() } }
         let low = hint.lower()
         for i in 0..o.projects.len() {
             if o.projects[i].id == hint
@@ -303,6 +349,10 @@ fn resolve_target_project(o: Orchestrator, proj_hint: str, parent_id: str) -> fl
 }
 
 pub fn orchestrator_spawn_agent(mut o: Orchestrator, req: SpawnAgentReq) -> Result<AgentNode, str> needs { std.sys.Fs } {
+    orchestrator_spawn_for_provider(mut o, req, "")
+}
+
+pub fn orchestrator_spawn_for_provider(mut o: Orchestrator, req: SpawnAgentReq, provider: str, thread_id: str = "") -> Result<AgentNode, str> needs { std.sys.Fs } {
     let task = req.task.trim()
     if task.is_empty() {
         return .Err("spawn_agent requires a non-empty task")
@@ -320,10 +370,11 @@ pub fn orchestrator_spawn_agent(mut o: Orchestrator, req: SpawnAgentReq) -> Resu
     }
 
     let depth: u64 = 1u64
-    let parent_perm = o.settings.permission_mode.clone()
-    let parent_harness = orchestrator_active_provider_id(o)
-    let parent_model = orchestrator_active_model(o)
-    let parent_effort = o.settings.effort_level.clone()
+    let parent_perm = normalized_settings(o.settings).permission_mode
+    let workspace_provider = if provider.is_empty() { orchestrator_active_provider_id(o) } else { provider.clone() }
+    let parent_harness = workspace_provider.clone()
+    let parent_model = ""
+    let parent_effort = ""
     let resolved_parent_id = ""
     if !req.parent_id.is_empty() {
         if find_agent_idx(o.subagents, req.parent_id) is .Some(pidx) {
@@ -345,6 +396,11 @@ pub fn orchestrator_spawn_agent(mut o: Orchestrator, req: SpawnAgentReq) -> Resu
     }
 
     let prof = resolve_target_project(o, req.project, resolved_parent_id)
+    let settings = orchestrator_effective_settings(o, prof.id)
+    if resolved_parent_id.is_empty() {
+        parent_model = orchestrator_provider_model(o, settings, parent_harness)
+        parent_effort = settings.effort_level.clone()
+    }
     let num = o.next_agent_seq
     o.next_agent_seq += 1u64
     let id = "ag-$num"
@@ -358,10 +414,11 @@ pub fn orchestrator_spawn_agent(mut o: Orchestrator, req: SpawnAgentReq) -> Resu
     } else if harness == parent_harness && !parent_model.is_empty() {
         parent_model
     } else {
-        orchestrator_provider_model(o, o.settings, harness)
+        orchestrator_provider_model(o, settings, harness)
     }
     let effort = if req.effort.trim().is_empty() { parent_effort } else { req.effort.trim() }
-    let perm = clamp_permission_mode(req.permission_mode.trim(), parent_perm)
+    let ceiling = effective_mode(o, prof.id, if resolved_parent_id.is_empty() { "full-access" } else { parent_perm })
+    let perm = clamp_permission_mode(req.permission_mode.trim(), ceiling)
     let iso = if req.isolation == "worktree" { "worktree" } else { "shared" }
 
     let init_msg_id = o.next_queue_id
@@ -382,6 +439,8 @@ pub fn orchestrator_spawn_agent(mut o: Orchestrator, req: SpawnAgentReq) -> Resu
         project_path: prof.path.clone()
         parent_id: resolved_parent_id.clone()
         depth
+        workspace_provider_id: workspace_provider
+        workspace_thread_id: thread_id.clone()
         harness: harness.clone()
         model: model.clone()
         effort: effort.clone()
@@ -399,13 +458,16 @@ pub fn orchestrator_spawn_agent(mut o: Orchestrator, req: SpawnAgentReq) -> Resu
         pending_prompt: task.clone()
         session_id: ""
         cancel_gen: 0
+        worktree_pending: iso == "worktree"
         worker_busy: iso == "worktree"
     }
     o.subagents.push(node.clone())
-    save_agents_disk(o.home_dir, o.subagents)
-    let iso_note = if iso == "worktree" { " · worktree" } else { "" }
-    o.logs.push("[subagent] Spawned @$handle ($id$iso_note) in ${prof.name}: ${derive_title_from_task(task, handle)}")
-    sync_console_logs(mut o, "Spawned @$handle in ${prof.name}")
+    record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
+    if prof.id == orchestrator_active_profile(o).id {
+        let iso_note = if iso == "worktree" { " · worktree" } else { "" }
+        o.logs.push("[subagent] Spawned @$handle ($id$iso_note) in ${prof.name}: ${derive_title_from_task(task, handle)}")
+        sync_console_logs(mut o, "Spawned @$handle in ${prof.name}")
+    }
     .Ok(move node)
 }
 
@@ -439,7 +501,7 @@ pub fn orchestrator_plan_subagent_worktree(o: Orchestrator, agent_id: str) -> Op
         if o.project_configs[ci].project_id == node.project_id {
             for li in 0..o.project_configs[ci].links.len() {
                 let lk = o.project_configs[ci].links[li].clone()
-                if (lk.kind == "dir" || lk.kind == "git") && !lk.target.trim().is_empty() && !candidates.contains(lk.target.trim()) {
+                if (lk.kind == "dir" || lk.kind == "git" || lk.kind == "repo") && !lk.target.trim().is_empty() && !candidates.contains(lk.target.trim()) {
                     candidates.push(lk.target.trim())
                 }
             }
@@ -462,17 +524,17 @@ pub fn create_subagent_worktree(plan: WorktreePlan) -> Result<(str, str), str> n
     let path = std.path.join(plan.base_dir, slug)
     let taken = std.sys.Fs.exists(path) ?? false
     let last_err = "no git repository found for project ${plan.project_name}"
-    for i in 0..plan.candidates.len() {
-        let cand = plan.candidates[i].clone()
-        let name = if taken { unique.clone() } else { slug.clone() }
-        let branch = "flesh/$name"
-        match AgentRunner.create_worktree(cand.clone(), std.path.join(plan.base_dir, name), branch.clone()) {
+    let name = if taken { unique.clone() } else { slug }
+    let branch = "flesh/$name"
+    let destination = std.path.join(plan.base_dir, name)
+    for cand in plan.candidates {
+        match AgentRunner.create_worktree(cand, destination, branch, "HEAD") {
             .Ok(made) => return .Ok((made, branch))
             .Err(e) => {
                 last_err = e.clone()
                 if !taken && e.contains("already exists") {
                     let alt = "flesh/$unique"
-                    match AgentRunner.create_worktree(cand, std.path.join(plan.base_dir, unique), alt.clone()) {
+                    match AgentRunner.create_worktree(cand, std.path.join(plan.base_dir, unique), alt, "HEAD") {
                         .Ok(made) => return .Ok((made, alt))
                         .Err(e2) => { last_err = e2 }
                     }
@@ -496,10 +558,11 @@ pub fn orchestrator_finish_subagent_worktree(
     match made {
         .Ok((path, branch)) => {
             o.subagents[idx].worktree_path = path.clone()
+            o.subagents[idx].worktree_pending = false
             o.subagents[idx].worker_busy = false
             o.subagents[idx].logs.push("[worktree] $path (branch $branch)")
             let snap = o.subagents[idx].clone()
-            save_agents_disk(o.home_dir, o.subagents)
+            record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
             .Ok(move snap)
         }
         .Err(err) => {
@@ -509,7 +572,7 @@ pub fn orchestrator_finish_subagent_worktree(
                 if si != idx { kept.push(o.subagents[si].clone()) }
             }
             o.subagents = move kept
-            save_agents_disk(o.home_dir, o.subagents)
+            record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
             .Err("failed to create git worktree for @$handle: $err")
         }
     }
@@ -529,9 +592,14 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq) -> 
     let mode = if req.mode.trim().lower() == "queue" { "queue" } else { "steer" }
     let sender_handle = if !req.from_handle.trim().is_empty() {
         req.from_handle.trim()
+    } else if req.from_id == "user" || req.from_id == "workspace" {
+        req.from_id.clone()
     } else if !req.from_id.trim().is_empty() {
         match find_agent_idx(o.subagents, req.from_id) {
-            .Some(si) => o.subagents[si].handle.clone()
+            .Some(si) => {
+                let handle = o.subagents[si].handle.clone()
+                if handle == "user" || is_workspace_target(handle) { o.subagents[si].id.clone() } else { handle }
+            }
             .None => req.from_id.trim()
         }
     } else {
@@ -542,18 +610,27 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq) -> 
     let clean_target = req.target.trim().lower()
     if clean_target == "workspace" || clean_target == "@workspace" || clean_target == "main" || clean_target == "@main" || clean_target == "root" {
         let prof = orchestrator_active_profile(o)
+        let ceiling = "full-access"
+        if !is_workspace_target(req.from_id) && find_agent_idx(o.subagents, req.from_id) is .Some(si) {
+            let pid = o.subagents[si].project_id.clone()
+            let .Some(pi) = project_index(o, pid) else { return .Err("sender project no longer exists") }
+            if pi < o.projects.len() { prof = o.projects[pi].clone() }
+            ceiling = o.subagents[si].permission_mode.clone()
+        }
         let formatted_ws = "[Message from @$sender_handle]: $body"
         let qid = o.next_queue_id
         o.next_queue_id += 1u64
         let is_q = mode == "queue"
         let ws_item = QueuedMessage {
+            project_id: prof.id.clone()
+            permission_ceiling: ceiling
             id: qid
             prompt: formatted_ws.clone()
             agent: orchestrator_active_provider_id(o)
             model: orchestrator_active_model(o)
             mode: mode.clone()
             from_handle: sender_handle.clone()
-            prev_prompt: if !is_q && o.is_running { o.active_prompt.clone() } else { "" }
+            prev_prompt: if !is_q && o.is_running && prof.id == o.active_job_project_id { o.active_prompt.clone() } else { "" }
         }
         let ws_interrupt = false
         if is_q {
@@ -567,7 +644,7 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq) -> 
                 next_q.push(o.message_queue[qi].clone())
             }
             o.message_queue = move next_q
-            if o.is_running {
+            if o.is_running && prof.id == o.active_job_project_id {
                 o.active_run_id += 1u64
                 ws_interrupt = true
                 o.logs.push(">> STEER [from @$sender_handle] interrupting active turn -> $body")
@@ -614,6 +691,7 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq) -> 
         id: msg_id
         from_id: req.from_id.clone()
         from_handle: sender_handle.clone()
+        private_delivery: req.private_delivery
         body: formatted.clone()
         mode: mode.clone()
         prev_prompt: prev_p
@@ -623,7 +701,7 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq) -> 
 
     if mode == "steer" {
         // Steer: jump straight to front of message_queue without dropping queued items behind it
-        o.subagents[idx].logs.push(">> [STEER] $formatted")
+        if !req.private_delivery { o.subagents[idx].logs.push(">> [STEER] $formatted") }
         let next_q: Vec<AgentMessage> = [move msg_item]
         for qi in 0..o.subagents[idx].message_queue.len() {
             next_q.push(o.subagents[idx].message_queue[qi].clone())
@@ -635,7 +713,7 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq) -> 
         }
     } else {
         // Queue: append FIFO without interrupting active turn
-        o.subagents[idx].logs.push("+ [QUEUED] $formatted")
+        if !req.private_delivery { o.subagents[idx].logs.push("+ [QUEUED] $formatted") }
         o.subagents[idx].message_queue.push(move msg_item)
         if o.subagents[idx].pending_prompt.is_empty() {
             o.subagents[idx].pending_prompt = formatted
@@ -643,9 +721,9 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq) -> 
     }
 
     let snap = o.subagents[idx].clone()
-    save_agents_disk(o.home_dir.clone(), o.subagents.clone())
+    record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir.clone(), o.subagents.clone()))
     let mode_tag = if mode == "queue" { "queued" } else if should_interrupt { "steered (interrupting)" } else { "steered" }
-    o.logs.push("[subagent] Messaged @${snap.handle} [$mode_tag]${if was_archived { " (auto-unarchived)" } else { "" }}: ${derive_title_from_task(body, snap.handle)}")
+    if !req.private_delivery { o.logs.push("[subagent] Messaged @${snap.handle} [$mode_tag]${if was_archived { " (auto-unarchived)" } else { "" }}: ${derive_title_from_task(body, snap.handle)}") }
     sync_console_logs(mut o, "Sent $mode_tag message to @${snap.handle}")
     .Ok((move snap, should_interrupt))
 }
@@ -713,7 +791,7 @@ pub fn orchestrator_cancel_agent_queue(mut o: Orchestrator, target: str, ids: Ve
     }
     if removed > 0u64 {
         o.subagents[idx].logs.push("[- cancelled $removed queued message(s)]")
-        save_agents_disk(o.home_dir, o.subagents)
+        record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
     }
     .Ok(removed)
 }
@@ -764,6 +842,7 @@ pub fn orchestrator_merge_agent_queue(
     let base = picked[0].clone()
     let same_author = true
     for pi in 0..picked.len() {
+        if picked[pi].private_delivery { return .Err("Private replies must be delivered separately") }
         if picked[pi].from_handle != base.from_handle {
             same_author = false
         }
@@ -812,7 +891,7 @@ pub fn orchestrator_merge_agent_queue(
     o.subagents[idx].message_queue = move next_q
     o.subagents[idx].pending_prompt = o.subagents[idx].message_queue[0].body.clone()
     o.subagents[idx].logs.push("[merged ${picked.len()} queued messages into #$merged_id]")
-    save_agents_disk(o.home_dir, o.subagents)
+    record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
     .Ok(move merged)
 }
 
@@ -883,8 +962,9 @@ pub fn orchestrator_force_send_agent_queue(
     }
     o.subagents[idx].message_queue = move next_q
     o.subagents[idx].pending_prompt = promoted.body.clone()
-    o.subagents[idx].logs.push(">> [FORCE SEND] ${promoted.body}")
-    save_agents_disk(o.home_dir, o.subagents)
+    let display = if promoted.private_delivery { "[Private reply]" } else { promoted.body.clone() }
+    o.subagents[idx].logs.push(">> [FORCE SEND] $display")
+    record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
     .Ok((move promoted, is_running))
 }
 
@@ -929,7 +1009,7 @@ pub fn orchestrator_reorder_agent_queue(
     }
     o.subagents[idx].message_queue = move next_q
     o.subagents[idx].pending_prompt = o.subagents[idx].message_queue[0].body.clone()
-    save_agents_disk(o.home_dir, o.subagents)
+    record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
     .Ok(o.subagents[idx].message_queue.clone())
 }
 
@@ -950,6 +1030,16 @@ pub fn orchestrator_return_result(mut o: Orchestrator, req: ReturnResultReq) -> 
         o.subagents[idx].logs.push(details.clone())
     }
 
+    if o.subagents[idx].remote_origin.is_empty() { queue_agent_result(mut o, idx) }
+    let snap = o.subagents[idx].clone()
+    record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
+    .Ok(move snap)
+}
+
+/// Shared delivery path for normal completion and failed isolation. Persist
+/// the failure and the parent inbox together, with no intermediate archive.
+fn queue_agent_result(mut o: Orchestrator, idx: u64) {
+    let details = o.subagents[idx].result_details.clone()
     let child_handle = o.subagents[idx].handle.clone()
     let child_id = o.subagents[idx].id.clone()
     let parent_id = o.subagents[idx].parent_id.clone()
@@ -984,26 +1074,29 @@ pub fn orchestrator_return_result(mut o: Orchestrator, req: ReturnResultReq) -> 
             }
         }
     } else {
-        o.logs.push("[subagent] @$child_handle ($child_id) completed: $final_sum")
+        let owner = o.subagents[idx].workspace_provider_id.clone()
+        let provider = if owner.is_empty() { o.subagents[idx].harness.clone() } else { owner }
         let qid = o.next_queue_id
         o.next_queue_id += 1u64
-        o.message_queue.push(QueuedMessage {
+        let result_job = QueuedMessage {
+            project_id: o.subagents[idx].project_id.clone()
+            permission_ceiling: o.subagents[idx].permission_mode.clone()
             id: qid
             prompt: result_payload.clone()
-            agent: orchestrator_active_provider_id(o)
-            model: orchestrator_active_model(o)
+            agent: provider
             mode: "queue"
             from_handle: child_handle.clone()
             prev_prompt: ""
             attachments: []
             citations: []
-        })
-        sync_console_logs(mut o, "@$child_handle completed & archived")
+        }
+        let target_thread = o.subagents[idx].workspace_thread_id.clone()
+        route_followup(mut o,target_thread,move result_job)
+        if o.subagents[idx].project_id == orchestrator_active_profile(o).id {
+            o.logs.push("[subagent] @$child_handle ($child_id) completed: $final_sum")
+            sync_console_logs(mut o, if o.subagents[idx].status == "failed" { "@$child_handle failed" } else { "@$child_handle completed & archived" })
+        }
     }
-
-    let snap = o.subagents[idx].clone()
-    save_agents_disk(o.home_dir, o.subagents)
-    .Ok(move snap)
 }
 
 pub fn orchestrator_unarchive_agent(mut o: Orchestrator, req: UnarchiveAgentReq) -> Result<AgentNode, str> needs { std.sys.Fs } {
@@ -1036,7 +1129,7 @@ pub fn orchestrator_unarchive_agent(mut o: Orchestrator, req: UnarchiveAgentReq)
         o.subagents[idx].pending_prompt = follow
     }
     let snap = o.subagents[idx].clone()
-    save_agents_disk(o.home_dir, o.subagents)
+    record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
     o.logs.push("Unarchived @${snap.handle}")
     .Ok(move snap)
 }
@@ -1053,7 +1146,7 @@ pub fn orchestrator_archive_agent(mut o: Orchestrator, target: str) -> Result<Ag
     o.subagents[idx].cancel_gen += 1u64
     o.subagents[idx].logs.push("[archived]")
     let snap = o.subagents[idx].clone()
-    save_agents_disk(o.home_dir, o.subagents)
+    record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
     .Ok(move snap)
 }
 
@@ -1071,7 +1164,7 @@ pub fn orchestrator_cancel_subagent(mut o: Orchestrator, target: str) -> Result<
     }
     o.subagents[idx].logs.push("[stopped]")
     let snap = o.subagents[idx].clone()
-    save_agents_disk(o.home_dir, o.subagents)
+    record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
     .Ok(move snap)
 }
 
@@ -1089,15 +1182,10 @@ pub fn subagent_system_prompt(node: AgentNode, daemon_url: str) -> str {
     """
 You are FLESH subagent @${node.handle} (id: ${node.id}) working in $dir_note for $parent_note.
 
-FLESH Agent Coordination API ($daemon_url):
-Authenticate local REST and MCP requests with curl -H @$$HOME/.config/flesh/mesh/owner.header (loopback only, no redirects). Never display or copy the credential or send X-Flesh-Proxy.
-- Return final answer (and auto-archive yourself): POST $daemon_url/api/agents/return {"agent_id":"${node.id}","summary":"...","details":"..."}
-- Spawn a child subagent: POST $daemon_url/api/agents/spawn {"parent_id":"${node.id}","name":"...","task":"..."}
-- Message any agent (even in another project or `@workspace`; auto-unarchives if archived; `mode`: `"steer"` [default: interrupts active turn & jumps to front] or `"queue"` [FIFO follow-up without interrupting]): POST $daemon_url/api/agents/message {"from_id":"${node.id}","target":"@handle","message":"...","mode":"steer"}
-- Manage a child/peer agent's queue via MCP (`flesh_get_agent_queue`, `flesh_merge_agent_queue`, `flesh_cancel_agent_queue`, `flesh_force_send_agent_queue`, `flesh_reorder_agent_queue`) or REST (`/api/agents/queue/{merge,cancel,force-send,reorder}`)
-- List all agents: GET $daemon_url/api/agents
-- Unarchive an agent: POST $daemon_url/api/agents/unarchive {"target":"@handle"}
-- Or call the equivalent MCP tools (flesh_spawn_agent, flesh_message_agent, flesh_return_result, flesh_unarchive_agent, flesh_list_agents, flesh_read_agent, flesh_cancel_agent) on $daemon_url/mcp.
+Prefer native flesh_* MCP tools on $daemon_url/mcp. For direct MCP calls use FLESH_DAEMON_URL and the Authorization Bearer header from FLESH_RUN_TOKEN. Never display the token or forward it elsewhere.
+- Use flesh_return_result(agent_id, summary, details) to finish and auto-archive.
+- Use flesh_spawn_agent, flesh_message_agent, flesh_list_agents and flesh_read_agent within this project.
+- Register each new clone, worktree, external directory or document with flesh_add_project_link(kind, label, target, note).
 
 Include everything needed to answer/complete the task in your final response.
 """
@@ -1109,10 +1197,17 @@ pub fn orchestrator_begin_next_subagent_job(
     mut o: Orchestrator,
     daemon_url: str,
 ) -> Option<(str, AgentRequest, u64)> needs { std.sys.Fs } {
+    if o.command_pending { return .None }
     for i in 0..o.subagents.len() {
         let has_q = !o.subagents[i].message_queue.is_empty()
         let has_legacy = !o.subagents[i].pending_prompt.is_empty()
-        if o.subagents[i].status != "running" && !o.subagents[i].worker_busy && (has_q || has_legacy) {
+        if o.subagents[i].environment_id.is_empty() && o.subagents[i].status != "running" && !o.subagents[i].worker_busy && (has_q || has_legacy) {
+            if !isolation_ready(o.subagents[i]) {
+                fail_isolation(mut o.subagents[i])
+                queue_agent_result(mut o, i)
+                record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
+                continue
+            }
             let def = match orchestrator_resolve_provider(o, o.subagents[i].harness) {
                 .Ok(d) => d
                 .Err(e) => {
@@ -1124,7 +1219,17 @@ pub fn orchestrator_begin_next_subagent_job(
                     continue
                 }
             }
+            let mode = effective_mode(o, o.subagents[i].project_id, o.subagents[i].permission_mode)
+            if !provider_allowed_under_ceiling(def, mode) {
+                o.subagents[i].message_queue = []
+                o.subagents[i].pending_prompt = ""
+                let failed_id = o.subagents[i].id.clone()
+                let _ = orchestrator_return_result(mut o, ReturnResultReq { agent_id: failed_id, summary: permission_error(def, mode) })
+                continue
+            }
+            o.subagents[i].permission_mode = mode
             let prompt = ""
+            let private_delivery = has_q && o.subagents[i].message_queue[0].private_delivery
             if has_q {
                 let first = o.subagents[i].message_queue[0].clone()
                 let rest: Vec<AgentMessage> = []
@@ -1154,7 +1259,7 @@ pub fn orchestrator_begin_next_subagent_job(
                     o.subagents[i].inbox[mi].delivered = true
                 }
             }
-            o.subagents[i].active_prompt = prompt.clone()
+            o.subagents[i].active_prompt = if private_delivery { "[Private reply]" } else { prompt.clone() }
             o.subagents[i].status = "running"
             o.subagents[i].worker_busy = true
             let kind = provider_legacy_kind(def.id)
@@ -1166,6 +1271,8 @@ pub fn orchestrator_begin_next_subagent_job(
             let node = o.subagents[i].clone()
             let req = with_provider(o, def, AgentRequest {
                 kind
+                project_id: node.project_id.clone()
+                agent_id: node.id.clone()
                 cwd: if !node.worktree_path.is_empty() { node.worktree_path.clone() } else { node.project_path.clone() }
                 prompt
                 system_prompt: subagent_system_prompt(node, daemon_url)
@@ -1173,11 +1280,11 @@ pub fn orchestrator_begin_next_subagent_job(
                 effort_level: node.effort.clone()
                 permission_mode: node.permission_mode.clone()
                 pipe_slash_commands: o.settings.pipe_slash_commands
-                timeout_ms: orchestrator_effective_timeout_ms(o)
+                timeout_ms: project_timeout_ms(o, node.project_id)
                 attachments: []
                 session_id: node.session_id.clone()
             })
-            save_agents_disk(o.home_dir, o.subagents)
+            record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
             return .Some((node.id, move req, node.cancel_gen))
         }
     }
@@ -1218,7 +1325,7 @@ pub fn orchestrator_finish_subagent_job(mut o: Orchestrator, agent_id: str, res:
             o.subagents[idx].status = "idle"
         }
         o.subagents[idx].logs.push("[interrupted for steering]")
-        save_agents_disk(o.home_dir, o.subagents)
+        record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
         return
     }
 
@@ -1227,7 +1334,7 @@ pub fn orchestrator_finish_subagent_job(mut o: Orchestrator, agent_id: str, res:
     if o.subagents[idx].status == "running" {
         if !o.subagents[idx].message_queue.is_empty() || !o.subagents[idx].pending_prompt.is_empty() {
             o.subagents[idx].status = "idle"
-            save_agents_disk(o.home_dir, o.subagents)
+            record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
             return
         }
         let body = res.stdout.trim()
@@ -1242,6 +1349,6 @@ pub fn orchestrator_finish_subagent_job(mut o: Orchestrator, agent_id: str, res:
             details: body
         })
     } else {
-        save_agents_disk(o.home_dir, o.subagents)
+        record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
     }
 }

@@ -1,0 +1,256 @@
+namespace flesh.daemon
+
+@derive(std.Json)
+struct TransferFile {
+    attachment: flesh.agents.AttachmentRef
+    data: str
+    sha256: str
+}
+
+@derive(std.Json)
+struct ThreadTransfer {
+    thread: flesh.store.Thread
+    messages: Vec<flesh.store.Message>
+    files: Vec<TransferFile> = []
+    git: flesh.gitops.Transfer = flesh.gitops.Transfer {}
+}
+
+@derive(std.Json)
+struct Handoff {
+    action: str
+    id: str
+    project_id: str
+    parts: u64 = 0
+    index: u64 = 0
+    sha256: str = ""
+    data: str = ""
+}
+
+fn transport_ok(endpoint: str,override: bool) -> bool {
+    if !flesh.mesh.valid_endpoint(endpoint) { return false }
+    if endpoint.starts_with("https://") || override { return true }
+    let host = endpoint[7..endpoint.len()].clone().split(":")[0]
+    if host=="localhost" { return true }
+    let parts = host.split(".")
+    if parts.len()!=4 { return false }
+    for p in parts { if (std.num.parse_u64(p) ?? 256)>255 { return false } }
+    let second = std.num.parse_u64(parts[1]) ?? return false
+    parts[0]=="127" || (parts[0]=="100" && second>=64 && second<=127)
+}
+
+fn handoff_db(c: DbCommand,now: i64) -> DbReply needs { sql.Db,std.sys.Random } fails { sql.Error } {
+    if c.op=="handoff_export" {
+        let .Some(t) = flesh.store.Thread.find(c.thread)? else { return db_error(404,"unknown thread") }
+        if !c.scope_id.is_empty() && t.project_id!=c.scope_id { return db_error(403,"outside project") }
+        if t.status=="queued" || t.status=="running" || t.status=="waiting" || t.worktree_pending ||
+            sql"SELECT id FROM runs WHERE thread_id=${t.id} AND status='running'".scalar_opt<str>()?.is_some() ||
+            sql"SELECT id FROM queue_items WHERE thread_id=${t.id} AND state='queued'".scalar_opt<str>()?.is_some() { return db_error(409,"thread busy") }
+        let rows = sql"SELECT * FROM messages WHERE thread_id=${t.id} ORDER BY rowid".query_as<flesh.store.Message>()?
+        let root = checkout_path(t)?
+        t.agent_json = .None
+        t.goal_json = .None
+        t.worktree_path = ""
+        return DbReply { root,json: std.json.encode(ThreadTransfer { thread: t,messages: rows }) }
+    }
+    let h = std.json.decode<Handoff>(c.payload) ?? return db_error(400,"invalid handoff")
+    let id = h.id
+    let peer = c.scope_id
+    if !flesh.mesh.valid_hex(id,32) || peer.is_empty() { return db_error(400,"invalid handoff id") }
+    let .Some(p) = flesh.store.Project.find(h.project_id)? else { return db_error(404,"unknown project") }
+    if p.archived_at.is_some() { return db_error(409,"project archived") }
+    if h.action=="preflight" { return DbReply { root: p.path,json: "{\"blockers\":[],\"warnings\":[]}" } }
+    let owner = sql"SELECT peer FROM handoffs WHERE id=$id".scalar_opt<str>()?
+    if h.action=="begin" && owner.is_none() {
+        if h.parts==0 || h.parts>256 || !flesh.mesh.valid_hex(h.sha256,64) || !h.data.is_empty() { return db_error(400,"invalid manifest") }
+        let _ = sql"INSERT INTO handoffs(id,peer,project,state,manifest,updated) VALUES($id,$peer,${h.project_id},'receiving',${c.payload},$now)".exec()?
+        return DbReply {}
+    }
+    if owner!=.Some(peer.clone()) { return db_error(403,"handoff owner mismatch") }
+    let status = sql"SELECT state FROM handoffs WHERE id=$id AND project=${h.project_id}".scalar_opt<str>()? ?? return db_error(403,"project mismatch")
+    let thread = sql"SELECT thread FROM handoffs WHERE id=$id".scalar<str>()?
+    if h.action=="status" || status=="committed" { return DbReply { json: "{\"state\":\"$status\",\"thread_id\":\"$thread\"}" } }
+    let prefix = "handoff/$id/%"
+    if h.action=="abort" {
+        if status=="applying" && c.op!="handoff_cleanup" { return db_error(409,"commit in progress") }
+        let _ = sql"DELETE FROM kv WHERE key LIKE $prefix".exec()?
+        let _ = sql"DELETE FROM handoffs WHERE id=$id".exec()?
+        return DbReply {}
+    }
+    if c.op=="handoff_import" && status=="applying" {
+        let x = std.json.decode<ThreadTransfer>(c.session) ?? return db_error(400,"invalid transfer")
+        let key = db_uuid()?
+        let t = flesh.store.Thread { id: key.clone(),project_id: p.id,title: x.thread.title,harness: x.thread.harness,
+            model: x.thread.model,effort: x.thread.effort,isolation: "worktree",worktree_path: c.thread.clone(),
+            branch: "flesh/handoff-$id",base_ref: x.git.head_oid,a2ui_jsonl: x.thread.a2ui_jsonl,a2ui_rev: x.thread.a2ui_rev,
+            curation: x.thread.curation,permission_ceiling: "plan",created_at: now,last_activity_at: now }
+        let _ = flesh.store.Thread.insert(t)?
+        for msg in move x.messages {
+            msg.id = db_uuid()?
+            msg.thread_id = key.clone()
+            msg.run_id = .None
+            let _ = flesh.store.Message.insert(msg)?
+        }
+        let _ = sql"UPDATE handoffs SET state='committed',thread=$key,updated=$now WHERE id=$id".exec()?
+        let _ = sql"DELETE FROM kv WHERE key LIKE $prefix".exec()?
+        return thread_result(t)
+    }
+    if status!="receiving" { return db_error(409,"handoff not receiving") }
+    let raw = sql"SELECT manifest FROM handoffs WHERE id=$id".scalar<str>()?
+    let manifest = std.json.decode<Handoff>(raw) ?? fail sql.Error.Decode
+    if h.action=="begin" && raw==c.payload { return DbReply {} }
+    if h.action=="blob" && h.index<manifest.parts {
+        let key = "handoff/$id/${h.index}"
+        let _ = sql"INSERT OR REPLACE INTO kv(key,value) VALUES($key,${h.data})".exec()?
+        return DbReply {}
+    }
+    if h.action!="commit" { return db_error(400,"invalid handoff action") }
+    let all = std.bytes.Bytes.new()
+    for i in 0..manifest.parts {
+        let key = "handoff/$id/$i"
+        let b = sql"SELECT value FROM kv WHERE key=$key".scalar_opt<str>()? ?? return db_error(409,"missing blob")
+        all.push_bytes(std.enc.base64_decode_vec(b,.Standard) ?? return db_error(400,"bad blob"))
+    }
+    let body = all.to_str() ?? return db_error(400,"invalid UTF-8")
+    let _ = sql"UPDATE handoffs SET state='applying',updated=$now WHERE id=$id".exec()?
+    DbReply { root: p.path,json: body,data: manifest.sha256 }
+}
+
+fn receive_handoff(peer: str,home: str,env: Vec<(str,str)>,raw: str) -> DbReply
+    needs { Store,std.sys.Fs,std.sys.Process,flesh.mesh.Crypto } {
+    let h = std.json.decode<Handoff>(raw) ?? return db_error(400,"invalid transfer")
+    if h.action=="blob" {
+        let bytes = std.enc.base64_decode_vec(h.data,.Standard) ?? return db_error(400,"invalid blob")
+        if bytes.len()>524288 || !flesh.mesh.valid_hex(h.sha256,64) || flesh.mesh.sha256_bytes(bytes)!=h.sha256 { return db_error(400,"bad digest") }
+    }
+    let c = DbCommand { op: "handoff_receive",scope_id: peer.clone(),payload: raw.clone() }
+    let out = Store.call(c.clone())
+    if out.status!=200 || out.root.is_empty() { return out }
+    let repo = flesh.gitops.Repo { root: out.root.clone(),env: env.clone() }
+    if h.action=="preflight" {
+        if !flesh.gitops.is_checkout(repo) { return db_error(409,"target must be a Git checkout") }
+        return out
+    }
+    let path = "$home/.flesh/projects/${h.id}/worktrees/handoff"
+    let created = false
+    let done = false
+    let written: Vec<str> = []
+    defer {
+        if !done {
+            if created { flesh.gitops.remove_transfer(repo,path,h.id) }
+            for file in written.clone() { let _ = try std.sys.Fs.remove(file) }
+            h.action = "abort"
+            let _ = Store.call(DbCommand { op: "handoff_cleanup",scope_id: peer.clone(),payload: std.json.encode(h) })
+        }
+    }
+    if flesh.mesh.sha256_bytes(out.json)!=out.data { return db_error(400,"manifest digest mismatch") }
+    let x = std.json.decode<ThreadTransfer>(out.json) ?? return db_error(400,"invalid transfer")
+    created = flesh.gitops.import_transfer(repo,path,h.id,x.git)
+    if !created { return db_error(409,"could not import worktree") }
+    let dir = "$home/.cache/flesh/attachments"
+    let refs: Map<str,flesh.agents.AttachmentRef> = Map.new()
+    for f in x.files {
+        let a = f.attachment.clone()
+        let old = a.id.clone()
+        let seed = flesh.mesh.Crypto.random_hex(7)
+        if !flesh.mesh.valid_hex(seed,14) { return db_error(500,"attachment id unavailable") }
+        let number: u64 = 1
+        for i in 0..seed.len() {
+            let digit = seed.byte(i)
+            number = number*16 + (if digit<=57 { digit-48 } else { digit-87 }).to_u64()
+        }
+        a.id = "att-$number"
+        a.name = flesh.agents.sanitize_filename(a.name)
+        a.path = "$dir/${a.id}-${a.name}"
+        let data = std.enc.base64_decode_vec(f.data,.Standard) ?? return db_error(400,"bad file")
+        if data.len()>8388608 || !flesh.mesh.valid_hex(f.sha256,64) || flesh.mesh.sha256_bytes(data)!=f.sha256 { return db_error(400,"file mismatch") }
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() { return db_error(500,"attachment cache unavailable") }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(a.path),.ReadWriteCreateNew,384) ?? return db_error(500,"cannot create attachment")
+        written.push(a.path.clone())
+        let ok = (try std.sys.Fs.write_all(fd,data)).is_ok()
+        std.sys.Fs.close_quiet(move fd)
+        if !ok { return db_error(500,"attachment write failed") }
+        refs.insert(old,a)
+    }
+    for msg in mut x.messages {
+        let items = std.json.decode<Vec<flesh.agents.AttachmentRef>>(msg.meta_json) ?? []
+        let next: Vec<flesh.agents.AttachmentRef> = []
+        for a in items { next.push(refs.lookup(a.id) ?? return db_error(400,"missing attachment")) }
+        msg.meta_json = std.json.encode(next)
+    }
+    x.files = []
+    x.git.patch = ""
+    x.git.bundle = ""
+    c.op = "handoff_import"
+    c.thread = path.clone()
+    c.session = std.json.encode(x)
+    let result = Store.call(move c)
+    done = result.status==200
+    result
+}
+
+fn handoff_post(local: str,sp: flesh.mesh.StoredPeer,h: Handoff) -> DbReply needs { http.Client,flesh.mesh.Crypto } {
+    let resp = send_signed_mesh_post(local,sp,"/api/mesh/handoff/receive",std.json.encode(h)) ?? return db_error(502,"handoff unavailable")
+    DbReply { status: resp.status,json: resp.text() ?? "{}" }
+}
+
+fn send_handoff(local: str,sp: flesh.mesh.StoredPeer,a: flesh.a2ui.JsonVal,env: Vec<(str,str)>,home: str,caller: flesh.agents.RunScope)
+    -> DbReply needs { std.sys.Fs,std.sys.Process,Store,http.Client,flesh.mesh.Crypto } {
+    let dry = caller.run_id!=0 || arg(a,"dry_run")=="true"
+    if !transport_ok(sp.peer.endpoint,caller.run_id==0 && arg(a,"allow_insecure")=="true") { return db_error(403,"unsafe transport") }
+    if !sp.caps.contains("handoff1") { return db_error(409,"peer lacks handoff1") }
+    let out = Store.call(DbCommand { op: "handoff_export",scope_id: caller.project_id.clone(),thread: arg(a,"thread_id") })
+    if out.status!=200 { return out }
+    let repo = flesh.gitops.Repo { root: out.root.clone(),env: env.clone() }
+    if !flesh.gitops.is_checkout(repo) { return db_error(409,"source must be a Git checkout") }
+    let x = std.json.decode<ThreadTransfer>(out.json) ?? return db_error(500,"cannot export thread")
+    let target = arg(a,"remote_project_id")
+    let h = Handoff { id: flesh.mesh.Crypto.random_hex(16),action: "preflight",project_id: if target.is_empty() { x.thread.project_id.clone() } else { target } }
+    let ready = handoff_post(local,sp,h)
+    if ready.status!=200 || dry { return ready }
+    x.git = flesh.gitops.export_transfer(repo) ?? return db_error(409,"cannot export Git changes")
+    let seen: Set<str> = Set.new()
+    for msg in mut x.messages {
+        let items = std.json.decode<Vec<flesh.agents.AttachmentRef>>(msg.meta_json) ?? []
+        for item in mut items {
+            if !item.id.starts_with("att-") || item.id.contains("/") || item.id.contains("\\") { return db_error(400,"invalid attachment id") }
+            let path = "$home/.cache/flesh/attachments/${item.id}-${flesh.agents.sanitize_filename(item.name)}"
+            item.path = ""
+            if !seen.insert(item.id.clone()) { continue }
+            let b = std.sys.Fs.read_regular_bounded_nofollow(path,8388608) ?? return db_error(409,"attachment missing")
+            x.files.push(TransferFile { attachment: item.clone(),data: std.enc.base64_str(b.view_of(),.Standard),sha256: flesh.mesh.sha256_bytes(b.view_of()) })
+        }
+        msg.meta_json = std.json.encode(items)
+    }
+    let bytes = std.bytes.of_str(std.json.encode(x))
+    h.parts = (bytes.len()+524287)/524288
+    if h.parts>256 { return db_error(413,"handoff exceeds 128 MiB") }
+    h.sha256 = flesh.mesh.sha256_bytes(bytes)
+    h.action = "begin"
+    let begin = handoff_post(local,sp,h)
+    if begin.status!=200 { return begin }
+    let done = false
+    defer {
+        if !done { h.action = "abort"
+            h.data = ""
+            let _ = handoff_post(local,sp,h) }
+    }
+    for i in 0..h.parts {
+        let chunk = bytes.slice(i*524288,std.num.min(bytes.len(),(i+1)*524288))
+        h.action = "blob"
+        h.index = i
+        h.data = std.enc.base64_str(chunk,.Standard)
+        h.sha256 = flesh.mesh.sha256_bytes(chunk)
+        let res = handoff_post(local,sp,h)
+        if res.status!=200 { return res }
+    }
+    h.action = "commit"
+    h.data = ""
+    let result = handoff_post(local,sp,h)
+    if result.status==502 {
+        h.action = "status"
+        let check = handoff_post(local,sp,h)
+        if check.status==200 && check.json.contains("committed") { result = check }
+    }
+    done = result.status==200
+    result
+}

@@ -1,0 +1,266 @@
+namespace flesh.ui
+
+// ============================================================================
+// COMMAND PALETTE (Mod+K) — Lightweight fuzzy ranking across Actions,
+// Projects, Threads, and Files with cel-shaded modal & Up/Down/Enter/Esc nav.
+// ============================================================================
+
+@derive(Eq)
+pub struct PaletteItem {
+    pub kind: str
+    pub title: str
+    pub subtitle: str
+    pub action: str
+    pub arg: str
+    pub score: i64
+}
+
+fn palette_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn palette_is_sep(b: u8) -> bool {
+    b == 32u8 || b == 45u8 || b == 95u8 || b == 47u8 || b == 46u8 || b == 58u8
+}
+
+/// Lightweight case-insensitive subsequence fuzzy scorer. Returns `< 0` if `query` is not a subsequence.
+pub fn palette_fuzzy_score(query: str, text: str) -> i64 {
+    let q = query.trim()
+    if q.is_empty() { return 1i64 }
+    let qb = std.bytes.of_str(q)
+    let tb = std.bytes.of_str(text)
+    if qb.len() > tb.len() { return -1i64 }
+
+    let qi: u64 = 0u64
+    let score: i64 = 0i64
+    let consec: i64 = 0i64
+    let first_match: u64 = 0u64
+    for ti in 0..tb.len() {
+        if qi >= qb.len() { break }
+        if palette_lower_byte(tb[ti]) == palette_lower_byte(qb[qi]) {
+            if qi == 0u64 { first_match = ti }
+            consec += 1i64
+            score += 10i64 + consec * 6i64
+            if ti == 0u64 {
+                score += 18i64
+            } else if palette_is_sep(tb[ti - 1u64]) {
+                score += 12i64
+            }
+            qi += 1u64
+        } else {
+            consec = 0i64
+        }
+    }
+    if qi < qb.len() { return -1i64 }
+    let len_pen = (tb.len() - qb.len()).to_i64()
+    score - first_match.to_i64() - (len_pen / 4i64)
+}
+
+fn palette_push_if_match(
+    mut out: Vec<PaletteItem>,
+    query: str,
+    kind: str,
+    title: str,
+    subtitle: str,
+    action: str,
+    arg: str,
+    boost: i64,
+) {
+    let s1 = palette_fuzzy_score(query, title)
+    let s2 = if subtitle.is_empty() { -1i64 } else { palette_fuzzy_score(query, subtitle) }
+    let best = if s1 >= s2 { s1 } else { s2 - 4i64 }
+    if best < 0i64 { return }
+    out.push(PaletteItem {
+        kind: kind.clone()
+        title: title.clone()
+        subtitle: subtitle.clone()
+        action: action.clone()
+        arg: arg.clone()
+        score: best + boost
+    })
+}
+
+/// Computes ranked Command Palette items across Actions, Threads, Projects, and Files.
+pub fn palette_compute_items(s: FleshState) -> Vec<PaletteItem> {
+    let q = s.palette_field.value.trim()
+    let items: Vec<PaletteItem> = []
+    let active_prof = flesh.agents.orchestrator_active_profile(s.orch)
+
+    // 1. Core workspace actions
+    palette_push_if_match(mut items, q, "ACTION", "New thread", "Create a new thread in ${active_prof.name}", "new_thread", active_prof.id.clone(), 20i64)
+    palette_push_if_match(mut items, q, "ACTION", "Fork current thread", "Branch transcript from current thread", "fork_thread", active_thread_id(s), 18i64)
+    palette_push_if_match(mut items, q, "ACTION", "Toggle Diff pane", "Mod+Shift+E · Inspect working tree changes", "toggle_diff", "", 18i64)
+    palette_push_if_match(mut items, q, "ACTION", "Toggle File pane", "Inspect project files with line citations", "toggle_file", "", 16i64)
+    palette_push_if_match(mut items, q, "ACTION", "Toggle Terminal pane", "Mod+J · Interactive PTY session", "toggle_terminal", "", 18i64)
+    palette_push_if_match(mut items, q, "ACTION", "Toggle Split pane", "Mod+\\ · Side-by-side layout", "toggle_split", "", 16i64)
+    palette_push_if_match(mut items, q, "ACTION", "Live Fleet & Environments", "Harnesses -> Models -> Machines topology", "open_fleet", "", 17i64)
+    palette_push_if_match(mut items, q, "ACTION", "Open Settings", "Providers, models, appearance, mesh", "open_settings", "", 14i64)
+    palette_push_if_match(mut items, q, "ACTION", "Open Usage", "Tokens, cost, and quota limits", "open_usage", "", 14i64)
+    palette_push_if_match(mut items, q, "ACTION", "Toggle Edit Workspace", "Lock, Like, Change, or Remove A2UI widgets", "toggle_edit", "", 15i64)
+    palette_push_if_match(mut items, q, "ACTION", "Toggle Sidebar", "Mod+B · Collapse or expand rail", "toggle_sidebar", "", 12i64)
+    palette_push_if_match(mut items, q, "ACTION", "Import Workspaces", "Discover local projects from other tools", "open_import", "", 12i64)
+
+    // 2. Threads across projects
+    for ti in 0..s.threads.len() {
+        let th = s.threads[ti].clone()
+        if th.archived { continue }
+        let ttl = if th.title.trim().is_empty() { th.id.clone() } else { th.title.clone() }
+        let sub = if !th.branch.is_empty() { "${th.project_id} · ${th.branch}" } else { th.project_id.clone() }
+        palette_push_if_match(mut items, q, "THREAD", ttl, sub, "select_thread", "${th.project_id}|${th.id}", 10i64)
+    }
+
+    // 3. Projects
+    for pi in 0..s.orch.projects.len() {
+        let p = s.orch.projects[pi].clone()
+        palette_push_if_match(mut items, q, "PROJECT", p.name.clone(), p.path.clone(), "select_project", "$pi", 8i64)
+    }
+
+    // 4. Recent / linked files
+    for fi in 0..s.recent_files.len() {
+        let fp = s.recent_files[fi].clone()
+        palette_push_if_match(mut items, q, "FILE", fp.clone(), "Open in File pane", "open_file", fp, 6i64)
+    }
+    let pcfg = flesh.agents.orchestrator_project_config_for(s.orch, active_prof)
+    for li in 0..pcfg.links.len() {
+        let lk = pcfg.links[li].clone()
+        if lk.kind == "dir" || lk.kind == "ref" {
+            palette_push_if_match(mut items, q, "FILE", lk.label.clone(), lk.target.clone(), "open_file", lk.target, 5i64)
+        }
+    }
+
+    // Sort descending by score (insertion sort on small list)
+    for i in 1..items.len() {
+        let cur = items[i].clone()
+        let j = i
+        while j > 0u64 && items[j - 1u64].score < cur.score {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = move cur
+    }
+    if items.len() > 20u64 {
+        items.slice(0u64, 20u64)
+    } else {
+        items
+    }
+}
+
+/// Renders the centered cel-shaded Command Palette modal (`Mod+K`, `overlay: true`).
+pub fn draw_command_palette(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
+    if !s.show_palette { return }
+    let vw = if v.width() > 1.0f32 { v.width() } else { 1280.0f32 }
+    let vh = if v.height() > 1.0f32 { v.height() } else { 800.0f32 }
+    let is_mobile = vw < 780.0f32
+    let card_w = if is_mobile { vw - 20.0f32 } else if vw > 640.0f32 { 580.0f32 } else { vw - 32.0f32 }
+    let max_list_h = if vh > 520.0f32 { 340.0f32 } else { vh - 170.0f32 }
+    let items = palette_compute_items(s)
+    let sel_idx = if items.is_empty() {
+        0u64
+    } else if s.palette_selected < items.len() {
+        s.palette_selected
+    } else {
+        items.len() - 1u64
+    }
+
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(ui.Color.with_alpha(th.scrim_rgb, 0.62f32))
+        overlay: true
+        blocks_input: true
+    })
+    // Concentric: 8px field/row radius + 12px pad = 20px, crisp 0-blur cel-shaded drop plate
+    let card_st = v.style(ui.Style {
+        bg: .Some(th.bg_overlay)
+        border: .Some(th.border_strong)
+        border_w: 1.0
+        radius: 20.0
+        pad: ui.Insets.all(12.0)
+        clip_children: true
+        shadow_blur: 0.0
+        shadow_dy: 6.0
+        shadow_alpha: theme_shadow(th, 0.42f32)
+    })
+    let body_st = style_body(mut v, th)
+    let muted_st = style_muted(mut v, th)
+    let sep_st = style_hairline(mut v, th)
+
+    v.stack("cmd_palette_modal", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 30u32 }, ui.Mods { cmd: true, opt: true, ctrl: true }, Msg.EditNoop)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.ClosePalette)
+        v.on_click(Msg.ClosePalette)
+        v.describe(0u8, "Dismiss command palette")
+        v.col("pal_pos", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            pad: ui.Insets { top: if is_mobile { 24.0 } else { 78.0 }, right: 10.0, bottom: 16.0, left: 10.0 }
+        }) { mut v =>
+            v.col("pal_card", ui.Box { w: .Fixed(card_w), h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                v.describe_dialog()
+                v.row("pal_hdr", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    flesh_inline_icon(mut v, "pal_ic", "palette", th.fg_muted)
+                    flesh_field(
+                        mut v,
+                        th,
+                        "pal_input",
+                        "Jump to thread, project, file, or action...",
+                        s.palette_field,
+                        { move ch => Msg.PaletteInput(move ch) },
+                    )
+                    v.on_key(ui.KeyIn.Up, ui.Mods {}, Msg.PalettePrev)
+                    v.on_key(ui.KeyIn.Down, ui.Mods {}, Msg.PaletteNext)
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.PaletteAccept(sel_idx))
+                    v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.ClosePalette)
+                    flesh_icon_button(mut v, th, "pal_x", "close", "Close palette", false, "ghost", 30.0, Msg.ClosePalette)
+                }
+                v.rect("pal_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                if items.is_empty() {
+                    v.col("pal_empty", ui.Box { w: .Fill, align: .Center, pad: ui.Insets.xy(12.0, 20.0) }) { mut v =>
+                        v.text("pe", "No matching commands, threads, projects, or files", muted_st)
+                    }
+                } else {
+                    v.scroll("pal_list", ui.Box { w: .Fill, h: .Hug, max_h: max_list_h, gap: 4.0 }) { mut v =>
+                        for i in 0..items.len() {
+                            let it = items[i].clone()
+                            let is_sel = i == sel_idx
+                            let r_st = v.style(ui.Style {
+                                bg: if is_sel { .Some(th.bg_selected) } else { .None }
+                                hover_bg: .Some(th.bg_elevated)
+                                border: if is_sel { .Some(th.border_primary) } else { .None }
+                                border_w: if is_sel { 1.0 } else { 0.0 }
+                                radius: 8.0
+                                pad: ui.Insets.xy(10.0, 7.0)
+                            })
+                            let tone = match it.kind {
+                                "ACTION" => "bone"
+                                "THREAD" => "accent"
+                                "PROJECT" => "ok"
+                                _ => "muted"
+                            }
+                            v.row_ix(i, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0, style: r_st }) { mut v =>
+                                v.on_click(Msg.PaletteAccept(i))
+                                v.row("pl", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                                    flesh_badge(mut v, th, "pk", it.kind, tone)
+                                    v.text_box("pt", it.title, .Fill, .Hug, body_st)
+                                }
+                                if !it.subtitle.is_empty() {
+                                    v.text("ps", settings_truncate_label(it.subtitle, 34u64), muted_st)
+                                }
+                            }
+                        }
+                    }
+                }
+                v.rect("pal_sep2", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                v.row("pal_foot", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("pf_l", "↑↓ navigate · Enter run · Esc close", muted_st)
+                    v.text("pf_r", "${items.len()} results", muted_st)
+                }
+            }
+            v.on_input({ move ev =>
+                match ev.kind {
+                    ui.InputKind.Down { .. } | ui.InputKind.Up { .. } => ui.Reply.Take
+                    _ => ui.Reply.Pass
+                }
+            })
+        }
+    }
+}

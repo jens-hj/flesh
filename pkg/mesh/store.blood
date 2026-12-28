@@ -2,6 +2,7 @@ namespace flesh.mesh
 
 @derive(std.Json, Eq)
 pub struct StoredPeer {
+    pub caps: Vec<str> = []
     pub peer: Peer
     pub shared_secret: str
 }
@@ -26,6 +27,7 @@ pub struct State {
     pub links: Vec<Link> = []
     pub invites: Vec<InviteToken> = []
     pub persist_path: str = ""
+    pub save_failed: bool = false
 }
 
 fn short_fp(full_sha: str) -> str {
@@ -190,12 +192,22 @@ fn mesh_load_persisted(mut st: State) needs { std.sys.Fs, Crypto } {
                 }
             }
         }
-        if st.stored_peers.len() == parsed.peers.len() { mesh_save(st) }
+        if st.stored_peers.len() == parsed.peers.len() { mesh_persist(mut st) }
     }
 }
 
+pub fn mesh_persist(mut st: State) needs { std.sys.Fs } {
+    if !try_mesh_save(st) { st.save_failed = true }
+}
+
+/// Compatibility entry point for callers without an orchestrator log.
+/// Daemon writes use the checked variant and report failures.
 pub fn mesh_save(st: State) needs { std.sys.Fs } {
-    if st.persist_path.is_empty() { return }
+    let _ = try_mesh_save(st)
+}
+
+fn try_mesh_save(st: State) -> bool needs { std.sys.Fs } {
+    if st.persist_path.is_empty() { return true }
     let data = PersistedMesh {
         directional: true
         peers: st.stored_peers.clone()
@@ -203,13 +215,17 @@ pub fn mesh_save(st: State) needs { std.sys.Fs } {
         local_enabled: st.local_enabled
     }
     let encoded = std.json.encode(data)
-    let saved = try {
-        std.sys.write_text(st.persist_path, encoded)?
+    try {
+        let file = std.sys.AtomicFile.create(st.persist_path, 384u32)?
+        try { file.write_all(std.bytes.of_str(encoded))? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.AtomicFile.abort(move file)
+                return false
+            }
+        }
+        std.sys.AtomicFile.commit(move file)?
         true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    let _ = saved
+    } catch { std.sys.IoError { .. } => false }
 }
 
 /// Mints a single-use, 256-bit CSPRNG, key-pinned pairing URI valid for 300s.
@@ -319,7 +335,7 @@ pub fn mesh_set_link_nosave(mut st: State, link: Link) {
 
 pub fn mesh_set_link(mut st: State, link: Link) needs { std.sys.Fs } {
     mesh_set_link_nosave(mut st, link)
-    mesh_save(st)
+    mesh_persist(mut st)
 }
 
 pub fn mesh_remove_link(mut st: State, from_id: str, to_id: str) needs { std.sys.Fs } {
@@ -330,7 +346,7 @@ pub fn mesh_remove_link(mut st: State, from_id: str, to_id: str) needs { std.sys
         }
     }
     st.links = move next_links
-    mesh_save(st)
+    mesh_persist(mut st)
 }
 
 /// Returns `"Full access"`, `"Read-only"`, or `""` when no active link exists from `from_id` -> `to_id`.
@@ -425,7 +441,7 @@ pub fn mesh_accept_pair_with_settings(
     let local_id_copy = st.local.machine_id.clone()
     mesh_add_link(mut st, local_id_copy, req.machine_id, transport)
     mesh_add_link(mut st, req.machine_id, local_id_copy, transport)
-    mesh_save(st)
+    mesh_persist(mut st)
 
     let known: Vec<Peer> = []
     for i in 0..st.stored_peers.len() {
@@ -491,17 +507,19 @@ pub fn mesh_complete_join(
     let local_id_copy = st.local.machine_id.clone()
     mesh_add_link(mut st, local_id_copy, peer.machine_id, transport)
     mesh_add_link(mut st, peer.machine_id, local_id_copy, transport)
-    mesh_save(st)
+    mesh_persist(mut st)
     .Ok(move peer)
 }
 
-pub fn mesh_sign_request(secret_hex: str, ts: u64, method: str, path: str, body: str) -> str needs { Crypto } {
+pub fn mesh_sign_request(secret_hex: str, ts: u64, method: str, path: str, body: str, command: str = "") -> str needs { Crypto } {
     if !valid_hex(secret_hex, 64u64) { return "" }
-    let sig = Crypto.hmac_sha256_hex(secret_hex, "$ts\n$method\n$path\n$body")
+    let prefix = if command.is_empty() { "" } else { "command:$command\n" }
+    let sig = Crypto.hmac_sha256_hex(secret_hex, "$prefix$ts\n$method\n$path\n$body")
     if valid_hex(sig, 64u64) { sig } else { "" }
 }
 
 pub struct SignedRequest {
+    pub command: str = ""
     pub peer_id: str
     pub ts: u64
     pub sig: str
@@ -524,7 +542,7 @@ pub fn mesh_verify_request(
         if st.stored_peers[i].peer.machine_id == req.peer_id {
             let peer = st.stored_peers[i].peer.clone()
             if !valid_identity(st.local.machine_id, req.peer_id, peer.fingerprint, peer.pubkey_b64) { return false }
-            let expected = mesh_sign_request(st.stored_peers[i].shared_secret, req.ts, req.method, req.path, req.body)
+            let expected = mesh_sign_request(st.stored_peers[i].shared_secret, req.ts, req.method, req.path, req.body, req.command)
             return valid_hex(expected, 64u64) && ct_eq_str(expected, req.sig)
         }
     }
@@ -566,7 +584,7 @@ pub fn mesh_update_peer_meta(
                 st.stored_peers[i].peer.available_agents = available_agents.clone()
             }
             st.stored_peers[i].peer.settings_override = settings_override
-            mesh_save(st)
+            mesh_persist(mut st)
             return
         }
     }
@@ -612,7 +630,7 @@ pub fn mesh_revoke_peer(mut st: State, machine_id: str) needs { std.sys.Fs } {
     if st.active_machine_id == machine_id {
         st.active_machine_id = st.local.machine_id.clone()
     }
-    mesh_save(st)
+    mesh_persist(mut st)
 }
 
 fn count_links_out(links: Vec<Link>, id: str) -> u64 {
@@ -833,4 +851,9 @@ test "directional access links enforce Full access, Read-only, Blocked, and sing
         }
         assert in_use_2 == 1u64
     }
+}
+
+/// Sign the exact wire query. No decoding, sorting or trailing question mark.
+pub fn signed_target(path: str, query: str) -> str {
+    if query.is_empty() { path.clone() } else { "$path?$query" }
 }

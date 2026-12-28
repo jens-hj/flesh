@@ -1,0 +1,98 @@
+namespace flesh.gitops
+
+test "capture, diff, restore and conflicts leave the real index byte-identical" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let repo = Repo { root: root.clone(), env: [("GIT_DIR","/invalid"),("GIT_INDEX_FILE","/invalid"),("GIT_WORK_TREE","/invalid")] }
+        assert capture(repo,"main/demo","one","start").status=="unsupported"
+        assert git(repo,["init","-q"]).is_some()
+        let large = std.sys.command("truncate")
+        large.args = ["-s","51M","$root/large.bin"]
+        let _ = std.sys.Process.run(large)?
+        std.sys.write_text("$root/.gitignore","hidden.txt\n")?
+        std.sys.write_text("$root/hidden.txt","ignored")?
+        assert read_file(repo,"hidden.txt",true).is_none()
+        let file = "$root/sample.blood"
+        std.sys.write_text(file,"let n = 1\n")?
+        assert git(repo,["add","sample.blood",".gitignore"]).is_some()
+        assert git(repo,["commit","-qm","seed"]).is_some()
+        std.sys.write_text(file,"let n = 2\n")?
+        assert git(repo,["add","sample.blood"]).is_some()
+        let original = std.sys.Fs.read("$root/.git/index")?
+        std.sys.write_text(file,"let n = 3\n")?
+        let before = capture(repo,"main/demo","one","start")
+        assert before.skipped.contains("large.bin")
+        assert before.status=="ok" && before.ref_name.ends_with("/one.start")
+        std.sys.write_text(file,"let n = 4\n")?
+        std.sys.write_text("$root/new.txt","hello")?
+        let after = capture(repo,"main/demo","one","end")
+        assert after.status=="ok"
+        assert std.sys.Fs.read("$root/.git/index")? == original
+        let patch = changes(repo,before.commit,after.commit,"sample.blood",false) ?? ""
+        assert patch.contains("HunkHeader") && patch.contains("Delete") && patch.contains("Add") && patch.contains("\"tone\":\"Keyword\"")
+        std.sys.write_text(file,"concurrent edit")?
+        assert !restore(repo,after.commit,before.commit)
+        assert std.sys.Fs.read_text(file)?=="concurrent edit"
+        std.sys.write_text(file,"let n = 4\n")?
+        assert restore(repo,after.commit,before.commit)
+        assert std.sys.Fs.read_text(file)?=="let n = 3\n"
+        assert !std.sys.Fs.exists("$root/new.txt")?
+        assert std.sys.Fs.read("$root/.git/index")? == original
+    }
+}
+
+test "file containment refuses symlink escapes, traversal, secrets and device paths" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.with_prefix("contain")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = "${tmp.path()}/repo"
+        std.sys.Fs.make_dir_all(root)?
+        let repo = Repo { root: root.clone() }
+        std.sys.write_text("${tmp.path()}/outside","private")?
+        let cmd = std.sys.command("ln")
+        cmd.args = ["-s","../outside","$root/escape"]
+        let _ = std.sys.Process.run(cmd)?
+        assert read_file(repo,"escape",false).is_none()
+        let invalid: Vec<str> = ["../outside","/etc/passwd","d/.git/config","C:\\a","a:b","CON.txt","nul","x\u{0}foo","sub/.env.local"]
+        for path in invalid { assert !safe_relative(path,true) }
+        std.sys.write_text("$root/a.txt","one\ntwo\n")?
+        let .Some(file) = read_file(repo,"a.txt",false,2,2) else { assert false }
+        assert file.text=="two" && file.lines==2 && file.sha256.len()==64
+        std.sys.Fs.write("$root/b.png",[0,1,2])?
+        let .Some(image) = read_file(repo,"b.png",false) else { assert false }
+        assert image.encoding=="base64" && image.text=="AAEC"
+    }
+}
+
+test "handoff transfers commits and dirty binary files and removes a rejected worktree" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.with_prefix("handoff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let repo = Repo { root: "$root/source" }
+        let target = Repo { root: "$root/target" }
+        std.sys.Fs.make_dir_all(repo.root)?
+        std.sys.Fs.make_dir_all(target.root)?
+        assert git(repo,["init","-q"]).is_some() && git(target,["init","-q"]).is_some()
+        std.sys.write_text("${repo.root}/file","old")?
+        assert git(repo,["add","."]).is_some() && git(repo,["commit","-qm","seed"]).is_some()
+        let index = std.sys.Fs.read("${repo.root}/.git/index")?
+        let data: Vec<u8> = [0,255,1,3]
+        std.sys.Fs.write("${repo.root}/file",data)?
+        let .Some(x) = export_transfer(repo) else { assert false }
+        let id = "0123456789abcdef0123456789abcdef"
+        let path = "$root/handoff"
+        assert import_transfer(target,path,id,x)
+        assert std.sys.Fs.read("$path/file")?==data && std.sys.Fs.read("${repo.root}/.git/index")?==index
+        remove_transfer(target,path,id)
+        x.patch = "YmFk"
+        assert !import_transfer(target,path,id,x)
+        assert !std.sys.Fs.exists(path)?
+        assert (git(target,["branch","--list","flesh/handoff-$id"]) ?? "error").is_empty()
+    }
+}

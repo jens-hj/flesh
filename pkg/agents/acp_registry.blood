@@ -1,0 +1,195 @@
+namespace flesh.agents
+
+const REGISTRY_URL: str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json"
+
+@derive(std.Json)
+pub struct RegistryEntry {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub description: str = ""
+    pub distributions: Vec<RegistryDistribution> = []
+}
+
+@derive(std.Json)
+pub struct RegistryDistribution {
+    pub kind: str
+    pub spec: str = ""
+    pub archive: str = ""
+    pub sha256: str = ""
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub env: Vec<AcpEnvVar> = []
+}
+
+fn registry_atom(value: str) -> bool {
+    if value.is_empty() || value.len()>128 || value.starts_with("-") || value.starts_with(".") || value.contains("..") { return false }
+    for b in std.bytes.of_str(value.lower()) {
+        if !(b>=97 && b<=122 || b>=48 && b<=57 || b==45 || b==95 || b==46) { return false }
+    }
+    true
+}
+
+pub fn registry_spec_valid(kind: str,spec: str) -> bool {
+    if (kind!="npx" && kind!="uvx") || spec.is_empty() || spec.len()>256 { return false }
+    let raw = spec.clone()
+    if raw.starts_with("@") {
+        if kind!="npx" { return false }
+        let parts = raw.split("/")
+        if parts.len()!=2 || !registry_atom(parts[0][1..parts[0].len()]) { return false }
+        raw = parts[1].clone()
+    }
+    let parts = raw.split(if kind=="uvx" && raw.contains("==") { "==" } else { "@" })
+    if parts.len()>2 || !registry_atom(parts[0]) { return false }
+    if parts.len()==1 { return true }
+    let v = parts[1]
+    registry_atom(v) && (v=="latest" || v.byte(0)>=48 && v.byte(0)<=57)
+}
+
+fn registry_run(program: str,args: Vec<str>,limit: u64,seconds: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = seconds*1000000000
+    let out = std.sys.run_bytes(cmd,limit) ?? return .None
+    if exit_code_of(out.status)!=0 { return .None }
+    .Some(std.text.from_utf8(out.stdout) ?? return .None)
+}
+
+fn registry_parse(raw: str,platform: str) -> Vec<RegistryEntry> {
+    let root = flesh.a2ui.parse_json_val(raw) ?? return []
+    let entries: Vec<RegistryEntry> = []
+    for agent in acp_items(root,"agents") {
+        let id = jv_obj_str(agent,"id")
+        let ver = jv_obj_str(agent,"version")
+        if !valid_provider_id(id) || id.len()>44 || !registry_atom(ver) { continue }
+        let item = RegistryEntry { id, version: ver, name: jv_obj_str(agent,"name"), description: jv_obj_str(agent,"description") }
+        let dist = acp_sub(agent,"distribution")
+        for kind in ["binary","npx","uvx"] {
+            let info = if kind=="binary" { acp_sub(acp_sub(dist,kind),platform) } else { acp_sub(dist,kind) }
+            let d = RegistryDistribution { kind: kind.clone(), spec: jv_obj_str(info,"package"), command: jv_obj_str(info,"cmd"), archive: jv_obj_str(info,"archive"), sha256: jv_obj_str(info,"sha256").lower() }
+            if kind=="binary" {
+                if !d.archive.starts_with("https://") || has_control_byte(d.archive) || d.command.is_empty() || d.command.starts_with("/") || d.command.contains("..") || d.sha256.len()!=64 || !std.enc.is_lower_hex(d.sha256) { continue }
+            } else if !registry_spec_valid(kind,d.spec) { continue }
+            for arg in acp_items(info,"args") { d.args.push(jv_as_str(arg)) }
+            if acp_sub(info,"env") is .Obj(fields) {
+                for f in fields {
+                    if valid_env_name(f.key) && !env_name_is_sensitive(f.key) { d.env.push(AcpEnvVar { name: f.key.clone(), value: jv_as_str(f.val) }) }
+                }
+            }
+            item.distributions.push(move d)
+        }
+        if !item.distributions.is_empty() { entries.push(move item) }
+    }
+    entries
+}
+
+fn offline_registry() -> Vec<RegistryEntry> {
+    let out: Vec<RegistryEntry> = []
+    for pair in [("claude-acp","@agentclientprotocol/claude-agent-acp@0.120.1"),("codex-acp","@agentclientprotocol/codex-acp@2.18.0"),("pi-acp","pi-acp@0.0.36")] {
+        let (id,spec) = pair.clone()
+        out.push(RegistryEntry { id: id.clone(), name: id, version: spec.split("@")[spec.split("@").len()-1].clone(), distributions: [RegistryDistribution { kind: "npx", spec }] })
+    }
+    out
+}
+
+pub fn registry_search(entries: Vec<RegistryEntry>,q: str) -> Vec<RegistryEntry> {
+    if q.trim().is_empty() { return entries.clone() }
+    let lines: Vec<str> = []
+    for item in entries { lines.push("${item.name} ${item.id} ${item.description}") }
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let out: Vec<RegistryEntry> = []
+    for hit in matcher.rank_lines(q,lines,100,.Fuzzy) { out.push(entries[hit.index].clone()) }
+    out
+}
+
+pub fn registry_catalog(home: str,now: u64) -> Vec<RegistryEntry> needs { std.sys.Fs,std.sys.Process } {
+    let dir = std.path.join(home,".cache/flesh")
+    let path = std.path.join(dir,"acp-registry.json")
+    let arch = (registry_run("uname",["-m"],128,2) ?? "").trim()
+    let os = if std.os.linux() { "linux" } else if std.os.windows() { "windows" } else { "darwin" }
+    let platform = "$os-${if arch=="arm64" { "aarch64" } else { arch }}"
+    let cached: Vec<RegistryEntry> = []
+    if (try std.sys.Fs.read_regular_bounded_nofollow(path,4194304)).ok() is .Some(bytes) {
+        cached = registry_parse(bytes.to_str() ?? "",platform)
+        if (try std.sys.Fs.stat(path)).ok() is .Some(stat) {
+            let stamp = stat.modified.ns/1000000000
+            if !cached.is_empty() && stamp>0 && now>=stamp.to_u64() && now-stamp.to_u64()<86400 { return cached }
+        }
+    }
+    if registry_run("curl",["-q","-fsSL","--proto","=https","--max-filesize","4194304",REGISTRY_URL],4194304,10) is .Some(raw) {
+        let entries = registry_parse(raw,platform)
+        if !entries.is_empty() {
+            if !home.is_empty() && try_make_dir_all(dir) { let _ = try_write_atomic(path,raw) }
+            return entries
+        }
+    }
+    if cached.is_empty() { offline_registry() } else { cached }
+}
+
+// Only extract the selected regular executable. Never let archive names,
+// ownership, symlinks or permissions determine the destination.
+const REGISTRY_EXTRACT: str = r#"
+import hashlib,os,pathlib,shutil,sys,tarfile,tempfile,zipfile,subprocess
+root,identity,version,url,digest,cmd=sys.argv[1:]
+base=pathlib.Path(root).resolve()
+target=base/identity/version
+if target.resolve()!=target: sys.exit(1)
+target.mkdir(mode=0o700,parents=True,exist_ok=True)
+with tempfile.TemporaryDirectory(dir=target) as tmp:
+    archive=pathlib.Path(tmp)/'download'
+    subprocess.run(['curl','-q','-fsSL','--proto','=https','--max-filesize','536870912','-o',str(archive),url],timeout=90,check=True)
+    with archive.open('rb') as src:
+        sha=hashlib.sha256()
+        for chunk in iter(lambda:src.read(1048576),b''): sha.update(chunk)
+    if sha.hexdigest()!=digest: sys.exit(2)
+    name=cmd.removeprefix('./')
+    if zipfile.is_zipfile(archive):
+        z=zipfile.ZipFile(archive)
+        info=z.getinfo(name)
+        if info.file_size>536870912 or info.is_dir(): sys.exit(3)
+        stream=z.open(info)
+    else:
+        z=tarfile.open(archive)
+        info=next(x for x in z if x.name.removeprefix('./')==name and x.isfile() and x.size<=536870912)
+        stream=z.extractfile(info)
+    binary=pathlib.Path(tmp)/'agent'
+    with binary.open('xb') as dst: shutil.copyfileobj(stream,dst)
+    binary.chmod(0o700)
+    os.replace(binary,target/'agent')
+"#
+
+pub fn registry_install(home: str,entry: RegistryEntry,kind: str) -> Option<AcpProviderConfig> needs { std.sys.Process } {
+    if home.is_empty() || !valid_provider_id(entry.id) || !registry_atom(entry.version) { return .None }
+    for d in entry.distributions {
+        if !kind.is_empty() && d.kind!=kind { continue }
+        let cfg = AcpProviderConfig { id: "acp-${entry.id}", name: entry.name.clone(), command: d.kind.clone(), env: d.env.clone() }
+        if d.kind=="binary" {
+            if !d.archive.starts_with("https://") || d.sha256.len()!=64 || !std.enc.is_lower_hex(d.sha256) { return .None }
+            let dir = std.path.join(home,".local/share/flesh/acp")
+            if registry_run("python3",["-I","-c",REGISTRY_EXTRACT,dir.clone(),entry.id.clone(),entry.version.clone(),d.archive.clone(),d.sha256.clone(),d.command.clone()],65536,110).is_none() { return .None }
+            cfg.command = "$dir/${entry.id}/${entry.version}/agent"
+        } else {
+            if !registry_spec_valid(d.kind,d.spec) { return .None }
+            if d.kind=="npx" { cfg.args.push("--yes") }
+            cfg.args.push(d.spec.clone())
+        }
+        for arg in d.args { cfg.args.push(arg.clone()) }
+        return .Some(move cfg)
+    }
+    .None
+}
+
+pub fn registry_uninstall(home: str,id: str) -> bool needs { std.sys.Fs } {
+    if !valid_provider_id(id) || home.is_empty() { return false }
+    let dir = std.path.join(home,".local/share/flesh/acp/$id")
+    if !(std.sys.Fs.exists(dir) ?? true) { return true }
+    if (std.sys.Fs.resolve(dir) ?? "")!=dir { return false }
+    let entries = std.sys.Fs.list(dir) ?? return false
+    for entry in entries {
+        if !registry_atom(entry.name) || entry.kind!=.Dir { continue }
+        let path = std.path.join(dir,entry.name)
+        if (std.sys.Fs.resolve(path) ?? "")!=path { return false }
+        if !try_remove_file("$path/agent") || (try std.sys.Fs.remove(path)).is_err() { return false }
+    }
+    (try std.sys.Fs.remove(dir)).is_ok()
+}

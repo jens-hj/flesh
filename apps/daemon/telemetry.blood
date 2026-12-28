@@ -1,0 +1,189 @@
+namespace flesh.daemon
+
+struct FleetCache {
+    local_until: u64 = 0
+    fleet_until: u64 = 0
+    local: flesh.telemetry.MachineTelemetry = flesh.telemetry.MachineTelemetry { state: "warming", is_local: true }
+    snapshot: flesh.telemetry.FleetSnapshot = flesh.telemetry.FleetSnapshot {}
+}
+
+fn fleet_response(cache: std.sync.Shared<std.sync.Mutex<FleetCache>>,fleet: bool,rank: u64) -> http.Response needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let snap = std.sync.Shared.with_mutex(cache,{ mut c =>
+        if now>=c.local_until { c.local.state = "warming" }
+        if now>=c.fleet_until { c.snapshot = flesh.telemetry.FleetSnapshot {} }
+        c.local_until = now+6000000000
+        if fleet {
+            c.fleet_until = c.local_until
+            if !c.snapshot.machines.is_empty() { return c.snapshot.clone() }
+        }
+        flesh.telemetry.FleetSnapshot { machines: [c.local.clone()] }
+    })
+    if fleet { return json_ok(snap) }
+    let m = snap.machines[0].clone()
+    if rank<5 {
+        m.locks = []
+        for w in mut m.workloads { w.phase = ""
+            w.title = ""
+            w.branch = "" }
+    }
+    json_ok(m)
+}
+
+@derive(sql.Row)
+struct FleetResource { key: str }
+
+fn local_workloads(now: i64) -> DbReply needs { sql.Db } fails { sql.Error } {
+    let out = DbReply {}
+    let projects: Map<str,str> = Map.new()
+    for p in flesh.store.projects()? { projects.insert(p.id.clone(),p.name.clone()) }
+    let rows = sql"SELECT * FROM threads WHERE archived_at IS NULL ORDER BY status IN ('running','waiting','queued') DESC,last_activity_at DESC LIMIT 513".query_as<flesh.store.Thread>()?
+    let runs = sql"SELECT * FROM runs WHERE status='running'".query_as<flesh.store.Run>()?
+    for t in rows {
+        if out.machine.workloads.len()>=512 { out.machine.truncated += 1
+            continue }
+        if t.agent_json is .Some(raw) && (std.json.decode<flesh.agents.AgentNode>(raw) ?? continue).environment_id!="" { continue }
+        let w = flesh.telemetry.FleetWorkload { id: t.id.clone(),thread_id: t.id.clone(),title: t.title.clone(),
+            project_id: t.project_id.clone(),project_name: projects.lookup(t.project_id) ?? "",
+            harness_id: t.harness.clone(),model_id: t.model.clone(),effort: t.effort.clone(),
+            status: if t.status=="settled" { "idle" } else { t.status.clone() },
+            agent_id: if t.kind=="agent" { t.id.clone() } else { "" }, worktree: !t.worktree_path.is_empty(), branch: t.branch.clone() }
+        for r in runs {
+            if r.thread_id!=t.id { continue }
+            w.elapsed_s = (now-r.started_at)/1000
+            w.status = "running"
+            w.phase = "Running"
+            w.id = r.id.clone()
+            if !r.harness.is_empty() { w.harness_id = r.harness.clone() }
+            if !r.model.is_empty() { w.model_id = r.model.clone() }
+            out.procs.push(flesh.telemetry.RunProc { id: r.id.clone(),path: checkout_path(t)? })
+        }
+        out.machine.workloads.push(move w)
+    }
+    for key in sql"SELECT key FROM kv WHERE key LIKE 'rollback/%'".query_as<FleetResource>()? {
+        out.machine.locks.push(flesh.telemetry.FleetLock { resource: key.key.clone(), owner: "rollback" })
+    }
+    out
+}
+
+fn fleet_get(local: str,sp: flesh.mesh.StoredPeer,path: str) -> Option<http.ClientRequest> needs { flesh.mesh.Crypto } {
+    if !flesh.mesh.valid_endpoint(sp.peer.endpoint) { return .None }
+    let ts = flesh.mesh.Crypto.now_unix_sec()
+    let sig = flesh.mesh.mesh_sign_request(sp.shared_secret,ts,"GET",path,"","")
+    if !flesh.mesh.valid_hex(sig,64) { return .None }
+    let req = http.ClientRequest.get("${sp.peer.endpoint}$path")
+        .with_header("X-Flesh-Peer",local) ?? return .None
+    req = req.with_header("X-Flesh-Ts","$ts") ?? return .None
+    req = req.with_header("X-Flesh-Sig",sig) ?? return .None
+    .Some(req.with_timeout(http.ClientTimeout { total_ms: 1500 }))
+}
+
+fn old_machine(peer: flesh.mesh.Peer,last: flesh.telemetry.FleetSnapshot,now: i64) -> flesh.telemetry.MachineTelemetry {
+    for old in last.machines {
+        if old.machine_id!=peer.machine_id || old.is_local || old.state=="no_access" { continue }
+        let age = old.age_ms+std.num.max(0i64,now-last.generated_ms)
+        if age<15000 && (old.state=="online" || old.state=="stale" || old.state=="legacy") {
+            let copy = old.clone()
+            copy.state = "stale"
+            copy.age_ms = age
+            return copy
+        }
+    }
+    flesh.telemetry.MachineTelemetry { machine_id: peer.machine_id.clone(),hostname: peer.hostname.clone(),version: peer.version.clone(),
+        latency_ms: peer.latency_ms.to_i64(), os_arch: peer.os_arch.clone(), state: "offline" }
+}
+
+fn fleet_fanout(local: flesh.telemetry.MachineTelemetry,peers: Vec<flesh.mesh.StoredPeer>,last: flesh.telemetry.FleetSnapshot,now: i64)
+    -> flesh.telemetry.FleetSnapshot needs { flesh.mesh.Crypto,http.Client } {
+    let snap = flesh.telemetry.FleetSnapshot { generated_ms: now,machines: [local.clone()] }
+    let requests: Vec<http.ClientRequest> = []
+    let slots: Vec<u64> = []
+    for sp in peers {
+        snap.machines.push(old_machine(sp.peer,last,now))
+        if sp.peer.status=="offline" { continue }
+        if fleet_get(local.machine_id,sp,"/api/telemetry/local") is .Some(req) {
+            requests.push(req)
+            slots.push(snap.machines.len()-1)
+        }
+    }
+    let legacy: Vec<http.ClientRequest> = []
+    let fallback: Vec<u64> = []
+    let results = http.Client.execute_all(requests,8)
+    for i in 0..results.len() {
+        let .Ok(resp) = results[i] else { continue }
+        let j = slots[i]
+        let sp = peers[j-1]
+        if resp.status==403 || resp.status==401 {
+            snap.machines[j] = old_machine(sp.peer,flesh.telemetry.FleetSnapshot {},now)
+            snap.machines[j].state = "no_access"
+        } else if resp.status==404 {
+            if fleet_get(local.machine_id,sp,"/api/workspace") is .Some(req) { legacy.push(req)
+                fallback.push(j) }
+        } else if resp.status==200 {
+            let m = resp.json<flesh.telemetry.MachineTelemetry>() ?? continue
+            if m.machine_id!=sp.peer.machine_id { continue }
+            m.is_local = false
+            m.latency_ms = sp.peer.latency_ms.to_i64()
+            m.age_ms = 0
+            m.state = if m.state=="warming" { "warming" } else { "online" }
+            snap.machines[j] = move m
+        }
+    }
+    let old = http.Client.execute_all(legacy,8)
+    for i in 0..old.len() {
+        let .Ok(r) = old[i] else { continue }
+        let j = fallback[i]
+        let m = old_machine(peers[j-1].peer,flesh.telemetry.FleetSnapshot {},now)
+        if r.status==403 { m.state = "no_access" }
+        if r.status==200 {
+            let a = flesh.a2ui.parse_json_val(r.text() ?? continue) ?? continue
+            m.state = "legacy"
+            m.workloads.push(flesh.telemetry.FleetWorkload { id: "workspace", approximate: true,
+                harness_id: arg(a,"active_agent"), model_id: arg(a,"active_model"),project_id: arg(a,"project_id"),
+                status: if arg(a,"is_running")=="true" { "running" } else { "idle" } })
+            if flesh.a2ui.json_get_path(a,"/subagents") is .Some(.Arr(nodes)) {
+                for n in nodes { m.workloads.push(flesh.telemetry.FleetWorkload { id: arg(n,"id"), agent_id: arg(n,"id"),
+                    approximate: true,harness_id: arg(n,"harness"),model_id: arg(n,"model"),status: arg(n,"status"),title: arg(n,"title") }) }
+            }
+        }
+        snap.machines[j] = move m
+    }
+    snap
+}
+
+fn fleet_loop(cache: std.sync.Shared<std.sync.Mutex<FleetCache>>,cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,
+    mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,home: str,stop: std.sync.Channel<u64>)
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Process,Store,flesh.mesh.Crypto,http.Client } {
+    let collector = flesh.telemetry.Collector {}
+    let last = flesh.telemetry.FleetSnapshot {}
+    let next: u64 = 0
+    loop {
+        if stop.recv_timeout(250000000) is .Err(.Closed) { break }
+        let tick = std.sys.Clock.now()
+        if tick<next { continue }
+        if !std.sync.Shared.with_mutex(cache,{ c => c.local_until>tick }) {
+            last = flesh.telemetry.FleetSnapshot {}
+            continue
+        }
+        next = tick+1000000000
+        let now = db_now()
+        let work = Store.call(DbCommand { op: "fleet" })
+        let local = work.machine
+        let (identity,os) = std.sync.Shared.with_mutex(mesh,{ m => (m.local.clone(),m.local_os_arch.clone()) })
+        local.machine_id = identity.machine_id
+        local.hostname = identity.hostname
+        local.os_arch = os
+        local.is_local = true
+        local.version = flesh.agents.DAEMON_VERSION
+        let pids = std.sync.Shared.with_mutex(cursor,{ h => h.pids.clone() })
+        for r in mut work.procs { r.pid = pids.lookup(r.id) ?? 0 }
+        flesh.telemetry.sample(mut collector,mut local,home,now,work.procs)
+        let at = std.sys.Clock.now()
+        if std.sync.Shared.with_mutex(cache,{ mut c => c.local = local.clone()
+            c.fleet_until>at }) {
+            let peers = std.sync.Shared.with_mutex(mesh,{ m => m.stored_peers.clone() })
+            last = fleet_fanout(local,peers,last,now)
+            std.sync.Shared.with_mutex(cache,{ mut c => c.snapshot = last.clone() })
+        }
+    }
+}

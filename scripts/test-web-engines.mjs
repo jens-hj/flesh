@@ -1,0 +1,1229 @@
+#!/usr/bin/env node
+// Headless tests for the browser engines in apps/web/ui-web (events, attention, embeds, fleet) and sw.js. No dependencies:
+// a small DOM stand-in covers what the modules use. Run: node scripts/test-web-engines.mjs
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { promisify } from 'node:util'
+import vm from 'node:vm'
+import { fileURLToPath } from 'node:url'
+
+const DIR = new URL('../apps/web/ui-web/', import.meta.url)
+const RENDERERS = ['diff', 'file', 'html', 'chart', 'table', 'image', 'terminal']
+const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', ...RENDERERS.map(x => `embeds/${x}.js`)]
+const CSS = ['embeds.css', 'fleet.css']
+const read = file => readFileSync(new URL(file, DIR), 'utf8')
+
+// ---------------------------------------------------------------------------------- DOM stand-in
+let layoutReads = 0
+const compound = (node, sel) => {
+  const parts = sel.trim().match(/^[a-z]+|\.[\w-]+|\[[^\]]+\]|:[\w-]+/gi) ?? []
+  return node.nodeType === 1 && parts.length > 0 && parts.every(p => {
+    if (p[0] === '.') return node.classList.contains(p.slice(1))
+    if (p[0] === ':') return false
+    if (p[0] !== '[') return node.localName === p.toLowerCase()
+    const [, k, v] = /^\[([\w-]+)(?:="(.*)")?\]$/.exec(p)
+    return node.hasAttribute(k) && (v === undefined || node.getAttribute(k) === v)
+  })
+}
+class Node extends EventTarget {
+  childNodes = []
+  parentNode = null
+  get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null }
+  appendChild(n) { return this.insertBefore(n, null) }
+  insertBefore(n, ref) {
+    if (n.nodeType === 11) { for (const kid of [...n.childNodes]) this.insertBefore(kid, ref); return n }
+    n.remove()
+    const at = ref ? this.childNodes.indexOf(ref) : this.childNodes.length
+    assert.ok(at >= 0, 'insertBefore: reference is not a child')
+    this.childNodes.splice(at, 0, n)
+    n.parentNode = this
+    return n
+  }
+  remove() {
+    if (!this.parentNode) return
+    this.parentNode.childNodes.splice(this.parentNode.childNodes.indexOf(this), 1)
+    this.parentNode = null
+  }
+  contains(n) { for (; n; n = n.parentNode) if (n === this) return true; return false }
+  get textContent() { return this.childNodes.map(n => n.textContent).join('') }
+  set textContent(v) { this.replaceChildren(...(v === '' ? [] : [new Text(v)])) }
+  append(...kids) { for (const k of kids) this.appendChild(typeof k === 'object' ? k : new Text(k)) }
+  replaceChildren(...kids) {
+    for (const n of [...this.childNodes]) n.remove()
+    for (const k of kids) assert.ok(!Array.isArray(k), 'replaceChildren was given an array')
+    this.append(...kids)
+  }
+  /** Dispatch with bubbling; EventTarget alone does not walk parents. */
+  fire(type, init = {}) {
+    const e = new Event(type, { cancelable: true })
+    let stopped = false
+    e.stopPropagation = () => { stopped = true }
+    Object.defineProperty(e, 'target', { value: this })
+    for (const [k, v] of Object.entries({ button: 0, buttons: 0, key: '', ...init })) Object.defineProperty(e, k, { value: v })
+    for (let n = this; n && !stopped; n = n.parentNode) n.deliver?.(e)
+    return Object.assign(e, { stopped })
+  }
+  listeners = {}
+  addEventListener(type, fn) { (this.listeners[type] ??= new Set()).add(fn) }
+  removeEventListener(type, fn) { this.listeners[type]?.delete(fn) }
+  deliver(e) { for (const fn of [...this.listeners[e.type] ?? []]) fn.call(this, e) }
+}
+class Text extends Node {
+  nodeType = 3
+  constructor(v) { super(); this.data = String(v) }
+  get textContent() { return this.data }
+}
+class Fragment extends Node { nodeType = 11 }
+class Style {
+  map = new Map()
+  setProperty(k, v) { this.map.set(k, String(v)) }
+  removeProperty(k) { this.map.delete(k) }
+  getPropertyValue(k) { return this.map.get(k) ?? '' }
+}
+class Element extends Node {
+  nodeType = 1
+  attrs = new Map()
+  style = new Style()
+  value = ''
+  constructor(tag) { super(); this.localName = tag.toLowerCase() }
+  get children() { return this.childNodes.filter(n => n.nodeType === 1) }
+  getAttribute(k) { return this.attrs.get(k) ?? null }
+  setAttribute(k, v) { this.attrs.set(k, String(v)) }
+  removeAttribute(k) { this.attrs.delete(k) }
+  hasAttribute(k) { return this.attrs.has(k) }
+  toggleAttribute(k, on) { if (on) this.setAttribute(k, ''); else this.removeAttribute(k) }
+  get className() { return this.getAttribute('class') ?? '' }
+  set className(v) { this.setAttribute('class', v) }
+  get classList() {
+    const list = () => this.className.split(/\s+/).filter(Boolean)
+    return {
+      contains: c => list().includes(c),
+      add: (...c) => { this.className = [...new Set([...list(), ...c])].join(' ') },
+      remove: (...c) => { this.className = list().filter(x => !c.includes(x)).join(' ') },
+      toggle(c, on = !list().includes(c)) { if (on) this.add(c); else this.remove(c); return on },
+    }
+  }
+  get dataset() {
+    const name = k => `data-${k.replace(/[A-Z]/g, c => `-${c.toLowerCase()}`)}`
+    return new Proxy({}, {
+      get: (_, k) => this.attrs.get(name(k)),
+      set: (_, k, v) => { this.setAttribute(name(k), v); return true },
+    })
+  }
+  matches(sel) { return sel.split(',').some(x => compound(this, x)) }
+  closest(sel) { for (let n = this; n; n = n.parentNode) if (n.nodeType === 1 && n.matches(sel)) return n; return null }
+  querySelectorAll(sel) { return this.children.flatMap(n => [...(n.matches(sel) ? [n] : []), ...n.querySelectorAll(sel)]) }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null }
+  getBoundingClientRect() { layoutReads++; return { left: 0, top: 0, width: 0, height: 0 } }
+  focus() { document.activeElement = this }
+  getContext() {
+    const log = this.painted ??= []
+    return new Proxy({}, {
+      get: (t, k) => (k in t ? t[k] : k === 'measureText' ? s => ({ width: s.length * 8 }) : (...a) => { log.push([k, ...a]) }),
+      set: (t, k, v) => { t[k] = v; return true },
+    })
+  }
+}
+for (const k of ['offsetWidth', 'offsetHeight', 'clientWidth', 'clientHeight', 'scrollWidth', 'scrollHeight', 'scrollTop', 'scrollLeft']) {
+  Object.defineProperty(Element.prototype, k, { get() { layoutReads++; return this[`_${k}`] ?? 0 }, set(v) { this[`_${k}`] = v } })
+}
+const frames = []
+Object.assign(globalThis, {
+  document: Object.assign(new Node(), {
+    createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag),
+    createTextNode: t => new Text(t), createDocumentFragment: () => new Fragment(),
+    documentElement: new Element('html'), body: new Element('body'), activeElement: null, visibilityState: 'visible',
+  }),
+  getComputedStyle: el => { layoutReads++; return { overflowY: el._overflow ?? 'visible', overflowX: 'visible', getPropertyValue: () => '' } },
+  requestAnimationFrame: fn => frames.push(fn), cancelAnimationFrame() {},
+  addEventListener() {}, removeEventListener() {},
+})
+const paintFrames = () => { for (const fn of frames.splice(0)) fn() }
+const tick = () => new Promise(r => setImmediate(r))
+const settle = async (n = 6) => { for (let i = 0; i < n; i++) await tick() }
+
+const icons = await import(new URL('icons.js', DIR))
+const ev = await import(new URL('events.js', DIR))
+const at = await import(new URL('attention.js', DIR))
+const em = await import(new URL('embeds.js', DIR))
+const fl = await import(new URL('fleet.js', DIR))
+const R = Object.fromEntries(await Promise.all(RENDERERS.map(async x => [x, await import(new URL(`embeds/${x}.js`, DIR))])))
+
+// ---------------------------------------------------------------------------------------- static
+test('every engine file passes node --check', async () => {
+  const run = promisify(execFile)
+  await Promise.all(JS.map(f => run(process.execPath, ['--check', fileURLToPath(new URL(f, DIR))])))
+})
+
+test('engines load nothing from another origin', () => {
+  for (const f of [...JS, ...CSS]) {
+    const urls = (read(f).match(/https?:\/\/[^\s'"`)]+/g) ?? []).filter(u => u !== 'http://www.w3.org/2000/svg')
+    assert.deepEqual(urls, [], f)
+    for (const [, from] of read(f).matchAll(/^import .* from '([^']+)'/gm)) assert.match(from, /^\.\.?\//, f)
+  }
+})
+
+const splitTop = text => text.split(/,(?![^(]*\))/)
+const shadowBlurs = css => [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/(?:^|[\s;{])(box-shadow|text-shadow)\s*:\s*([^;}]+)/g)]
+  .flatMap(([, prop, value]) => splitTop(value).map(x => {
+    const lengths = x.replace(/[a-z-]+\([^)]*\)/gi, ' ').match(/-?\d*\.?\d+(?:px|em|rem)?(?=\s|$)/g) ?? []
+    return { prop, value: x.trim(), blur: Number.parseFloat(lengths[2] ?? '0') }
+  }))
+test('CSS shadows are hard-edged: 0px blur, no blurred drop-shadow', () => {
+  assert.equal(shadowBlurs('a{box-shadow: 0 4px 12px rgba(0,0,0,.3)}')[0].blur, 12, 'the check itself must catch a blur')
+  for (const f of CSS) {
+    const css = read(f), shadows = shadowBlurs(css)
+    assert.ok(shadows.length > 0, `${f} has shadows to check`)
+    for (const x of shadows) assert.equal(x.blur, 0, `${f}: ${x.prop}: ${x.value}`)
+    assert.doesNotMatch(css, /drop-shadow|[^-]blur\(/, f)
+  }
+  for (const f of JS) assert.doesNotMatch(read(f), /shadowBlur|boxShadow/, f)
+})
+
+const block = (css, selector) => {
+  const at = css.indexOf(`${selector} {`)
+  assert.ok(at >= 0, `missing block ${selector}`)
+  return Object.fromEntries([...css.slice(at, css.indexOf('}', at)).matchAll(/(--[\w-]+):\s*([^;]+);/g)].map(m => [m[1], m[2]]))
+}
+const lum = hex => {
+  const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255).map(c => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+const contrast = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05) }
+const THEMES = {
+  'dark-flesh': ':root', 'light-flesh': 'html[data-theme="light"]',
+  'dark-business': 'html[data-style="business"]', 'light-business': 'html[data-theme="light"][data-style="business"]',
+}
+test('all four themes define the same tokens; code and terminal colours reach 4.5:1', () => {
+  const css = read('embeds.css'), names = Object.keys(block(css, ':root')).sort()
+  const term = read('embeds/terminal.js')
+  const low = []
+  for (const [theme, selector] of Object.entries(THEMES)) {
+    const t = block(css, selector)
+    assert.deepEqual(Object.keys(t).sort(), names, theme)
+    for (const k of names.filter(n => n.startsWith('--tk-') || n === '--fe-del-fg')) {
+      const c = contrast(t[k], t['--fe-code'])
+      if (c < 4.5) low.push(`${theme} ${k} ${c.toFixed(2)}`)
+    }
+    const ansi = new RegExp(`'${theme}': \\[([^\\]]+)\\]`).exec(term)[1].match(/#[0-9a-f]{6}/g)
+    assert.equal(ansi.length, 16)
+    ansi.forEach((hex, i) => {
+      const c = contrast(hex, t['--fe-code'])
+      if (i !== 0 && i !== 8 && c < 4.5) low.push(`${theme} ansi${i} ${hex} ${c.toFixed(2)}`)
+    })
+  }
+  assert.deepEqual(low, [])
+})
+
+test('icons use the shared stroke widths and valid paths', () => {
+  for (const [kind, d] of Object.entries(icons.ICONS)) {
+    const svg = icons.icon(kind)
+    assert.equal(svg.getAttribute('stroke-width'), '1.35')
+    assert.equal(icons.icon(kind, 12).getAttribute('stroke-width'), '1.25')
+    assert.ok(d.length > 0 && !/NaN|undefined/.test(d), kind)
+  }
+})
+
+// ---------------------------------------------------------------------------------------- events
+test('SSE parser survives any chunk split, CRLF and multi-line data', () => {
+  const wire = ': hb\n\nid: 7\nevent: note\ndata: {"a":\ndata: 1}\n\r\ndata:x\r\n\r\ndata: é\n\n'
+  const want = [{ id: '7', event: 'note', data: '{"a":\n1}' }, { id: '7', event: 'message', data: 'x' }, { id: '7', event: 'message', data: 'é' }]
+  for (let size = 1; size <= wire.length; size++) {
+    const got = []
+    const p = ev.createSseParser(f => got.push(f))
+    for (let i = 0; i < wire.length; i += size) p.push(wire.slice(i, i + size))
+    assert.deepEqual(got, want, `chunk size ${size}`)
+  }
+})
+
+test('backoff stays inside 0.5-15 s', () => {
+  for (let a = 0; a < 40; a++) for (const r of [0, 0.5, 0.999]) {
+    const d = ev.backoffDelay(a, () => r)
+    assert.ok(d >= 500 && d <= 15000, `attempt ${a}: ${d}`)
+  }
+})
+
+/** Fake daemon: `routes[path]` answers JSON routes, `/api/events` opens a stream the test writes to. */
+function daemon(routes = {}) {
+  const calls = [], streams = [], timers = new Map()
+  let nextTimer = 1
+  const json = (status, body) => ({ ok: status < 300, status, json: async () => body, text: async () => JSON.stringify(body) })
+  const apiFetch = async (url, opts = {}) => {
+    calls.push(url)
+    const { pathname, searchParams } = new URL(url, 'http://x')
+    if (routes[pathname]) { const out = await routes[pathname](searchParams, calls.filter(c => c.startsWith(pathname)).length); if (out) return json(...out) }
+    if (pathname !== '/api/events') return json(404, {})
+    let ctl
+    const body = new ReadableStream({ start(c) { ctl = c } })
+    opts.signal.addEventListener('abort', () => { try { ctl.error(new Error('aborted')) } catch {} })
+    const enc = new TextEncoder()
+    streams.push({
+      opts, raw: bytes => ctl.enqueue(bytes), close: () => ctl.close(),
+      send: (type, seq, d = {}, more = {}) => ctl.enqueue(enc.encode(`id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify({ v: 1, epoch: 'E1', seq, prev_seq: seq - 1, type, d, ...more })}\n\n`)),
+    })
+    return { ok: true, status: 200, body }
+  }
+  const env = {
+    setTimeout: (fn, ms) => { timers.set(nextTimer, { fn, ms }); return nextTimer++ }, clearTimeout: t => timers.delete(t),
+    random: () => 0, now: () => 0, document: null, window: null,
+  }
+  const elapse = max => { for (const [id, t] of [...timers]) if (t.ms <= max) { timers.delete(id); t.fn() } }
+  const log = { events: [], snapshots: [], resyncs: [], status: [] }
+  const make = opts => ev.createEventStream({
+    apiFetch, env, onEvent: e => log.events.push(e), onSnapshot: s => log.snapshots.push(s),
+    onResync: r => log.resyncs.push(r), onStatus: s => log.status.push(s), ...opts,
+  })
+  const seqs = () => log.events.filter(e => e.type !== 'hello' && !e.eph).map(e => e.seq)
+  return { calls, streams, log, make, seqs, elapse, env }
+}
+const boot = head => () => [200, { epoch: 'E1', head_seq: head, snapshot: {} }]
+const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i)
+const durable = seq => ({ epoch: 'E1', seq, prev_seq: seq - 1, type: 'message_final', d: {} })
+
+test('hello ahead of the cursor: replay pages, then drain live frames once each', async () => {
+  let release
+  const gate = new Promise(r => { release = r })
+  const dm = daemon({
+    '/api/bootstrap': boot(10),
+    '/api/events/replay': async (q, n) => {
+      if (n === 1) await gate
+      assert.equal(q.get('epoch'), 'E1')
+      const since = Number(q.get('since')), until = Math.min(since + 2, Number(q.get('until')))
+      return [200, { epoch: 'E1', head_seq: 14, next_seq: until, events: range(since + 1, until).map(durable) }]
+    },
+  })
+  const s = dm.make()
+  s.start()
+  await settle()
+  dm.streams[0].send('hello', 14, { head_seq: 14 })
+  await settle()
+  assert.equal(s.mode, 'replay')
+  for (const n of [13, 14, 15]) dm.streams[0].send('message_final', n) // 13 and 14 overlap the replay
+  dm.streams[0].send('stream_delta', 15, { text: 'hi' }, { eph: true })
+  await settle()
+  assert.deepEqual(dm.seqs(), [], 'live frames wait for the replay')
+  release()
+  await settle(12)
+  assert.deepEqual(dm.seqs(), [11, 12, 13, 14, 15])
+  assert.equal(dm.log.events.filter(e => e.eph).length, 1, 'ephemeral frame is neither dropped nor repeated')
+  assert.equal(s.cursor, 15)
+  assert.equal(s.mode, 'live')
+  assert.equal(dm.log.status.filter(x => x.state === 'live').length, 1)
+  s.stop()
+})
+
+test('ephemeral frames never move the cursor; duplicates are dropped', async () => {
+  const dm = daemon({ '/api/bootstrap': boot(5) })
+  const s = dm.make()
+  s.start()
+  await settle()
+  dm.streams[0].send('hello', 5, { head_seq: 5 })
+  dm.streams[0].send('stream_delta', 5, { text: 'a' }, { eph: true })
+  dm.streams[0].send('message_final', 6)
+  dm.streams[0].send('message_final', 6)
+  await settle()
+  assert.deepEqual(dm.seqs(), [6])
+  assert.equal(dm.log.events.filter(e => e.eph).length, 1)
+  assert.equal(s.cursor, 6)
+  s.stop()
+})
+
+test('replay 410 and a new epoch both resync through a fresh bootstrap', async () => {
+  for (const how of ['410', 'epoch']) {
+    const dm = daemon({ '/api/bootstrap': (_, n) => [200, { epoch: n === 1 ? 'E1' : 'E2', head_seq: n === 1 ? 3 : 1, snapshot: {} }], '/api/events/replay': () => [410, {}] })
+    const s = dm.make()
+    s.start()
+    await settle()
+    if (how === '410') dm.streams[0].send('hello', 9, { head_seq: 9 })
+    else dm.streams[0].send('hello', 3, { head_seq: 3 }, { epoch: 'E9' })
+    await settle(12)
+    assert.deepEqual(dm.log.resyncs, [{ scope: 'all', reason: how === '410' ? 'gone' : 'epoch' }])
+    assert.equal(dm.log.snapshots.length, 2)
+    assert.equal(s.epoch, 'E2')
+    assert.equal(s.cursor, 1)
+    assert.ok(dm.streams[0].opts.signal.aborted, 'the old stream is closed')
+    s.stop()
+  }
+})
+
+test('an unexplained gap resyncs; a hole in a thread-filtered stream replays instead', async () => {
+  const run = async getQuery => {
+    const dm = daemon({ '/api/bootstrap': boot(1), '/api/events/replay': q => [200, { epoch: 'E1', next_seq: Number(q.get('until')), events: [] }] })
+    const s = dm.make({ getQuery })
+    s.start()
+    await settle()
+    dm.streams[0].send('hello', 1, { head_seq: 1 })
+    dm.streams[0].send('message_final', 8)
+    await settle(12)
+    s.stop()
+    return dm
+  }
+  const plain = await run()
+  assert.deepEqual(plain.log.resyncs, [{ scope: 'all', reason: 'gap' }])
+  const thread = await run(() => ({ thread: 't1' }))
+  assert.deepEqual(thread.log.resyncs, [])
+  assert.deepEqual(thread.seqs(), [8])
+  assert.ok(thread.calls.some(c => c.startsWith('/api/events/replay?thread=t1&since=1&until=7')))
+})
+
+test('404 falls back to polling and stops; 401 stops as unauthorized', async () => {
+  for (const [code, state] of [[404, 'fallback'], [401, 'unauthorized']]) {
+    const dm = daemon({ '/api/bootstrap': () => [code, {}] })
+    const s = dm.make()
+    s.start()
+    await settle()
+    dm.elapse(20000)
+    await settle()
+    const hit = dm.log.status.find(x => x.state === state)
+    assert.ok(hit)
+    if (code === 404) assert.equal(hit.fallbackToPolling, true)
+    assert.equal(dm.calls.length, 1, 'no retry')
+    s.stop()
+  }
+})
+
+test('a dropped stream redials with backoff and keeps the cursor; silence trips the watchdog', async () => {
+  const dm = daemon({ '/api/bootstrap': boot(2) })
+  const s = dm.make()
+  s.start()
+  await settle()
+  dm.streams[0].send('hello', 2, { head_seq: 2 })
+  dm.streams[0].send('message_final', 3)
+  await settle()
+  dm.streams[0].close()
+  await settle()
+  assert.equal(dm.streams.length, 1)
+  const wait = dm.log.status.at(-1)
+  assert.equal(wait.state, 'reconnecting')
+  assert.ok(wait.delay >= 500)
+  dm.elapse(15000)
+  await settle()
+  assert.equal(dm.streams.length, 2)
+  assert.equal(dm.log.snapshots.length, 1, 'reconnect does not bootstrap again')
+  assert.equal(s.cursor, 3)
+  dm.elapse(45000) // no bytes at all
+  await settle()
+  assert.equal(dm.log.status.at(-1).reason, 'silent')
+  s.stop()
+})
+
+test('multi-byte text split across network chunks decodes intact', async () => {
+  const dm = daemon({ '/api/bootstrap': boot(0) })
+  const s = dm.make()
+  s.start()
+  await settle()
+  dm.streams[0].send('hello', 0, { head_seq: 0 })
+  const bytes = new TextEncoder().encode(`data: ${JSON.stringify({ ...durable(1), d: { text: 'blød 🩸' } })}\n\n`)
+  for (const b of bytes) dm.streams[0].raw(new Uint8Array([b]))
+  await settle(40)
+  assert.equal(dm.log.events.at(-1).d.text, 'blød 🩸')
+  s.stop()
+})
+
+function pageRig(keepHidden) {
+  const document = Object.assign(new EventTarget(), { visibilityState: 'visible' }), window = new EventTarget()
+  const dm = daemon({ '/api/bootstrap': boot(1) })
+  const { env } = dm
+  const s = dm.make({ topics: ['notify'], keepHidden, env: { ...env, document, window } })
+  const show = state => { document.visibilityState = state; document.dispatchEvent(new Event('visibilitychange')) }
+  return { ...dm, s, show, fire: type => window.dispatchEvent(new Event(type)), aborted: i => dm.streams[i].opts.signal.aborted }
+}
+
+test('by default a hidden tab pauses its stream and redials when shown', async () => {
+  const p = pageRig()
+  p.s.start()
+  await settle()
+  p.show('hidden')
+  assert.ok(p.aborted(0))
+  assert.equal(p.log.status.at(-1).state, 'paused')
+  p.fire('online')
+  p.elapse(15000)
+  await settle()
+  assert.equal(p.streams.length, 1, 'nothing dials while hidden')
+  p.show('visible')
+  await settle()
+  assert.equal(p.streams.length, 2)
+  p.s.stop()
+})
+
+test('keepHidden streams through hiding and retries there; pagehide still aborts until pageshow', async () => {
+  const p = pageRig(true)
+  p.s.start()
+  await settle()
+  p.streams[0].send('hello', 1, { head_seq: 1 })
+  p.show('hidden')
+  p.streams[0].send('notify', 2, { notifications: [] })
+  await settle()
+  assert.equal(p.aborted(0), false)
+  assert.deepEqual(p.seqs(), [2], 'events arrive while hidden')
+  p.streams[0].close()
+  await settle()
+  assert.equal(p.log.status.at(-1).state, 'reconnecting')
+  p.show('hidden') // must not skip the backoff
+  await settle()
+  assert.equal(p.streams.length, 1)
+  p.elapse(15000)
+  await settle()
+  assert.equal(p.streams.length, 2, 'a drop is retried while hidden')
+  p.fire('online')
+  await settle()
+  assert.equal(p.streams.length, 3)
+  assert.ok(p.aborted(1))
+  p.fire('pagehide')
+  assert.ok(p.aborted(2))
+  assert.equal(p.log.status.at(-1).state, 'paused')
+  p.fire('online')
+  p.s.setTopics(['notify', 'prompt_event'])
+  p.elapse(15000)
+  await settle()
+  assert.equal(p.streams.length, 3, 'nothing dials between pagehide and pageshow')
+  p.fire('pageshow')
+  await settle()
+  assert.equal(p.streams.length, 4)
+  assert.equal(p.log.snapshots.length, 1, 'the cursor survives')
+  p.s.stop()
+  p.fire('pageshow')
+  p.show('visible')
+  await settle()
+  assert.equal(p.streams.length, 4, 'stop removes the listeners')
+})
+
+// ------------------------------------------------------------------------------------- attention
+/** One browser: tabs share storage, channel and clock. `locked` tabs have autoplay blocked. */
+function browser({ channel = true } = {}) {
+  const data = new Map(), channels = new Set(), tabs = []
+  const b = { data, tabs, now: 1e12 }
+  const storage = { getItem: k => data.get(k) ?? null, setItem: (k, v) => data.set(k, String(v)) }
+  class Channel {
+    constructor(name) { this.name = name; channels.add(this) }
+    postMessage(m) { for (const c of channels) if (c !== this && c.name === this.name) setImmediate(() => c.onmessage?.({ data: structuredClone(m) })) }
+    close() { channels.delete(this) }
+  }
+  b.tab = ({ locked = false, permission = 'granted', sw, constructorThrows = false, ...opts } = {}) => {
+    const t = { locked, notes: [], shown: [], swShown: [], contexts: 0, focused: 0, peaks: [], window: new EventTarget() }
+    t.window.focus = () => t.focused++
+    const param = () => ({ setValueAtTime(v) { assert.ok(v > 0) }, exponentialRampToValueAtTime(v) { assert.ok(v > 0); t.peaks.push(v) } })
+    const node = more => ({ connect() {}, disconnect() {}, ...more })
+    class AudioContext {
+      state = 'suspended'
+      currentTime = 0
+      destination = {}
+      constructor() { t.contexts++; t.ctx = this }
+      resume() { return t.locked ? new Promise(() => {}) : Promise.resolve().then(() => { this.state = 'running' }) }
+      async suspend() { this.state = 'suspended' }
+      async close() { this.state = 'closed' }
+      createGain() { return node({ gain: param() }) }
+      createBiquadFilter() { return node({ frequency: {} }) }
+      createOscillator() {
+        const osc = node({ frequency: {}, start: () => t.notes.push(osc.frequency.value), stop: () => setImmediate(() => osc.onended()) })
+        return osc
+      }
+    }
+    class Notification {
+      static permission = permission
+      static async requestPermission() { return Notification.permission = t.answer ?? 'granted' }
+      constructor(title, o) { if (constructorThrows) throw new TypeError('Illegal constructor'); this.close = () => { this.closed = true }; t.shown.push({ title, ...o, n: this }) }
+    }
+    const reg = { showNotification: async (title, o) => { t.swShown.push({ title, ...o }) } }
+    const serviceWorker = sw === 'ready' ? { ready: Promise.resolve(reg) } : sw === 'never' ? { ready: new Promise(() => {}) } : undefined
+    const env = {
+      storage, BroadcastChannel: channel ? Channel : undefined, AudioContext, Notification, serviceWorker, window: t.window,
+      setTimeout: (fn, ms) => setTimeout(fn, ms / 10), now: () => b.now, random: () => (tabs.length + 1) / 100,
+    }
+    t.a = at.createAttention({ ...opts, env })
+    tabs.push(t)
+    return t
+  }
+  b.close = () => tabs.forEach(t => t.a.destroy())
+  return b
+}
+
+test('attention: preferences are opt-in, per device, clamped and shared between tabs', async () => {
+  const b = browser(), one = b.tab(), two = b.tab()
+  assert.deepEqual(one.a.getPrefs(), { sound: false, notify: false, volume: 0.22 })
+  assert.equal(await one.a.play('done'), false)
+  assert.equal(await one.a.showDesktopNotification({ title: 'x' }), false)
+  assert.equal(one.contexts, 0, 'no audio context until sound is on')
+  one.a.setPrefs({ sound: true, volume: 9 })
+  assert.deepEqual(two.a.getPrefs(), { sound: true, notify: false, volume: 1 })
+  assert.deepEqual(JSON.parse(b.data.get('flesh.attention.v1')), { sound: true, notify: false, volume: 1 })
+  b.data.set('flesh.attention.v1', '{broken')
+  assert.equal(two.a.getPrefs().sound, false)
+  b.close()
+  const env = { storage: null, BroadcastChannel: undefined, AudioContext: undefined, Notification: undefined, serviceWorker: undefined, window: undefined }
+  const bare = at.createAttention({ env })
+  assert.equal(bare.setPrefs({ notify: true }).notify, true, 'works without storage')
+  assert.equal(bare.setPrefs({ notify: false }).notify, false)
+  assert.equal(await bare.enableNotifications(), false)
+})
+
+test('attention: three distinct tones within the volume, one cooldown per kind, audio released', async () => {
+  const b = browser(), t = b.tab()
+  t.a.setPrefs({ sound: true })
+  const heard = []
+  for (const kind of ['needs_you', 'done', 'failed']) {
+    t.notes.length = 0
+    assert.equal(await t.a.play(kind), true, `${kind} has its own cooldown`)
+    heard.push(t.notes.join())
+    assert.equal(t.notes.length, 2)
+  }
+  assert.equal(new Set(heard).size, 3)
+  assert.ok(Math.max(...t.peaks) <= 0.22)
+  await settle()
+  assert.equal(t.ctx.state, 'suspended', 'an idle context does not hold the audio device')
+  assert.equal(await t.a.play('done'), false)
+  b.now += 1499
+  assert.equal(await t.a.play('done'), false)
+  b.now += 1
+  assert.deepEqual(await Promise.all([t.a.play('done'), t.a.play('done')]), [true, false])
+  assert.equal(await t.a.play('toString'), false)
+  b.now += 5000
+  t.a.setPrefs({ volume: 0 })
+  assert.equal(await t.a.play('done'), false)
+  assert.equal(t.contexts, 1)
+  b.close()
+})
+
+test('attention: several tabs make one sound, with and without BroadcastChannel', async () => {
+  for (const channel of [true, false]) {
+    const b = browser({ channel }), tabs = [b.tab(), b.tab(), b.tab()]
+    tabs[0].a.setPrefs({ sound: true, notify: true })
+    for (let round = 0; round < 3; round++) {
+      b.now += 10000
+      const played = await Promise.all(tabs.map(t => t.a.play('needs_you')))
+      assert.equal(played.filter(Boolean).length, 1, `channel ${channel}`)
+      assert.equal(await tabs[round].a.play('needs_you'), false, 'a late tab stays quiet')
+      const shown = await Promise.all(tabs.map(t => t.a.showDesktopNotification({ title: 'T', body: `b${round}`, tag: 'x' })))
+      assert.equal(shown.filter(Boolean).length, 1)
+    }
+    assert.equal(b.data.has('flesh.attention.claims.v1'), true)
+    assert.ok(!b.data.get('flesh.attention.claims.v1').includes('b2'), 'notification text is not stored')
+    b.close()
+  }
+})
+
+test('attention: a tab with blocked autoplay hands over; a gesture unlocks it', async () => {
+  const b = browser(), locked = b.tab({ locked: true })
+  locked.a.setPrefs({ sound: true })
+  assert.equal(await locked.a.play('failed'), false)
+  const open = b.tab()
+  assert.equal(await locked.a.play('failed'), false)
+  await new Promise(r => setTimeout(r, 30))
+  assert.equal(open.notes.length, 2, 'the other tab plays it')
+  b.now += 10000
+  locked.locked = false
+  locked.window.dispatchEvent(new Event('pointerup'))
+  await settle()
+  assert.equal(await locked.a.play('failed'), true)
+  b.close()
+})
+
+test('attention: notifications prefer the service worker and fall back to the constructor', async () => {
+  const run = async opts => {
+    const b = browser(), t = b.tab(opts)
+    t.a.setPrefs({ notify: true })
+    const ok = await t.a.showDesktopNotification({ title: 'Build', body: 'broke', tag: 'n1', level: 'error' })
+    b.close()
+    return { ok, t }
+  }
+  const sw = await run({ sw: 'ready', constructorThrows: true })
+  assert.ok(sw.ok)
+  assert.equal(sw.t.swShown[0].tag, 'n1')
+  assert.equal(sw.t.swShown[0].requireInteraction, true)
+  assert.deepEqual(sw.t.swShown[0].actions.map(x => x.action), ['open', 'dismiss'])
+  for (const opts of [{}, { sw: 'never' }, { sw: 'ready', preferServiceWorker: false }]) {
+    const { ok, t } = await run(opts)
+    assert.ok(ok)
+    assert.equal(t.swShown.length, 0)
+    assert.equal(t.shown[0].actions, undefined, 'the constructor rejects actions')
+    t.shown[0].n.onclick()
+    assert.equal(t.focused, 1)
+    assert.ok(t.shown[0].n.closed)
+  }
+  assert.equal((await run({ constructorThrows: true })).ok, false)
+  assert.equal((await run({ sw: 'ready', permission: 'default' })).ok, false)
+  const b = browser(), t = b.tab({ permission: 'default' })
+  assert.equal(await t.a.enableNotifications(), true)
+  assert.equal(t.a.getPrefs().notify, true)
+  t.answer = 'denied'
+  assert.equal(await t.a.enableNotifications(), false)
+  assert.equal(t.a.getPrefs().notify, false)
+  b.close()
+})
+
+test('alert tracker: reports only what is new, and only the end of a main run', () => {
+  const t = at.createAlertTracker()
+  const kinds = e => t.next(e).map(x => x.kind)
+  t.seed({ user_prompts: [{ id: 'p1', status: 'pending' }, { id: 'p0', status: 'answered' }], notifications: [{ id: 'n1', seq: 4, level: 'error' }] })
+  const prompt = (...pending_ids) => ({ type: 'prompt_event', thread_id: 'th', d: { pending_ids } })
+  assert.deepEqual(kinds(prompt('p1')), [], 'seeded')
+  assert.deepEqual(kinds(prompt('p1', 'p2')), ['needs_you'])
+  assert.deepEqual(kinds(prompt('p2')), [])
+  const notify = (...notifications) => ({ type: 'notify', d: { notifications } })
+  assert.deepEqual(kinds(notify({ id: 'n1', seq: 4, level: 'error' })), [])
+  assert.deepEqual(kinds(notify({ id: 'n4', seq: 7, level: 'info' }, { id: 'n3', seq: 6, level: 'warning' }, { id: 'n2', seq: 5, level: 'error', dismissed: true })), ['', 'needs_you'])
+  t.seed({ notifications: [] }) // daemon restart
+  assert.deepEqual(kinds(notify({ id: 'm1', seq: 1, level: 'success' })), ['done'])
+  const run = (status, more = {}, run_id = 'r') => ({ type: 'thread_update', thread_id: 'th', run_id, d: { thread: { id: 'th', kind: 'main', status, title: 'Fix', ...more } } })
+  assert.deepEqual(kinds(run('running')), [])
+  assert.deepEqual(kinds(run('queued')), [], 'more work follows')
+  assert.deepEqual(kinds(run('idle', {}, '')), [], 'a rename is not a finished run')
+  assert.deepEqual(kinds(run('idle', { kind: 'subagent' })), [])
+  assert.deepEqual(t.next(run('idle')), [{ kind: 'done', title: 'Fix', body: 'Run finished', tag: 'run:th', level: 'success' }])
+  assert.deepEqual(kinds(run('failed')), ['failed'])
+  assert.deepEqual(kinds({ type: 'thread_update', run_id: 'r', d: { revision: 3 } }), [])
+})
+
+test('service worker: network-first fetch, notification actions and an empty push', async () => {
+  const on = {}, log = { fetched: [], focused: [], opened: [], shown: [] }
+  let windows = []
+  const client = (url, more = {}) => ({ url: `http://x${url}`, frameType: 'top-level', focused: false, visibilityState: 'hidden', async focus() { if (more.stuck) throw new Error('refused'); log.focused.push(url + (more.name ?? '')) }, ...more })
+  const self = {
+    addEventListener: (type, fn) => { on[type] = fn }, skipWaiting() {},
+    clients: { claim() {}, matchAll: async o => { assert.ok(o.includeUncontrolled); return windows }, openWindow: async url => { log.opened.push(url) } },
+    registration: { showNotification: async (title, o) => { log.shown.push({ title, ...o }) } },
+  }
+  vm.runInNewContext(readFileSync(new URL('../sw.js', DIR), 'utf8'), { self, URL, fetch: req => { log.fetched.push(req.method) } })
+  on.fetch({ request: { method: 'POST' }, respondWith: () => assert.fail('POST is left alone') })
+  on.fetch({ request: { method: 'GET' }, respondWith() {} })
+  assert.deepEqual(log.fetched, ['GET'])
+  const click = async action => {
+    let done, closed = false
+    on.notificationclick({ action, notification: { close() { closed = true } }, waitUntil: p => { done = p } })
+    assert.ok(closed)
+    await done
+  }
+  windows = [client('/')]
+  await click('dismiss')
+  assert.deepEqual([log.focused, log.opened], [[], []])
+  windows = [client('/api/previews/1'), client('/', { frameType: 'nested', name: '#frame' }), client('/', { name: '#hidden' }), client('/', { name: '#visible', visibilityState: 'visible' })]
+  await click('open')
+  await click('')
+  assert.deepEqual(log.focused, ['/#visible', '/#visible'])
+  windows = [client('/api/previews/1')]
+  await click('')
+  windows = [client('/', { stuck: true })]
+  await click('open')
+  assert.deepEqual(log.opened, ['/', '/'])
+  let shown
+  on.push({ data: null, waitUntil: p => { shown = p } })
+  await shown
+  assert.equal(log.shown[0].title, 'FLESH')
+  assert.equal(log.shown[0].body, 'An agent needs your attention')
+  assert.deepEqual(Array.from(log.shown[0].actions, x => x.action), ['open', 'dismiss'])
+})
+
+// ---------------------------------------------------------------------------------------- embeds
+const surface = (slotId, rect = [10, 20, 300, 200], more = {}) => ({ slotId, visible: true, overlay: false, rect, radii: [12, 12, 12, 12], clip: [0, 0, 0, 0], ...more })
+const desc = (slot, kind = 'stub', more = {}) => ({ slot, kind, rev: 1, thread_id: 't', surface_id: 's', component_id: `c${slot}`, props: {}, ...more })
+function hostRig(mods = {}, opts = {}) {
+  const log = { mounted: [], destroyed: [], updated: [], resized: [], events: [], bubbled: [], right: [], measured: [] }
+  const stub = extra => ({
+    mount(root, ctx) {
+      log.mounted.push(ctx.slot)
+      return { update: d => log.updated.push(d.rev), destroy: () => log.destroyed.push(ctx.slot), resize: (w, h) => log.resized.push([w, h]), ...extra?.view }
+    }, ...extra,
+  })
+  const container = new Element('div')
+  const host = em.createEmbedHost({
+    container, onEvent: e => log.events.push(e), onMeasured: (...a) => log.measured.push(a), onRightClick: e => log.right.push(e),
+    onScrollBubble: e => log.bubbled.push(e), graceMs: 20,
+    renderers: { stub: async () => stub(), html: async () => stub({ keepAlive: true }), terminal: async () => stub({ keepAlive: true, fill: true }), ...mods }, ...opts,
+  })
+  return { host, container, log, at: slot => container.children.find(x => x.dataset.slot === String(slot)) }
+}
+const S1 = em.EMBED_SLOT_MIN
+
+test('embed host mounts only described slots at or above 0x10000, never the fleet slot', async () => {
+  assert.equal(em.EMBED_SLOT_MIN, 0x10000)
+  assert.equal(em.FLEET_SLOT, 0xF0001)
+  const { host, container, log } = hostRig()
+  const ids = [9001, 9002, 9003, 0xffff, S1, S1 + 1, S1 + 2, em.FLEET_SLOT]
+  host.sync({ surfaces: ids.map(i => surface(i)) }, 1, { descriptors: ids.filter(i => i !== S1 + 2).map(i => desc(i)) })
+  await settle()
+  assert.deepEqual(container.children.map(x => Number(x.dataset.slot)), [S1, S1 + 1])
+  assert.deepEqual(log.mounted, [S1, S1 + 1])
+  host.destroy()
+  assert.equal(container.children.length, 0)
+})
+
+test('sync writes translate3d, clip-path and radii, scaled, without layout reads', async () => {
+  const { host, at, log } = hostRig()
+  const descriptors = [desc(S1)]
+  const frame = clip => ({ surfaces: [surface(S1, [10, 20, 300, 200], { clip, radii: [12, 12, 0, 0] })] })
+  layoutReads = 0
+  host.sync(frame([0, 0, 0, 0]), 1.5, { descriptors })
+  await settle()
+  const css = k => at(S1).style.getPropertyValue(k)
+  assert.equal(css('transform'), 'translate3d(15px, 30px, 0)')
+  assert.equal(css('width'), '450px')
+  assert.equal(css('height'), '300px')
+  assert.equal(css('border-radius'), '18px 18px 0px 0px')
+  assert.equal(css('clip-path'), 'none')
+  host.sync(frame([10, 60, 300, 100]), 1.5, { descriptors })
+  assert.equal(css('clip-path'), 'inset(60px 0px 90px 0px)')
+  assert.deepEqual(log.resized, [], 'a clip change is not a resize')
+  assert.equal(layoutReads, 0)
+  const writes = []
+  const { setProperty } = at(S1).style
+  at(S1).style.setProperty = (...a) => writes.push(a)
+  host.sync(frame([10, 60, 300, 100]), 1.5, { descriptors })
+  assert.deepEqual(writes, [], 'an unchanged frame writes nothing')
+  at(S1).style.setProperty = setProperty
+  host.destroy()
+})
+
+test('Edit Mode and modal frames toggle inert', () => {
+  const { host, at } = hostRig()
+  const descriptors = [desc(S1), desc(S1 + 1)]
+  const frame = { surfaces: [surface(S1), surface(S1 + 1, undefined, { overlay: true })] }
+  const inert = () => [S1, S1 + 1].map(i => at(i).hasAttribute('inert'))
+  host.sync(frame, 1, { descriptors })
+  assert.deepEqual(inert(), [false, false])
+  host.sync(frame, 1, { descriptors, editMode: true })
+  assert.deepEqual(inert(), [true, true])
+  assert.equal(at(S1).style.getPropertyValue('pointer-events'), 'none')
+  host.sync({ ...frame, modal: true }, 1, { descriptors })
+  assert.deepEqual(inert(), [true, false], 'an embed inside the modal stays usable')
+  host.sync(frame, 1, { descriptors })
+  assert.deepEqual(inert(), [false, false])
+  host.destroy()
+})
+
+test('off-screen embeds unmount after the grace period; html and terminal stay mounted', async () => {
+  const { host, at, log } = hostRig()
+  const descriptors = [desc(S1), desc(S1 + 1, 'html'), desc(S1 + 2, 'terminal')]
+  const shown = { surfaces: [S1, S1 + 1, S1 + 2].map(i => surface(i)) }
+  host.sync(shown, 1, { descriptors })
+  await settle()
+  const kept = at(S1 + 1)
+  host.sync({ surfaces: [] }, 1, { descriptors })
+  assert.equal(at(S1).style.getPropertyValue('display'), 'none')
+  host.sync(shown, 1, { descriptors }) // back within the grace period
+  await new Promise(r => setTimeout(r, 40))
+  assert.deepEqual(log.destroyed, [])
+  host.sync({ surfaces: [] }, 1, { descriptors })
+  await new Promise(r => setTimeout(r, 40))
+  assert.deepEqual(log.destroyed, [S1])
+  host.sync(shown, 1, { descriptors })
+  assert.equal(at(S1 + 1), kept, 'the same element comes back')
+  host.sync({ surfaces: [] }, 1, { descriptors: [] }) // descriptor removed: now it may go
+  await new Promise(r => setTimeout(r, 40))
+  assert.equal(log.destroyed.length, 4)
+  host.destroy()
+})
+
+test('rev changes update in place; resize reaches the renderer', async () => {
+  const { host, log } = hostRig()
+  host.sync({ surfaces: [surface(S1)] }, 1, { descriptors: [desc(S1)] })
+  await settle()
+  host.sync({ surfaces: [surface(S1)] }, 1, { descriptors: [desc(S1)] })
+  assert.deepEqual(log.updated, [], 'same rev is ignored')
+  host.sync({ surfaces: [surface(S1, [10, 20, 320, 200])] }, 1, { descriptors: [desc(S1, 'stub', { rev: 2 })] })
+  assert.deepEqual(log.updated, [2])
+  assert.deepEqual(log.resized, [[320, 200]])
+  assert.deepEqual(log.mounted, [S1])
+  host.destroy()
+})
+
+test('input contract: right button bubbles, wheel hands off at the edge, keys stay local', async () => {
+  const { host, at, log } = hostRig()
+  host.sync({ surfaces: [surface(S1)] }, 1, { descriptors: [desc(S1)] })
+  await settle()
+  const body = at(S1).querySelector('.flesh-embed-body')
+  assert.equal(body.fire('pointerdown', { button: 2 }).stopped, false)
+  assert.equal(body.fire('pointerdown', { button: 0 }).stopped, true)
+  assert.equal(log.events.at(-1).type, 'activate')
+  const menu = body.fire('contextmenu', { clientX: 5, clientY: 6 })
+  assert.ok(menu.defaultPrevented)
+  assert.deepEqual([log.right[0].slot, log.right[0].clientX], [S1, 5])
+  Object.assign(body, { _overflow: 'auto', _scrollHeight: 500, _clientHeight: 100, _scrollTop: 0 })
+  body.fire('wheel', { deltaX: 0, deltaY: 30, deltaMode: 0 })
+  assert.equal(log.bubbled.length, 0, 'the embed can scroll down itself')
+  body.fire('wheel', { deltaX: 0, deltaY: -30, deltaMode: 0 })
+  assert.deepEqual([log.bubbled[0].kind, log.bubbled[0].dy], ['wheel', -30])
+  assert.equal(body.fire('keydown', { key: 'a' }).stopped, true)
+  assert.equal(body.fire('keydown', { key: 'k', ctrlKey: true }).stopped, false, 'app shortcuts get through')
+  assert.equal(body.fire('keydown', { key: 'c', ctrlKey: true }).stopped, true, 'copy stays in the embed')
+  host.destroy()
+})
+
+test('unknown kinds and failing renderers show a message instead of throwing', async () => {
+  const { host, at } = hostRig({ bad: async () => { throw new Error('404') } })
+  host.sync({ surfaces: [surface(S1), surface(S1 + 1)] }, 1, { descriptors: [desc(S1, 'nope'), desc(S1 + 1, 'bad')] })
+  await settle()
+  assert.match(at(S1).textContent, /Unsupported embed: nope/)
+  assert.match(at(S1 + 1).textContent, /Could not load/)
+  host.destroy()
+})
+
+// ------------------------------------------------------------------------------------- renderers
+function mountIn(mod, props, more = {}) {
+  const root = new Element('div'), events = []
+  const ctx = { slot: S1, state: {}, width: 900, height: 400, apiFetch: async () => ({ ok: false, status: 500 }), emit: e => events.push(e), measured() {}, descriptor: desc(S1, 'x', { props }), ...more }
+  return { root, events, ctx, view: mod.mount(root, ctx) }
+}
+
+test('html: sandbox and CSP isolate the document', () => {
+  assert.equal(R.html.SANDBOX, 'allow-scripts')
+  assert.equal(R.html.keepAlive, true)
+  const csp = Object.fromEntries(R.html.CSP.split(';').map(x => x.trim()).filter(Boolean).map(x => [x.split(' ')[0], x.split(' ').slice(1)]))
+  assert.deepEqual(csp['default-src'], ["'none'"])
+  assert.deepEqual(csp['connect-src'], ["'none'"])
+  assert.deepEqual(csp['frame-src'], ["'none'"])
+  assert.deepEqual(csp['form-action'], ["'none'"])
+  for (const [k, v] of Object.entries(csp)) for (const src of v) assert.match(src, /^('none'|'unsafe-inline'|data:|blob:)$/, `${k} ${src}`)
+  const { root, view } = mountIn(R.html, { html: '<!DOCTYPE html><img src="https://evil.example/x"><h1>Hi</h1>' })
+  const frame = root.querySelector('iframe')
+  assert.equal(frame.getAttribute('sandbox'), 'allow-scripts')
+  assert.doesNotMatch(frame.getAttribute('sandbox'), /same-origin|top-navigation|popups|forms|modals/)
+  assert.equal(frame.getAttribute('src'), null)
+  const doc = frame.getAttribute('srcdoc')
+  assert.ok(doc.startsWith('<!doctype html><meta http-equiv="Content-Security-Policy"'))
+  assert.ok(doc.indexOf('Content-Security-Policy') < doc.indexOf('evil.example'))
+  assert.equal(doc.match(/<!doctype/gi).length, 1)
+  frame.fire('load')
+  assert.ok(root.querySelector('iframe'))
+  frame.fire('load') // the document navigated itself
+  assert.equal(root.querySelector('iframe'), null)
+  assert.match(root.textContent, /was stopped/)
+  view.destroy()
+})
+
+test('html: height reports need our frame and nonce, and are clamped', () => {
+  const win = {}, msg = (over = {}, source = win) => ({ source, data: { type: 'flesh:resize', nonce: 'n', height: 500, ...over } })
+  assert.equal(R.html.frameHeight(msg(), win, 'n'), 500)
+  assert.equal(R.html.frameHeight(msg({}, {}), win, 'n'), 0)
+  assert.equal(R.html.frameHeight(msg({ nonce: 'z' }), win, 'n'), 0)
+  assert.equal(R.html.frameHeight(msg({ height: 9 }), win, 'n'), 120)
+  assert.equal(R.html.frameHeight(msg({ height: 1e6 }), win, 'n'), 1200)
+  assert.equal(R.html.frameHeight(msg({ height: '500' }), win, 'n'), 0)
+  const css = R.html.themeCss({ getPropertyValue: k => (k === '--fg' ? '#fff' : k === '--ok' ? 'red}</style><script>' : '') }, false)
+  assert.equal(css, ':root{color-scheme:dark;--fg:#fff}')
+})
+
+const PATCH = `diff --git a/src/a.js b/src/a.js
+index 1..2 100644
+--- a/src/a.js
++++ b/src/a.js
+@@ -10,4 +10,5 @@ function a() {
+ const x = 1
+---- not a header
+-const y = 2
++const y = 3
++const z = 4
++++ also not a header
+ return x
+diff --git a/old.txt b/new.txt
+similarity index 90%
+rename from old.txt
+rename to new.txt
+@@ -1 +1 @@
+-a
++b
+\\ No newline at end of file
+diff --git a/gone.md b/gone.md
+deleted file mode 100644
+--- a/gone.md
++++ /dev/null
+@@ -3,2 +0,0 @@
+-one
+-two
+`
+test('diff: parses files, hunks, renames, deletes and header look-alikes', () => {
+  const files = R.diff.parsePatch(PATCH)
+  assert.deepEqual(files.map(f => [f.path, f.status, f.adds, f.dels]), [['src/a.js', 'modified', 3, 2], ['new.txt', 'renamed', 1, 1], ['gone.md', 'deleted', 0, 2]])
+  assert.deepEqual(files[0].hunks[0].rows.map(r => [r.t, r.o, r.n]), [[' ', 10, 10], ['-', 11, 0], ['-', 12, 0], ['+', 0, 11], ['+', 0, 12], ['+', 0, 13], [' ', 13, 14]])
+  assert.equal(files[1].hunks[0].rows[1].noEol, true)
+  assert.deepEqual(R.diff.parsePatch('garbage'), [])
+})
+
+test('diff: hunk and line Cite payloads', () => {
+  const files = R.diff.parsePatch(PATCH)
+  assert.deepEqual(R.diff.hunkCite(files[2], files[2].hunks[0]), { type: 'cite', kind: 'hunk', path: 'gone.md', line_start: 3, line_end: 4, side: 'old', text: '-one\n-two' })
+  const { root, events } = mountIn(R.diff, { patch: PATCH })
+  root.querySelectorAll('.fd-hunk-head')[0].querySelector('.fe-cite').fire('click')
+  assert.deepEqual([events[0].path, events[0].line_start, events[0].line_end, events[0].side], ['src/a.js', 10, 14, 'new'])
+  const no = root.querySelectorAll('.fc-no[data-side="new"]')
+  no[1].fire('pointerdown')
+  no[2].fire('pointerover', { buttons: 1 })
+  root.querySelector('.fe-head').querySelector('.fe-cite').fire('click')
+  assert.deepEqual(events.at(-1), { type: 'cite', kind: 'hunk', path: 'src/a.js', line_start: 11, line_end: 12, side: 'new', text: 'const y = 3\nconst z = 4' })
+})
+
+test('diff: split view, whitespace toggle and viewed state', () => {
+  const ws = 'diff --git a/w b/w\n--- a/w\n+++ b/w\n@@ -1,2 +1,2 @@\n-a  b\n-c\n+a b\n+d\n'
+  const { root, view, events, ctx } = mountIn(R.diff, { patch: ws, view: 'split' })
+  assert.equal(root.querySelectorAll('.is-split').length, 2)
+  view.resize(500, 400)
+  assert.equal(root.querySelectorAll('.is-split').length, 0, 'narrow slots stack')
+  assert.equal(root.querySelectorAll('.is-del').length, 2)
+  root.querySelector('[aria-label="Hide whitespace changes"]').fire('click')
+  assert.equal(root.querySelectorAll('.is-del').length, 1)
+  root.querySelector('input').fire('change')
+  assert.deepEqual(events.at(-1), { type: 'viewed', path: 'w', viewed: true })
+  assert.equal(root.querySelectorAll('.fd-row').length, 0, 'a viewed file folds')
+  assert.ok(ctx.state.viewed.w)
+})
+
+test('file: rows, highlighting, keyboard range and Cite payload', () => {
+  const { root, events } = mountIn(R.file, { path: 'src/x.rs', text: 'fn main() {\n    let s = "hi"; // yo\n}\n' })
+  assert.equal(root.querySelectorAll('.fc-row').length, 3)
+  assert.equal(root.querySelector('.tk-string').textContent, '"hi"')
+  assert.equal(root.querySelector('.tk-comment').textContent, '// yo')
+  assert.equal(root.querySelectorAll('.fc-code')[1].textContent, '    let s = "hi"; // yo', 'tokens never change the text')
+  const code = root.querySelector('.fc')
+  code.fire('keydown', { key: 'ArrowDown' })
+  code.fire('keydown', { key: 'ArrowDown', shiftKey: true })
+  code.fire('keydown', { key: 'Enter' })
+  assert.deepEqual(events, [{ type: 'cite', kind: 'file', path: 'src/x.rs', line_start: 1, line_end: 2, text: 'fn main() {\n    let s = "hi"; // yo' }])
+})
+
+test('file: fetches through apiFetch and reports a missing file', async () => {
+  const urls = []
+  const reply = r => ({ apiFetch: async u => { urls.push(u); return r } })
+  const ok = mountIn(R.file, { path: 'a b.md' }, reply({ ok: true, status: 200, json: async () => ({ text: 'x\ny' }) }))
+  const bad = mountIn(R.file, { path: 'no' }, reply({ ok: false, status: 404 }))
+  await settle()
+  assert.equal(urls[0], '/api/files/read?path=a+b.md&thread=t')
+  assert.equal(ok.root.querySelectorAll('.fc-row').length, 2)
+  assert.match(bad.root.textContent, /File not found/)
+})
+
+test('table: numeric sort, blanks last, filter', () => {
+  const t = R.table.normalizeTable({ columns: ['name', 'n'], rows: [['b', '10'], ['a', '9'], ['c', '']] })
+  assert.deepEqual(t.columns.map(c => c.align), ['left', 'right'])
+  assert.deepEqual(R.table.sortRows(t.data, 1, 1).map(r => r[0]), ['a', 'b', 'c'])
+  assert.deepEqual(R.table.sortRows(t.data, 1, -1).map(r => r[0]), ['b', 'a', 'c'])
+  const { root } = mountIn(R.table, { columns: ['name', 'n'], rows: [['b', 10], ['a', 9]] })
+  root.querySelectorAll('.ft-sort')[1].fire('click')
+  assert.deepEqual(root.querySelector('tbody').children.map(r => r.textContent), ['a9', 'b10'])
+  const input = root.querySelector('.ft-filter')
+  input.value = 'B'
+  input.fire('input')
+  assert.deepEqual(root.querySelector('tbody').children.map(r => r.textContent), ['b10'])
+})
+
+test('chart: every type draws finite geometry; ticks cover the data; pie folds its tail', () => {
+  const ticks = R.chart.niceTicks(3, 97)
+  assert.ok(ticks[0] <= 3 && ticks.at(-1) >= 97)
+  const pie = R.chart.pieParts(R.chart.normalizeChart({ type: 'pie', series: [{ values: range(1, 9) }] }))
+  assert.equal(pie.length, 6)
+  assert.equal(pie.reduce((n, p) => n + p.value, 0), 45)
+  assert.equal(new Set(pie.map(p => p.slot)).size, 6, 'no colour repeats')
+  for (const type of ['line', 'area', 'bar', 'pie']) {
+    for (const series of [[{ name: 'A', values: [1, null, -3] }, { name: 'B', values: [2, 5, 4] }], [{ name: 'Z', values: [0, 0] }], []]) {
+      const { root } = mountIn(R.chart, { type, x: ['a', 'b', 'c'], series })
+      for (const n of root.querySelectorAll('path')) assert.doesNotMatch(n.getAttribute('d'), /NaN|undefined|Infinity/, `${type} ${n.getAttribute('d')}`)
+      // A pie cannot show series A, whose total is negative.
+      if (series.length > 1) assert.equal(root.querySelectorAll('.fch-key').length, type === 'pie' ? 1 : 2, type)
+    }
+  }
+})
+
+test('image: local sources only', () => {
+  const allowed = R.image.imageUrl({ path: 'a.png' }, 't')
+  assert.match(allowed, /^\/api\//)
+  for (const src of ['https://evil.example/x.png', '//evil.example/x.png', 'javascript:alert(1)']) {
+    assert.doesNotMatch(String(R.image.imageUrl({ src, url: src }, 't') || ''), /evil|javascript/, src)
+  }
+})
+
+test('terminal: full and delta RowWire patching, colours, grid size, keys', () => {
+  const t = R.terminal, scr = t.createScreen()
+  assert.equal(scr.delta({ gen: 1, dirty_rows: [] }), false, 'a delta before the first full frame is refused')
+  scr.full({ gen: 1, rows: 3, cols: 6, cursor: { r: 0, c: 2, shape: 0, blink: true, vis: true }, scroll: { len: 0, off: 0, vp: 3 }, lines: [{ runs: [[0, 2, 'ab', 0, 0, 0, 0]] }, { runs: [[0, 4, '日本', 0, 0, 0, 0]] }, {}] })
+  assert.deepEqual(scr.take(), [0, 1, 2])
+  assert.equal(scr.text(0).join(''), 'ab    ')
+  assert.deepEqual(scr.text(1).slice(0, 5), ['日', '', '本', '', ' '], 'wide glyphs keep column indices')
+  assert.equal(scr.delta({ gen: 2, cursor: { r: 2, c: 1 }, dirty_rows: [{ i: 1, runs: [[0, 1, 'z', 0, 0, 0, 0]] }] }), true)
+  assert.deepEqual(scr.take().sort(), [0, 1, 2], 'changed row plus old and new cursor rows')
+  assert.equal(scr.text(1).join('').trim(), 'z')
+  assert.equal(scr.text(0).join('').trim(), 'ab', 'untouched rows survive')
+  assert.equal(scr.cursor.blink, true, 'partial cursor updates merge')
+  assert.equal(scr.delta({ gen: 3, dirty_rows: [{ i: 9 }] }), false, 'an out-of-range row asks for a full frame')
+  const ansi = Array.from({ length: 16 }, (_, i) => `a${i}`)
+  assert.equal(t.unpackColor(0, ansi, 'dflt'), 'dflt')
+  assert.equal(t.unpackColor((1 << 24) | 3, ansi, ''), 'a3')
+  assert.equal(t.unpackColor((2 << 24) | 196, ansi, ''), '#ff0000')
+  assert.equal(t.unpackColor((2 << 24) | 232, ansi, ''), '#080808')
+  assert.equal(t.unpackColor(3 * 2 ** 24 + 0x0a0b0c, ansi, ''), '#0a0b0c')
+  assert.deepEqual(t.gridSize(816, 376, { w: 8, h: 18 }), { rows: 20, cols: 100 })
+  assert.deepEqual(t.gridSize(1, 1, { w: 8, h: 18 }), { rows: 2, cols: 8 })
+  assert.equal(t.keyRequest({ key: 'a' }), null)
+  assert.deepEqual(t.keyRequest({ key: 'c', ctrlKey: true }), { key: 'c', mods: { shift: false, ctrl: true, alt: false }, action: 'press' })
+  assert.equal(t.keyRequest({ key: '@', ctrlKey: true, altKey: true, getModifierState: () => true }), null, 'AltGr types text')
+})
+
+test('terminal: paints a stream, sends its size and keys, and never runs a proposed command itself', async () => {
+  const posts = []
+  let ctl
+  const apiFetch = async (url, opts) => {
+    if (opts.method === 'POST') { posts.push([url, JSON.parse(opts.body)]); return { ok: true, status: 200, json: async () => ({ id: 'new' }) } }
+    return { ok: true, status: 200, body: new ReadableStream({ start(c) { ctl = c } }) }
+  }
+  const { root, view, events } = mountIn(R.terminal, { terminalId: 'x/1' }, { apiFetch, width: 816, height: 376 })
+  await settle()
+  const send = (event, data) => ctl.enqueue(new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`))
+  send('full', { gen: 1, rows: 24, cols: 80, cursor: { r: 0, c: 0, shape: 0, vis: true }, scroll: { len: 0, off: 0, vp: 24 }, lines: [{ runs: [[0, 5, 'hello', 0, 0, 0, 0]] }] })
+  await settle()
+  paintFrames()
+  assert.ok(root.querySelector('canvas').painted.some(c => c[0] === 'fillText' && c[1] === 'hello'))
+  assert.deepEqual(posts[0], ['/api/terminal/x%2F1/resize', { rows: 20, cols: 100, xpixel: 800, ypixel: 360 }])
+  const input = root.querySelector('textarea')
+  input.fire('keydown', { key: 'Enter' })
+  input.value = 'ls'
+  input.fire('input')
+  await settle()
+  assert.deepEqual(posts.slice(1).map(p => p[1]), [{ key: { key: 'Enter', mods: { shift: false, ctrl: false, alt: false }, action: 'press' } }, { text: 'ls' }])
+  send('exit', { exit_code: 3 })
+  await settle()
+  assert.equal(events.at(-1).exit_code, 3)
+  view.destroy()
+
+  posts.length = 0
+  const offer = mountIn(R.terminal, { command: 'rm -rf /' }, { apiFetch })
+  await settle()
+  assert.deepEqual(posts, [])
+  offer.root.querySelector('.fe-cite').fire('click')
+  await settle()
+  assert.equal(posts[0][0], '/api/terminal/open')
+  assert.equal(posts[0][1].command, 'rm -rf /')
+  offer.view.destroy()
+})
+
+// ----------------------------------------------------------------------------------------- fleet
+const work = (id, harness_id, model_id, status, more = {}) => ({ id, harness_id, model_id, status, count: 1, title: `Task ${id}`, cpu_pm: 120, ram_mib: 512, elapsed_s: 90, project_id: 'p', agent_id: `ag-${id}`, thread_id: `th-${id}`, ...more })
+const HOST = { cpu_pm: 420, ram_used_mib: 20480, ram_total_mib: 65536, disk_used_mib: 900000, disk_total_mib: 1000000, gpu_pm: 930, vram_used_mib: 9000, vram_total_mib: 24576, gpu_temp_c: 71, cpu_temp_c: 60 }
+const FLEET = {
+  machines: [
+    { machine_id: 'a', hostname: 'alpha', state: 'online', is_local: true, form: 'desktop', host: HOST, workloads: [
+      work('1', 'claude', 'opus', 'running'), work('2', 'antigravity', 'opus', 'waiting'), work('3', 'codex', 'astra', 'queued'), work('4', 'opencode', 'qwen', 'failed'), work('5', 'claude', 'opus', 'idle')] },
+    { machine_id: 'b', hostname: 'beta', state: 'stale', age_ms: 65000, form: 'laptop', host: {}, workloads: [work('6', 'claude', 'opus', 'running', { count: 3 }), work('7', 'my-acp', '', 'waiting')] },
+    { machine_id: 'c', hostname: 'gamma', state: 'legacy', form: 'server', host: { ...HOST, gpu_pm: -1 }, workloads: [work('8', 'codex', 'astra', 'running'), work('9', 'codex', 'astra', 'idle')] },
+  ],
+}
+const OFFLINE = { machine_id: 'd', hostname: 'delta', state: 'offline', host: {}, workloads: [work('10', 'claude', 'opus', 'running')] }
+
+test('fleet: 3 machines and 9 workloads give one incoming wire per visible row', () => {
+  for (const expanded of [[], ['a', 'c']]) {
+    const g = fl.buildFleetGraph(FLEET, { expanded })
+    const into = key => g.wires.filter(w => w.to === key).length
+    assert.equal(g.rows.size, expanded.length ? 9 : 7)
+    for (const key of g.rows.keys()) assert.equal(into(key), 1, key)
+    for (const m of g.models) assert.equal(into(m.key), 1, m.key)
+    assert.equal(new Set(g.wires.map(w => w.key)).size, g.wires.length)
+  }
+})
+
+test('fleet: a model shared by two harnesses becomes two nodes', () => {
+  const g = fl.buildFleetGraph(FLEET)
+  assert.deepEqual(g.models.filter(m => m.id === 'opus').map(m => m.harness).sort(), ['h|antigravity', 'h|claude'])
+  assert.deepEqual(g.harnesses.map(x => x.lane), ['claude', 'antigravity', 'codex', 'opencode', 'acp'])
+  const claude = g.harnesses[0]
+  assert.deepEqual([claude.active, claude.total], [4, 5], 'counts include grouped agents')
+  assert.equal(g.models.find(m => m.harness === 'h|my-acp').name, 'Default model')
+  const on = fl.relatedKeys(g, 'm|claude|opus')
+  assert.ok(on.has('h|claude') && on.has('w|a|1') && on.has('w|b|6') && on.has('x|b'))
+  assert.ok(!on.has('w|a|2') && !on.has('m|antigravity|opus'))
+})
+
+test('fleet: offline machines keep a header and contribute no work', () => {
+  const g = fl.buildFleetGraph({ machines: [...FLEET.machines, OFFLINE] })
+  const card = g.machines.at(-1)
+  assert.equal(card.headerOnly, true)
+  assert.deepEqual([card.rows.length, card.total], [0, 0])
+  assert.equal(g.harnesses[0].total, 5)
+})
+
+test('fleet: layout has no overlaps and wires end on their ports', () => {
+  assert.equal(fl.columnsFor(891), null)
+  assert.equal(fl.columnsFor(892).compact, true)
+  assert.equal(fl.columnsFor(1107).compact, true)
+  assert.equal(fl.columnsFor(1108).compact, false)
+  const g = fl.buildFleetGraph(FLEET)
+  for (const width of [892, 1108, 1600]) {
+    const l = fl.layoutFleet(g, width)
+    for (const list of [g.harnesses, g.models, g.machines]) {
+      const boxes = list.map(n => l.rects.get(n.key)).sort((a, b) => a.y - b.y)
+      boxes.forEach((b, i) => { assert.ok(b.y >= 0 && b.x + b.w <= width); if (i) assert.ok(b.y >= boxes[i - 1].y + boxes[i - 1].h) })
+      assert.ok(l.height >= boxes.at(-1).y + boxes.at(-1).h)
+    }
+    for (const w of l.wires) {
+      assert.doesNotMatch(w.d, /NaN|undefined/)
+      const [x1, y1] = w.d.split(', ').at(-1).split(' ').map(Number)
+      const card = g.machines.find(m => [...m.rows, m.idle?.key].includes(w.to))
+      const to = l.rects.get(w.to), at = card ? l.rects.get(card.key) : null
+      assert.deepEqual([x1, y1], at ? [at.x - fl.SIZE.port, at.y + to.y + to.h / 2] : [to.x - fl.SIZE.port, to.y + to.h / 2], w.key)
+    }
+  }
+})
+
+test('fleet: CSS sizes match the numbers the wires are computed from', () => {
+  const css = read('fleet.css')
+  const height = (sel, prop = 'height') => Number(new RegExp(`${sel.replace(/[.]/g, '\\.')} \\{[^}]*?[ ;]${prop}: (\\d+)px`).exec(css)[1])
+  assert.equal(height('.flesh-fleet .ff-head'), fl.SIZE.header)
+  assert.equal(height('\n.ff-meters'), fl.SIZE.meters)
+  assert.equal(height('\n.ff-port'), fl.SIZE.port * 2)
+  assert.match(css, /\.ff-machine \{[^}]*border-radius: 28px[^}]*box-shadow: 0 6px 0 2px/)
+  assert.match(css, /\.ff-node \{[^}]*border-radius: 18px[^}]*box-shadow: 0 4px 0 1px/)
+  assert.match(css, /not\(\.is-on\) \{ opacity: 0\.22; \}/)
+})
+
+test('fleet: meters report tone, and unknown values stay blank', () => {
+  const m = Object.fromEntries(fl.meters(HOST).map(x => [x.label, x]))
+  assert.deepEqual([m.CPU.tone, m.DISK.tone, m.GPU.tone, m.HEAT.text], ['vital', 'warn', 'danger', '71°'])
+  assert.deepEqual(fl.meters({}).map(x => [x.pct, x.text]), Array(6).fill([-1, '—']))
+})
+
+function fleetRig(width, snapshot = FLEET) {
+  const events = [], container = new Element('div')
+  const view = fl.createFleetView({ container, onEvent: e => events.push(e) })
+  view.update(snapshot)
+  const sync = w => view.sync({ surfaces: [surface(em.FLEET_SLOT, [0, 0, w, 800])] })
+  layoutReads = 0
+  sync(width)
+  return { view, events, sync, root: view.el, byKey: k => view.el.querySelectorAll('[data-key]').find(x => x.dataset.key === k) }
+}
+test('fleet view: draws every state, expands idle rows, jumps and pins', () => {
+  const { view, events, root, byKey } = fleetRig(1200)
+  assert.equal(layoutReads, 0)
+  assert.equal(root.querySelectorAll('.ff-row').length, 7)
+  assert.deepEqual([...new Set(root.querySelectorAll('.ff-row').map(r => r.dataset.status))].sort(), ['failed', 'queued', 'running', 'waiting'])
+  assert.equal(byKey('x|b').querySelector('.ff-state').textContent, 'STALE 1m')
+  assert.equal(root.querySelectorAll('.ff-wire').length, view.graph.wires.length)
+  byKey('i|a').fire('click')
+  assert.deepEqual(events.at(-1), { type: 'expand', machine_id: 'a', expanded: true })
+  assert.equal(byKey('w|a|5').dataset.status, 'idle')
+  byKey('w|b|6').fire('click')
+  assert.deepEqual(events.at(-1), { type: 'jump', machine_id: 'b', project_id: 'p', agent_id: 'ag-6', thread_id: 'th-6' })
+  byKey('h|codex').fire('click')
+  assert.deepEqual(events.at(-1), { type: 'pin', key: 'h|codex' })
+  assert.ok(byKey('w|c|8').classList.contains('is-on') && !byKey('w|a|1').classList.contains('is-on'))
+  root.fire('keydown', { key: 'Escape' })
+  assert.deepEqual(events.at(-1), { type: 'pin', key: '' })
+  view.destroy()
+})
+
+test('fleet view: updates reuse elements; narrow widths stack with inline paths', () => {
+  const { view, sync, root, byKey } = fleetRig(1200)
+  const row = byKey('w|a|1')
+  const next = structuredClone(FLEET)
+  next.machines[0].workloads[0].cpu_pm = 990
+  next.machines[1].workloads.length = 1
+  view.update(next)
+  assert.equal(byKey('w|a|1'), row)
+  assert.match(row.textContent, /CPU 99%/)
+  assert.equal(byKey('w|b|7'), undefined)
+  assert.equal(byKey('h|my-acp'), undefined, 'a harness with no work leaves')
+  sync(600)
+  assert.ok(root.classList.contains('is-stacked'))
+  assert.equal(root.querySelectorAll('.ff-wire').length, 0)
+  assert.equal(row.style.getPropertyValue('top'), '')
+  assert.match(row.querySelector('.ff-lane').textContent, /Claude Code › opus/)
+  view.sync({ surfaces: [] })
+  assert.equal(root.style.getPropertyValue('display'), 'none')
+  view.destroy()
+})

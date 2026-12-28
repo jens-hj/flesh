@@ -1,0 +1,161 @@
+namespace flesh.agents
+
+fn publish_cli_stream(mut o: Orchestrator, agent_id: str, parser: StreamParserState, text: str, final_frame: bool) {
+    if agent_id.is_empty() {
+        o.live_activities = parser.activities.clone()
+        if !final_frame || !text.is_empty() {
+            o.live_stream_text = text.clone()
+        }
+        o.is_thinking = !final_frame && parser.is_thinking
+        if !final_frame {
+            o.active_phase = parser.active_phase.clone()
+        }
+    } else {
+        for idx in 0..o.subagents.len() {
+            if o.subagents[idx].id == agent_id && o.subagents[idx].status == "running" {
+                o.subagents[idx].live_activities = parser.activities.clone()
+                o.subagents[idx].live_stream_text = text.clone()
+                o.subagents[idx].is_thinking = !final_frame && parser.is_thinking
+                o.subagents[idx].active_phase = parser.active_phase.clone()
+                break
+            }
+        }
+    }
+    o.store.revision += 1u64
+}
+
+/// True once this subagent was steered, cancelled, archived, or removed since the turn began.
+/// The generation is per agent, so interrupting one subagent never stops the others.
+fn subagent_superseded(orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>, agent_id: str, my_gen: u64) -> bool {
+    std.sync.Shared.with_mutex(orch, { o =>
+        match find_agent_idx(o.subagents, agent_id) {
+            .Some(idx) => o.subagents[idx].cancel_gen != my_gen
+            .None => true
+        }
+    })
+}
+
+pub shareable service RunObserver default RunObserver.None {
+    fn event(req: AgentRequest, msg: RunMsg)
+    fn steering(_req: AgentRequest) -> bool { false }
+    fn cancelled(_req: AgentRequest) -> bool { false }
+}
+
+pub layer RunObserver.None: RunObserver {
+    fn event(_req: AgentRequest, _msg: RunMsg) {}
+}
+
+fn redact_display(req: AgentRequest,mut p: StreamParserState) {
+    p.run_error = redact_run(req,p.run_error)
+    for q in mut p.detected_questions {
+        q.header = redact_run(req,q.header)
+        q.question = redact_run(req,q.question)
+        for opt in mut q.options {
+            opt.label = redact_run(req,opt.label)
+            opt.description = redact_run(req,opt.description)
+        }
+    }
+}
+
+fn emit_frame(req: AgentRequest,io: RunIo, p: StreamParserState, text: str, final_frame: bool) {
+    let activities = p.activities.clone()
+    for a in mut activities {
+        a.title = redact_run(req,a.title)
+        a.detail = redact_run(req,a.detail)
+        a.id = redact_run(req,a.id)
+    }
+    let msg = RunMsg.Frame {
+        text: redact_run(req,text), activities, phase: redact_run(req,p.active_phase),
+        thinking: p.is_thinking, final_frame
+    }
+    if final_frame {
+        let _ = io.sink.send(move msg)
+        if p.has_usage_delta { let _ = io.sink.send(.Usage(p.usage_delta.clone())) }
+    } else {
+        let _ = io.sink.try_send(move msg)
+    }
+}
+
+// The bridge owns cancellation and approval round trips. Pipe readers only
+// touch their bounded mailbox and the slot's atomic cancellation generation.
+fn run_streaming_turn(
+    req: AgentRequest, base_env: Vec<(str,str)>,
+    orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>, agent_id: str,
+    superseded: || -> bool,
+) -> AgentRunResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, RunObserver, SessionCache } {
+    let project = std.sync.Shared.with_mutex(orch, { o =>
+        if !req.project_id.is_empty() { req.project_id.clone() }
+        else if find_agent_idx(o.subagents, agent_id) is .Some(i) { o.subagents[i].project_id.clone() }
+        else if !o.active_job_project_id.is_empty() { o.active_job_project_id.clone() }
+        else { orchestrator_active_profile(o).id }
+    })
+    let label = request_label(req)
+    let ch = std.sync.Channel.new<RunMsg>(16)
+    defer std.sync.Channel.release(move ch)
+    let io = RunIo { sink: ch.sink(), cancel_gen: std.sync.Shared.new_atomic<u64>(if superseded() { 1 } else { 0 }), expected_gen: 0 }
+    defer io.release()
+    scope {
+        let child = fork {
+            defer std.sync.Sink.close(io.sink)
+            run_io_turn(req, base_env, io)
+        }
+        let last: u64 = 0
+        loop {
+            if !io.cancelled() && (superseded() || RunObserver.cancelled(req)) {
+                // The durable queue owns the replacement prompt until the interrupted run
+                // has been recorded. Its next claim reuses this very same pipe.
+                let steer = RunObserver.steering(req) || std.sync.Shared.with_mutex(orch,{ o =>
+                    if !agent_id.is_empty() {
+                        if find_agent_idx(o.subagents,agent_id) is .Some(i) {
+                            let q = o.subagents[i].message_queue
+                            return !q.is_empty() && q[0].mode=="steer" && o.subagents[i].status=="running"
+                        }
+                        return false
+                    }
+                    (req.thread_id.is_empty() || req.thread_id.starts_with("main/")) && !o.queue_paused && !o.message_queue.is_empty() &&
+                        o.message_queue[0].mode=="steer" && o.message_queue[0].project_id==project
+                })
+                if steer { std.sync.Shared.with(io.steer_inbox,{ a => a.store(1,std.sync.Ordering.Release) }) }
+                std.sync.Shared.with(io.cancel_gen, { a => a.store(1, std.sync.Ordering.Release) })
+            }
+            let msg = ch.recv_timeout(25_000_000) catch {
+                std.sync.RecvTimeoutError.Timeout => continue
+                std.sync.RecvTimeoutError.Closed => break
+            }
+            if msg is .Frame { final_frame, .. } {
+                let now = std.sys.Clock.now()
+                if !final_frame && now - last < 33_000_000 { continue }
+                last = now
+            }
+            match msg {
+                .Frame { text, activities, phase, thinking, final_frame } => {
+                    let p = stream_parser_new(req.kind)
+                    p.activities = move activities
+                    p.is_thinking = thinking
+                    p.active_phase = move phase
+                    if req.thread_id.is_empty() || req.thread_id.starts_with("main/") || !agent_id.is_empty() {
+                        std.sync.Shared.with_mutex(orch, { mut o => publish_cli_stream(mut o, agent_id, p, text, final_frame) })
+                    }
+                }
+                .Usage(delta) => std.sync.Shared.with_mutex(orch, { mut o => usage_record_delta(mut o.usage, delta, 0) })
+                .Ask(p) => {
+                    let reply = std.sync.Shared.with_mutex(orch, { mut o =>
+                        let (item, _) = orchestrator_create_approval_prompt_for_project(
+                            mut o, project, p.title, p.command, "$label: ${p.reason}", "medium", if p.title=="Approve file edit" { "acp_write" } else { "acp" }, agent_id)
+                        for prompt in mut o.user_prompts { if prompt.id==item.id { prompt.thread_id = req.thread_id.clone() } }
+                        (item.id, item.decision)
+                    })
+                    let _ = io.replies.send(move reply)
+                }
+                .Decision(id) => {
+                    let d = std.sync.Shared.with_mutex(orch, { o => orchestrator_approval_decision(o, id) })
+                    let _ = io.replies.send(("",d))
+                }
+                .Withdraw(id) => std.sync.Shared.with_mutex(orch, { mut o => orchestrator_expire_approval(mut o, id) })
+                _ => {}
+            }
+            RunObserver.event(req, msg)
+        }
+        child.join_ok()
+    }
+}

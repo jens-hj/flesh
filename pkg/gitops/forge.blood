@@ -1,0 +1,162 @@
+namespace flesh.gitops
+
+pub shareable service ForgeRunner default ForgeRunner.Off {
+    fn run(_cwd: str, _op: str, _args: flesh.a2ui.JsonVal) -> Result<str,str> { .Err("Forge unavailable") }
+}
+pub layer ForgeRunner.Off: ForgeRunner {}
+
+fn value(a: flesh.a2ui.JsonVal,k: str) -> str {
+    if flesh.a2ui.json_get_path(a,"/$k") is .Some(v) { return flesh.a2ui.json_val_display(v) }
+    ""
+}
+
+// Resolve origin once and pin every gh invocation to that repository. Do not
+// allow a URL argument, GH_REPO, or gh's default fork selection to redirect it.
+fn origin_repo(raw: str) -> Option<(str,str)> {
+    let source = raw.trim()
+    for host in ["github.com","gitlab.com"] {
+        for prefix in ["https://$host/","git@$host:","ssh://git@$host/","ssh://$host/"] {
+            if !source.starts_with(prefix) { continue }
+            let end = if source.ends_with(".git") { source.len()-4 } else { source.len() }
+            let path = source[prefix.len()..end].clone()
+            let parts = path.split("/")
+            if parts.len()<2 || host=="github.com" && parts.len()!=2 { return .None }
+            for p in parts {
+                if p.is_empty() || p=="." || p==".." || p.starts_with("-") { return .None }
+                for i in 0..p.len() {
+                    let c = p.byte(i)
+                    if !(c>='a' && c<='z' || c>='A' && c<='Z' || c>='0' && c<='9' || c=='_' || c=='-' || c=='.') { return .None }
+                }
+            }
+            return .Some((host.clone(),path))
+        }
+    }
+    .None
+}
+
+pub fn forge_number(args: flesh.a2ui.JsonVal, issue: bool) -> u64 {
+    let key = if issue { "issue" } else { "pr" }
+    for k in ["number",key,"url"] {
+        let v = value(args,k)
+        if v.is_empty() { continue }
+        let parts = v.split("/")
+        let n = std.num.parse_u64(parts[parts.len()-1]) ?? 0
+        if n>2147483647 { return 0 }
+        return n
+    }
+    0
+}
+
+const PR_FIELDS: str = "number,url,title,state,headRefOid,mergeable,reviewDecision,statusCheckRollup,reviews,comments"
+const ISSUE_FIELDS: str = "number,url,title,state,body,comments,labels"
+
+fn gh_args(op: str, a: flesh.a2ui.JsonVal, repo: str) -> Option<Vec<str>> {
+    let issue = op.starts_with("issue_")
+    let kind = if issue { "issue" } else { "pr" }
+    let n = forge_number(a,issue)
+    let id = "$n"
+    if op.starts_with("ci_") {
+        let run = std.num.parse_u64(value(a,"run_id")) ?? return .None
+        if run==0 { return .None }
+        if op=="ci_logs" { return .Some(["run","view","$run","--log-failed"]) }
+        if op=="ci_rerun" {
+            let args: Vec<str> = ["run","rerun","$run"]
+            if value(a,"failed")!="false" { args.push("--failed") }
+            return .Some(args)
+        }
+        return .None
+    }
+    if op=="pr_create" || op=="issue_create" {
+        let title = value(a,"title")
+        if title.trim().is_empty() { return .None }
+        let args: Vec<str> = [kind,"create","--title",title,"--body",value(a,"body")]
+        if !issue {
+            for k in ["base","head"] {
+                let v = value(a,k)
+                if !v.is_empty() { args.push("--$k")
+                    args.push(v) }
+            }
+            if value(a,"draft")=="true" { args.push("--draft") }
+        }
+        return .Some(args)
+    }
+    if op=="pr_list" || op=="issue_list" {
+        let state = value(a,"state")
+        if state.is_empty() { state = "open" }
+        if state!="all" && state!="open" && state!="closed" && (issue || state!="merged") { return .None }
+        let limit = std.num.clamp(std.num.parse_u64(value(a,"limit")) ?? 30,1,100)
+        return .Some([kind,"list","--state",state,"--limit","$limit","--json",if issue { "number,url,title,state" } else { "number,url,title,state,headRefOid,statusCheckRollup" }])
+    }
+    if n==0 { return .None }
+    let segment = if issue { "issues" } else { "pull" }
+    for k in ["url",kind] {
+        let v = value(a,k)
+        if !v.is_empty() && v!=id && v!="https://github.com/$repo/$segment/$id" { return .None }
+    }
+    match op {
+        "pr_read" => .Some(["pr","view",id,"--json",PR_FIELDS])
+        "issue_read" => .Some(["issue","view",id,"--json",ISSUE_FIELDS])
+        "pr_review" => {
+            let flag = match value(a,"event").lower() {
+                "approve" => "--approve"
+                "request_changes" | "request-changes" => "--request-changes"
+                "comment" => "--comment"
+                _ => return .None
+            }
+            let body = value(a,"body")
+            if body.is_empty() && flag!="--approve" { return .None }
+            .Some(["pr","review",id,flag,"--body",body])
+        }
+        "pr_merge" => {
+            let flag = match value(a,"method") {
+                "merge" => "--merge"
+                "rebase" => "--rebase"
+                "" | "squash" => "--squash"
+                _ => return .None
+            }
+            let args: Vec<str> = ["pr","merge",id,flag]
+            let sha = value(a,"head_sha")
+            if !sha.is_empty() { args.push("--match-head-commit")
+                args.push(sha) }
+            .Some(args)
+        }
+        _ => .None
+    }
+}
+
+pub layer ForgeRunner.Live(env: Vec<(str,str)>): ForgeRunner needs { std.sys.Process } {
+    fn run(cwd: str, op: str,args: flesh.a2ui.JsonVal) -> Result<str,str> {
+        let vars: Vec<str> = ["GH_PROMPT_DISABLED=1","GH_HOST=github.com","NO_COLOR=1","GIT_TERMINAL_PROMPT=0"]
+        for (k,v) in env {
+            if !k.starts_with("GIT_") && k!="GH_HOST" && k!="GH_REPO" && k!="GH_PROMPT_DISABLED" && k!="NO_COLOR" { vars.push("$k=$v") }
+        }
+        let git_cmd = std.sys.command("git")
+        git_cmd.args = ["-C",cwd.clone(),"remote","get-url","origin"]
+        git_cmd.env = .Some(vars.clone())
+        git_cmd.timeout_ns = 5000000000
+        let origin = std.sys.run_bytes(git_cmd,8192) ?? return .Err("Cannot inspect origin")
+        if origin.status!=(std.sys.Exit.Code { code: 0 }) || origin.truncated { return .Err("No git origin") }
+        let (host,repo) = origin_repo(std.text.from_utf8(origin.stdout) ?? "") ?? return .Err("Unsupported forge origin")
+        if host=="gitlab.com" { return .Err("GitLab origin detected. The glab adapter is unavailable.") }
+        let cmd = std.sys.command("gh")
+        cmd.cwd = cwd.clone()
+        cmd.env = .Some(move vars)
+        cmd.args = gh_args(op,args,repo) ?? return .Err("Invalid forge arguments for $op")
+        cmd.args.push("--repo")
+        cmd.args.push("github.com/$repo")
+        cmd.timeout_ns = 25000000000
+        let logs = op=="ci_logs"
+        let out = std.sys.run_bytes(cmd,if logs { 24576 } else { 4194304 }) ?? return .Err("Could not run gh")
+        if out.status!=(std.sys.Exit.Code { code: 0 }) && !(logs && out.truncated && out.stdout.len()>=24576) { return .Err("gh $op failed") }
+        if !logs && out.truncated { return .Err("Forge response exceeded limit") }
+        let bytes = out.stdout
+        if logs && bytes.len()>24576 { bytes = bytes.slice(0,24576) }
+        if logs && out.truncated {
+            for _i in 0..4 {
+                if (try std.text.from_utf8(bytes)).ok() is .Some(text) { return .Ok(text) }
+                let _ = bytes.pop() ?? break
+            }
+        }
+        .Ok(std.text.from_utf8(bytes) ?? return .Err("Invalid UTF-8 from gh"))
+    }
+}

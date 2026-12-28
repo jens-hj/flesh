@@ -1,0 +1,94 @@
+namespace flesh.agents
+
+@derive(Copy, Eq)
+pub enum EventType {
+    Hello
+    StreamDelta
+    ActivityPatch
+    A2uiDelta
+    ThreadUpdate
+    PromptEvent
+    Notify
+    ResyncRequired
+}
+
+pub fn EventType.wire_name(kind: EventType) -> str {
+    match kind {
+        .Hello => "hello"
+        .StreamDelta => "stream_delta"
+        .ActivityPatch => "activity_patch"
+        .A2uiDelta => "a2ui_delta"
+        .ThreadUpdate => "thread_update"
+        .PromptEvent => "prompt_event"
+        .Notify => "notify"
+        .ResyncRequired => "resync_required"
+    }
+}
+
+/// Durable seq/prev_seq follow the committed log. Ephemeral updates use the
+/// last durable cursor and never advance EventSource's Last-Event-ID.
+pub struct StreamEvent {
+    pub v: u64 = 1
+    pub epoch: str
+    pub seq: i64
+    pub prev_seq: i64
+    pub eph: bool = false
+    pub r#type: EventType
+    pub thread_id: str = ""
+    pub run_id: str = ""
+    pub ts: i64
+    pub d: flesh.a2ui.JsonVal
+}
+
+/// Encode d directly as a JSON value inside the envelope.
+pub fn StreamEvent.data(e: StreamEvent) -> str {
+    let kind = e.r#type.wire_name()
+    let epoch = std.json.encode(e.epoch)
+    let thread = std.json.encode(e.thread_id)
+    let run = std.json.encode(e.run_id)
+    let payload = flesh.a2ui.json_encode_val(e.d)
+    "{\"v\":${e.v},\"epoch\":$epoch,\"seq\":${e.seq},\"prev_seq\":${e.prev_seq},\"eph\":${e.eph},\"type\":\"$kind\",\"thread_id\":$thread,\"run_id\":$run,\"ts\":${e.ts},\"d\":$payload}"
+}
+
+pub fn StreamEvent.sse(e: StreamEvent) -> str {
+    let id = if e.eph { "" } else { "id: ${e.seq}\n" }
+    "${id}event: ${e.r#type.wire_name()}\ndata: ${e.data()}\n\n"
+}
+
+pub enum RunMsg {
+    Spawned { run_id: str, pid: u32 }
+    Frame { text: str, activities: Vec<ActivityItem>, phase: str, thinking: bool, final_frame: bool }
+    Usage(RunUsageDelta)
+    Ask(AcpPermission)
+    Decision(str)
+    Withdraw(str)
+    StreamDelta(str)
+    ActivityPatch(ActivityItem)
+    A2uiUpdate(str)
+    Finished(AgentRunResult)
+}
+
+/// One sink per run. A runner borrows RunIo, its owner releases both handles.
+pub struct RunIo {
+    pub steer_inbox: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+    pub replies: std.sync.Channel<(str,str)> = std.sync.Channel.new<(str,str)>(1)
+    pub sink: std.sync.Sink<RunMsg>
+    pub cancel_gen: std.sync.Shared<std.sync.Atomic<u64>>
+    pub expected_gen: u64
+}
+
+pub fn RunIo.steering(io: RunIo) -> bool {
+    std.sync.Shared.with(io.steer_inbox,{ a => a.load(std.sync.Ordering.Acquire) })!=0
+}
+
+pub fn RunIo.cancelled(io: RunIo) -> bool {
+    std.sync.Shared.with(io.cancel_gen, { a => a.load(std.sync.Ordering.Acquire) }) != io.expected_gen
+}
+
+pub fn RunIo.release(move io: RunIo) {
+    let RunIo { sink, replies, cancel_gen, expected_gen: _, steer_inbox } = move io
+    std.sync.Shared.release_atomic(move steer_inbox)
+    std.sync.Channel.release(move replies)
+    std.sync.Sink.release(move sink)
+    std.sync.Shared.release_atomic(move cancel_gen)
+}

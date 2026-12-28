@@ -1,0 +1,208 @@
+namespace flesh.daemon
+
+@derive(std.Json)
+struct Preview {
+    title: str
+    height: u64
+    html: str = ""
+}
+
+fn load_preview(home: str,id: str,project: str = "") -> Option<Preview> needs { std.sys.Fs } {
+    if !flesh.gitops.safe_relative(id) || id.contains("/") { return .None }
+    let dir = std.path.join(home,".cache/flesh/previews")
+    let projects = std.sys.Fs.list(dir) ?? return .None
+    for p in projects {
+        if !project.is_empty() && p.name!=project { continue }
+        let path = flesh.gitops.contained(dir,"${p.name}/$id.html") ?? continue
+        let html = std.sys.Fs.read_regular_bounded_nofollow(path,524288) ?? continue
+        let meta = std.sys.Fs.read_regular_bounded_nofollow("$path.json",65536) ?? continue
+        let preview = std.json.decode<Preview>(meta.to_str() ?? continue) ?? continue
+        preview.html = html.to_str() ?? continue
+        return .Some(preview)
+    }
+    .None
+}
+
+fn fetch_preview(home: str,id: str) -> http.Response needs { std.sys.Fs } {
+    let preview = load_preview(home,id) ?? return db_response(db_error(404,"preview unavailable"))
+    json_ok(preview)
+}
+
+// Strip navigation tags before staging. The renderer additionally enforces an
+// opaque origin and CSP. A quoted '>' does not terminate an attribute.
+fn clean_html(html: str) -> str {
+    let output = ""
+    let pos: u64 = 0
+    while pos<html.len() {
+        let start = html.find_from("<",pos) ?? break
+        output.push(html[pos..start])
+        let end = start+1
+        while end<html.len() && ((html.byte(end)>=65 && html.byte(end)<=90) || (html.byte(end)>=97 && html.byte(end)<=122)) { end += 1 }
+        let name = html[start+1..end].clone().lower()
+        if name!="base" && name!="meta" {
+            output.push("<")
+            pos = start+1
+            continue
+        }
+        let quote: u8 = 0
+        while end<html.len() {
+            let b = html.byte(end)
+            end += 1
+            if quote!=0 { if b==quote { quote = 0 } }
+            else if b==34 || b==39 { quote = b }
+            else if b==62 { break }
+        }
+        let tag = html[start..end].clone()
+        if name=="meta" && !tag.lower().contains("http-equiv") { output.push(tag) }
+        pos = end
+    }
+    output.push(html[pos..html.len()])
+    output
+}
+
+fn stage_preview(home: str,project: str,root: str,args: flesh.a2ui.JsonVal,id_json: str) -> http.Response needs { std.sys.Fs, flesh.mesh.Crypto } {
+    let title = mcp_str_arg(args,"title").trim()
+    let html = mcp_str_arg(args,"html")
+    let path = mcp_str_arg(args,"path")
+    if title.is_empty() || title.len()>4096 || html.is_empty()==path.is_empty() {
+        return mcp_tool_text_result(id_json,"Provide a title and exactly one of html or path",true)
+    }
+    if !path.is_empty() {
+        let file = flesh.gitops.contained(root,path) ?? return mcp_tool_text_result(id_json,"Invalid preview path",true)
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(file,524288) ?? return mcp_tool_text_result(id_json,"Expected a regular file up to 512 KiB",true)
+        html = bytes.to_str() ?? return mcp_tool_text_result(id_json,"Expected UTF-8 HTML",true)
+    }
+    if html.len()>524288 { return mcp_tool_text_result(id_json,"Preview exceeds 512 KiB",true) }
+    let body = clean_html(html)
+    let id = flesh.mesh.Crypto.random_hex(16)
+    if !flesh.mesh.valid_hex(id,32) || project.contains("/") || !flesh.gitops.safe_relative(project) {
+        return mcp_tool_text_result(id_json,"Invalid project or preview ID",true)
+    }
+    let base = std.path.join(home,".cache/flesh/previews")
+    let dest = flesh.gitops.contained(base,"$project/$id.html") ?? return mcp_tool_text_result(id_json,"Invalid preview destination",true)
+    let meta = Preview { title, height: std.num.clamp(mcp_u64_arg(args,"height_px",360),120,1200) }
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(base,project))?
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest),.ReadWriteCreateNew,384)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file,body)?
+        let info = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dest.json"),.ReadWriteCreateNew,384)?
+        defer std.sys.Fs.close_quiet(move info)
+        std.sys.Fs.write_all(info,std.json.encode(meta))?
+    } catch { _ => return mcp_tool_text_result(id_json,"Could not stage preview",true) }
+    let warnings: Vec<str> = []
+    if body!=html { warnings.push("Removed base or http-equiv tags") }
+    mcp_tool_text_result(id_json,"{\"preview_id\":\"$id\",\"bytes\":${body.len()},\"warnings\":${std.json.encode(warnings)}}",false)
+}
+
+fn thread_edit(c: DbCommand,now: i64) -> DbReply needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let id = c.thread
+    let t = flesh.store.Thread.find(id)? ?? return db_error(404,"unknown thread")
+    if t.project_id!=c.scope_id { return db_error(403,"outside project") }
+    let out = DbReply { thread: id.clone(), event: "thread_update" }
+    if c.op=="thread_goal" {
+        let raw = t.goal_json ?? return db_error(404,"no active goal in this thread")
+        let goal = std.json.decode<flesh.agents.ProjectGoal>(raw) ?? fail sql.Error.Decode
+        if !goal.active { return db_error(409,"goal already inactive") }
+        goal.active = false
+        goal.status = "achieved"
+        goal.achieved_note = c.payload.clone()
+        let value = std.json.encode(goal)
+        let _ = sql"UPDATE threads SET goal_json=$value WHERE id=$id".exec()?
+        out.json = r#"{"ok":true,"status":"achieved"}"#
+        return out
+    }
+    if c.spec is .Some(spec) {
+        let store = flesh.a2ui.store_new()
+        let _ = flesh.a2ui.store_apply_jsonl(mut store,t.a2ui_jsonl)
+        let meta = std.json.decode<flesh.agents.SavedWorkspaceMeta>(t.curation) ?? flesh.agents.SavedWorkspaceMeta {}
+        let locks: Vec<str> = []
+        let likes: Vec<str> = []
+        for pref in meta.ui_prefs {
+            let key = "${pref.surface_id}:${pref.component_id}"
+            if pref.status=="locked" { locks.push(key) } else if pref.status=="liked" { likes.push(key) }
+        }
+        let edit = spec.clone()
+        if store.surfaces.is_empty() {
+            if edit.surface_id.is_empty() { edit.surface_id = "workspace" }
+            edit.position = "new_tab"
+        }
+        let count = match flesh.a2ui.store_inject_components(mut store,edit,locks,likes) {
+            .Ok(n) => n
+            .Err(e) => return db_error(400,e)
+        }
+        save_workspace(mut out.changed,id,flesh.a2ui.store_export_jsonl(store),meta)?
+        out.json = "{\"ok\":true,\"injected\":$count}"
+    }
+    if c.payload!="{}" {
+        let _ = flesh.store.Message.insert(flesh.store.Message { id: db_uuid()?, thread_id: id.clone(), role: "assistant", text: arg(c.args,"title"), meta_json: c.payload.clone(), created_at: now })?
+    }
+    out
+}
+
+fn visual_tool(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,caller: flesh.agents.RunScope,tool: str,args: flesh.a2ui.JsonVal,id_json: str) -> http.Response needs { std.sys.Fs, flesh.mesh.Crypto, Store } {
+    let pid = if caller.run_id==0 { mcp_str_arg(args,"project_id") } else { caller.project_id.clone() }
+    let ctx = std.sync.Shared.with_mutex(state,{ o =>
+        if caller.run_id!=0 && !run_is_current(o,caller) { return Option.None }
+        let idx = flesh.agents.project_index(o,pid) ?? return Option.None
+        if idx>=o.projects.len() { return Option.None }
+        Option.Some((o.home_dir.clone(),o.projects[idx].clone()))
+    })
+    let .Some((home,p)) = ctx else { return mcp_tool_text_result(id_json,"Project or run unavailable",true) }
+    let thread = if caller.thread_id.is_empty() { "main/${p.id}" } else { caller.thread_id.clone() }
+    let extra = !thread.starts_with("main/")
+    let cmd = DbCommand { op: "thread_ui", thread: thread.clone(), scope_id: p.id.clone() }
+    if tool=="flesh_complete_goal" {
+        cmd.op = "thread_goal"
+        cmd.payload = mcp_str_arg(args,"summary")
+        let response = Store.call(move cmd)
+        return mcp_tool_text_result(id_json,response.json,response.status>=400)
+    }
+    if tool=="flesh_html_preview" {
+        let root = if extra { Store.call(DbCommand { op: "checkout",thread }).root } else { p.path.clone() }
+        return stage_preview(home,p.id,root,args,id_json)
+    }
+    let spec = flesh.a2ui.UiInjectSpec {
+        surface_id: mcp_str_arg(args,"surface_id"), title: mcp_str_arg(args,"title"),
+        position: mcp_str_arg(args,"position"), anchor_id: mcp_str_arg(args,"anchor_id"),
+        components_json: if flesh.a2ui.json_get_path(args,"/components") is .Some(v) { flesh.a2ui.json_encode_val(v) } else { "" }
+    }
+    let target = "workspace"
+    if tool=="flesh_html_render" {
+        let id = mcp_str_arg(args,"preview_id")
+        let preview = load_preview(home,id,p.id) ?? return mcp_tool_text_result(id_json,"Preview unavailable",true)
+        target = mcp_str_arg(args,"target")
+        if target.is_empty() { target = "workspace" }
+        if target!="chat" && target!="workspace" && target!="both" { return mcp_tool_text_result(id_json,"Unknown render target",true) }
+        let component = mcp_str_arg(args,"component_id")
+        if component.is_empty() { component = "preview-$id" }
+        let height = std.num.clamp(mcp_u64_arg(args,"height_px",preview.height),120,1200)
+        let title = std.json.encode(preview.title)
+        let frame = "{\"id\":${std.json.encode(component)},\"component\":\"HtmlFrame\",\"text\":$title,\"height\":$height,\"props\":{\"previewId\":${std.json.encode(id)},\"title\":$title,\"height\":$height}}"
+        spec.title = preview.title.clone()
+        spec.components_json = "[$frame]"
+        if target!="workspace" {
+            cmd.args = flesh.a2ui.json_obj_set(.Obj([]),"title",.Str(preview.title))
+            cmd.payload = "{\"embed\":$frame}"
+        }
+    }
+    if target!="chat" {
+        if extra { cmd.spec = .Some(spec.clone()) }
+        else {
+            let result = std.sync.Shared.with_mutex(state,{ mut o =>
+                if caller.run_id!=0 && !run_is_current(o,caller) { return Result.Err("Run expired") }
+                let idx = flesh.agents.project_index(o,p.id) ?? return Result.Err("Project closed")
+                let prev = flesh.agents.enter_project(mut o,idx)
+                let value = flesh.agents.orchestrator_inject_ui(mut o,spec)
+                flesh.agents.leave_project(mut o,move prev)
+                value
+            })
+            if result is .Err(err) { return mcp_tool_text_result(id_json,err,true) }
+        }
+    }
+    if extra || target!="workspace" {
+        let reply = Store.call(move cmd)
+        if reply.status>=400 || tool=="flesh_ui_inject" { return mcp_tool_text_result(id_json,reply.json,reply.status>=400) }
+    }
+    mcp_tool_text_result(id_json,"{\"ok\":true,\"target\":\"$target\"}",false)
+}

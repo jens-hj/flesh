@@ -1,0 +1,326 @@
+namespace flesh.agents
+
+@derive(std.Json, Eq)
+pub struct McpServer {
+    pub sensitive_keys: Vec<str> = []
+    pub id: str
+    pub enabled: bool = true
+    pub providers: Vec<str> = []
+    pub url: str = ""
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub env: Vec<KeyValueOption> = []
+    pub headers: Vec<KeyValueOption> = []
+}
+
+@derive(std.Json, Eq)
+pub struct McpProjectOverride {
+    pub project_id: str
+    pub id: str
+    pub enabled: bool
+    pub server: Option<McpServer> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct McpConfig {
+    pub servers: Vec<McpServer> = []
+    pub overrides: Vec<McpProjectOverride> = []
+}
+
+@derive(std.Json)
+pub struct McpUpdate {
+    pub action: str = "upsert"
+    pub id: str = ""
+    pub project_id: str = ""
+    pub enabled: bool = true
+    pub server: Option<McpServer> = .None
+    pub secrets: Vec<KeyValueOption> = []
+}
+
+fn mcp_dir(home: str) -> str { std.path.join(home,".config/flesh") }
+
+pub fn mcp_config_read(home: str) -> Option<McpConfig> needs { std.sys.Fs } {
+    let path = std.path.join(mcp_dir(home),"mcp-servers.json")
+    if home.is_empty() || !(std.sys.Fs.exists(path) ?? true) { return .Some(McpConfig {}) }
+    let raw = std.sys.Fs.read_text(path) ?? return .None
+    .Some(std.json.decode<McpConfig>(raw) ?? return .None)
+}
+
+fn mcp_secrets_read(home: str) -> Option<Vec<KeyValueOption>> needs { std.sys.Fs } {
+    let path = std.path.join(mcp_dir(home),"mcp-secrets.json")
+    if !(std.sys.Fs.exists(path) ?? true) { return .Some([]) }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path,4194304) ?? return .None
+    .Some(std.json.decode<Vec<KeyValueOption>>(raw.to_str() ?? return .None) ?? return .None)
+}
+
+fn mcp_value(value: str,secrets: Vec<KeyValueOption>,env: Vec<(str,str)>) -> Option<str> {
+    let parts = value.split("$${")
+    let result = parts[0].clone()
+    for i in 1u64..parts.len() {
+        let part = parts[i]
+        let end = part.find("}") ?? return .None
+        let pair = part[0..end].clone().split(":")
+        if pair.len()!=2 || !valid_env_name(pair[1]) { return .None }
+        let resolved = ""
+        if pair[0]=="secret" {
+            resolved = model_option(secrets,pair[1])
+            if pair[1].starts_with("MCP_") && resolved.contains("$${") {
+                resolved = mcp_value(resolved,[],env) ?? return .None
+            }
+        }
+        else if pair[0]=="env" {
+            for (name,val) in env { if name==pair[1] { resolved = val.clone() } }
+        }
+        if resolved.is_empty() { return .None }
+        result.push(resolved)
+        result.push(part[end+1..part.len()])
+    }
+    .Some(result)
+}
+
+fn valid_server(server: McpServer) -> bool {
+    if !valid_provider_id(server.id) || server.id=="flesh" { return false }
+    if server.command.is_empty()==server.url.is_empty() { return false }
+    if !server.url.is_empty() {
+        if !(server.url.starts_with("https://") || server.url.starts_with("http://")) || server.url.contains("@") || server.url.contains("?") || has_control_byte(server.url) || !server.args.is_empty() || !server.env.is_empty() { return false }
+    } else if server.command.starts_with("-") || has_control_byte(server.command) || !server.headers.is_empty() { return false }
+    if server.command.contains("$${") || server.url.contains("$${") { return false }
+    for arg in server.args { if arg.contains("$${") || has_control_byte(arg) { return false } }
+    let seen: Set<str> = Set.new()
+    for pair in server.env {
+        if !valid_env_name(pair.key) || pair.key.lower().starts_with("flesh_") || !seen.insert(pair.key.clone()) { return false }
+    }
+    for pair in server.headers {
+        if !valid_env_name(pair.key.replace("-","_")) || !seen.insert(pair.key.lower()) || has_control_byte(pair.value) { return false }
+    }
+    true
+}
+
+fn mcp_put_secret(mut secrets: Vec<KeyValueOption>,key: str,value: str) {
+    secrets = secrets.filter { pair => pair.key!=key }
+    if !value.is_empty() { secrets.push(KeyValueOption { key: key.clone(), value: value.clone() }) }
+}
+
+fn mcp_protect(mut pairs: Vec<KeyValueOption>,mut secrets: Vec<KeyValueOption>,prefix: str) {
+    for pair in mut pairs {
+        if pair.value.is_empty() { continue }
+        if (pair.value.starts_with("$${") || pair.value.starts_with("Bearer $${secret:")) && pair.value.ends_with("}") && pair.value.split("}").len()==2 { continue }
+        if !prefix.ends_with("/header") && !env_name_is_sensitive(pair.key) && !pair.value.contains("$${") { continue }
+        let key = "MCP_${std.enc.hex_32(std.hash.blake3("$prefix/${pair.key}"))}"
+        mcp_put_secret(mut secrets,key,pair.value)
+        pair.value = "$${secret:$key}"
+    }
+}
+
+pub fn mcp_save(home: str,change: McpUpdate) -> bool needs { std.sys.Fs } {
+    if home.is_empty() { return false }
+    let dir = mcp_dir(home)
+    if !try_make_dir_all(dir) { return false }
+    let config = mcp_config_read(home) ?? return false
+    let secrets = mcp_secrets_read(home) ?? return false
+    let old = secrets.clone()
+    let previous = std.json.encode(config)
+    let id = change.id.clone()
+    let project = change.project_id.clone()
+    let next: Option<McpServer> = .None
+    if change.action=="upsert" {
+        let .Some(s) = change.server.clone() else { return false }
+        if !valid_server(s) || (!id.is_empty() && id!=s.id) { return false }
+        id = s.id.clone()
+        for item in change.secrets {
+            if !valid_env_name(item.key) { return false }
+            mcp_put_secret(mut secrets,item.key,item.value)
+        }
+        mcp_protect(mut s.env,mut secrets,"$project/$id/env")
+        mcp_protect(mut s.headers,mut secrets,"$project/$id/header")
+        next = .Some(move s)
+    } else if change.action!="toggle" && change.action!="delete" { return false }
+    if !valid_provider_id(id) || id=="flesh" { return false }
+    if project.is_empty() {
+        if change.action=="toggle" {
+            for s in config.servers {
+                if s.id==id { let copy = s.clone()
+                    copy.enabled = change.enabled
+                    next = .Some(move copy) }
+            }
+            if next.is_none() { return false }
+        }
+        config.servers = config.servers.filter { s => s.id!=id }
+        if next is .Some(s) { config.servers.push(move s) }
+    } else {
+        let enabled = change.enabled
+        if next is .Some(s) { enabled = s.enabled }
+        if change.action=="toggle" {
+            for entry in config.overrides {
+                if entry.project_id==project && entry.id==id { next = entry.server.clone() }
+            }
+        }
+        config.overrides = config.overrides.filter { entry => entry.project_id!=project || entry.id!=id }
+        if change.action!="delete" { config.overrides.push(McpProjectOverride { project_id: project, id, enabled, server: next }) }
+    }
+    if change.action=="delete" || change.action=="upsert" {
+        let current = std.json.encode(config)
+        secrets = secrets.filter { pair =>
+            let reference = "$${secret:${pair.key}}"
+            !previous.contains(reference) || current.contains(reference)
+        }
+    }
+    if secrets!=old {
+        let path = std.path.join(dir,"mcp-secrets.json")
+        let (pid,n) = std.sys.Fs.temp_seed(dir)
+        let tmp = "$path.$pid-$n"
+        if !write_private_secret_file(dir,tmp,std.json.encode(secrets)) { return false }
+        if (try std.sys.Fs.rename(tmp,path)).is_err() { let _ = try_remove_file(tmp)
+            return false }
+    }
+    try_write_atomic(std.path.join(dir,"mcp-servers.json"),std.json.encode(config))
+}
+
+pub fn project_mcp_servers(config: McpConfig,project: str) -> Vec<McpServer> {
+    let list = config.servers.clone()
+    for entry in config.overrides {
+        if entry.project_id!=project { continue }
+        if entry.server is .Some(server) {
+            list = list.filter { s => s.id!=entry.id }
+            list.push(server.clone())
+        }
+        for s in mut list { if s.id==entry.id { s.enabled = entry.enabled } }
+    }
+    list
+}
+
+pub fn effective_mcp_servers(home: str,project_id: str,provider_id: str,env: Vec<(str,str)>) -> Vec<McpServer> needs { std.sys.Fs } {
+    let config = mcp_config_read(home) ?? return []
+    let secrets = mcp_secrets_read(home) ?? return []
+    let out: Vec<McpServer> = []
+    for server in move project_mcp_servers(config,project_id) {
+        if !server.enabled || !valid_server(server) || (!server.providers.is_empty() && !provider_id.is_empty() && !server.providers.contains(provider_id)) { continue }
+        let valid = true
+        server.sensitive_keys = []
+        for pair in mut server.headers {
+            if pair.value.contains("$${") { server.sensitive_keys.push(pair.key.clone()) }
+            pair.value = mcp_value(pair.value,secrets,env) ?? { valid = false
+                "" }
+            if has_control_byte(pair.value) { valid = false }
+        }
+        for pair in mut server.env {
+            if pair.value.contains("$${") { server.sensitive_keys.push(pair.key.clone()) }
+            pair.value = mcp_value(pair.value,secrets,env) ?? { valid = false
+                "" }
+        }
+        if valid { out.push(move server) }
+    }
+    out
+}
+
+fn mcp_pairs(pairs: Vec<KeyValueOption>,array: bool) -> flesh.a2ui.JsonVal {
+    let fields: Vec<flesh.a2ui.JsonField> = []
+    let items: Vec<flesh.a2ui.JsonVal> = []
+    for p in pairs {
+        if array { items.push(acp_obj([acp_str_field("name",p.key),acp_str_field("value",p.value)])) }
+        else { fields.push(acp_str_field(p.key,p.value)) }
+    }
+    if array { .Arr(move items) } else { acp_obj(move fields) }
+}
+
+priv fn server_json(s: McpServer,acp: bool,agy: bool) -> flesh.a2ui.JsonVal {
+    let fields: Vec<flesh.a2ui.JsonField> = []
+    if acp { fields.push(acp_str_field("name",s.id)) }
+    if s.url.is_empty() {
+        let args: Vec<flesh.a2ui.JsonVal> = []
+        for arg in s.args { args.push(.Str(arg.clone())) }
+        fields.push(acp_str_field("command",s.command))
+        fields.push(acp_field("args",.Arr(move args)))
+        fields.push(acp_field("env",mcp_pairs(s.env,acp)))
+    } else {
+        if !agy { fields.push(acp_str_field("type","http")) }
+        fields.push(acp_str_field(if agy { "serverUrl" } else { "url" },s.url))
+        fields.push(acp_field("headers",mcp_pairs(s.headers,acp)))
+    }
+    acp_obj(move fields)
+}
+
+fn mcp_config_body(req: AgentRequest) -> str {
+    let fields: Vec<flesh.a2ui.JsonField> = []
+    let agy = request_driver(req)==.AgyCli
+    if mcp_enabled(req) {
+        let builtin = McpServer { id: "flesh", url: "${req.daemon_url}/mcp", headers: [KeyValueOption { key: "Authorization", value: "Bearer ${req.run_token}" }] }
+        fields.push(acp_field("flesh",server_json(builtin,false,agy)))
+    }
+    for s in req.mcp_servers { fields.push(acp_field(s.id,server_json(s,false,agy))) }
+    flesh.a2ui.json_encode_val(acp_obj([acp_field("mcpServers",acp_obj(move fields))]))
+}
+
+fn header_env_name(id: str,i: u64) -> str {
+    "FLESH_MCP_${std.enc.hex_str(id)}_$i"
+}
+
+fn codex_overrides(req: AgentRequest) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in req.mcp_servers {
+        let key = "mcp_servers.${s.id}"
+        if s.url.is_empty() {
+            out.push("$key.command=${std.json.encode(s.command)}")
+            out.push("$key.args=${std.json.encode(s.args)}")
+            let names: Vec<str> = []
+            for pair in s.env { names.push(pair.key.clone()) }
+            out.push("$key.env_vars=${std.json.encode(names)}")
+        } else {
+            out.push("$key.url=${std.json.encode(s.url)}")
+            for i in 0..s.headers.len() {
+                let name = header_env_name(s.id,i)
+                out.push("$key.env_http_headers.${std.json.encode(s.headers[i].key)}=${std.json.encode(name)}")
+            }
+        }
+    }
+    let tier = model_option(req.model_options,"service_tier")
+    if tier=="fast" || tier=="flex" { out.push("service_tier=${std.json.encode(tier)}") }
+    out
+}
+
+fn mcp_private_env(req: AgentRequest) -> Vec<AcpEnvVar> {
+    let out: Vec<AcpEnvVar> = []
+    for s in req.mcp_servers {
+        for p in s.env { out.push(AcpEnvVar { name: p.key.clone(), value: p.value.clone(), sensitive: s.sensitive_keys.contains(p.key) }) }
+        for i in 0..s.headers.len() {
+            out.push(AcpEnvVar { name: header_env_name(s.id,i), value: s.headers[i].value.clone(), sensitive: s.sensitive_keys.contains(s.headers[i].key) })
+        }
+    }
+    out
+}
+
+fn redact_run(req: AgentRequest,text: str) -> str {
+    acp_redact(acp_redact(redact_token(text,req.run_token),req.acp_env),mcp_private_env(req))
+}
+
+pub const MCP_INIT: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"flesh","version":"1"}}}"#
+pub const MCP_READY: str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+pub const MCP_LIST: str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#
+
+pub fn mcp_probe_count(frame: flesh.a2ui.JsonVal) -> Option<u64> {
+    if jv_obj_u64(frame,"id")!=2 { return .None }
+    let .Arr(tools) = acp_sub(acp_sub(frame,"result"),"tools") else { return .None }
+    .Some(tools.len())
+}
+
+pub fn mcp_probe_stdio(server: McpServer,env: Vec<(str,str)>) -> Option<u64> needs { std.sys.Process,std.sys.Clock } {
+    let extra: Vec<AcpEnvVar> = []
+    for pair in server.env { extra.push(AcpEnvVar { name: pair.key.clone(), value: pair.value.clone() }) }
+    let child = acp_spawn(server.command,server.args,acp_child_env(env,extra),"") ?? return .None
+    defer std.sys.IoChild.abort(move child)
+    let pipe = acp_pipe_new()
+    let turn = AcpTurn { parser: stream_parser_new(.Claude), mcp_probe: true, outbox: [MCP_INIT] }
+    let start = std.sys.Clock.now()
+    let ready = false
+    while !pipe.eof && !pipe.write_failed && std.sys.Clock.now()-start<5000000000 {
+        acp_pump(mut child,mut pipe,mut turn)
+        for frame in turn.client_requests {
+            if !ready && jv_obj_u64(frame,"id")==1 && acp_is_obj(acp_sub(frame,"result")) {
+                ready = true
+                turn.outbox = [MCP_READY,MCP_LIST]
+            } else if ready && jv_obj_u64(frame,"id")==2 { return mcp_probe_count(frame) }
+        }
+        turn.client_requests = []
+    }
+    .None
+}

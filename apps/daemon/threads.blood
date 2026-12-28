@@ -1,0 +1,153 @@
+namespace flesh.daemon
+
+const ROUTE_BOOTSTRAP: u32 = 145
+const ROUTE_EVENTS: u32 = 146
+const ROUTE_REPLAY: u32 = 147
+const ROUTE_MESH_EVENTS: u32 = 148
+const ROUTE_THREADS: u32 = 149
+const ROUTE_THREAD_CREATE: u32 = 150
+const ROUTE_THREAD_FORK: u32 = 151
+const ROUTE_THREAD_ORGANIZE: u32 = 152
+const ROUTE_MESSAGES: u32 = 153
+
+fn query_args(req: http.Request) -> flesh.a2ui.JsonVal {
+    let v = flesh.a2ui.json_empty_obj()
+    let pairs = http.parse_query_pairs(std.text.from_utf8_slice(req.query()) ?? "") ?? []
+    for pair in pairs {
+        let (key,value) = pair.clone()
+        v = flesh.a2ui.json_obj_set(move v,key,.Str(value))
+    }
+    v
+}
+
+fn arg(a: flesh.a2ui.JsonVal, key: str) -> str {
+    if flesh.a2ui.json_get_path(a,"/$key") is .Some(v) { return flesh.a2ui.json_val_display(v) }
+    ""
+}
+
+fn flag_matches(a: flesh.a2ui.JsonVal, key: str, value: bool) -> bool {
+    let s = arg(a,key)
+    s.is_empty() || s == "$value" || s == (if value { "1" } else { "0" })
+}
+
+// Public thread metadata excludes agent transcripts, checkout state payloads,
+// native session identifiers and A2UI. Bootstrap returns the selected workspace.
+fn thread_info(t: flesh.store.Thread) -> flesh.store.Thread {
+    let out = t.clone()
+    out.agent_json = .None
+    out.goal_json = .None
+    out.a2ui_jsonl = ""
+    out.curation = "{}"
+    out
+}
+
+fn list_threads(c: DbCommand, now: i64) -> DbReply needs { sql.Db } fails { sql.Error } {
+    let a = c.args
+    let project = if c.scope_id.is_empty() { arg(a,"project_id") } else { c.scope_id.clone() }
+    let status = arg(a,"status")
+    let q = arg(a,"q")
+    let rows = sql"SELECT * FROM threads WHERE ($project='' OR project_id=$project) AND ($status='' OR status=$status) AND ($q='' OR instr(lower(title),lower($q))>0 OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id=threads.id AND instr(lower(m.text),lower($q))>0)) ORDER BY pinned DESC,last_activity_at DESC,id".query_as<flesh.store.Thread>()?
+    let threads: Vec<flesh.store.Thread> = []
+    for t in rows {
+        if flesh.agents.permission_rank(t.permission_ceiling)>flesh.agents.permission_rank(c.ceiling) { continue }
+        if flag_matches(a,"settled",t.settled_at.is_some()) && flag_matches(a,"archived",t.archived_at.is_some())
+            && flag_matches(a,"snoozed",(t.snoozed_until ?? 0) > now) {
+            threads.push(thread_info(t))
+        }
+    }
+    DbReply { json: "{\"threads\":${std.json.encode(threads)}}" }
+}
+
+fn read_messages(a: flesh.a2ui.JsonVal, t: flesh.store.Thread) -> DbReply needs { sql.Db } fails { sql.Error } {
+    let id = t.id
+    let after = arg(a,"after_id")
+    let before = arg(a,"before_id")
+    if !after.is_empty() && !before.is_empty() { return db_error(400,"choose one cursor") }
+    let limit = std.num.clamp(std.num.parse_i64(arg(a,"limit")) ?? 50,1,200)
+    let cursor = if after.is_empty() { before } else { after.clone() }
+    let row = if cursor.is_empty() { 0i64 } else {
+        sql"SELECT rowid FROM messages WHERE thread_id=$id AND id=$cursor".scalar_opt<i64>()? ?? return db_error(400,"unknown cursor")
+    }
+    let rows = if !after.is_empty() {
+        sql"SELECT * FROM messages WHERE thread_id=$id AND rowid>$row ORDER BY rowid LIMIT $limit".query_as<flesh.store.Message>()?
+    } else {
+        sql"SELECT * FROM (SELECT rowid AS pos,* FROM messages WHERE thread_id=$id AND ($row=0 OR rowid<$row) ORDER BY rowid DESC LIMIT $limit) ORDER BY pos".query_as<flesh.store.Message>()?
+    }
+    let next = if rows.is_empty() { after } else { rows[rows.len()-1].id.clone() }
+    DbReply { json: "{\"thread\":${std.json.encode(thread_info(t))},\"messages\":${std.json.encode(rows)},\"after_id\":${std.json.encode(next)}}" }
+}
+
+fn thread_result(t: flesh.store.Thread) -> DbReply {
+    DbReply { json: "{\"thread\":${std.json.encode(thread_info(t))}}", thread: t.id.clone(), event: "thread_update" }
+}
+
+fn thread_command(c: DbCommand, now: i64) -> DbReply needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let a = c.args
+    let title = arg(a,"title").trim()
+    let route = c.route
+    if route == ROUTE_THREADS { return list_threads(c,now)? }
+    if route == ROUTE_THREAD_CREATE {
+        let project = if c.scope_id.is_empty() { arg(a,"project_id") } else { c.scope_id.clone() }
+        let .Some(p) = flesh.store.Project.find(project)? else { return db_error(404,"unknown project") }
+        let isolation = arg(a,"isolation")
+        if isolation != "" && isolation != "shared" && isolation != "worktree" { return db_error(400,"invalid isolation") }
+        let base = arg(a,"base_ref")
+        let branch = arg(a,"branch")
+        if base.starts_with("-") || branch.starts_with("-") || base.contains("\u{0}") || branch.contains("\u{0}") { return db_error(400,"invalid git ref") }
+        let id = db_uuid()?
+        let t = flesh.store.Thread {
+            id: id.clone(), project_id: project, title: if title.is_empty() { p.name } else { title },
+            permission_ceiling: c.ceiling.clone(),
+            isolation: if isolation.is_empty() { "shared" } else { isolation.clone() },
+            worktree_pending: isolation == "worktree", base_ref: base, branch,
+            harness: arg(a,"harness"), model: arg(a,"model"), created_at: now, last_activity_at: now
+        }
+        let _ = flesh.store.Thread.insert(t)?
+        return thread_result(t)
+    }
+    let id = if route == ROUTE_THREAD_FORK { arg(a,"from_thread_id") } else { arg(a,"thread_id") }
+    let .Some(t) = flesh.store.Thread.find(id)? else { return db_error(404,"unknown thread") }
+    if !c.scope_id.is_empty() && t.project_id != c.scope_id { return db_error(403,"outside project") }
+    if flesh.agents.permission_rank(t.permission_ceiling)>flesh.agents.permission_rank(c.ceiling) { return db_error(403,"outside permission ceiling") }
+    if route == ROUTE_MESSAGES { return read_messages(a,t)? }
+    if route == ROUTE_THREAD_FORK {
+        let turn = arg(a,"from_turn_id")
+        let cutoff = if turn.is_empty() { std.i64.MAX } else {
+            sql"SELECT m.rowid FROM messages m LEFT JOIN runs r ON r.id=m.run_id WHERE m.thread_id=$id AND (m.id=$turn OR r.turn_id=$turn) ORDER BY m.rowid DESC LIMIT 1".scalar_opt<i64>()? ?? return db_error(404,"unknown turn")
+        }
+        let child = flesh.store.Thread {
+            id: db_uuid()?, project_id: t.project_id, parent_thread_id: .Some(id.clone()),
+            title: if title.is_empty() { "Fork of ${t.title}" } else { title },
+            forked_from_turn_id: if turn.is_empty() { .None } else { .Some(turn) },
+            depth: t.depth+1, permission_ceiling: flesh.agents.clamp_permission_mode(t.permission_ceiling,c.ceiling), harness: t.harness, model: t.model,
+            effort: t.effort, a2ui_jsonl: t.a2ui_jsonl, a2ui_rev: t.a2ui_rev, curation: t.curation,
+            created_at: now, last_activity_at: now
+        }
+        let _ = flesh.store.Thread.insert(child)?
+        let _ = sql"INSERT INTO messages(id,thread_id,role,agent,model,text,meta_json,created_at) SELECT ${child.id} || '/' || rowid,${child.id},role,agent,model,text,meta_json,created_at FROM messages WHERE thread_id=$id AND rowid<=$cutoff ORDER BY rowid".exec()?
+        return thread_result(child)
+    }
+    if route == ROUTE_THREAD_ORGANIZE {
+        let action = arg(a,"action")
+        match action {
+            "pin" | "unpin" => flesh.store.pin(id,action=="pin")?
+            "snooze" => {
+                let until = std.num.parse_i64(arg(a,"snoozed_until")) ?? return db_error(400,"expected Unix milliseconds")
+                if until <= now { return db_error(400,"snooze must end in the future") }
+                flesh.store.snooze(id,.Some(until))?
+            }
+            "unsnooze" => flesh.store.snooze(id,.None)?
+            "settle" => {
+                if t.status=="running" || t.status=="queued" { return db_error(409,"thread busy") }
+                flesh.store.settle(id,now)?
+            }
+            "unsettle" => { let _ = sql"UPDATE threads SET settled_at=NULL,status=CASE WHEN status='settled' THEN 'idle' ELSE status END WHERE id=$id".exec()? }
+            "archive" | "unarchive" => flesh.store.archive(id,if action=="archive" { .Some(now) } else { .None })?
+            "mark_unread" => flesh.store.unread(id,std.num.max(t.unread_count,1))?
+            "rename" if !title.is_empty() => { let _ = sql"UPDATE threads SET title=$title WHERE id=$id".exec()? }
+            _ => return db_error(400,"invalid action or title")
+        }
+        return thread_result(flesh.store.Thread.find(id)? ?? t)
+    }
+    db_error(400,"unsupported command")
+}

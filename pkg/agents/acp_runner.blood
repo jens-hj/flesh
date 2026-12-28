@@ -33,6 +33,7 @@ pub enum AcpStep {
     SetModel
     SetModelLegacy
     SetMode
+    SetOption
     Prompt
     Done
     Failed
@@ -68,15 +69,27 @@ struct AcpTool {
 }
 
 pub struct AcpTurn {
+    pub meta: AcpSessionMeta = AcpSessionMeta {}
+    replay: str = ""
+    claude: bool = false
+    mcp_probe: bool = false
+    images: Vec<flesh.a2ui.JsonVal> = []
+    requested: Vec<KeyValueOption> = []
+    workspace_dirs: Vec<str> = []
+    mcp_servers: Vec<McpServer> = []
+    client_requests: Vec<flesh.a2ui.JsonVal> = []
+    pending_ops: Vec<AcpPending> = []
     pub step: AcpStep = AcpStep.Initialize
     pub parser: StreamParserState
     /// Encoded frames waiting to be written, without the trailing newline
     pub outbox: Vec<str> = []
     pub permissions: Vec<AcpPermission> = []
-    pub session_id: str = ""
     pub stop_reason: str = ""
     pub error: str = ""
     pub cancelling: bool = false
+    daemon_url: str = ""
+    run_token: str = ""
+    private_env: Vec<AcpEnvVar> = []
     cwd: str = ""
     prompt: str = ""
     model: str = ""
@@ -87,22 +100,12 @@ pub struct AcpTurn {
     probe: bool = false
     /// Start over in a new session when the old one cannot be restored
     fresh_fallback: bool = false
-    /// Id of the one request in flight
-    last_id: i64 = 0
     protocol_version: u64 = 0
     agent_name: str = ""
     agent_version: str = ""
     auth_methods: Vec<str> = []
     /// Auth method whose environment variables this provider sets
     env_auth_id: str = ""
-    can_resume: bool = false
-    can_load: bool = false
-    models: Vec<ModelOption> = []
-    current_model: str = ""
-    model_config_id: str = ""
-    modes: Vec<str> = []
-    current_mode: str = ""
-    mode_config_id: str = ""
     commands: Vec<str> = []
     tools: Vec<AcpTool> = []
     denied: bool = false
@@ -129,10 +132,10 @@ fn acp_obj(move fields: Vec<flesh.a2ui.JsonField>) -> flesh.a2ui.JsonVal {
 
 fn acp_request(mut t: AcpTurn, step: AcpStep, method: str, move params: flesh.a2ui.JsonVal) {
     t.step = step
-    t.last_id += 1i64
+    t.meta.last_id += 1i64
     t.outbox.push(flesh.a2ui.json_encode_val(acp_obj([
         acp_str_field("jsonrpc", "2.0")
-        acp_field("id", flesh.a2ui.json_int(t.last_id))
+        acp_field("id", flesh.a2ui.json_int(t.meta.last_id))
         acp_str_field("method", method)
         acp_field("params", move params)
     ])))
@@ -162,12 +165,12 @@ fn acp_turn_start(move t: AcpTurn) -> AcpTurn {
         acp_field("protocolVersion", flesh.a2ui.json_int(ACP_VERSION))
         acp_field("clientCapabilities", acp_obj([
             acp_field("fs", acp_obj([
-                acp_field("readTextFile", flesh.a2ui.json_bool(false))
-                acp_field("writeTextFile", flesh.a2ui.json_bool(false))
+                acp_field("readTextFile", flesh.a2ui.json_bool(true))
+                acp_field("writeTextFile", flesh.a2ui.json_bool(true))
             ]))
-            acp_field("terminal", flesh.a2ui.json_bool(false))
+            acp_field("terminal", flesh.a2ui.json_bool(true))
         ]))
-        acp_field("clientInfo", acp_obj([acp_str_field("name", "flesh"), acp_str_field("version", "0.1.7")]))
+        acp_field("clientInfo", acp_obj([acp_str_field("name", "flesh"), acp_str_field("version", DAEMON_VERSION)]))
     ]))
     t
 }
@@ -181,8 +184,18 @@ fn acp_env_names(env: Vec<AcpEnvVar>) -> Vec<str> {
 }
 
 pub fn acp_turn_new(req: AgentRequest) -> AcpTurn {
-    acp_turn_start(AcpTurn {
+    acp_turn_start(acp_turn_for(req))
+}
+
+fn acp_turn_for(req: AgentRequest) -> AcpTurn {
+    AcpTurn {
         parser: stream_parser_for(req)
+        daemon_url: req.daemon_url.clone()
+        run_token: req.run_token.clone()
+        private_env: req.acp_env.clone()
+        mcp_servers: req.mcp_servers.clone()
+        workspace_dirs: req.workspace_dirs.clone()
+        requested: req.model_options.clone()
         cwd: req.cwd.clone()
         prompt: compose_prompt(req)
         model: req.model.clone()
@@ -190,7 +203,7 @@ pub fn acp_turn_new(req: AgentRequest) -> AcpTurn {
         resume_id: req.session_id.trim()
         auth_method_id: req.acp_auth_method_id.trim()
         env_names: acp_env_names(req.acp_env)
-    })
+    }
 }
 
 fn acp_fail(mut t: AcpTurn, msg: str) {
@@ -198,9 +211,21 @@ fn acp_fail(mut t: AcpTurn, msg: str) {
     t.error = msg.clone()
 }
 
-fn acp_session_params(cwd: str, session_id: str) -> flesh.a2ui.JsonVal {
-    let none: Vec<flesh.a2ui.JsonVal> = []
-    let fields: Vec<flesh.a2ui.JsonField> = [acp_str_field("cwd", cwd), acp_field("mcpServers", flesh.a2ui.JsonVal.Arr(move none))]
+fn acp_session_params(t: AcpTurn, session_id: str) -> flesh.a2ui.JsonVal {
+    let servers: Vec<flesh.a2ui.JsonVal> = []
+    if t.meta.can_http_mcp && !t.daemon_url.is_empty() && !t.run_token.is_empty() {
+        let auth = acp_obj([acp_str_field("name", "Authorization"), acp_str_field("value", "Bearer ${t.run_token}")])
+        servers.push(acp_obj([
+            acp_str_field("type", "http")
+            acp_str_field("name", "flesh")
+            acp_str_field("url", "${t.daemon_url}/mcp")
+            acp_field("headers", flesh.a2ui.JsonVal.Arr([move auth]))
+        ]))
+    }
+    for s in t.mcp_servers {
+        if s.url.is_empty() || t.meta.can_http_mcp { servers.push(server_json(s,true,false)) }
+    }
+    let fields: Vec<flesh.a2ui.JsonField> = [acp_str_field("cwd", t.cwd), acp_field("mcpServers", flesh.a2ui.JsonVal.Arr(move servers))]
     if !session_id.is_empty() { fields.push(acp_str_field("sessionId", session_id)) }
     acp_obj(move fields)
 }
@@ -210,13 +235,13 @@ fn acp_authenticate(mut t: AcpTurn, method_id: str) {
 }
 
 fn acp_open_session(mut t: AcpTurn) {
-    if !t.resume_id.is_empty() && t.can_resume {
-        acp_request(mut t, AcpStep.Resume, "session/resume", acp_session_params(t.cwd, t.resume_id))
-    } else if !t.resume_id.is_empty() && t.can_load {
-        acp_request(mut t, AcpStep.Load, "session/load", acp_session_params(t.cwd, t.resume_id))
+    if !t.resume_id.is_empty() && t.meta.can_resume {
+        acp_request(mut t, AcpStep.Resume, "session/resume", acp_session_params(t, t.resume_id))
+    } else if !t.resume_id.is_empty() && t.meta.can_load {
+        acp_request(mut t, AcpStep.Load, "session/load", acp_session_params(t, t.resume_id))
     } else {
         t.resume_id = ""
-        acp_request(mut t, AcpStep.NewSession, "session/new", acp_session_params(t.cwd, ""))
+        acp_request(mut t, AcpStep.NewSession, "session/new", acp_session_params(t, ""))
     }
 }
 
@@ -243,9 +268,11 @@ fn acp_on_initialized(mut t: AcpTurn, res: flesh.a2ui.JsonVal) {
     if t.agent_name.is_empty() { t.agent_name = jv_obj_str(info, "name") }
     t.agent_version = jv_obj_str(info, "version")
     let caps = acp_sub(res, "agentCapabilities")
-    t.can_load = jv_obj_bool(caps, "loadSession")
+    t.meta.can_image = jv_obj_bool(acp_sub(caps,"promptCapabilities"),"image")
+    t.meta.can_load = jv_obj_bool(caps, "loadSession")
+    t.meta.can_http_mcp = jv_obj_bool(acp_sub(caps, "mcpCapabilities"), "http")
     let resume = acp_sub(acp_sub(caps, "sessionCapabilities"), "resume")
-    t.can_resume = acp_is_obj(resume) || flesh.a2ui.json_val_bool(resume, false)
+    t.meta.can_resume = acp_is_obj(resume) || flesh.a2ui.json_val_bool(resume, false)
     for m in acp_items(res, "authMethods") {
         let id = jv_obj_str(m, "id")
         if id.is_empty() { continue }
@@ -292,27 +319,36 @@ fn acp_read_session_config(mut t: AcpTurn, res: flesh.a2ui.JsonVal) {
         let id = jv_obj_str(opt, "id")
         let category = jv_obj_str(opt, "category")
         if category.is_empty() { category = id.clone() }
-        if category == "model" && t.model_config_id.is_empty() {
-            t.model_config_id = id
-            t.current_model = jv_obj_str(opt, "currentValue")
-            for c in acp_choices(opt) { acp_push_model(mut t.models, jv_obj_str(c, "value"), jv_obj_str(c, "name")) }
-        } else if category == "mode" && t.mode_config_id.is_empty() {
-            t.mode_config_id = id
-            t.current_mode = jv_obj_str(opt, "currentValue")
-            for c in acp_choices(opt) { t.modes.push(jv_obj_str(c, "value")) }
+        if category == "model" {
+            t.meta.models = []
+            t.meta.model_config_id = id
+            t.meta.current_model = jv_obj_str(opt, "currentValue")
+            for c in acp_choices(opt) { acp_push_model(mut t.meta.models, jv_obj_str(c, "value"), jv_obj_str(c, "name")) }
+        } else if category == "mode" {
+            t.meta.modes = []
+            t.meta.mode_config_id = id
+            t.meta.current_mode = jv_obj_str(opt, "currentValue")
+            for c in acp_choices(opt) { t.meta.modes.push(jv_obj_str(c, "value")) }
+        } else if category!="model" && category!="mode" && !id.is_empty() {
+            let schema = ModelOptionSchema { key: id.clone(), label: jv_obj_str(opt,"name"), current_value: jv_obj_str(opt,"currentValue") }
+            for c in acp_choices(opt) { schema.choices.push(ModelOptionChoice { value: jv_obj_str(c,"value"), label: jv_obj_str(c,"name") }) }
+            if !schema.choices.is_empty() {
+                t.meta.options = t.meta.options.filter { old => old.key!=id }
+                t.meta.options.push(move schema)
+            }
         }
     }
     let models = acp_sub(res, "models")
-    if t.models.is_empty() {
-        t.current_model = jv_obj_str(models, "currentModelId")
-        for m in acp_items(models, "availableModels") { acp_push_model(mut t.models, jv_obj_str(m, "modelId"), jv_obj_str(m, "name")) }
+    if t.meta.models.is_empty() && acp_is_obj(models) {
+        t.meta.current_model = jv_obj_str(models, "currentModelId")
+        for m in acp_items(models, "availableModels") { acp_push_model(mut t.meta.models, jv_obj_str(m, "modelId"), jv_obj_str(m, "name")) }
     }
     let modes = acp_items(acp_sub(res, "modes"), "availableModes")
     if !modes.is_empty() {
-        t.mode_config_id = ""
-        t.current_mode = jv_obj_str(acp_sub(res, "modes"), "currentModeId")
-        t.modes = []
-        for m in modes { t.modes.push(jv_obj_str(m, "id")) }
+        t.meta.mode_config_id = ""
+        t.meta.current_mode = jv_obj_str(acp_sub(res, "modes"), "currentModeId")
+        t.meta.modes = []
+        for m in modes { t.meta.modes.push(jv_obj_str(m, "id")) }
     }
 }
 
@@ -330,6 +366,7 @@ fn acp_mode_key(id: str) -> str {
 /// agent's asking `default`, so a resumed session never keeps a looser mode from an earlier turn.
 pub fn acp_match_mode(modes: Vec<str>, permission_mode: str) -> Option<str> {
     let wanted: Vec<str> = match permission_mode {
+        "supervised" => ["default","ask","plan"]
         "accept-edits" => ["acceptedits", "autoedit", "default"]
         "auto" => ["auto", "acceptedits", "autoedit"]
         "full-access" => ["fullaccess", "bypasspermissions", "yolo"]
@@ -345,46 +382,55 @@ pub fn acp_match_mode(modes: Vec<str>, permission_mode: str) -> Option<str> {
 
 fn acp_set_config(mut t: AcpTurn, step: AcpStep, config_id: str, value: str) {
     acp_request(mut t, step, "session/set_config_option", acp_obj([
-        acp_str_field("sessionId", t.session_id)
+        acp_str_field("sessionId", t.meta.session_id)
         acp_str_field("configId", config_id)
         acp_str_field("value", value)
     ]))
 }
 
 fn acp_choose_model(mut t: AcpTurn) {
-    if t.model.is_empty() || t.model == t.current_model {
+    if t.model.is_empty() || t.model == t.meta.current_model {
         acp_choose_mode(mut t)
         return
     }
-    let config_id = if t.model_config_id.is_empty() { "model" } else { t.model_config_id.clone() }
+    let config_id = if t.meta.model_config_id.is_empty() { "model" } else { t.meta.model_config_id.clone() }
     acp_set_config(mut t, AcpStep.SetModel, config_id, t.model)
 }
 
 fn acp_choose_mode(mut t: AcpTurn) {
-    let want = acp_match_mode(t.modes, t.permission_mode) ?? ""
-    if want.is_empty() || want == t.current_mode {
+    let want = acp_match_mode(t.meta.modes, t.permission_mode) ?? ""
+    if want.is_empty() || want == t.meta.current_mode {
         acp_send_prompt(mut t)
-    } else if !t.mode_config_id.is_empty() {
-        acp_set_config(mut t, AcpStep.SetMode, t.mode_config_id, want)
+    } else if !t.meta.mode_config_id.is_empty() {
+        acp_set_config(mut t, AcpStep.SetMode, t.meta.mode_config_id, want)
     } else {
         acp_request(mut t, AcpStep.SetMode, "session/set_mode", acp_obj([
-            acp_str_field("sessionId", t.session_id)
+            acp_str_field("sessionId", t.meta.session_id)
             acp_str_field("modeId", want)
         ]))
     }
 }
 
 fn acp_send_prompt(mut t: AcpTurn) {
+    for i in 0..t.meta.options.len() {
+        let value = model_option(t.requested,t.meta.options[i].key)
+        if value.is_empty() || value==t.meta.options[i].current_value { continue }
+        if (t.meta.options[i].choices.filter { c => c.value==value }).is_empty() { continue }
+        t.meta.options[i].current_value = value.clone()
+        acp_set_config(mut t,.SetOption,t.meta.options[i].key,value)
+        return
+    }
     let blocks: Vec<flesh.a2ui.JsonVal> = [acp_obj([acp_str_field("type", "text"), acp_str_field("text", t.prompt)])]
+    if t.meta.can_image { for image in t.images { blocks.push(image.clone()) } }
     acp_request(mut t, AcpStep.Prompt, "session/prompt", acp_obj([
-        acp_str_field("sessionId", t.session_id)
+        acp_str_field("sessionId", t.meta.session_id)
         acp_field("prompt", flesh.a2ui.JsonVal.Arr(move blocks))
     ]))
 }
 
 fn acp_on_session(mut t: AcpTurn, res: flesh.a2ui.JsonVal) {
-    t.session_id = if t.step == AcpStep.NewSession { jv_obj_str(res, "sessionId") } else { t.resume_id.clone() }
-    if t.session_id.is_empty() {
+    t.meta.session_id = if t.step == AcpStep.NewSession { jv_obj_str(res, "sessionId") } else { t.resume_id.clone() }
+    if t.meta.session_id.is_empty() {
         acp_fail(mut t, "The agent returned no session id")
         return
     }
@@ -419,8 +465,15 @@ fn acp_on_result(mut t: AcpTurn, res: flesh.a2ui.JsonVal) {
         AcpStep.Initialize => acp_on_initialized(mut t, res)
         AcpStep.Authenticate => acp_open_session(mut t)
         AcpStep.Resume | AcpStep.Load | AcpStep.NewSession => acp_on_session(mut t, res)
-        AcpStep.SetModel | AcpStep.SetModelLegacy => acp_choose_mode(mut t)
-        AcpStep.SetMode => acp_send_prompt(mut t)
+        AcpStep.SetModel | AcpStep.SetModelLegacy => {
+            t.meta.current_model = t.model.clone()
+            acp_choose_mode(mut t)
+        }
+        AcpStep.SetMode => {
+            t.meta.current_mode = acp_match_mode(t.meta.modes,t.permission_mode) ?? ""
+            acp_send_prompt(mut t)
+        }
+        AcpStep.SetOption => acp_send_prompt(mut t)
         AcpStep.Prompt => acp_on_prompt_done(mut t, res)
         AcpStep.Done | AcpStep.Failed => {}
     }
@@ -457,8 +510,8 @@ fn acp_on_error(mut t: AcpTurn, err: flesh.a2ui.JsonVal) {
             if code == ACP_ERR_METHOD { acp_open_session(mut t) } else { acp_fail(mut t, "ACP authentication with '${t.auth_method_id}' failed: $msg") }
         }
         AcpStep.Resume | AcpStep.Load => {
-            if step == AcpStep.Resume && t.can_load {
-                t.can_resume = false
+            if step == AcpStep.Resume && t.meta.can_load {
+                t.meta.can_resume = false
                 acp_open_session(mut t)
             } else if t.fresh_fallback {
                 t.resume_id = ""
@@ -471,9 +524,9 @@ fn acp_on_error(mut t: AcpTurn, err: flesh.a2ui.JsonVal) {
         AcpStep.NewSession => acp_fail(mut t, "The agent could not start a session: $msg")
         AcpStep.SetModel => {
             // Without a model option the value was a guess, so the older method decides
-            if code == ACP_ERR_METHOD || t.model_config_id.is_empty() {
+            if code == ACP_ERR_METHOD || t.meta.model_config_id.is_empty() {
                 acp_request(mut t, AcpStep.SetModelLegacy, "session/set_model", acp_obj([
-                    acp_str_field("sessionId", t.session_id)
+                    acp_str_field("sessionId", t.meta.session_id)
                     acp_str_field("modelId", t.model)
                 ]))
             } else {
@@ -494,6 +547,7 @@ fn acp_on_error(mut t: AcpTurn, err: flesh.a2ui.JsonVal) {
                 acp_fail(mut t, "The agent rejected model '${t.model}': $msg")
             }
         }
+        AcpStep.SetOption => acp_fail(mut t,"Agent rejected the model option: $msg")
         AcpStep.SetMode => {
             // Never run in a looser mode than the user picked
             if t.permission_mode == "auto" || t.permission_mode == "full-access" {
@@ -555,14 +609,28 @@ pub fn acp_turn_cancel(mut t: AcpTurn) {
     t.outbox.push(flesh.a2ui.json_encode_val(acp_obj([
         acp_str_field("jsonrpc", "2.0")
         acp_str_field("method", "session/cancel")
-        acp_field("params", acp_obj([acp_str_field("sessionId", t.session_id)]))
+        acp_field("params", acp_obj([acp_str_field("sessionId", t.meta.session_id)]))
     ])))
     for p in t.permissions.clone() { acp_reply_permission(mut t, p.rpc_id, .None) }
     t.permissions = []
+    for frame in move std.mem.replace(mut t.client_requests,[]) {
+        client_error(mut t,acp_sub(frame,"id"),-32001,"Cancelled")
+    }
+    for op in move std.mem.replace(mut t.pending_ops,[]) {
+        client_error(mut t,acp_sub(op.frame,"id"),-32001,"Cancelled")
+    }
+}
+
+fn cancel_terminals(mut t: AcpTurn,mut terms: Vec<AcpTerminal>) needs { std.sys.Process } {
+    for term in move std.mem.replace(mut terms,Vec.new_linear<AcpTerminal>()) {
+        for waiter in term.waiters { acp_reply(mut t,waiter,"result",terminal_exit(137)) }
+        close_terminal(move term)
+    }
 }
 
 fn acp_on_permission(mut t: AcpTurn, id: flesh.a2ui.JsonVal, params: flesh.a2ui.JsonVal) {
-    if t.step != AcpStep.Prompt || t.cancelling {
+    let session_id = jv_obj_str(params,"sessionId")
+    if t.step != AcpStep.Prompt || t.cancelling || (!session_id.is_empty() && session_id!=t.meta.session_id) {
         acp_reply_permission(mut t, id, .None)
         return
     }
@@ -708,6 +776,7 @@ fn acp_on_usage(mut t: AcpTurn, update: flesh.a2ui.JsonVal) {
     let live = t.step == AcpStep.Prompt
     if jv_obj_get(update, "cost") is .Some(cost) {
         let amount = jv_obj_f64(cost, "amount")
+        t.meta.cumulative_cost = amount
         if !live || !t.cost_base_known {
             t.cost_base = amount
             t.cost_base_known = true
@@ -725,9 +794,17 @@ fn acp_on_usage(mut t: AcpTurn, update: flesh.a2ui.JsonVal) {
 
 fn acp_on_update(mut t: AcpTurn, params: flesh.a2ui.JsonVal) {
     let sid = jv_obj_str(params, "sessionId")
-    if !sid.is_empty() && !t.session_id.is_empty() && sid != t.session_id { return }
+    if !sid.is_empty() && !t.meta.session_id.is_empty() && sid != t.meta.session_id { return }
     let update = acp_sub(params, "update")
     let what = jv_obj_str(update, "sessionUpdate")
+    if what=="current_mode_update" {
+        t.meta.current_mode = jv_obj_str(update,"currentModeId")
+        return
+    }
+    if what=="config_option_update" {
+        acp_read_session_config(mut t,update)
+        return
+    }
     if what == "usage_update" {
         acp_on_usage(mut t, update)
         return
@@ -775,6 +852,12 @@ pub fn acp_turn_feed_line(mut t: AcpTurn, line: str) {
             if method == "session/update" { acp_on_update(mut t, params) }
         } else if method == "session/request_permission" {
             acp_on_permission(mut t, id, params)
+        } else if method=="fs/read_text_file" || method=="fs/write_text_file" || method.starts_with("terminal/") {
+            if t.cancelling && (method=="terminal/kill" || method=="terminal/release") && jv_obj_str(params,"sessionId")==t.meta.session_id {
+                acp_reply(mut t,id,"result",acp_obj([]))
+            } else if t.step!=.Prompt || t.cancelling || jv_obj_str(params,"sessionId")!=t.meta.session_id {
+                client_error(mut t,id,-32602,"Invalid session")
+            } else { t.client_requests.push(frame.clone()) }
         } else {
             acp_reply(mut t, id, "error", acp_obj([
                 acp_field("code", flesh.a2ui.json_int(ACP_ERR_METHOD))
@@ -783,7 +866,7 @@ pub fn acp_turn_feed_line(mut t: AcpTurn, line: str) {
         }
         return
     }
-    if !has_id || flesh.a2ui.json_val_display(id) != "${t.last_id}" { return }
+    if !has_id || flesh.a2ui.json_val_display(id) != "${t.meta.last_id}" { return }
     if jv_obj_get(frame, "error") is .Some(err) {
         if acp_is_obj(err) {
             acp_on_error(mut t, err)
@@ -833,6 +916,9 @@ fn acp_redact(text: str, env: Vec<AcpEnvVar>) -> str {
     for i in 0..env.len() {
         if (env[i].sensitive || env_name_is_sensitive(env[i].name)) && env[i].value.len() >= 4u64 {
             out = out.replace(env[i].value, "[redacted]")
+            if env[i].value.starts_with("Bearer ") && env[i].value.len()>=11 {
+                out = out.replace(env[i].value[7..env[i].value.len()],"[redacted]")
+            }
         }
     }
     out
@@ -900,7 +986,18 @@ fn acp_feed_bytes(mut pipe: AcpPipe, mut t: AcpTurn, bytes: [u8]) {
         if bytes[i] != 10u8 { continue }
         if !pipe.skipping {
             pipe.line.push_bytes(bytes[from..i])
-            acp_turn_feed_line(mut t, std.text.from_utf8_lossy(pipe.line.view_of()))
+            let clean = std.text.from_utf8_lossy(pipe.line.view_of())
+            if t.mcp_probe {
+                if (try flesh.a2ui.parse_json_val(clean)).ok() is .Some(json) { t.client_requests.push(json) }
+            } else if t.claude {
+                let frame = flesh.a2ui.parse_json_val(clean) ?? flesh.a2ui.JsonVal.Null
+                if !t.replay.is_empty() {
+                    if jv_obj_str(frame,"type")=="user" && jv_obj_str(frame,"uuid")==t.replay { t.replay = "" }
+                } else if t.step!=.Done {
+                    stream_parser_feed_line(mut t.parser,clean)
+                    if jv_obj_str(frame,"type")=="result" { t.step = .Done }
+                }
+            } else { acp_turn_feed_line(mut t,clean) }
         }
         pipe.line.clear()
         pipe.skipping = false
@@ -981,7 +1078,7 @@ fn acp_step_name(step: AcpStep) -> str {
         AcpStep.Load => "session/load"
         AcpStep.NewSession => "session/new"
         AcpStep.SetModel | AcpStep.SetModelLegacy => "the model change"
-        AcpStep.SetMode => "the mode change"
+        AcpStep.SetMode | AcpStep.SetOption => "the mode change"
         _ => "session/prompt"
     }
 }
@@ -1003,12 +1100,14 @@ fn run_acp(
     req: AgentRequest,
     base_env: Vec<(str, str)>,
     fresh_fallback: bool,
+    spawned: u32 -> (),
     superseded: || -> bool,
+    steering: || -> bool,
     publish: (StreamParserState, str, bool) -> (),
     ask: AcpPermission -> (str, str),
     decision_of: str -> str,
     withdraw: str -> (),
-) -> AgentRunResult needs { std.sys.Process, std.sys.Clock } {
+) -> AgentRunResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, SessionCache } {
     let model_tag = request_model_label(req)
     let label = request_label(req)
     if superseded() {
@@ -1023,17 +1122,28 @@ fn run_acp(
         }
     }
     let run = req.clone()
+    normalize_request(mut run)
+    let session = try { open_session(run,base_env,false)? } catch { e => return acp_failed_result(req,"spawn failed: $e") }
     run.cwd = acp_abs_cwd(req.cwd, base_env)
-    let child = try {
-        acp_spawn(run.acp_command, run.acp_args, acp_child_env(base_env, run.acp_env), run.cwd)?
-    } catch {
-        e => return acp_failed_result(req, "spawn failed: $e")
+    run.acp_env = run_environment(req)
+    for entry in mcp_private_env(req) { run.acp_env.push(entry.clone()) }
+    spawned(session.child.pid())
+    if !session.meta.session_id.is_empty() && run.warm_prompt is .Some(prompt) {
+        let delta = format_chat_history_block(run.history,run.project_id,session.meta.synced,true)
+        run.prompt = if delta.is_empty() { prompt.clone() } else { "$delta\n\n$prompt" }
     }
-
-    let t = acp_turn_new(run)
+    let t = acp_turn_for(run)
+    t.images = prompt_images(req,false)
     t.fresh_fallback = fresh_fallback
     t.cost_base_known = t.resume_id.is_empty()
-    let pipe = acp_pipe_new()
+    if session.meta.session_id.is_empty() {
+        t = acp_turn_start(move t)
+    } else {
+        t.meta = session.meta.clone()
+        t.cost_base = t.meta.cumulative_cost
+        t.cost_base_known = true
+        acp_choose_model(mut t)
+    }
     let interrupted = false
     let timed_out = false
     let last = std.sys.Clock.now()
@@ -1052,10 +1162,15 @@ fn run_acp(
             if interrupted || timed_out {
                 for p in t.permissions { withdraw(p.prompt_id) }
                 if t.step != AcpStep.Prompt { break }
+                for op in t.pending_ops { withdraw(op.prompt_id) }
                 acp_turn_cancel(mut t)
+                cancel_terminals(mut t,mut session.terminals)
             }
         }
-        acp_pump(mut child, mut pipe, mut t)
+        acp_pump(mut session.child, mut session.pipe, mut t)
+        if !t.cancelling && t.step==.Prompt {
+            acp_client_tick(mut t,mut session.terminals,base_env,ask,decision_of)
+        }
         if t.parser.dirty {
             t.parser.dirty = false
             publish(t.parser, t.parser.stream_text, false)
@@ -1074,7 +1189,7 @@ fn run_acp(
         }
 
         if t.step == AcpStep.Done || t.step == AcpStep.Failed { break }
-        if pipe.eof || pipe.write_failed { break }
+        if session.pipe.eof || session.pipe.write_failed { break }
 
         let now = std.sys.Clock.now()
         let dt = now - last
@@ -1085,7 +1200,7 @@ fn run_acp(
             continue
         }
         // The user's thinking time is not the agent's
-        if t.permissions.is_empty() { active_ns += dt }
+        if t.permissions.is_empty() && t.pending_ops.is_empty() { active_ns += dt }
         step_ns = if t.step == step { step_ns + dt } else { 0u64 }
         step = t.step
         let limit = if step == AcpStep.Authenticate { ACP_AUTH_NS } else { ACP_SETUP_NS }
@@ -1096,17 +1211,30 @@ fn run_acp(
     }
 
     for p in t.permissions { withdraw(p.prompt_id) }
-    let code = acp_shutdown(move child)
+    for op in t.pending_ops { withdraw(op.prompt_id) }
+    let tail_bytes = std.text.from_utf8_lossy(session.pipe.err_tail.view_of())
+    let code: Option<i32> = if req.session_epoch!=0 && t.step==.Done && !timed_out && !session.pipe.eof && !session.pipe.write_failed &&
+        (!interrupted || (steering() && t.stop_reason=="cancelled")) {
+        session.meta = t.meta.clone()
+        session.meta.synced = project_chat_turn_count(req.history,req.project_id)+2
+        session.pipe.err_tail.clear()
+        park_session(move session)
+        Option.Some(0i32)
+    } else {
+        for term in move session.terminals { close_terminal(move term) }
+        if interrupted || timed_out { std.sys.IoChild.abort(move session.child)
+            Option.None } else { acp_shutdown(move session.child) }
+    }
     if t.step != AcpStep.Done && t.step != AcpStep.Failed && !interrupted && !timed_out { acp_fail(mut t, acp_eof_error(code)) }
     finish_all_activities(mut t.parser)
     let failed = t.step == AcpStep.Failed && !interrupted && !timed_out
     if failed { record_run_error(mut t.parser, acp_redact(t.error, run.acp_env)) }
-    let text = stream_parser_final_text(t.parser)
+    let text = acp_redact(stream_parser_final_text(t.parser),run.acp_env)
     publish(t.parser, text, true)
 
     // An agent that cannot restore sessions gets the whole conversation again next turn, and a session
     // that never opened must not be stored
-    let session_id = if t.can_resume || t.can_load { t.session_id.clone() } else { "" }
+    let session_id = if t.meta.can_resume || t.meta.can_load { t.meta.session_id.clone() } else { "" }
     if interrupted || timed_out {
         return AgentRunResult {
             ok: false
@@ -1120,7 +1248,7 @@ fn run_acp(
         }
     }
     if failed {
-        let tail = acp_redact(std.text.from_utf8_lossy(pipe.err_tail.view_of()), run.acp_env).trim()
+        let tail = acp_redact(tail_bytes, run.acp_env).trim()
         return AgentRunResult {
             ok: false
             exit_code: code ?? -1i32
@@ -1149,12 +1277,14 @@ fn run_acp(
 }
 
 /// A turn without a FLESH workspace: nobody can be asked, so permissions below auto are declined.
-fn run_acp_detached(req: AgentRequest, base_env: Vec<(str, str)>, superseded: || -> bool) -> AgentRunResult needs { std.sys.Process, std.sys.Clock } {
+fn run_acp_detached(req: AgentRequest, base_env: Vec<(str, str)>, superseded: || -> bool) -> AgentRunResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, SessionCache } {
     run_acp(
         req,
         base_env,
         false,
+        { (_pid: u32) -> () => {} },
         superseded,
+        { => false },
         { (_p: StreamParserState, _text: str, _final: bool) -> () => {} },
         { (_p: AcpPermission) -> (str, str) => ("", "denied") },
         { (_id: str) -> str => "denied" },
@@ -1166,43 +1296,30 @@ fn run_acp_detached(req: AgentRequest, base_env: Vec<(str, str)>, superseded: ||
 fn run_acp_streaming(
     req: AgentRequest,
     base_env: Vec<(str, str)>,
-    orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>,
-    agent_id: str,
-    superseded: || -> bool,
-) -> AgentRunResult needs { std.sys.Process, std.sys.Clock } {
-    // Fixed at launch: the user may open another project while this turn runs
-    let project_id = std.sync.Shared.with_mutex(orch, { o =>
-        if find_agent_idx(o.subagents, agent_id) is .Some(i) {
-            o.subagents[i].project_id.clone()
-        } else if !o.active_job_project_id.is_empty() {
-            o.active_job_project_id.clone()
-        } else {
-            orchestrator_active_profile(o).id
-        }
-    })
-    let label = request_label(req)
+    io: RunIo,
+) -> AgentRunResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, SessionCache } {
     run_acp(
-        req,
-        base_env,
-        !agent_id.is_empty(),
-        superseded,
-        { (p: StreamParserState, text: str, final_frame: bool) -> () =>
-            std.sync.Shared.with_mutex(orch, { mut o =>
-                publish_cli_stream(mut o, agent_id, p, text, final_frame)
-                if final_frame && p.has_usage_delta { usage_record_delta(mut o.usage, p.usage_delta, 0u64) }
-            })
-        },
+        req, base_env, !req.agent_id.is_empty() && req.agent_id != "workspace",
+        { (pid: u32) -> () => let _ = io.sink.send(.Spawned { run_id: req.run_id.clone(), pid }) },
+        { => io.cancelled() },
+        { => io.steering() },
+        { (p: StreamParserState, text: str, final_frame: bool) -> () => emit_frame(req,io, p, text, final_frame) },
         { (p: AcpPermission) -> (str, str) =>
-            std.sync.Shared.with_mutex(orch, { mut o =>
-                let (item, _) = orchestrator_create_approval_prompt_for_project(
-                    mut o, project_id, p.title, p.command, "$label: ${p.reason}", "medium", "acp", agent_id,
-                )
-                (item.id, item.decision)
-            })
+            let display = p.clone()
+            display.title = redact_run(req,p.title)
+            display.reason = redact_run(req,p.reason)
+            display.command = redact_run(req,p.command)
+            approval_rpc(io, .Ask(display))
         },
-        { (id: str) -> str => std.sync.Shared.with_mutex(orch, { o => orchestrator_approval_decision(o, id) }) },
-        { (id: str) -> () => std.sync.Shared.with_mutex(orch, { mut o => orchestrator_expire_approval(mut o, id) }) },
+        { (id: str) -> str => let (_, decision) = approval_rpc(io, .Decision(id.clone()))
+            decision },
+        { (id: str) -> () => let _ = io.sink.send(.Withdraw(id.clone())) },
     )
+}
+
+fn approval_rpc(io: RunIo, move msg: RunMsg) -> (str,str) {
+    if io.sink.send(move msg).is_err() { return ("","denied") }
+    io.replies.recv() ?? ("","denied")
 }
 
 /// Starts the agent, reads what it offers from a throwaway session, and stops it again.
@@ -1255,20 +1372,25 @@ fn probe_acp_agent(
     }
     // The agent's own choice comes first, so caching the list keeps it as the default
     let models: Vec<ModelOption> = []
-    for i in 0..t.models.len() {
-        if t.models[i].id == t.current_model { models.push(t.models[i].clone()) }
+    for i in 0..t.meta.models.len() {
+        if t.meta.models[i].id == t.meta.current_model { models.push(t.meta.models[i].clone()) }
     }
-    for i in 0..t.models.len() {
-        if t.models[i].id != t.current_model { models.push(t.models[i].clone()) }
+    for i in 0..t.meta.models.len() {
+        if t.meta.models[i].id != t.meta.current_model { models.push(t.meta.models[i].clone()) }
     }
+    let capabilities = driver_capabilities("acp")
+    capabilities.model_options = t.meta.options.clone()
+    capabilities.supports_native_resume = t.meta.can_load || t.meta.can_resume
+    capabilities.supports_image_blocks = t.meta.can_image
     ProviderProbeResp {
+        capabilities
         ok
         error
         protocol_version: t.protocol_version
         agent_name: t.agent_name.clone()
         agent_version: t.agent_version.clone()
         models: move models
-        modes: t.modes.clone()
+        modes: t.meta.modes.clone()
         commands: t.commands.clone()
         auth_methods: t.auth_methods.clone()
     }

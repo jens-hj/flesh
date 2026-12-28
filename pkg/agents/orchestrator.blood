@@ -87,6 +87,7 @@ pub struct UpdateProjectSettingsReq {
 
 @derive(std.Json, Eq)
 pub struct AddProjectLinkReq {
+    pub owner_root: bool = true
     pub project_id: str
     pub label: str = ""
     pub kind: str = "dir"
@@ -181,12 +182,18 @@ pub struct MutateReq {
 
 @derive(std.Json, Eq)
 pub struct HealthResp {
+    pub daemon_version: str = DAEMON_VERSION
+    pub a2ui_version: str = ""
     pub ok: bool
     pub version: str
     pub agents: Vec<str>
 }
 
 pub struct Orchestrator {
+    pub daemon_url: str = ""
+    pub next_run_seq: u64 = 1
+    pub pending_mcp: Vec<(str,McpUpdate)> = []
+    pub run_grants: Vec<RunGrant> = []
     pub projects: Vec<flesh.project.Profile>
     pub active_idx: u64 = 0
     pub active_agent: AgentKind = AgentKind.Claude
@@ -208,6 +215,9 @@ pub struct Orchestrator {
     pub queue_paused: bool = false
     pub next_queue_id: u64 = 1
     pub message_queue: Vec<QueuedMessage> = []
+    pub command_pending: bool = false
+    pub thread_followups: Vec<(str,QueuedMessage)> = []
+    pub private_followups: Map<str,str> = Map.new()
     pub active_template: str = "adaptive"
     pub ui_prefs: Vec<flesh.a2ui.UiElementPref> = []
     pub removed_ui_ids: Vec<str> = []
@@ -299,31 +309,36 @@ priv fn try_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
+fn record_save(mut logs: Vec<str>, state: str, ok: bool) {
+    if !ok {
+        let msg = "FLESH could not save $state. Check storage and directory permissions."
+        if logs.is_empty() || logs[logs.len() - 1u64] != msg { logs.push(msg) }
+    }
+}
+
 priv fn try_make_dir_all(dir: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.make_dir_all(dir)?
         true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
+    } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn try_write_text(path: str, body: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.write_text(path, body)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
+    try_write_atomic(path, std.bytes.of_str(body))
 }
 
 priv fn try_write_atomic(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
     try {
-        std.sys.Fs.write_atomic(path, data)?
+        let f = std.sys.AtomicFile.create(path, 384u32)?
+        try { f.write_all(data)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.AtomicFile.abort(move f)
+                return false
+            }
+        }
+        std.sys.AtomicFile.commit(move f)?
         true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
+    } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn try_remove_file(path: str) -> bool needs { std.sys.Fs } {
@@ -415,15 +430,15 @@ fn load_project_workspace_disk(home_dir: str, project_id: str) -> Option<Project
     })
 }
 
-fn save_project_workspace_disk(home_dir: str, ws: ProjectWorkspaceState) needs { std.sys.Fs } {
+fn save_project_workspace_disk(home_dir: str, ws: ProjectWorkspaceState) -> bool needs { std.sys.Fs } {
     if home_dir.is_empty() || ws.project_id.is_empty() || ws.a2ui_jsonl.trim().is_empty() {
-        return
+        return true
     }
     let dir = workspaces_dir(home_dir)
-    if dir.is_empty() || !try_make_dir_all(dir) { return }
+    if dir.is_empty() || !try_make_dir_all(dir) { return false }
     let jp = workspace_jsonl_path(home_dir, ws.project_id)
     let jbuf = std.bytes.Bytes.from_vec(std.bytes.of_str(ws.a2ui_jsonl))
-    let _ = try_write_atomic(jp, jbuf.view_of())
+    if !try_write_atomic(jp, jbuf.view_of()) { return false }
     let mp = workspace_meta_path(home_dir, ws.project_id)
     let meta_json = std.json.encode(SavedWorkspaceMeta {
         active_template: if ws.active_template.is_empty() { "adaptive" } else { ws.active_template.clone() }
@@ -431,7 +446,7 @@ fn save_project_workspace_disk(home_dir: str, ws: ProjectWorkspaceState) needs {
         removed_ui_ids: ws.removed_ui_ids.clone()
     })
     let mbuf = std.bytes.Bytes.from_vec(std.bytes.of_str(meta_json))
-    let _ = try_write_atomic(mp, mbuf.view_of())
+    try_write_atomic(mp, mbuf.view_of())
 }
 
 fn capture_active_workspace_mem(mut o: Orchestrator) {
@@ -452,7 +467,7 @@ pub fn orchestrator_persist_active_workspace(mut o: Orchestrator) needs { std.sy
     capture_active_workspace_mem(mut o)
     let pid = orchestrator_active_profile(o).id
     if lookup_project_workspace_mem(o.project_workspaces, pid) is .Some(ws) {
-        save_project_workspace_disk(o.home_dir, ws)
+        record_save(mut o.logs, "project workspace", save_project_workspace_disk(o.home_dir, ws))
     }
 }
 
@@ -483,12 +498,18 @@ fn restore_store_from_saved_ws(
     .Some(move st)
 }
 
-fn restore_or_init_workspace_mem(mut o: Orchestrator, status: str) {
+pub fn restore_or_init_workspace_mem(mut o: Orchestrator, status: str) {
+    o.logs = []
     let prev_rev = o.store.revision
     let prof = orchestrator_active_profile(o)
     if lookup_project_workspace_mem(o.project_workspaces, prof.id) is .Some(saved) {
         if restore_store_from_saved_ws(saved, prev_rev, status) is .Some(restored) {
             o.store = move restored
+            if flesh.a2ui.store_get_surface(o.store, "agent-console") is .Some(console) {
+                if flesh.a2ui.json_get_path(console.data, "/agent/logs") is .Some(flesh.a2ui.JsonVal.Arr(lines)) {
+                    for line in lines { o.logs.push(flesh.a2ui.json_val_display(line)) }
+                }
+            }
             o.active_template = if saved.active_template.is_empty() { "adaptive" } else { saved.active_template }
             o.ui_prefs = saved.ui_prefs
             o.removed_ui_ids = saved.removed_ui_ids
@@ -523,22 +544,46 @@ fn load_saved_chat_state(home_dir: str) -> SavedChatState needs { std.sys.Fs } {
     let p = chat_state_file_path(home_dir)
     if p.is_empty() { return SavedChatState {} }
     let .Some(raw) = try_read_text(p) else { return SavedChatState {} }
-    try { std.json.decode<SavedChatState>(raw)? } catch { std.json.Bad { .. } => SavedChatState {} }
+    let saved = try { std.json.decode<SavedChatState>(raw)? } catch { std.json.Bad { .. } => SavedChatState {} }
+    for session in mut saved.sessions {
+        let n = project_chat_turn_count(saved.turns, session.project_id)
+        session.synced_turn_count = std.num.min(n, session.synced_turn_count)
+    }
+    saved
 }
 
-fn save_chat_state_disk(home_dir: str, turns: Vec<ChatTurn>, sessions: Vec<HarnessSession>) needs { std.sys.Fs } {
-    let p = chat_state_file_path(home_dir)
-    if p.is_empty() { return }
-    let dir = std.path.join(home_dir, ".config/flesh")
-    if !try_make_dir_all(dir) { return }
-    // Cap persisted turns to the most recent 80 turns across projects
-    let kept: Vec<ChatTurn> = []
-    let start = if turns.len() > 80u64 { turns.len() - 80u64 } else { 0u64 }
-    for i in start..turns.len() {
-        kept.push(turns[i].clone())
+pub fn forget_thread_session(mut o: Orchestrator, thread: str) needs { std.sys.Fs } {
+    if thread.starts_with("main/") {
+        o.harness_sessions = o.harness_sessions.filter { h => "main/${h.project_id}"!=thread }
+        record_save(mut o.logs,"chat history",save_chat_state_disk(o.home_dir,o.chat_history,o.harness_sessions))
+    } else if find_agent_idx(o.subagents,thread) is .Some(i) {
+        o.subagents[i].session_id = ""
+        save_agents_disk(o.home_dir,o.subagents)
     }
-    let body = std.json.encode(SavedChatState { turns: move kept, sessions: sessions.clone() })
-    let _ = try_write_text(p, body)
+}
+
+fn save_chat_state_disk(home_dir: str, turns: Vec<ChatTurn>, sessions: Vec<HarnessSession>) -> bool needs { std.sys.Fs } {
+    let p = chat_state_file_path(home_dir)
+    if p.is_empty() { return true }
+    let dir = std.path.join(home_dir, ".config/flesh")
+    if !try_make_dir_all(dir) { return false }
+    // Keep global chronology, rebasing each harness cursor by its own project's evictions.
+    let remaining: Map<str, u64> = Map.new()
+    for t in turns { remaining.insert(t.project_id.clone(), (remaining.get(t.project_id) ?? 0u64) + 1u64) }
+    let saved = SavedChatState { sessions: sessions.clone() }
+    for session in mut saved.sessions {
+        let count = remaining.get(session.project_id) ?? 0u64
+        let dropped = count - std.num.min(count, 200u64)
+        let synced = std.num.min(count, session.synced_turn_count)
+        session.synced_turn_count = synced - std.num.min(synced, dropped)
+    }
+    for t in turns {
+        let n = remaining.get(t.project_id) ?? 0u64
+        if n <= 200u64 { saved.turns.push(t.clone()) }
+        else { remaining.insert(t.project_id.clone(), n - 1u64) }
+    }
+    let body = std.json.encode(saved)
+    try_write_text(p, body)
 }
 
 fn project_chat_turn_count(turns: Vec<ChatTurn>, project_id: str) -> u64 {
@@ -602,7 +647,7 @@ fn clear_project_chat_context(mut o: Orchestrator, project_id: str) needs { std.
         }
     }
     o.harness_sessions = move next_s
-    save_chat_state_disk(o.home_dir, o.chat_history, o.harness_sessions)
+    record_save(mut o.logs, "chat state", save_chat_state_disk(o.home_dir, o.chat_history, o.harness_sessions))
 }
 
 fn format_chat_history_block(turns: Vec<ChatTurn>, project_id: str, skip_first_n: u64, is_intervening: bool) -> str {
@@ -674,13 +719,13 @@ fn load_saved_goals(home_dir: str) -> Vec<ProjectGoal> needs { std.sys.Fs } {
     try { std.json.decode<Vec<ProjectGoal>>(raw)? } catch { std.json.Bad { .. } => [] }
 }
 
-fn save_goals_disk(home_dir: str, goals: Vec<ProjectGoal>) needs { std.sys.Fs } {
+fn save_goals_disk(home_dir: str, goals: Vec<ProjectGoal>) -> bool needs { std.sys.Fs } {
     let p = goals_file_path(home_dir)
-    if p.is_empty() { return }
+    if p.is_empty() { return true }
     let dir = std.path.join(home_dir, ".config/flesh")
-    if !try_make_dir_all(dir) { return }
+    if !try_make_dir_all(dir) { return false }
     let body = std.json.encode(goals)
-    let _ = try_write_text(p, body)
+    try_write_text(p, body)
 }
 
 pub fn orchestrator_active_goal(o: Orchestrator) -> Option<ProjectGoal> {
@@ -756,6 +801,7 @@ pub fn orchestrator_create_secret_prompt(
         id: id.clone()
         project_id: prof.id
         project_path: prof.path
+        provider_id: orchestrator_active_provider_id(o)
         agent_id: spec.agent_id.trim()
         agent_handle: handle
         kind: "secret"
@@ -813,6 +859,7 @@ pub fn orchestrator_create_question_prompt(
         id: id.clone()
         project_id: prof.id
         project_path: prof.path
+        provider_id: orchestrator_active_provider_id(o)
         agent_id: spec.agent_id.trim()
         agent_handle: handle
         kind: if spec.blocking { "question" } else { "async_question" }
@@ -990,7 +1037,7 @@ pub fn orchestrator_resolve_secret_with_time(
     mut o: Orchestrator,
     req: RespondSecretReq,
     now_unix: u64,
-) -> (Result<UserPromptItem, str>, bool) needs { std.sys.Fs, AgentRunner } {
+) -> (Result<UserPromptItem, str>, bool) needs { std.sys.Fs } {
     let _ = orchestrator_cleanup_expired_secrets(mut o, now_unix)
     let res = orchestrator_resolve_secret(mut o, req)
     match move res {
@@ -1013,16 +1060,14 @@ pub fn orchestrator_resolve_secret_with_time(
             if !item.agent_id.is_empty() && item.agent_id != "workspace" {
                 let _ = orchestrator_message_agent(mut o, MessageAgentReq {
                     target: item.agent_id.clone()
+                    private_delivery: true
                     message: notice
                     from_id: "user"
                     from_handle: "user"
                     mode: "queue"
                 })
             } else {
-                let _ = orchestrator_submit_message(mut o, PromptReq {
-                    prompt: notice
-                    mode: "queue"
-                })
+                enqueue_followup(mut o, item.project_id, item.provider_id, item.permission_ceiling, notice, true,item.thread_id)
             }
             (Result.Ok(move item), true)
         }
@@ -1061,7 +1106,7 @@ fn format_answers_for_agent(item: UserPromptItem, answers: Vec<QuestionAnswer>, 
 pub fn orchestrator_resolve_question(
     mut o: Orchestrator,
     req: RespondQuestionReq,
-) -> (Option<UserPromptItem>, bool) needs { std.sys.Fs, AgentRunner } {
+) -> (Option<UserPromptItem>, bool) needs { std.sys.Fs } {
     let idx_opt: Option<u64> = .None
     for i in 0..o.user_prompts.len() {
         if o.user_prompts[i].id == req.prompt_id {
@@ -1084,6 +1129,7 @@ pub fn orchestrator_resolve_question(
         if !item.agent_id.is_empty() && item.agent_id != "workspace" {
             let _ = orchestrator_message_agent(mut o, MessageAgentReq {
                 target: item.agent_id.clone()
+                private_delivery: true
                 message: formatted
                 from_id: "user"
                 from_handle: "user"
@@ -1091,10 +1137,7 @@ pub fn orchestrator_resolve_question(
             })
             wake = true
         } else {
-            let _ = orchestrator_submit_message(mut o, PromptReq {
-                prompt: formatted
-                mode: "queue"
-            })
+            enqueue_followup(mut o, item.project_id, item.provider_id, item.permission_ceiling, formatted, true,item.thread_id)
             wake = true
         }
     }
@@ -1103,6 +1146,10 @@ pub fn orchestrator_resolve_question(
 
 /// Returns the effective `HarnessSettings` for `project_id` (project override if present, else global).
 pub fn orchestrator_effective_settings(o: Orchestrator, project_id: str) -> HarnessSettings {
+    normalized_settings(configured_settings(o,project_id))
+}
+
+fn configured_settings(o: Orchestrator,project_id: str) -> HarnessSettings {
     if !project_id.is_empty() && project_id != "all" {
         if find_project_config_idx(o.project_configs, project_id) is .Some(cidx) {
             if o.project_configs[cidx].settings_override.clone() is .Some(ov) {
@@ -1116,12 +1163,16 @@ pub fn orchestrator_effective_settings(o: Orchestrator, project_id: str) -> Harn
 /// Returns the effective agent turn timeout in milliseconds.
 /// Defaults to `0` (unlimited), and is ALWAYS `0` (ignored) whenever a persistent goal is active.
 pub fn orchestrator_effective_timeout_ms(o: Orchestrator) -> u64 {
-    if orchestrator_active_goal(o) is .Some(g) {
+    project_timeout_ms(o, orchestrator_active_profile(o).id)
+}
+
+fn project_timeout_ms(o: Orchestrator, pid: str) -> u64 {
+    if orchestrator_goal_for_project(o, pid) is .Some(g) {
         if g.active && g.status == "pursuing" {
             return 0u64
         }
     }
-    let eff = orchestrator_effective_settings(o, orchestrator_active_profile(o).id)
+    let eff = orchestrator_effective_settings(o, pid)
     eff.agent_timeout_sec * 1000u64
 }
 
@@ -1137,7 +1188,7 @@ pub fn orchestrator_clear_goal(mut o: Orchestrator) needs { std.sys.Fs } {
         }
     }
     o.project_goals = move next
-    save_goals_disk(o.home_dir, o.project_goals)
+    record_save(mut o.logs, "goals", save_goals_disk(o.home_dir, o.project_goals))
     if cleared {
         o.logs.push("◎ Cleared persistent goal")
         sync_console_logs(mut o, "Goal cleared")
@@ -1152,11 +1203,18 @@ pub fn orchestrator_complete_goal(mut o: Orchestrator, summary: str) -> bool nee
             o.project_goals[i].active = false
             o.project_goals[i].status = "achieved"
             o.project_goals[i].achieved_note = note.clone()
-            save_goals_disk(o.home_dir, o.project_goals)
+            record_save(mut o.logs, "goals", save_goals_disk(o.home_dir, o.project_goals))
             o.logs.push("◎ GOAL ACHIEVED: $note")
             sync_console_logs(mut o, "Goal achieved")
             return true
         }
+    }
+    false
+}
+
+fn has_queued_work(o: Orchestrator, pid: str) -> bool {
+    for msg in o.message_queue {
+        if msg.project_id == pid || (msg.project_id.is_empty() && orchestrator_active_profile(o).id == pid) { return true }
     }
     false
 }
@@ -1195,18 +1253,19 @@ pub fn orchestrator_set_goal(mut o: Orchestrator, raw_text: str) -> SubmitOutcom
             achieved_note: ""
         })
     }
-    save_goals_disk(o.home_dir, o.project_goals)
+    record_save(mut o.logs, "goals", save_goals_disk(o.home_dir, o.project_goals))
     o.queue_paused = false
     o.logs.push("◎ Pursuing persistent goal: $txt")
 
-    // If idle and nothing is queued, immediately dispatch Round 1 to pursue the goal
-    if !o.is_running && o.message_queue.is_empty() {
+    // Work for another project must not suppress this project's first round.
+    if (!o.is_running || o.active_job_project_id != prof.id) && !has_queued_work(o, prof.id) {
         let active_id = orchestrator_active_provider_id(o)
         let provider_id = if active_id == "shell" { "claude" } else { active_id }
-        let model = orchestrator_provider_model(o, o.settings, provider_id)
+        let model = orchestrator_provider_model(o, orchestrator_effective_settings(o, prof.id), provider_id)
         let qid = o.next_queue_id
         o.next_queue_id += 1u64
         o.message_queue.push(QueuedMessage {
+            project_id: prof.id.clone()
             id: qid
             prompt: "Pursue this persistent goal end-to-end and do not stop until it is 100% achieved and verified:\n$txt"
             agent: provider_id
@@ -1220,7 +1279,7 @@ pub fn orchestrator_set_goal(mut o: Orchestrator, raw_text: str) -> SubmitOutcom
     SubmitOutcome { handled_sync: true }
 }
 
-fn extract_goal_achieved_summary(stdout: str) -> Option<str> {
+pub fn extract_goal_achieved_summary(stdout: str) -> Option<str> {
     if stdout.contains("<goal_achieved>") {
         let s_idx = try { stdout.find("<goal_achieved>")? } catch { NotFound { .. } => return .Some("Goal achieved") }
         let after = s_idx + 15u64
@@ -1251,14 +1310,14 @@ fn load_saved_settings(home_dir: str) -> Option<HarnessSettings> needs { std.sys
     .Some(move parsed)
 }
 
-fn save_settings_disk(home_dir: str, s: HarnessSettings) needs { std.sys.Fs } {
+fn save_settings_disk(home_dir: str, s: HarnessSettings) -> bool needs { std.sys.Fs } {
     let p = settings_file_path(home_dir)
-    if p.is_empty() { return }
+    if p.is_empty() { return true }
     let dir = std.path.join(home_dir, ".config/flesh")
-    if !try_make_dir_all(dir) { return }
+    if !try_make_dir_all(dir) { return false }
     let encoded = std.json.encode(s)
     let buf = std.bytes.Bytes.from_vec(std.bytes.of_str(encoded))
-    let _ = try_write_atomic(p, buf.view_of())
+    try_write_atomic(p, buf.view_of())
 }
 
 /// Reads Claude's full cached model catalog from `~/.claude/cache/model-catalog/*-cc.json`.
@@ -1350,7 +1409,7 @@ pub fn discover_and_merge_models(mut s: HarnessSettings, home_dir: str) needs { 
 
 pub fn orchestrator_refresh_models(mut o: Orchestrator) needs { std.sys.Fs, AgentRunner } {
     discover_and_merge_models(mut o.settings, o.home_dir.clone())
-    save_settings_disk(o.home_dir, o.settings)
+    record_save(mut o.logs, "settings", save_settings_disk(o.home_dir, o.settings))
     orchestrator_refresh_providers(mut o)
     let total = o.settings.claude_models.len() + o.settings.agy_models.len() + o.settings.codex_models.len() + o.settings.opencode_models.len()
     o.logs.push("Refreshed provider model catalogs ($total models across 4 providers)")
@@ -1383,7 +1442,7 @@ fn save_projects_disk(home_dir: str, projects: Vec<flesh.project.Profile>) -> bo
     try_write_text(p, body)
 }
 
-fn expand_user_path(raw: str, home_dir: str) -> str {
+pub fn expand_user_path(raw: str, home_dir: str) -> str {
     let t = raw.trim()
     if home_dir.is_empty() { return t }
     if t == "~" { return home_dir.clone() }
@@ -1495,7 +1554,19 @@ pub fn orchestrator_managed_root_for(o: Orchestrator, prof: flesh.project.Profil
     }
     let base = default_projects_base_dir(o.settings, o.home_dir)
     let slug = slugify_project_name(if cfg.name.is_empty() { prof.name } else { cfg.name })
+    // Keep the original root for the first display name. Slugification cannot
+    // produce a double dash, so a duplicate cannot claim another default root.
+    for previous in o.project_configs {
+        if previous.project_id == prof.id { break }
+        if slugify_project_name(previous.name) == slug {
+            return std.path.join(base, "$slug--${sanitize_workspace_id(prof.id)}")
+        }
+    }
     std.path.join(base, slug)
+}
+
+pub fn looks_like_project_path(t: str) -> bool {
+    t.starts_with("~") || t.contains("/") || t.contains("\\")
 }
 
 fn is_managed_or_non_path_dir(target: str, managed_base: str, managed_root: str) -> bool {
@@ -1504,7 +1575,7 @@ fn is_managed_or_non_path_dir(target: str, managed_base: str, managed_root: str)
         return true
     }
     // Bare project names like "test" (no path separator and no leading ~) are NOT filesystem links
-    let looks_like_path = t.starts_with("/") || t.starts_with("~") || t.starts_with("./") || t.starts_with("../") || t.contains("/")
+    let looks_like_path = looks_like_project_path(t)
     if !looks_like_path {
         return true
     }
@@ -1514,7 +1585,7 @@ fn is_managed_or_non_path_dir(target: str, managed_base: str, managed_root: str)
     if !managed_base.is_empty() && (t == managed_base || t.starts_with("${managed_base}/")) {
         return true
     }
-    t.contains("/.flesh/projects/")
+    t.replace("\\", "/").contains("/.flesh/projects/")
 }
 
 fn ensure_project_config_seeded(
@@ -1589,9 +1660,14 @@ pub fn infer_link_label(kind: str, target: str) -> str {
     }
     let stripped = if t.ends_with(".git") && t.len() > 4u64 { t[0..t.len() - 4u64].clone() } else { t }
     let no_slash = if stripped.ends_with("/") && stripped.len() > 1u64 { stripped[0..stripped.len() - 1u64].clone() } else { stripped }
-    let parts = no_slash.split("/")
+    let parts = no_slash.replace("\\", "/").split("/")
     let last = if !parts.is_empty() { parts[parts.len() - 1u64].trim() } else { no_slash }
     if last.is_empty() { target.trim() } else { last }
+}
+
+pub fn normalized_target(kind: str, target: str, home: str) -> str {
+    if kind.trim().lower()!="dir" { return target.trim() }
+    std.path.normalize(expand_user_path(target.trim(),home))
 }
 
 pub fn orchestrator_add_project_link(mut o: Orchestrator, req: AddProjectLinkReq) -> bool needs { std.sys.Fs } {
@@ -1608,46 +1684,96 @@ pub fn orchestrator_add_project_link(mut o: Orchestrator, req: AddProjectLinkReq
     }
     let .Some(pidx) = target_idx else { return false }
     let prof = o.projects[pidx].clone()
-    let kind = if req.kind == "repo" || req.kind == "url" || req.kind == "ref" || req.kind == "dir" {
-        req.kind.clone()
+    let supplied = req.kind.trim().lower()
+    let kind = if valid_link_kind(supplied) {
+        supplied
     } else if raw_target.starts_with("http://") || raw_target.starts_with("https://") || raw_target.starts_with("git@") {
         if raw_target.ends_with(".git") || raw_target.contains("github.com") || raw_target.contains("gitlab.com") { "repo" } else { "url" }
     } else {
         "dir"
     }
-    let final_target = if kind == "dir" {
-        expand_user_path(raw_target, o.home_dir)
-    } else {
-        raw_target
-    }
+    let final_target = normalized_target(kind,raw_target,o.home_dir)
     let label = if req.label.trim().is_empty() {
         infer_link_label(kind, final_target)
     } else {
         req.label.trim()
     }
+    if find_project_config_idx(o.project_configs,prof.id) is .Some(ci) {
+        for old in o.project_configs[ci].links {
+            if old.kind.trim().lower()==kind && normalized_target(kind,old.target,o.home_dir)==final_target {
+                let revised = ProjectLink { owner_root: old.owner_root || req.owner_root, id: old.id.clone(), label, kind, target: final_target, notes: req.notes.trim() }
+                return orchestrator_update_project_link(mut o,prof.id,move revised)
+            }
+        }
+    }
     let lid = "lnk-${o.next_link_seq}"
     o.next_link_seq += 1u64
     let new_link = ProjectLink {
+        owner_root: req.owner_root
         id: lid
         label: label.clone()
         kind: kind.clone()
         target: final_target.clone()
         notes: req.notes.trim()
     }
-    if find_project_config_idx(o.project_configs, prof.id) is .Some(cidx) {
-        o.project_configs[cidx].links.push(move new_link)
+    let next = o.project_configs.clone()
+    if find_project_config_idx(next, prof.id) is .Some(cidx) {
+        next[cidx].links.push(move new_link)
     } else {
-        o.project_configs.push(ProjectConfig {
+        next.push(ProjectConfig {
             project_id: prof.id.clone()
             name: prof.name.clone()
             root_override: ""
             links: [move new_link]
         })
     }
-    let _ = save_project_configs_disk(o.home_dir, o.project_configs)
+    if !save_project_configs_disk(o.home_dir, next) {
+        record_save(mut o.logs, "project links", false)
+        return false
+    }
+    o.project_configs = move next
     o.logs.push("+ Linked [$kind] $label -> $final_target")
     sync_console_logs(mut o, "Linked $label to ${prof.name}")
     true
+}
+
+pub fn valid_link_kind(kind: str) -> bool {
+    kind == "dir" || kind == "repo" || kind == "url" || kind == "ref"
+}
+
+pub fn orchestrator_update_project_link(mut o: Orchestrator, pid: str, move link: ProjectLink) -> bool needs { std.sys.Fs } {
+    let .Some(ci) = find_project_config_idx(o.project_configs, pid) else { return false }
+    link.kind = link.kind.trim().lower()
+    if link.target.trim().is_empty() || !valid_link_kind(link.kind) { return false }
+    link.target = normalized_target(link.kind,link.target,o.home_dir)
+    link.label = if link.label.trim().is_empty() { infer_link_label(link.kind, link.target) } else { link.label.trim() }
+    link.notes = link.notes.trim()
+    for i in 0..o.project_configs[ci].links.len() {
+        if o.project_configs[ci].links[i].id == link.id {
+            let next = o.project_configs.clone()
+            let original = link.id.clone()
+            for old in next[ci].links {
+                if old.id!=original && old.kind.trim().lower()==link.kind && normalized_target(link.kind,old.target,o.home_dir)==link.target {
+                    link.id = old.id.clone()
+                    break
+                }
+            }
+            let kept: Vec<ProjectLink> = []
+            for old in next[ci].links {
+                if old.id==link.id { kept.push(link.clone()) }
+                else if old.id!=original { kept.push(old.clone()) }
+            }
+            next[ci].links = move kept
+            if !save_project_configs_disk(o.home_dir, next) {
+                record_save(mut o.logs, "project links", false)
+                return false
+            }
+            o.project_configs = move next
+            o.store.revision += 1u64
+            return true
+        }
+    }
+    false
 }
 
 pub fn orchestrator_remove_project_link(mut o: Orchestrator, req: RemoveProjectLinkReq) -> bool needs { std.sys.Fs } {
@@ -1666,8 +1792,14 @@ pub fn orchestrator_remove_project_link(mut o: Orchestrator, req: RemoveProjectL
     if !removed {
         return false
     }
-    o.project_configs[cidx].links = move next
-    let _ = save_project_configs_disk(o.home_dir, o.project_configs)
+    let configs = o.project_configs.clone()
+    configs[cidx].links = move next
+    if !save_project_configs_disk(o.home_dir, configs) {
+        record_save(mut o.logs, "project links", false)
+        return false
+    }
+    o.project_configs = move configs
+    o.store.revision += 1u64
     o.logs.push("- Unlinked ${req.link_id}")
     true
 }
@@ -1698,8 +1830,8 @@ pub fn orchestrator_update_project_config(mut o: Orchestrator, req: UpdateProjec
             links: []
         })
     }
-    let _ = save_project_configs_disk(o.home_dir, o.project_configs)
-    let _ = save_projects_disk(o.home_dir, o.projects)
+    record_save(mut o.logs, "project configs", save_project_configs_disk(o.home_dir, o.project_configs))
+    record_save(mut o.logs, "projects", save_projects_disk(o.home_dir, o.projects))
     true
 }
 
@@ -1728,7 +1860,7 @@ pub fn orchestrator_set_project_settings(
             settings_override: move next
         })
     }
-    let _ = save_project_configs_disk(o.home_dir, o.project_configs)
+    record_save(mut o.logs, "project configs", save_project_configs_disk(o.home_dir, o.project_configs))
     true
 }
 
@@ -1736,7 +1868,23 @@ pub fn orchestrator_is_project_archived(o: Orchestrator, path: str) -> bool {
     o.archived_paths.contains(path)
 }
 
-pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orchestrator needs { std.sys.Fs, AgentRunner } {
+pub fn next_after_id(current: u64, id: str) -> u64 {
+    let parts = id.split("-")
+    if parts.len() < 2 { return current }
+    let n = std.num.parse_u64(parts[1].split(".")[0]) ?? 0u64
+    if n >= current && n < std.u64.MAX { n + 1u64 } else { current }
+}
+
+fn next_file_seq(dir: str, prefix: str) -> u64 needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 1u64 }
+    let seq = 1u64
+    for entry in entries {
+        if entry.name.starts_with(prefix) { seq = next_after_id(seq, entry.name) }
+    }
+    seq
+}
+
+pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str, stored_paths: Option<Vec<str>> = .None, stored_ids: Map<str,str> = Map.new()) -> Orchestrator needs { std.sys.Fs, AgentRunner } {
     let settings = match load_saved_settings(home_dir) {
         .Some(saved) => move saved
         .None => settings_default()
@@ -1748,12 +1896,12 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orc
     for i in 0..initial_paths.len() {
         projects.push(flesh.project.detect_project(initial_paths[i].clone()))
     }
-    let saved_paths = load_saved_projects(home_dir)
+    let saved_paths = stored_paths.clone() ?? load_saved_projects(home_dir)
     let migrated_projects = false
     for si in 0..saved_paths.len() {
         let raw_sp = saved_paths[si].trim()
         if raw_sp.is_empty() { continue }
-        let looks_like_path = raw_sp.starts_with("/") || raw_sp.starts_with("~") || raw_sp.starts_with("./") || raw_sp.starts_with("../") || raw_sp.contains("/")
+        let looks_like_path = looks_like_project_path(raw_sp)
         let sp = if looks_like_path {
             expand_user_path(raw_sp, home_dir)
         } else {
@@ -1780,14 +1928,16 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orc
             }
         }
     }
-    if migrated_projects && !projects.is_empty() {
-        let _ = save_projects_disk(home_dir, projects)
-    }
+    let migration_saved = !migrated_projects || projects.is_empty() || save_projects_disk(home_dir, projects)
     let project_configs = load_project_configs(home_dir)
     let identified: Vec<flesh.project.Profile> = []
+    let reserved: Set<str> = Set.new()
+    for path in stored_ids.keys_view() {
+        if stored_ids.lookup(path) is .Some(saved) { let _ = reserved.insert(sanitize_workspace_id(saved)) }
+    }
     for project in projects {
         let p = project.clone()
-        p.id = unique_project_id(identified, project_configs, p)
+        p.id = stored_ids.lookup(p.path) ?? unique_project_id(identified,project_configs,p,reserved)
         if find_project_config_idx(project_configs, p.id) is .Some(idx) {
             if !project_configs[idx].name.is_empty() { p.name = project_configs[idx].name.clone() }
         }
@@ -1820,6 +1970,7 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orc
         "Available vessels: ${std.text.join(avail, ", ")} · default model: $model_lbl"
         "Discovered ${skills.len()} skills (invoke with $$skill or /skill:<name>)"
     ]
+    record_save(mut logs, "migrated projects", migration_saved)
     let project_workspaces: Vec<ProjectWorkspaceState> = []
     for pi in 0..projects.len() {
         if load_project_workspace_disk(home_dir, projects[pi].id) is .Some(disk_ws) {
@@ -1882,26 +2033,35 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orc
     let archived_paths = load_archived_projects(home_dir)
     let next_link_seq: u64 = 1u64
     for ci in 0..project_configs.len() {
-        next_link_seq += project_configs[ci].links.len()
+        for link in project_configs[ci].links { next_link_seq = next_after_id(next_link_seq, link.id) }
     }
     for pi in 0..projects.len() {
         let p = projects[pi].clone()
         let mroot = std.path.join(managed_base, slugify_project_name(p.name))
         ensure_project_config_seeded(mut project_configs, mut next_link_seq, p, p.path, managed_base, mroot)
     }
-    let saved_agents = load_saved_agents(home_dir)
-    let next_seq = saved_agents.len() + 1u64
+    let failures: Vec<u64> = []
+    let saved_agents = recover_agents(home_dir, mut failures)
+    let next_seq = 1u64
+    let next_queue_id = 1u64
+    for node in saved_agents {
+        next_seq = next_after_id(next_seq, node.id)
+        for msg in node.inbox { next_queue_id = std.num.max(next_queue_id, msg.id + 1u64) }
+        for msg in node.message_queue { next_queue_id = std.num.max(next_queue_id, msg.id + 1u64) }
+    }
     let usage = load_saved_usage(home_dir)
     usage.allow_agent_access = settings.allow_agent_usage_access
     let saved_chat = load_saved_chat_state(home_dir)
     let saved_goals = load_saved_goals(home_dir)
     let saved_rules = load_saved_approval_rules(home_dir)
-    let next_rule_seq = saved_rules.len() + 1u64
-    let (custom_providers, provider_prefs, provider_secrets) = load_saved_providers(home_dir)
+    let next_rule_seq = 1u64
+    for item in saved_rules { next_rule_seq = next_after_id(next_rule_seq, item.id) }
+    let (custom_providers, provider_prefs, provider_secrets) = load_saved_providers(home_dir, mut logs)
     let provider_probes = probe_providers(custom_providers)
     let saved_scheds = load_saved_schedules(home_dir)
-    let next_sched_seq = saved_scheds.len() + 1u64
-    Orchestrator {
+    let next_sched_seq = 1u64
+    for item in saved_scheds { next_sched_seq = next_after_id(next_sched_seq, item.id) }
+    let o = Orchestrator {
         projects: move projects
         active_idx: 0
         active_agent
@@ -1928,6 +2088,9 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orc
         next_approval_rule_seq: next_rule_seq
         schedules: move saved_scheds
         next_schedule_seq: next_sched_seq
+        next_queue_id
+        next_attachment_id: next_file_seq(att_dir, "att-")
+        next_prompt_seq: next_file_seq(std.path.join(home_dir, ".cache/flesh/secrets"), "sec-")
         attachment_dir: move att_dir
         active_provider_id: agent_slug(active_agent)
         custom_providers: move custom_providers
@@ -1935,6 +2098,11 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str) -> Orc
         provider_secrets: move provider_secrets
         provider_probes: move provider_probes
     }
+    if !failures.is_empty() {
+        for idx in failures { queue_agent_result(mut o, idx) }
+        record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
+    }
+    o
 }
 
 pub fn orchestrator_new(initial_paths: Vec<str>) -> Orchestrator needs { std.sys.Fs, AgentRunner } {
@@ -1947,6 +2115,58 @@ pub fn orchestrator_active_profile(o: Orchestrator) -> flesh.project.Profile {
     } else {
         flesh.project.sample_profile("workspace", ".", flesh.project.Kind.Generic)
     }
+}
+
+/// Resolve an immutable job id. An empty id is the legacy active-project convention.
+pub fn project_index(o: Orchestrator, id: str) -> Option<u64> {
+    if id.is_empty() || id == orchestrator_active_profile(o).id { return .Some(o.active_idx) }
+    for i in 0..o.projects.len() {
+        if o.projects[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// A temporary project view, used only inside a single state lock. Keep the visible
+/// store intact (including unsaved edits) while preparing or finishing background work.
+pub struct ProjectView {
+    idx: u64
+    store: flesh.a2ui.SurfaceStore
+    logs: Vec<str>
+    template: str
+    prefs: Vec<flesh.a2ui.UiElementPref>
+    removed: Vec<str>
+    provider: str
+    agent: AgentKind
+}
+
+pub fn enter_project(mut o: Orchestrator, idx: u64) -> Option<ProjectView> needs { std.sys.Fs } {
+    if idx == o.active_idx { return .None }
+    let prev = ProjectView {
+        idx: o.active_idx
+        store: std.mem.replace(mut o.store, flesh.a2ui.store_new())
+        logs: std.mem.replace(mut o.logs, [])
+        template: std.mem.replace(mut o.active_template, "adaptive")
+        prefs: std.mem.replace(mut o.ui_prefs, [])
+        removed: std.mem.replace(mut o.removed_ui_ids, [])
+        provider: o.active_provider_id.clone()
+        agent: o.active_agent
+    }
+    o.active_idx = idx
+    restore_or_init_workspace_with_disk(mut o, "Ready")
+    .Some(move prev)
+}
+
+pub fn leave_project(mut o: Orchestrator, move prev: Option<ProjectView>) {
+    let .Some(v) = move prev else { return }
+    capture_active_workspace_mem(mut o)
+    o.active_idx = v.idx
+    o.store = v.store
+    o.logs = v.logs
+    o.active_template = v.template
+    o.ui_prefs = v.prefs
+    o.removed_ui_ids = v.removed
+    o.active_provider_id = v.provider
+    o.active_agent = v.agent
 }
 
 pub fn orchestrator_active_model(o: Orchestrator) -> str {
@@ -2095,7 +2315,7 @@ pub fn orchestrator_open_project(mut o: Orchestrator, raw_input: str) needs { st
         return
     }
     let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("git@")
-    let is_path = !is_url && (trimmed.starts_with("/") || trimmed.starts_with("~") || trimmed.starts_with("./") || trimmed.starts_with("../") || trimmed.contains("/"))
+    let is_path = !is_url && (looks_like_project_path(trimmed))
 
     let project_name = if is_url || is_path {
         infer_link_label("dir", trimmed)
@@ -2124,8 +2344,8 @@ pub fn orchestrator_open_project(mut o: Orchestrator, raw_input: str) needs { st
             orchestrator_persist_active_workspace(mut o)
             o.active_idx = i
             o.skills = discover_skills(o.projects[i].path.clone(), o.home_dir)
-            o.logs.push("Switched workspace -> ${o.projects[i].name}")
             restore_or_init_workspace_with_disk(mut o, "Ready")
+            o.logs.push("Switched workspace -> ${o.projects[i].name}")
             return
         }
     }
@@ -2182,12 +2402,12 @@ pub fn orchestrator_open_project(mut o: Orchestrator, raw_input: str) needs { st
     }
 
     o.skills = discover_skills(prof.path, o.home_dir)
-    o.logs.push("Created project: ${prof.name}")
     o.projects.push(move prof)
     o.active_idx = o.projects.len() - 1
-    let _ = save_projects_disk(o.home_dir, o.projects)
-    let _ = save_project_configs_disk(o.home_dir, o.project_configs)
     restore_or_init_workspace_with_disk(mut o, "Ready")
+    o.logs.push("Created project: $pname")
+    record_save(mut o.logs, "projects", save_projects_disk(o.home_dir, o.projects))
+    record_save(mut o.logs, "project configs", save_project_configs_disk(o.home_dir, o.project_configs))
 }
 
 pub fn orchestrator_remove_project(mut o: Orchestrator, path: str) -> bool needs { std.sys.Fs } {
@@ -2226,8 +2446,8 @@ pub fn orchestrator_remove_project(mut o: Orchestrator, path: str) -> bool needs
         }
     }
     o.active_idx = next_active
-    let _ = save_projects_disk(o.home_dir, o.projects)
-    let _ = save_archived_projects_disk(o.home_dir, o.archived_paths)
+    record_save(mut o.logs, "projects", save_projects_disk(o.home_dir, o.projects))
+    record_save(mut o.logs, "archived projects", save_archived_projects_disk(o.home_dir, o.archived_paths))
     if o.projects.is_empty() {
         o.skills = discover_skills("", o.home_dir)
         o.store = flesh.a2ui.store_new()
@@ -2255,7 +2475,7 @@ pub fn orchestrator_set_project_archived(mut o: Orchestrator, path: str, archive
         next_arch.push(resolved.clone())
     }
     o.archived_paths = move next_arch
-    let _ = save_archived_projects_disk(o.home_dir, o.archived_paths)
+    record_save(mut o.logs, "archived projects", save_archived_projects_disk(o.home_dir, o.archived_paths))
     if archived && orchestrator_active_profile(o).path == resolved {
         for i in 0..o.projects.len() {
             if !o.archived_paths.contains(o.projects[i].path.clone()) {
@@ -2290,8 +2510,8 @@ pub fn orchestrator_select_project(mut o: Orchestrator, idx: u64) {
         }
         capture_active_workspace_mem(mut o)
         o.active_idx = idx
-        o.logs.push("Switched workspace -> ${o.projects[idx].name} (${flesh.project.project_kind_label(o.projects[idx].kind)})")
         restore_or_init_workspace_mem(mut o, "Ready")
+        o.logs.push("Switched workspace -> ${o.projects[idx].name} (${flesh.project.project_kind_label(o.projects[idx].kind)})")
     }
 }
 
@@ -2316,16 +2536,18 @@ fn failed_directive(mut o: Orchestrator, reason: str) -> AgentRunResult {
 
 pub fn orchestrator_set_effort(mut o: Orchestrator, effort: str) needs { std.sys.Fs } {
     o.settings.effort_level = effort.clone()
-    save_settings_disk(o.home_dir, o.settings)
+    record_save(mut o.logs, "settings", save_settings_disk(o.home_dir, o.settings))
     let m_lbl = provider_model_label(o, orchestrator_active_provider_id(o), orchestrator_active_model(o))
     o.logs.push("Effort level -> ${effort_label(effort)} ($m_lbl)")
     sync_agent_badges(mut o)
 }
 
 pub fn orchestrator_update_settings(mut o: Orchestrator, move next: HarnessSettings) needs { std.sys.Fs } {
+    // Publish a safe legacy projection to peers which only understand permission_mode.
+    next.permission_mode = normalized_settings(next).permission_mode
     o.settings = move next
     o.usage.allow_agent_access = o.settings.allow_agent_usage_access
-    save_settings_disk(o.home_dir, o.settings)
+    record_save(mut o.logs, "settings", save_settings_disk(o.home_dir, o.settings))
     o.logs.push("Settings updated (mode=${o.settings.permission_mode}, slash_pipe=${if o.settings.pipe_slash_commands { "on" } else { "off" }})")
     sync_agent_badges(mut o)
     sync_console_logs(mut o, "Settings saved")
@@ -2334,13 +2556,13 @@ pub fn orchestrator_update_settings(mut o: Orchestrator, move next: HarnessSetti
 pub fn orchestrator_record_usage_delta(mut o: Orchestrator, d: RunUsageDelta, now_unix: u64) needs { std.sys.Fs } {
     usage_record_delta(mut o.usage, d, now_unix)
     o.usage.allow_agent_access = o.settings.allow_agent_usage_access
-    save_usage_disk(o.home_dir, o.usage)
+    record_save(mut o.logs, "usage", try_save_usage_disk(o.home_dir, o.usage))
 }
 
 pub fn orchestrator_refresh_usage(mut o: Orchestrator, now_unix: u64) needs { std.sys.Fs } {
     probe_local_provider_usage(mut o.usage, o.home_dir.clone(), now_unix)
     o.usage.allow_agent_access = o.settings.allow_agent_usage_access
-    save_usage_disk(o.home_dir, o.usage)
+    record_save(mut o.logs, "usage", try_save_usage_disk(o.home_dir, o.usage))
 }
 
 fn build_skill_context(skills: Vec<SkillInfo>, names: Vec<str>) -> (str, Vec<str>) needs { std.sys.Fs } {
@@ -2378,6 +2600,14 @@ pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override:
     let vessel = provider_label(def)
     set_active_provider(mut o, def.id)
     let prof = orchestrator_active_profile(o)
+    let mode = effective_mode(o, prof.id, "full-access")
+    if !provider_allowed_under_ceiling(def, mode) {
+        match directive {
+            PromptDirective.Plain { .. } | PromptDirective.HarnessSlash { .. } | PromptDirective.InvokeSkill { .. } | PromptDirective.Adapt =>
+                return failed_directive(mut o, permission_error(def, mode))
+            _ => {}
+        }
+    }
     let model = orchestrator_provider_model(o, o.settings, def.id)
     let model_lbl = provider_model_label(o, def.id, model)
 
@@ -2447,7 +2677,7 @@ pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override:
                 prompt: eff_prompt
                 system_prompt: sys
                 model
-                permission_mode: o.settings.permission_mode.clone()
+                permission_mode: mode.clone()
                 pipe_slash_commands: false
                 timeout_ms: orchestrator_effective_timeout_ms(o)
             })
@@ -2466,7 +2696,7 @@ pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override:
                 prompt: raw
                 system_prompt: ""
                 model
-                permission_mode: o.settings.permission_mode.clone()
+                permission_mode: mode.clone()
                 pipe_slash_commands: true
                 timeout_ms: orchestrator_effective_timeout_ms(o)
             })
@@ -2494,7 +2724,7 @@ pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override:
                 prompt: expand_bare_ui_ref_prompt(text)
                 system_prompt: sys
                 model
-                permission_mode: o.settings.permission_mode.clone()
+                permission_mode: mode.clone()
                 pipe_slash_commands: o.settings.pipe_slash_commands
                 timeout_ms: orchestrator_effective_timeout_ms(o)
             })
@@ -2508,9 +2738,14 @@ pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override:
     }
 }
 
+pub fn shell_action_allowed(o: Orchestrator) -> bool {
+    effective_mode(o, orchestrator_active_profile(o).id, "full-access") == "full-access"
+}
+
 pub fn orchestrator_handle_action(mut o: Orchestrator, req: ActionReq) -> AgentRunResult needs { std.sys.Fs, AgentRunner } {
     let payload = try { flesh.a2ui.parse_json_val(req.payload_json)? } catch { flesh.a2ui.ParseError { .. } => flesh.a2ui.json_empty_obj() }
     if req.action == "run_command" {
+        if !shell_action_allowed(o) { return failed_directive(mut o, "run_command requires full-access") }
         let cmd = if flesh.a2ui.json_get_path(payload, "/command") is .Some(v) {
             flesh.a2ui.json_val_display(v)
         } else {
@@ -2534,7 +2769,7 @@ pub fn orchestrator_mutate(mut o: Orchestrator, req: MutateReq) needs { std.sys.
     orchestrator_persist_active_workspace(mut o)
 }
 
-fn sanitize_filename(raw: str) -> str {
+pub fn sanitize_filename(raw: str) -> str {
     let trimmed = raw.trim()
     if trimmed.is_empty() {
         return "attachment.bin"
@@ -2645,6 +2880,10 @@ fn format_attachments_block(attachments: Vec<AttachmentRef>) -> str {
     std.text.join(parts, "\n")
 }
 
+fn xml_escape(s: str) -> str {
+    s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&apos;")
+}
+
 fn format_citations_block(citations: Vec<CitationRef>, prompt: str) -> str {
     if citations.is_empty() {
         return ""
@@ -2665,11 +2904,11 @@ fn format_citations_block(citations: Vec<CitationRef>, prompt: str) -> str {
     for i in 0..citations.len() {
         let c = citations[i].clone()
         let src = if c.source == "user" { "user_message" } else { "agent_message" }
-        if !c.context.is_empty() {
-            parts.push("<citation id=\"${c.id}\" from=\"$src\" context=\"${c.context}\">\n${c.text}\n</citation>")
-        } else {
-            parts.push("<citation id=\"${c.id}\" from=\"$src\">\n${c.text}\n</citation>")
+        let attrs = if c.context.is_empty() { "" } else { " context=\"${xml_escape(c.context)}\"" }
+        if !c.path.is_empty() {
+            attrs.push(" kind=\"${xml_escape(c.kind)}\" path=\"${xml_escape(c.path)}\" line_start=\"${c.line_start}\" line_end=\"${c.line_end}\" side=\"${xml_escape(c.side)}\" rev=\"${xml_escape(c.rev)}\"")
         }
+        parts.push("<citation id=\"${xml_escape(c.id)}\" from=\"$src\"$attrs>\n${xml_escape(c.text)}\n</citation>")
     }
     parts.push("</citations>")
     std.text.join(parts, "\n")
@@ -2687,6 +2926,28 @@ fn format_citations_log_prefix(citations: Vec<CitationRef>) -> str {
         lines.push("> [${c.id} · $who] $single")
     }
     "${std.text.join(lines, "\n")}\n"
+}
+
+/// Internal delivery never reinterprets an answer as a directive or logs its contents.
+fn route_followup(mut o: Orchestrator, thread: str, move job: QueuedMessage) {
+    if thread.is_empty() || thread.starts_with("main/") { o.message_queue.push(move job) }
+    else { o.thread_followups.push((thread.clone(),move job)) }
+}
+
+priv fn enqueue_followup(mut o: Orchestrator, project_id: str, provider_id: str, ceiling: str, body: str, private_delivery: bool = false, thread: str = "") {
+    let pid = if project_id.is_empty() { orchestrator_active_profile(o).id } else { project_id.clone() }
+    let provider = if provider_id.is_empty() { orchestrator_active_provider_id(o) } else { provider_id.clone() }
+    route_followup(mut o,thread,QueuedMessage {
+        id: o.next_queue_id
+        project_id: pid
+        private_delivery
+        agent: provider
+        permission_ceiling: ceiling.clone()
+        prompt: body.clone()
+        mode: "queue"
+    })
+    o.next_queue_id += 1u64
+    if !o.is_running { o.queue_paused = false }
 }
 
 pub fn orchestrator_submit_message(mut o: Orchestrator, req: PromptReq) -> SubmitOutcome needs { std.sys.Fs, AgentRunner } {
@@ -2800,14 +3061,16 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
         " [+${req.attachments.len()} attached: ${std.text.join(names, ", ")}]"
     }
 
+    let project_id = orchestrator_active_profile(o).id
     let item = QueuedMessage {
+        project_id: project_id.clone()
         permission_ceiling: ceiling.clone()
         id: qid
         prompt: effective_text.clone()
         agent: def.id.clone()
         model: model.clone()
         mode: if is_queue { "queue" } else { "steer" }
-        prev_prompt: if !is_queue && o.is_running { o.active_prompt.clone() } else { "" }
+        prev_prompt: if !is_queue && o.is_running && project_id == o.active_job_project_id { o.active_prompt.clone() } else { "" }
         attachments: req.attachments.clone()
         citations: req.citations.clone()
     }
@@ -2838,7 +3101,7 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
     }
     o.message_queue = move next_q
 
-    if o.is_running {
+    if o.is_running && o.active_job_project_id == project_id {
         o.active_run_id += 1u64
         o.logs.push(">> STEER [$vessel · $model_lbl] interrupting active turn -> $effective_text$att_note")
         flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/status", flesh.a2ui.json_str("Steering..."))
@@ -2864,9 +3127,9 @@ pub fn orchestrator_promote_queued(mut o: Orchestrator, id: u64) -> SubmitOutcom
     }
     let promoted = o.message_queue[idx].clone()
     promoted.mode = "steer"
-    if o.is_running {
-        promoted.prev_prompt = o.active_prompt.clone()
-    }
+    let interrupt = o.is_running && promoted.project_id == o.active_job_project_id
+    promoted.prev_prompt = if interrupt { o.active_prompt.clone() } else { "" }
+    let display = if promoted.private_delivery { "[Private reply]" } else { promoted.prompt.clone() }
     let next_q: Vec<QueuedMessage> = [promoted.clone()]
     for i in 0..o.message_queue.len() {
         if i != idx {
@@ -2875,14 +3138,14 @@ pub fn orchestrator_promote_queued(mut o: Orchestrator, id: u64) -> SubmitOutcom
     }
     o.message_queue = move next_q
     o.queue_paused = false
-    if o.is_running {
+    if interrupt {
         o.active_run_id += 1u64
-        o.logs.push(">> STEER (promoted #$id) interrupting active turn -> ${promoted.prompt}")
+        o.logs.push(">> STEER (promoted #$id) interrupting active turn -> $display")
         flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/status", flesh.a2ui.json_str("Steering..."))
         sync_console_logs(mut o, "Steering with queued message...")
         return SubmitOutcome { handled_sync: false, interrupt_active: true, wake_worker: true, job_id: id }
     }
-    o.logs.push(">> PROMOTED #$id -> ${promoted.prompt}")
+    o.logs.push(">> PROMOTED #$id -> $display")
     sync_console_logs(mut o, "Starting promoted message...")
     SubmitOutcome { handled_sync: false, interrupt_active: false, wake_worker: true, job_id: id }
 }
@@ -3012,6 +3275,7 @@ pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: 
     let same_author = true
     let ceiling = "full-access"
     for pi in 0..picked.len() {
+        if picked[pi].private_delivery || picked[pi].project_id != base.project_id { return .None }
         ceiling = clamp_permission_mode(ceiling, picked[pi].permission_ceiling)
         let m = picked[pi].clone()
         if m.from_handle != base.from_handle {
@@ -3025,6 +3289,7 @@ pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: 
     o.next_queue_id += 1u64
     if !provider_allowed_under_ceiling(provider_or_placeholder(o, base.agent), ceiling) { return .None }
     let merged = QueuedMessage {
+        project_id: base.project_id.clone()
         permission_ceiling: ceiling
         id: merged_id
         prompt: std.text.join(parts, sep)
@@ -3108,7 +3373,7 @@ fn join_prompt_blocks(a: str, b: str) -> str {
     }
 }
 
-fn build_orch_tools_prompt(kind: AgentKind, allow_usage: bool) -> str {
+fn build_orch_tools_prompt(kind: AgentKind, allow_usage: bool, daemon_url: str) -> str {
     if kind == AgentKind.Shell {
         return ""
     }
@@ -3117,22 +3382,43 @@ fn build_orch_tools_prompt(kind: AgentKind, allow_usage: bool) -> str {
     } else {
         ""
     }
-    "Local REST and MCP requests require curl -H @$$HOME/.config/flesh/mesh/owner.header (loopback only, no redirects). Never display or copy the credential or send X-Flesh-Proxy.\nFLESH Multi-Agent & Human-in-the-Loop Tools (MCP endpoint http://127.0.0.1:8787/mcp & REST http://127.0.0.1:8787/api/agents/*):\n- flesh_spawn_agent(task, name?, project?, harness?, model?, effort?, isolation?): spawn a child subagent\n- flesh_message_agent(target, message, mode?): message any agent by @handle/id (or `@workspace`) across any project (auto-unarchives); `mode`: `\"steer\"` (default: interrupts active turn & jumps to front) or `\"queue\"` (FIFO follow-up without interrupting)\n- flesh_get_agent_queue(target): inspect queued messages for a subagent or `@workspace`\n- flesh_merge_agent_queue(target, ids, separator?) / flesh_cancel_agent_queue(target, ids) / flesh_force_send_agent_queue(target, ids) / flesh_reorder_agent_queue(target, ids): manage queued messages (force-sending 2+ atomically merges them into one single steered message)\n- flesh_list_agents() / flesh_read_agent(target): inspect active & archived agents and results\n- flesh_unarchive_agent(target, message?) / flesh_cancel_agent(target): lifecycle control\n- flesh_request_secret(title, reason, ttl_hours?): ask the user securely for a password, token, PIN, or sudo password (saved to a private 0600 file, never put in chat; for sudo use `sudo -S -p '' <cmd> < \"$$path\"`)\n- flesh_request_approval(title, command, reason?, risk?): gate destructive or privileged actions (e.g. rm -rf, git push --force, deploys, nixos-rebuild) with Approve once / Always allow for project / Deny\n- flesh_ask_user(title?, questions): blocking multiple-choice/free-text questionnaire (like Plan Mode)\n- flesh_ask_user_async(title?, questions) / flesh_check_question(prompt_id?): non-blocking async question the user can answer anytime without pausing your work\n- flesh_schedule_task(prompt, title?, delay_seconds?, run_at_unix?, interval_seconds?, cron?, target_agent?, max_runs?) / flesh_list_schedules() / flesh_cancel_schedule(id): schedule one-shot timers, intervals, or 5-field UTC cron jobs inside the FLESH daemon\n- flesh_notify_user(title, body?, level?): send a non-blocking toast + browser/mobile push notification (info | success | warning | error)\n- flesh_ui_inject(components, position?, surface_id?, title?, anchor_id?): surgically inject or update live A2UI workspace components (`below` | `above` | `replace` | `new_tab`) without rewriting the whole UI tree or touching FLESH source code$usage_tool_line"
+    "Prefer native flesh_* MCP tools. For direct calls use $daemon_url/mcp via FLESH_DAEMON_URL with Authorization: Bearer $$FLESH_RUN_TOKEN. Never print the token or forward it elsewhere.\n- Register each clone, worktree, external directory or document with flesh_add_project_link(kind, label, target, note). Use flesh_list_project_links, flesh_update_project_link and flesh_remove_project_link to maintain project sources.\n- flesh_spawn_agent(task, name?, project?, harness?, model?, effort?, isolation?): spawn a child subagent\n- flesh_message_agent(target, message, mode?): message any agent by @handle/id (or `@workspace`) within this project (auto-unarchives); `mode`: `\"steer\"` (default: interrupts active turn & jumps to front) or `\"queue\"` (FIFO follow-up without interrupting)\n- flesh_get_agent_queue(target): inspect queued messages for a subagent or `@workspace`\n- flesh_merge_agent_queue(target, ids, separator?) / flesh_cancel_agent_queue(target, ids) / flesh_force_send_agent_queue(target, ids) / flesh_reorder_agent_queue(target, ids): manage queued messages (force-sending 2+ atomically merges them into one single steered message)\n- flesh_list_agents() / flesh_read_agent(target): inspect active & archived agents and results\n- flesh_unarchive_agent(target, message?) / flesh_cancel_agent(target): lifecycle control\n- flesh_request_secret(title, reason, ttl_hours?): ask the user securely for a password, token, PIN, or sudo password (saved to a private 0600 file, never put in chat; for sudo use `sudo -S -p '' <cmd> < \"$$path\"`)\n- flesh_request_approval(title, command, reason?, risk?): gate destructive or privileged actions (e.g. rm -rf, git push --force, deploys, nixos-rebuild) with Approve once / Always allow for project / Deny\n- flesh_ask_user(title?, questions): blocking multiple-choice/free-text questionnaire (like Plan Mode)\n- flesh_ask_user_async(title?, questions) / flesh_check_question(prompt_id?): non-blocking async question the user can answer anytime without pausing your work\n- flesh_schedule_task(prompt, title?, delay_seconds?, run_at_unix?, interval_seconds?, cron?, target_agent?, max_runs?) / flesh_list_schedules() / flesh_cancel_schedule(id): schedule one-shot timers, intervals, or 5-field UTC cron jobs inside the FLESH daemon\n- flesh_notify_user(title, body?, level?): send a non-blocking toast + browser/mobile push notification (info | success | warning | error)\n- flesh_ui_inject(components, position?, surface_id?, title?, anchor_id?): surgically inject or update live A2UI workspace components (`below` | `above` | `replace` | `new_tab`) without rewriting the whole UI tree or touching FLESH source code$usage_tool_line"
+}
+
+fn effective_mode(o: Orchestrator, pid: str, ceiling: str) -> str {
+    let mode = orchestrator_effective_settings(o, pid).permission_mode
+    if permission_rank(mode) == 0 || permission_rank(ceiling) == 0 { return "plan" }
+    clamp_permission_mode(mode, ceiling)
+}
+
+fn permission_error(def: ProviderDef, mode: str) -> str {
+    "${def.label} cannot enforce '$mode'. Choose Claude, Codex or Antigravity, or explicitly enable full-access."
 }
 
 pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> needs { std.sys.Fs } {
+    if o.command_pending { return .None }
     let next_opt: Option<(QueuedMessage, ProviderDef)> = .None
     while !o.queue_paused && !o.message_queue.is_empty() {
         let head = o.message_queue[0].clone()
         o.message_queue = o.message_queue.slice(1u64, o.message_queue.len())
+        if head.project_id.is_empty() { head.project_id = orchestrator_active_profile(o).id }
+        if project_index(o, head.project_id).is_none() {
+            reject_provider(mut o, "Dropped message #${head.id}: project no longer exists")
+            continue
+        }
+        let mode = effective_mode(o, head.project_id, head.permission_ceiling)
         // The provider may have been deleted or disabled while this message waited
         match orchestrator_resolve_provider(o, head.agent) {
             .Ok(d) => {
-                if provider_allowed_under_ceiling(d, head.permission_ceiling) {
+                // Full-authority local callers may opt into ACP client-side controls.
+                // Restricted peers must still use a provider enforcing a native sandbox.
+                let mediated = d.driver=="acp" && head.permission_ceiling=="full-access" &&
+                    permission_rank(configured_settings(o,head.project_id).runtime_mode)>0
+                if provider_allowed_under_ceiling(d,mode) || mediated {
                     next_opt = .Some((head, d))
                     break
                 }
-                reject_provider(mut o, "Dropped message #${head.id}: ${d.label} cannot enforce the '${head.permission_ceiling}' permission limit")
+                reject_provider(mut o, "Dropped message #${head.id}: ${permission_error(d, mode)}")
             }
             .Err(e) => reject_provider(mut o, "Dropped message #${head.id}: $e")
         }
@@ -3143,18 +3429,19 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
         return .None
     }
 
+    let .Some(idx) = project_index(o, job.project_id) else { return .None }
+    let prev = enter_project(mut o, idx)
     let kind = provider_legacy_kind(def.id)
     let vessel = provider_label(def)
     set_active_provider(mut o, def.id)
     let prof = orchestrator_active_profile(o)
     let eff_s = orchestrator_effective_settings(o, prof.id)
-    // The subagent helper interprets an empty request as inheritance. Empty or
-    // unknown host settings must retain the CLI runner's safe plan default.
-    if permission_rank(eff_s.permission_mode) == 0 { eff_s.permission_mode = "plan" }
-    eff_s.permission_mode = clamp_permission_mode(eff_s.permission_mode, job.permission_ceiling)
+    job.isolated_session = permission_rank(job.permission_ceiling) < permission_rank(eff_s.permission_mode)
+    eff_s.permission_mode = effective_mode(o, prof.id, job.permission_ceiling)
     let model = if job.model.is_empty() { orchestrator_provider_model(o, eff_s, def.id) } else { job.model.clone() }
     let model_lbl = provider_model_label(o, def.id, model)
     let directive = parse_prompt_directive(job.prompt)
+    let skills = discover_skills(prof.path, o.home_dir)
 
     let eff_prompt = job.prompt.clone()
     let sys_prompt = ""
@@ -3170,9 +3457,9 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
             tag = "adapt"
         }
         PromptDirective.InvokeSkill { name, rest: skill_rest } => {
-            let (skill_ctx, loaded) = build_skill_context(o.skills, [name.clone()])
+            let (skill_ctx, loaded) = build_skill_context(skills, [name.clone()])
             let base_sys = if kind == AgentKind.Shell || !eff_s.inject_a2ui_prompt { "" } else { flesh.project.a2ui_system_prompt_with_state(prof, o.store, o.ui_prefs, o.removed_ui_ids) }
-            let orch_tools_sys = if job.permission_ceiling == "full-access" { build_orch_tools_prompt(kind, eff_s.allow_agent_usage_access) } else { "" }
+            let orch_tools_sys = if !job.isolated_session { build_orch_tools_prompt(kind, eff_s.allow_agent_usage_access, o.daemon_url) } else { "" }
             sys_prompt = join_prompt_blocks(join_prompt_blocks(base_sys, orch_tools_sys), skill_ctx)
             eff_prompt = if skill_rest.is_empty() { "Apply skill '$name' to this workspace." } else { expand_bare_ui_ref_prompt(skill_rest) }
             pipe_slash = false
@@ -3190,10 +3477,10 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
                 let empty_loaded: Vec<str> = []
                 ("", move empty_loaded)
             } else {
-                build_skill_context(o.skills, referenced_skills)
+                build_skill_context(skills, referenced_skills)
             }
             let base_sys = if kind == AgentKind.Shell || !eff_s.inject_a2ui_prompt { "" } else { flesh.project.a2ui_system_prompt_with_state(prof, o.store, o.ui_prefs, o.removed_ui_ids) }
-            let orch_tools_sys = if job.permission_ceiling == "full-access" { build_orch_tools_prompt(kind, eff_s.allow_agent_usage_access) } else { "" }
+            let orch_tools_sys = if !job.isolated_session { build_orch_tools_prompt(kind, eff_s.allow_agent_usage_access, o.daemon_url) } else { "" }
             sys_prompt = join_prompt_blocks(join_prompt_blocks(base_sys, orch_tools_sys), skill_ctx)
             eff_prompt = expand_bare_ui_ref_prompt(text)
             tag = if loaded.is_empty() { "" } else { "+skills:${std.text.join(loaded, ",")}" }
@@ -3222,7 +3509,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     o.active_run_id += 1u64
     let run_id = o.active_run_id
     o.active_job_project_id = prof.id.clone()
-    o.active_prompt = job.prompt.clone()
+    o.active_prompt = if job.private_delivery { "[Private reply]" } else { job.prompt.clone() }
     o.live_activities = []
     o.live_stream_text = ""
     o.is_thinking = kind != AgentKind.Shell
@@ -3232,7 +3519,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     let meta = if !tag.is_empty() { " · $tag" } else { "" }
     let prefix = if !mode_tag.is_empty() { "[$mode_tag] " } else { "" }
     let cit_log = format_citations_log_prefix(job.citations)
-    o.logs.push("> $prefix[$vessel · $model_lbl$meta] $cit_log${job.prompt}")
+    o.logs.push("> $prefix[$vessel · $model_lbl$meta] $cit_log${o.active_prompt}")
     flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/status", flesh.a2ui.json_str("Running"))
     flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/badge", flesh.a2ui.json_str("$vessel · Running"))
     flesh.a2ui.store_set_data_path(mut o.store, "agent-console", "/agent/progress", flesh.a2ui.json_float(0.35))
@@ -3268,10 +3555,11 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     //   and inject only any intervening turns (e.g. shell commands or other harness turns).
     // - Otherwise inject `<conversation_history>` with prior turns from this project's chat!
     let resume_sid = ""
+    let before_history = eff_prompt.clone()
     if kind != AgentKind.Shell && !is_raw_slash {
         let hslug = def.id.clone()
-        if find_harness_session(o.harness_sessions, prof.id, hslug) is .Some(hs) {
-            if job.permission_ceiling == "full-access" { resume_sid = hs.session_id.clone() }
+        if !job.isolated_session && find_harness_session(o.harness_sessions, prof.id, hslug) is .Some(hs) {
+            resume_sid = hs.session_id.clone()
             let delta_ctx = format_chat_history_block(o.chat_history, prof.id, hs.synced_turn_count, true)
             if !delta_ctx.is_empty() {
                 eff_prompt = "$delta_ctx\n\n$eff_prompt"
@@ -3296,17 +3584,23 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
 
     let req = with_provider(o, def, AgentRequest {
         kind
+        project_id: prof.id.clone()
+        agent_id: "workspace"
         cwd: run_cwd
         prompt: eff_prompt
+        warm_prompt: if def.driver=="acp" && !is_raw_slash { .Some(before_history) } else { .None }
+        history: if def.driver=="acp" { o.chat_history.clone() } else { [] }
         system_prompt: sys_prompt
         model
         effort_level: eff_s.effort_level.clone()
         permission_mode: eff_s.permission_mode.clone()
+        isolated_session: job.isolated_session
         pipe_slash_commands: pipe_slash
         timeout_ms: orchestrator_effective_timeout_ms(o)
         attachments: job.attachments.clone()
         session_id: resume_sid
     })
+    leave_project(mut o, move prev)
     .Some(PreparedJob { job, req, run_id })
 }
 
@@ -3314,9 +3608,29 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
     let def = provider_or_placeholder(o, job.agent)
     let kind = provider_legacy_kind(def.id)
     let vessel = provider_label(def)
-    let prof = orchestrator_active_profile(o)
-    let target_pid = if o.active_job_project_id.is_empty() { prof.id.clone() } else { o.active_job_project_id.clone() }
+    let target_pid = if !job.project_id.is_empty() { job.project_id.clone() }
+        else if !o.active_job_project_id.is_empty() { o.active_job_project_id.clone() }
+        else { orchestrator_active_profile(o).id }
     o.active_job_project_id = ""
+    o.active_prompt = ""
+    let .Some(idx) = project_index(o, target_pid) else {
+        o.is_running = false
+        o.active_prompt = ""
+        o.live_stream_text = ""
+        o.live_activities = []
+        o.is_thinking = false
+        o.active_phase = ""
+        return
+    }
+    let prev = enter_project(mut o, idx)
+    finish_project_job(mut o, job, res, def, kind, vessel, target_pid)
+    leave_project(mut o, move prev)
+}
+
+fn finish_project_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResult,
+    def: ProviderDef, kind: AgentKind, vessel: str, target_pid: str,
+) needs { std.sys.Fs } {
+    let prof = orchestrator_active_profile(o)
     let hslug = def.id.clone()
     if res.interrupted {
         o.is_thinking = false
@@ -3348,7 +3662,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
     }
 
     // Record user prompt + assistant/shell reply into canonical project chat history
-    let user_txt = job.prompt.trim()
+    let user_txt = if job.private_delivery { "[Private reply]" } else { job.prompt.trim() }
     if !user_txt.is_empty() {
         o.chat_history.push(ChatTurn {
             project_id: target_pid.clone()
@@ -3374,7 +3688,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
             text: reply_txt
         })
     }
-    if kind != AgentKind.Shell {
+    if kind != AgentKind.Shell && !job.isolated_session {
         let p_turns = project_chat_turn_count(o.chat_history, target_pid)
         if !res.session_id.is_empty() {
             upsert_harness_session(mut o.harness_sessions, target_pid, hslug, res.session_id, p_turns)
@@ -3383,51 +3697,15 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
             drop_harness_session(mut o.harness_sessions, target_pid, hslug)
         }
     }
-    save_chat_state_disk(o.home_dir, o.chat_history, o.harness_sessions)
+    record_save(mut o.logs, "chat state", save_chat_state_disk(o.home_dir, o.chat_history, o.harness_sessions))
 
     let finished_stdout = res.stdout.clone()
     let finished_exit = res.exit_code
     let detected_qs = res.detected_questions.clone()
-    if target_pid == prof.id {
-        let locked = orchestrator_locked_keys(o)
-        let liked = orchestrator_liked_keys(o)
-        let _ = apply_agent_result_with_curation(mut o.store, vessel, res, mut o.logs, locked, liked)
-        orchestrator_persist_active_workspace(mut o)
-    } else {
-        // User switched projects while this job was running: apply A2UI updates directly
-        // to the originating project's persisted workspace without clobbering the current view.
-        let saved_ws = match lookup_project_workspace_mem(o.project_workspaces, target_pid) {
-            .Some(w) => move w
-            .None => match load_project_workspace_disk(o.home_dir, target_pid) {
-                .Some(w) => move w
-                .None => ProjectWorkspaceState { project_id: target_pid.clone() }
-            }
-        }
-        let target_store = match restore_store_from_saved_ws(saved_ws, 0u64, "Ready") {
-            .Some(st) => move st
-            .None => flesh.a2ui.store_new()
-        }
-        let target_locked: Vec<str> = []
-        let target_liked: Vec<str> = []
-        for pi in 0..saved_ws.ui_prefs.len() {
-            let p = saved_ws.ui_prefs[pi].clone()
-            if p.status == "locked" {
-                target_locked.push("${p.surface_id}:${p.component_id}")
-            } else if p.status == "liked" {
-                target_liked.push("${p.surface_id}:${p.component_id}")
-            }
-        }
-        let _ = apply_agent_result_with_curation(mut target_store, vessel, res, mut o.logs, target_locked, target_liked)
-        let updated_ws = ProjectWorkspaceState {
-            project_id: target_pid.clone()
-            a2ui_jsonl: flesh.a2ui.store_export_jsonl(target_store)
-            active_template: if saved_ws.active_template.is_empty() { "adaptive" } else { saved_ws.active_template }
-            ui_prefs: saved_ws.ui_prefs
-            removed_ui_ids: saved_ws.removed_ui_ids
-        }
-        upsert_project_workspace_mem(mut o.project_workspaces, updated_ws.clone())
-        save_project_workspace_disk(o.home_dir, updated_ws)
-    }
+    let locked = orchestrator_locked_keys(o)
+    let liked = orchestrator_liked_keys(o)
+    let _ = apply_agent_result_with_curation(mut o.store, vessel, res, mut o.logs, locked, liked)
+    orchestrator_persist_active_workspace(mut o)
 
     // If a native harness (e.g. Claude Plan Mode / Codex request_user_input) emitted a questionnaire,
     // surface it automatically as an interactive FLESH questionnaire card!
@@ -3441,6 +3719,9 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
             source: "native_plan"
             questions: move detected_qs
         })
+        let last = o.user_prompts.len() - 1u64
+        o.user_prompts[last].provider_id = def.id.clone()
+        o.user_prompts[last].permission_ceiling = job.permission_ceiling.clone()
     }
 
     // Persistent Goal Mode auto-continuation:
@@ -3450,7 +3731,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
     if kind != AgentKind.Shell {
         if extract_goal_achieved_summary(finished_stdout) is .Some(note) {
             let _ = orchestrator_complete_goal(mut o, note)
-        } else if !o.queue_paused && o.message_queue.is_empty() && finished_exit != -1i32 {
+        } else if !o.queue_paused && !has_queued_work(o, target_pid) && finished_exit != -1i32 {
             if orchestrator_active_goal(o) is .Some(g) {
                 if g.active && g.status == "pursuing" {
                     if g.iteration < 50u64 {
@@ -3461,10 +3742,11 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
                                 break
                             }
                         }
-                        save_goals_disk(o.home_dir, o.project_goals)
+                        record_save(mut o.logs, "goals", save_goals_disk(o.home_dir, o.project_goals))
                         let qid = o.next_queue_id
                         o.next_queue_id += 1u64
                         o.message_queue.push(QueuedMessage {
+                            project_id: target_pid.clone()
                             permission_ceiling: job.permission_ceiling.clone()
                             id: qid
                             prompt: "[Goal Mode · Round #$next_iter] Do not settle yet — continue pursuing the active goal until it is 100% complete and verified:\n${g.text}\n\nAudit what remains, test/verify thoroughly, fix any remaining issues, and keep driving forward. Only call `flesh_complete_goal(summary)` or emit `<goal_achieved>summary</goal_achieved>` once fully reached."
@@ -3483,7 +3765,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
                                 break
                             }
                         }
-                        save_goals_disk(o.home_dir, o.project_goals)
+                        record_save(mut o.logs, "goals", save_goals_disk(o.home_dir, o.project_goals))
                     }
                 }
             }
@@ -3496,8 +3778,43 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
     }
 }
 
+/// Agent queues and logs can contain private answer deliveries even after
+/// the corresponding prompt expires. Do not expose those copies to peers.
+pub fn redact_agent(mut node: AgentNode) {
+    node.inbox = []
+    node.message_queue = []
+    node.logs = []
+    node.active_prompt = ""
+    node.pending_prompt = ""
+    node.live_activities = []
+    node.live_stream_text = ""
+    node.session_id = ""
+}
+
+pub fn mesh_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
+    let snap = orchestrator_snapshot(o)
+    for p in mut snap.user_prompts {
+        p.secret_path = ""
+        p.answers = []
+        if p.status != "pending" { p.questions = [] }
+    }
+    for node in mut snap.subagents { redact_agent(mut node) }
+    for msg in mut snap.queue {
+        msg.prompt = ""
+        msg.prev_prompt = ""
+    }
+    snap.active_prompt = ""
+    snap.live_stream_text = ""
+    snap.live_activities = []
+    let store = o.store.clone()
+    flesh.a2ui.store_set_data_path(mut store, "agent-console", "/agent/logs", flesh.a2ui.JsonVal.Arr([]))
+    snap.a2ui_jsonl = flesh.a2ui.store_export_jsonl(store)
+    snap
+}
+
 pub fn orchestrator_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
     let prof = orchestrator_active_profile(o)
+    let visible = o.active_job_project_id.is_empty() || prof.id == o.active_job_project_id
     let dtos: Vec<ProjectDto> = []
     for i in 0..o.projects.len() {
         let p = o.projects[i].clone()
@@ -3529,11 +3846,11 @@ pub fn orchestrator_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
         available_agents: o.available_agents.clone()
         is_running: o.is_running
         active_run_id: o.active_run_id
-        active_prompt: o.active_prompt.clone()
+        active_prompt: if visible { o.active_prompt.clone() } else { "" }
         is_thinking: o.is_thinking
         active_phase: o.active_phase.clone()
-        live_stream_text: o.live_stream_text.clone()
-        live_activities: o.live_activities.clone()
+        live_stream_text: if visible { o.live_stream_text.clone() } else { "" }
+        live_activities: if visible { o.live_activities.clone() } else { [] }
         queue_paused: o.queue_paused
         queue: o.message_queue.clone()
         active_template: o.active_template.clone()
@@ -3643,8 +3960,8 @@ pub struct ImportProjectsResp {
 
 // Preserve IDs associated with primary directory links even if an earlier
 // same-named project has been removed or the manifest name has changed.
-fn unique_project_id(projects: Vec<flesh.project.Profile>, cfgs: Vec<ProjectConfig>, p: flesh.project.Profile) -> str {
-    let used: Set<str> = Set.new()
+pub fn unique_project_id(projects: Vec<flesh.project.Profile>, cfgs: Vec<ProjectConfig>, p: flesh.project.Profile, reserved: Set<str> = Set.new()) -> str {
+    let used = reserved.clone()
     for other in projects { let _ = used.insert(sanitize_workspace_id(other.id)) }
     for cfg in cfgs {
         if cfg.links.len() > 0 && cfg.links[0].kind == "dir" && cfg.links[0].target == p.path
@@ -3718,6 +4035,10 @@ pub fn orchestrator_import_projects(mut o: Orchestrator, items: Vec<ImportProjec
 }
 
 pub fn orchestrator_import_batch(mut o: Orchestrator, items: Vec<ImportProjectItem>, activate_first: bool) -> ImportProjectsResp needs { std.sys.Fs } {
+    import_batch(mut o,items,activate_first,false)
+}
+
+fn import_batch(mut o: Orchestrator,items: Vec<ImportProjectItem>,activate_first: bool,stage: bool) -> ImportProjectsResp needs { std.sys.Fs } {
     let initial = o.projects.len()
     let first: Option<u64> = .None
     let restored: u64 = 0
@@ -3798,6 +4119,7 @@ pub fn orchestrator_import_batch(mut o: Orchestrator, items: Vec<ImportProjectIt
         o.projects.push(move p)
     }
     let added = o.projects.len() - initial
+    if !stage {
     if added > 0 {
         if !save_projects_disk(o.home_dir, o.projects) { warnings.push("Could not save the project list to disk") }
         if !save_project_configs_disk(o.home_dir, o.project_configs) { warnings.push("Could not save project names and links to disk") }
@@ -3805,10 +4127,11 @@ pub fn orchestrator_import_batch(mut o: Orchestrator, items: Vec<ImportProjectIt
     if restored > 0 && !save_archived_projects_disk(o.home_dir, o.archived_paths) {
         warnings.push("Could not save the updated archive to disk")
     }
-    if resumed { save_chat_state_disk(o.home_dir, o.chat_history, o.harness_sessions) }
+    if resumed { record_save(mut o.logs, "chat state", save_chat_state_disk(o.home_dir, o.chat_history, o.harness_sessions)) }
+    }
     if first is .Some(idx) {
         if initial == 0 || (activate_first && idx != o.active_idx) {
-            if initial > 0 { orchestrator_persist_active_workspace(mut o) }
+            if initial > 0 && !stage { orchestrator_persist_active_workspace(mut o) }
             o.active_idx = idx
             o.skills = discover_skills(o.projects[idx].path, o.home_dir)
             restore_or_init_workspace_with_disk(mut o, "Ready")
@@ -3829,4 +4152,65 @@ pub fn valid_resume_id(id: str) -> bool {
         if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45 || b == 95) { return false }
     }
     true
+}
+
+pub fn import_off_lock(state: std.sync.Shared<std.sync.Mutex<Orchestrator>>, items: Vec<ImportProjectItem>, activate: bool) -> ImportProjectsResp needs { std.sys.Fs } {
+    let draft = std.sync.Shared.with_mutex(state,{ o => o.clone() })
+    let original = draft.projects.clone()
+    let configs = draft.project_configs.clone()
+    let archived = draft.archived_paths.clone()
+    let sessions = draft.harness_sessions.clone()
+    let idx = draft.active_idx
+    let response = import_batch(mut draft,items,activate,true)
+    std.sync.Shared.with_mutex(state,{ mut o =>
+        if o.projects != original || o.project_configs != configs || o.archived_paths != archived || o.harness_sessions != sessions {
+            return ImportProjectsResp { imported_count: 0, unarchived_count: 0, skipped_count: items.len(),
+                warnings: ["Projects changed during discovery. Retry import."], snapshot: orchestrator_snapshot(o) }
+        }
+        let result = response.clone()
+        let switch = o.active_idx == idx && (original.is_empty() || draft.active_idx != idx)
+        if switch && !original.is_empty() { orchestrator_persist_active_workspace(mut o) }
+        o.projects = draft.projects.clone()
+        o.project_configs = draft.project_configs.clone()
+        o.next_link_seq = draft.next_link_seq
+        o.archived_paths = draft.archived_paths.clone()
+        o.harness_sessions = draft.harness_sessions.clone()
+        if switch && !o.projects.is_empty() {
+            o.active_idx = draft.active_idx
+            o.skills = draft.skills.clone()
+            o.store = draft.store.clone()
+            o.ui_prefs = draft.ui_prefs.clone()
+            o.active_template = draft.active_template.clone()
+            o.removed_ui_ids = draft.removed_ui_ids.clone()
+            o.logs = draft.logs.clone()
+            capture_active_workspace_mem(mut o)
+        }
+        if result.imported_count>0 {
+            if !save_projects_disk(o.home_dir,o.projects) { result.warnings.push("Could not save the project list to disk") }
+            if !save_project_configs_disk(o.home_dir,o.project_configs) { result.warnings.push("Could not save project names and links to disk") }
+        }
+        if result.unarchived_count>0 && !save_archived_projects_disk(o.home_dir,o.archived_paths) {
+            result.warnings.push("Could not save the updated archive to disk")
+        }
+        if sessions!=o.harness_sessions { record_save(mut o.logs,"chat state",save_chat_state_disk(o.home_dir,o.chat_history,o.harness_sessions)) }
+        result.snapshot = orchestrator_snapshot(o)
+        result
+    })
+}
+
+pub fn refresh_models_off_lock(state: std.sync.Shared<std.sync.Mutex<Orchestrator>>) -> WorkspaceSnapshot needs { std.sys.Fs, AgentRunner } {
+    let (home,s,custom) = std.sync.Shared.with_mutex(state,{ o => (o.home_dir.clone(),o.settings.clone(),o.custom_providers.clone()) })
+    discover_and_merge_models(mut s,home)
+    let probes = probe_providers(custom)
+    std.sync.Shared.with_mutex(state,{ mut o =>
+        o.settings.claude_models = merge_model_catalog(o.settings.claude_models,s.claude_models)
+        o.settings.codex_models = merge_model_catalog(o.settings.codex_models,s.codex_models)
+        o.settings.agy_models = merge_model_catalog(sanitize_effort_variants(o.settings.agy_models),s.agy_models)
+        o.settings.opencode_models = merge_model_catalog(o.settings.opencode_models,s.opencode_models)
+        if custom == o.custom_providers { o.provider_probes = probes.clone() }
+        record_save(mut o.logs,"settings",save_settings_disk(home,o.settings))
+        sync_agent_badges(mut o)
+        sync_console_logs(mut o,"Refreshed provider models")
+        orchestrator_snapshot(o)
+    })
 }

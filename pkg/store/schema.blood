@@ -1,0 +1,202 @@
+namespace flesh.store
+
+// Never edit an applied migration. sql.migrate verifies its checksum on every open.
+fn v1() -> sql.Migration {
+    sql.Migration { version: 1, name: "threads", up: """
+CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE projects(
+    id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, kind TEXT NOT NULL,
+    position INTEGER NOT NULL, settings_override TEXT, default_thread_id TEXT,
+    archived_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE project_links(
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    label TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, notes TEXT NOT NULL,
+    position INTEGER NOT NULL, UNIQUE(project_id, kind, target)
+);
+CREATE TABLE threads(
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('main','agent')), title TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('idle','queued','running','waiting','failed','settled')),
+    parent_thread_id TEXT REFERENCES threads(id), forked_from_turn_id TEXT, handle TEXT NOT NULL,
+    depth INTEGER NOT NULL, permission_ceiling TEXT NOT NULL, isolation TEXT NOT NULL,
+    worktree_path TEXT NOT NULL, worktree_pending INTEGER NOT NULL, branch TEXT NOT NULL,
+    base_ref TEXT NOT NULL, harness TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,
+    goal_json TEXT, agent_json TEXT, a2ui_jsonl TEXT NOT NULL, a2ui_rev INTEGER NOT NULL,
+    curation TEXT NOT NULL, pinned INTEGER NOT NULL, unread_count INTEGER NOT NULL,
+    snoozed_until INTEGER, settled_at INTEGER, archived_at INTEGER,
+    last_activity_at INTEGER NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX threads_by_project ON threads(project_id, archived_at, pinned, last_activity_at);
+CREATE INDEX threads_by_parent ON threads(parent_thread_id);
+CREATE TABLE harness_sessions(
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, harness TEXT NOT NULL,
+    session_id TEXT NOT NULL, synced_turn_count INTEGER NOT NULL, PRIMARY KEY(thread_id,harness)
+);
+CREATE TABLE runs(
+    id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), turn_id TEXT NOT NULL UNIQUE,
+    queue_item_id TEXT, "trigger" TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('running','ok','failed','canceled','interrupted')),
+    harness TEXT NOT NULL, model TEXT NOT NULL, permission_mode TEXT NOT NULL, final_text TEXT NOT NULL,
+    activities_json TEXT NOT NULL, error TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER
+);
+CREATE INDEX runs_by_thread ON runs(thread_id, started_at);
+CREATE INDEX runs_by_status ON runs(status);
+CREATE TABLE messages(
+    id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), run_id TEXT REFERENCES runs(id),
+    role TEXT NOT NULL, agent TEXT NOT NULL, model TEXT NOT NULL, text TEXT NOT NULL,
+    meta_json TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX messages_by_thread ON messages(thread_id,created_at);
+CREATE TABLE run_events(
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, run_id TEXT,
+    type TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX events_by_thread ON run_events(thread_id,seq);
+CREATE INDEX events_by_age ON run_events(created_at);
+CREATE TABLE queue_items(
+    id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), position INTEGER NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('steer','queue')), state TEXT NOT NULL CHECK(state IN ('queued','claimed')),
+    message_json TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX queue_by_thread ON queue_items(thread_id,state,position);
+CREATE TABLE pending_requests(
+    id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), run_id TEXT,
+    kind TEXT NOT NULL CHECK(kind IN ('question','approval','secret')),
+    status TEXT NOT NULL CHECK(status IN ('pending','resolved','expired','canceled')),
+    request_json TEXT NOT NULL, response_json TEXT, created_at INTEGER NOT NULL,
+    expires_at INTEGER, resolved_at INTEGER,
+    CHECK(kind <> 'secret' OR (request_json = '{}' AND response_json IS NULL))
+);
+CREATE INDEX requests_by_thread ON pending_requests(thread_id,status);
+CREATE TABLE schedules(
+    id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id), thread_id TEXT REFERENCES threads(id),
+    enabled INTEGER NOT NULL, next_run_at INTEGER NOT NULL, spec_json TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX schedules_by_due ON schedules(enabled,next_run_at);
+CREATE TABLE schedule_runs(
+    schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE, due_at INTEGER NOT NULL,
+    queue_item_id TEXT, run_id TEXT, status TEXT NOT NULL, fired_at INTEGER NOT NULL,
+    PRIMARY KEY(schedule_id,due_at)
+);
+CREATE TABLE checkpoints(
+    id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), run_id TEXT, turn_id TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK(phase IN ('start','end','pre_rollback')), ref_name TEXT NOT NULL,
+    commit_oid TEXT NOT NULL, tree_oid TEXT NOT NULL, head_oid TEXT NOT NULL, checkout_path TEXT NOT NULL,
+    shared_checkout INTEGER NOT NULL, skipped_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('ok','unsupported','failed')), files_changed INTEGER NOT NULL,
+    additions INTEGER NOT NULL, deletions INTEGER NOT NULL, created_at INTEGER NOT NULL,
+    UNIQUE(thread_id,turn_id,phase)
+);
+CREATE TABLE linked_prs(
+    id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    url TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL, head_oid TEXT NOT NULL,
+    updated_at INTEGER NOT NULL, UNIQUE(thread_id,url)
+);
+CREATE TABLE command_receipts(
+    actor TEXT NOT NULL, command_id TEXT NOT NULL, route TEXT NOT NULL, body_sha256 TEXT NOT NULL,
+    status INTEGER NOT NULL, response_json TEXT NOT NULL, created_at INTEGER NOT NULL,
+    PRIMARY KEY(actor,command_id)
+);
+CREATE INDEX receipts_by_age ON command_receipts(created_at);
+""" }
+}
+
+fn v2() -> sql.Migration {
+    sql.Migration { version: 2, name: "forge", up: """
+ALTER TABLE linked_prs ADD COLUMN number INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE linked_prs ADD COLUMN ci TEXT NOT NULL DEFAULT '';
+ALTER TABLE linked_prs ADD COLUMN mergeable TEXT NOT NULL DEFAULT '';
+CREATE TABLE linked_issues(
+    id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
+    updated_at INTEGER NOT NULL, UNIQUE(thread_id,url)
+);
+CREATE TABLE pr_watches(
+    pr_id TEXT PRIMARY KEY REFERENCES linked_prs(id) ON DELETE CASCADE,
+    active INTEGER NOT NULL, next_poll_at INTEGER NOT NULL, failures INTEGER NOT NULL DEFAULT 0,
+    revision INTEGER NOT NULL DEFAULT 1, permission_ceiling TEXT NOT NULL,
+    last_head_sha TEXT NOT NULL, last_ci_digest TEXT NOT NULL, last_review_count INTEGER NOT NULL,
+    last_comment_id TEXT NOT NULL, last_mergeable TEXT NOT NULL, last_state TEXT NOT NULL
+);
+CREATE INDEX pr_watches_due ON pr_watches(active,next_poll_at);
+CREATE TABLE pr_watch_events(
+    event_key TEXT PRIMARY KEY, pr_id TEXT NOT NULL REFERENCES linked_prs(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX pr_events_by_pr ON pr_watch_events(pr_id,created_at);
+""" }
+}
+
+/// Pass the user's home, or a fresh temporary home in tests.
+pub fn database_path(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.path.join(home, ".config/flesh")
+    let dir = std.path.join(base, "db")
+    std.sys.Fs.make_dir_all(base)?
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+    } else {
+        if !(std.sys.Fs.stat(dir)?.kind is .Dir) { fail std.sys.io_of(std.os.ENOTDIR, dir) }
+        if !std.os.windows() {
+            let fd = std.sys.Fs.open(dir, .Read)?
+            defer { let _ = try std.sys.Fs.close(move fd) }
+            std.sys.set_file_mode(fd, 0o700)?
+        }
+    }
+    std.path.join(dir, "flesh.db")
+}
+
+/// Inside the owner task, provide sql.sqlite.Open(path, readers: 0, trusted: true)
+/// once, then initialize before accepting commands. Timestamps are Unix milliseconds.
+pub fn initialize() -> str needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    if sql.sqlite.Sqlite.pragma_str("journal_mode")? != "wal"
+        || sql.sqlite.Sqlite.pragma_i64("foreign_keys")? != 1
+        || sql.sqlite.Sqlite.pragma_i64("synchronous")? != 2 { fail sql.Error.Connection }
+    let _ = sql.migrate([v1(),v2(),v3()])?
+    if sql.scalar_opt<str>("SELECT value FROM kv WHERE key='epoch'", [])? is .Some(id) { return id }
+    let uuid = std.Uuid.v4() catch { _ => fail sql.Error.Internal }
+    let id = uuid.text()
+    let _ = sql.exec("INSERT INTO kv(key,value) VALUES ('epoch',?)", [sql.text(id)])?
+    id
+}
+
+/// Call outside transactions from the actor's timer and once before dropping Open.
+pub fn checkpoint(mut last_ms: i64, now_ms: i64, shutdown: bool) -> bool needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    if !shutdown && now_ms - last_ms < 300_000 { return false }
+    let result = sql.sqlite.Sqlite.wal_checkpoint_mode(if shutdown { .Truncate } else { .Passive })?
+    if result.busy != 0 { fail sql.Error.Busy }
+    last_ms = now_ms
+    true
+}
+
+/// Only the owner opens the database. Keep this layer in its fork for the
+/// lifetime of the inbox, never capture sql.Db in the request producers.
+pub fn open_options() -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions { readers: 0, trusted: true }
+}
+
+fn v3() -> sql.Migration {
+    sql.Migration { version: 3, name: "distributed_work", up: """
+ALTER TABLE project_links ADD COLUMN owner_root INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE remote_tasks(
+    id TEXT PRIMARY KEY, peer TEXT NOT NULL, direction TEXT NOT NULL CHECK(direction IN ('in','out')),
+    agent TEXT NOT NULL, project TEXT NOT NULL, state TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
+    detail TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL
+);
+CREATE INDEX remote_peer ON remote_tasks(peer,direction,state);
+CREATE UNIQUE INDEX remote_agent ON remote_tasks(agent);
+CREATE TABLE mesh_outbox(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL REFERENCES remote_tasks(id) ON DELETE CASCADE,
+    path TEXT NOT NULL, payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    due INTEGER NOT NULL, expires INTEGER NOT NULL
+);
+CREATE INDEX outbox_due ON mesh_outbox(due,id);
+CREATE INDEX outbox_order ON mesh_outbox(task,id);
+CREATE TABLE handoffs(
+    id TEXT PRIMARY KEY, peer TEXT NOT NULL, project TEXT NOT NULL, state TEXT NOT NULL,
+    manifest TEXT NOT NULL, thread TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL
+);
+CREATE INDEX handoff_peer ON handoffs(peer,state,updated);
+""" }
+}

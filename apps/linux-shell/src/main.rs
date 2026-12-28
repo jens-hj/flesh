@@ -1,7 +1,19 @@
+mod instance;
+mod ipc;
+mod notify;
 mod server;
+mod tray;
 
-use gtk4::{gdk, glib};
-use std::{env, fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command, thread};
+use gtk4::{gdk, gio, glib};
+use std::{
+    cell::RefCell,
+    env, fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    rc::Rc,
+    thread,
+};
 use url::{Origin, Url};
 use webkit6::{
     CookiePersistentStorage, HardwareAccelerationPolicy, NavigationAction,
@@ -11,6 +23,7 @@ use webkit6::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const APP_ID: &str = "flesh-desktop";
+const FILE_CHOOSER_SCHEMA: &str = "org.gtk.gtk4.Settings.FileChooser";
 const OBSIDIAN: &str = "#0B0A0B";
 const ICON: &[u8] = include_bytes!("../../web/icons/icon-512.png");
 const HELP: &str = "FLESH — Linux desktop
@@ -22,7 +35,10 @@ Usage: flesh-desktop [--server URL] [PATH | flesh-pair://v1/...] ...
   --help         Show this help
 
 FLESH_SERVER_URL overrides the saved server. The default is http://127.0.0.1:8787.
-Set FLESH_DEVTOOLS=1 to enable WebKit developer tools.";
+A second launch for the same server opens its arguments in the existing window.
+Set FLESH_DEVTOOLS=1 to enable WebKit developer tools.
+Set FLESH_TRAY=1 (or \"tray\": true in desktop.json) for a tray icon. Closing the
+window then hides it while a system tray is available.";
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
@@ -60,12 +76,147 @@ fn main() -> Result<()> {
         // SAFETY: startup is single-threaded, before GLib, GTK and the daemon.
         unsafe { env::set_var("GIO_EXTRA_MODULES", paths) };
     }
+    load_gtk_schemas();
     glib::set_prgname(Some(APP_ID));
     glib::set_application_name("FLESH");
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is unset")?);
     let url = server::configure(&home, server, env::var("FLESH_SERVER_URL").ok())?;
-    server::connect(&home, &url, actions)?;
+    // Relative paths belong to this process, not to the running instance.
+    let actions = actions
+        .iter()
+        .map(|arg| server::resolve(arg))
+        .collect::<Result<Vec<_>>>()?;
 
+    // A plain gio::Application: GtkApplication would replace the Wayland
+    // app_id with the bus name.
+    let app = gio::Application::new(
+        Some(&instance::bus_id(&url)),
+        gio::ApplicationFlags::HANDLES_COMMAND_LINE,
+    );
+    let shell = Rc::new(Shell {
+        home,
+        url,
+        window: RefCell::default(),
+        error: RefCell::default(),
+    });
+    let handler = shell.clone();
+    app.connect_command_line(move |app, command_line| {
+        handler.launch(app, command_line);
+        glib::ExitCode::SUCCESS
+    });
+    let mut arguments = vec![APP_ID.to_owned(), instance::startup_id()];
+    arguments.extend(actions);
+    let status = app.run_with_args(&arguments);
+    if let Some(error) = shell.error.take() {
+        return Err(error.into());
+    }
+    if status != glib::ExitCode::SUCCESS {
+        // The running instance already printed the error to our stderr.
+        std::process::exit(status.into());
+    }
+    Ok(())
+}
+
+/// Nix keeps GTK's settings schemas outside XDG_DATA_DIRS. GTK aborts the
+/// process if the file chooser cannot find them.
+fn load_gtk_schemas() {
+    const VARIABLE: &str = "GSETTINGS_SCHEMA_DIR";
+    // The Nix development shell sets this while building.
+    let Some(directory) = option_env!("GSETTINGS_SCHEMAS_PATH")
+        .into_iter()
+        .flat_map(env::split_paths)
+        .map(|path| path.join("glib-2.0/schemas"))
+        .find(|path| {
+            path.join(format!("{FILE_CHOOSER_SCHEMA}.gschema.xml"))
+                .is_file()
+        })
+    else {
+        return;
+    };
+    let existing = env::var_os(VARIABLE);
+    let paths = existing.iter().flat_map(env::split_paths);
+    let Ok(joined) = env::join_paths(paths.chain([directory])) else {
+        return;
+    };
+    // GLib reads the variable once. Restore it so child processes never see it.
+    // SAFETY: startup is single-threaded, before GTK and the daemon.
+    unsafe {
+        env::set_var(VARIABLE, joined);
+        gio::SettingsSchemaSource::default();
+        match existing {
+            Some(value) => env::set_var(VARIABLE, value),
+            None => env::remove_var(VARIABLE),
+        }
+    }
+}
+
+struct Shell {
+    home: PathBuf,
+    url: Url,
+    window: RefCell<Option<gtk4::Window>>,
+    /// Why the first launch failed.
+    error: RefCell<Option<String>>,
+}
+
+impl Shell {
+    /// Runs in the first instance for its own launch and every later one.
+    fn launch(self: &Rc<Self>, app: &gio::Application, command_line: &gio::ApplicationCommandLine) {
+        let mut arguments = command_line
+            .arguments()
+            .into_iter()
+            .skip(1)
+            .filter_map(|arg| arg.into_string().ok());
+        let startup_id = arguments.next();
+        let actions = arguments.collect();
+        if let Some(window) = &*self.window.borrow() {
+            instance::present(window, startup_id.as_deref());
+        }
+
+        // The window holds the application once it exists.
+        let hold = app.hold();
+        let (shell, app, command_line) = (self.clone(), app.clone(), command_line.clone());
+        glib::spawn_future_local(async move {
+            let _hold = hold;
+            let (home, url) = (shell.home.clone(), shell.url.clone());
+            let connected = gio::spawn_blocking(move || {
+                server::connect(&home, &url, actions).map_err(|err| err.to_string())
+            })
+            .await
+            .unwrap_or_else(|_| Err("Cannot connect to the server".into()));
+            let result = connected.and_then(|()| {
+                if shell.window.borrow().is_none() {
+                    let window = open_window(&app, &shell.home, &shell.url)
+                        .map_err(|err| err.to_string())?;
+                    shell.window.replace(Some(window));
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                if command_line.is_remote() {
+                    print_error(&command_line, &format!("Error: {error}\n"));
+                    command_line.set_exit_code(glib::ExitCode::FAILURE);
+                } else {
+                    shell.error.replace(Some(error));
+                }
+            }
+        });
+    }
+}
+
+/// Print in the process that was launched. The safe binding needs GLib 2.80.
+fn print_error(command_line: &gio::ApplicationCommandLine, message: &str) {
+    let message = std::ffi::CString::new(message.replace('\0', "")).expect("no NUL bytes");
+    // SAFETY: both pointers are valid C strings and the format takes one string.
+    unsafe {
+        gio::ffi::g_application_command_line_printerr(
+            command_line.as_ptr(),
+            c"%s".as_ptr(),
+            message.as_ptr(),
+        );
+    }
+}
+
+fn open_window(app: &gio::Application, home: &Path, url: &Url) -> Result<gtk4::Window> {
     let origin = url.origin().ascii_serialization();
     let cache = home
         .join(".cache/flesh/webview")
@@ -105,12 +256,15 @@ fn main() -> Result<()> {
     {
         settings.set_property("enable-2d-canvas-acceleration", true);
     }
+    let context = webkit6::WebContext::new();
+    notify::restore_permission(&context, &url.origin());
     let view = WebView::builder()
+        .web_context(&context)
         .network_session(&session)
         .settings(&settings)
         .build();
     install_navigation_policy(&view, url.origin());
-    if let Some(token) = server::owner_token(&home, &url) {
+    if let Some(token) = server::owner_token(home, url) {
         let script = format!(
             "if (location.origin === {}) window.__fleshOwner = '{}';",
             serde_json::to_string(&origin)?,
@@ -138,7 +292,7 @@ fn main() -> Result<()> {
         .child(&view)
         .build();
     install_mouse_navigation(&window, &view);
-    install_theme_sync(&window, &view)?;
+    install_theme_sync(&window, &view, url)?;
     let icon = gdk::Texture::from_bytes(&glib::Bytes::from_static(ICON))?;
     window.connect_realize(move |window| {
         if let Some(surface) = window.surface().and_downcast::<gdk::Toplevel>() {
@@ -146,16 +300,70 @@ fn main() -> Result<()> {
         }
     });
 
-    let main_loop = glib::MainLoop::new(None, false);
-    let on_close = main_loop.clone();
-    window.connect_close_request(move |_| {
-        on_close.quit();
-        glib::Propagation::Proceed
-    });
+    let connection = app
+        .dbus_connection()
+        .or_else(|| gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok());
+    notify::install(&window, &view, url.origin(), connection.clone());
     view.load_uri(url.as_str());
     window.present();
-    main_loop.run();
-    Ok(())
+
+    let tray = match connection {
+        Some(connection) if server::tray_enabled(home, env::var("FLESH_TRAY").ok().as_deref()) => {
+            tray::Tray::new(app, &window, connection)
+                .inspect_err(|err| eprintln!("Cannot create the tray icon: {err}"))
+                .ok()
+        }
+        _ => None,
+    };
+    let hold = app.hold();
+    let app = app.clone();
+    window.connect_close_request(move |window| {
+        let _hold = &hold;
+        if tray.as_ref().is_some_and(|tray| tray.can_hide()) {
+            window.set_visible(false);
+            return glib::Propagation::Stop;
+        }
+        app.quit();
+        glib::Propagation::Proceed
+    });
+    Ok(window)
+}
+
+fn same_origin(origin: &Origin, uri: &str) -> bool {
+    Url::parse(uri).is_ok_and(|uri| uri.origin() == *origin)
+}
+
+#[test]
+fn navigation_stays_on_the_origin() {
+    let origin = Url::parse("http://127.0.0.1:8787").unwrap().origin();
+    for target in ["http://127.0.0.1:8787/a", "about:srcdoc"] {
+        assert!(navigate(&origin, target, false), "{target}");
+    }
+    for target in ["about:blank", "file:///etc/passwd", "https://example.org"] {
+        assert!(!navigate(&origin, target, false), "{target}");
+    }
+}
+
+#[test]
+fn permissions_need_the_exact_origin() {
+    let origin = Url::parse("http://127.0.0.1:8787").unwrap().origin();
+    for uri in ["http://127.0.0.1:8787", "http://127.0.0.1:8787/a?b#c"] {
+        assert!(same_origin(&origin, uri), "{uri}");
+    }
+    for uri in [
+        "",
+        "about:blank",
+        "data:text/html,x",
+        "file:///127.0.0.1:8787",
+        "http://127.0.0.1",
+        "http://127.0.0.1:87870",
+        "https://127.0.0.1:8787",
+        "http://localhost:8787",
+        "http://127.0.0.1.example.org:8787",
+        "http://127.0.0.1:8787@example.org",
+    ] {
+        assert!(!same_origin(&origin, uri), "{uri}");
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -165,8 +373,7 @@ struct Theme {
 }
 
 impl Theme {
-    fn parse(message: &str) -> Option<Self> {
-        let data: serde_json::Value = serde_json::from_str(message).ok()?;
+    fn parse(data: &serde_json::Value) -> Option<Self> {
         if data.get("type")?.as_str()? != "theme" {
             return None;
         }
@@ -198,7 +405,7 @@ impl Theme {
     }
 }
 
-fn install_theme_sync(window: &gtk4::Window, view: &WebView) -> Result<()> {
+fn install_theme_sync(window: &gtk4::Window, view: &WebView, url: &Url) -> Result<()> {
     window.add_css_class("flesh");
     let css = gtk4::CssProvider::new();
     gtk4::style_context_add_provider_for_display(
@@ -207,30 +414,9 @@ fn install_theme_sync(window: &gtk4::Window, view: &WebView) -> Result<()> {
         gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
     Theme::default().apply(view, &css);
-    let manager = view
-        .user_content_manager()
-        .ok_or("Missing WebKit content manager")?;
-    let weak_view = view.downgrade();
-    manager.connect_script_message_received(Some("ipc"), move |_, value| {
-        if value.is_string()
-            && let Some(theme) = Theme::parse(&value.to_str())
-            && let Some(view) = weak_view.upgrade()
-        {
-            theme.apply(&view, &css);
-        }
-    });
-    if !manager.register_script_message_handler("ipc", None) {
-        return Err("Cannot register WebKit ipc handler".into());
-    }
-    // index.html sends a JSON string through the window.ipc API used by wry.
-    manager.add_script(&webkit6::UserScript::new(
-        "window.ipc = window.webkit.messageHandlers.ipc;",
-        webkit6::UserContentInjectedFrames::TopFrame,
-        webkit6::UserScriptInjectionTime::Start,
-        &[],
-        &[],
-    ));
-    Ok(())
+    ipc::install(window, view, url, move |view, theme| {
+        theme.apply(view, &css)
+    })
 }
 
 #[test]
@@ -242,18 +428,14 @@ fn theme_messages() {
         (true, true, "#F8F9FA"),
     ] {
         let msg = serde_json::json!({"type": "theme", "light": light, "no_gore": no_gore});
-        assert_eq!(
-            Theme::parse(&msg.to_string()).unwrap().background(),
-            expected
-        );
+        assert_eq!(Theme::parse(&msg).unwrap().background(), expected);
     }
     for msg in [
-        "invalid",
-        r#"{"type":"theme","light":true}"#,
-        r#"{"type":"theme","light":1,"no_gore":true}"#,
-        r#"{"type":"other","light":true,"no_gore":true}"#,
+        serde_json::json!({"type": "theme", "light": true}),
+        serde_json::json!({"type": "theme", "light": 1, "no_gore": true}),
+        serde_json::json!({"type": "other", "light": true, "no_gore": true}),
     ] {
-        assert_eq!(Theme::parse(msg), None);
+        assert_eq!(Theme::parse(&msg), None);
     }
 }
 
@@ -274,7 +456,7 @@ fn install_mouse_navigation(window: &gtk4::Window, view: &WebView) {
         if event.event_type() == gdk::EventType::ButtonPress
             && let Some(view) = view.upgrade()
         {
-            view.evaluate_javascript(script, None, None, None::<&gtk4::gio::Cancellable>, |_| {});
+            view.evaluate_javascript(script, None, None, None::<&gio::Cancellable>, |_| {});
         }
         glib::Propagation::Stop
     });
@@ -321,6 +503,10 @@ fn allowed_target(origin: &Origin, action: &NavigationAction) -> Option<glib::GS
 }
 
 fn navigate(origin: &Origin, target: &str, user_gesture: bool) -> bool {
+    // The policy also covers subframes. Embeds are sandboxed srcdoc documents.
+    if target == "about:srcdoc" {
+        return true;
+    }
     let Ok(url) = Url::parse(target) else {
         return false;
     };

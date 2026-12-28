@@ -1,0 +1,200 @@
+namespace flesh.daemon
+
+fn terminal_wire(url: str,token: str,mut terminal: str) -> bool needs { http.Client,std.sys.Stdio } {
+    let step = "authentication"
+    try {
+        if http.Client.execute(http.ClientRequest.get("$url/api/terminal/list"))?.status!=401 { return false }
+        let badges = http.Client.execute(http.ClientRequest.get("$url/api/git/prs?thread=main%2Fwire").with_bearer(token)?)?
+        if badges.status!=200 || !badges.text()?.contains("\"active_watches\":[]") { return false }
+        step = "open"
+        let post = http.ClientRequest.post("$url/api/terminal/open").with_bearer(token)?
+        if http.Client.execute(post.clone().with_json_body(r#"{"cwd":"..","thread_id":"main/wire","rows":6,"cols":50}"#))?.status!=400 { return false }
+        let response = http.Client.execute(post.with_json_body(r#"{"thread_id":"main/wire","command":"echo hello; read a; echo finished","rows":6,"cols":50}"#))?
+        let id = arg(flesh.a2ui.parse_json_val(response.text()?)?,"id")
+        if id.is_empty() { std.sys.Stdio.eprintln("terminal open failed ${response.status}")
+            return false }
+        step = "SSE"
+        let req = http.ClientRequest.get("$url/api/terminal/$id/stream").with_bearer(token)?.with_timeout(http.ClientTimeout { total_ms: 5000 })
+        let stream = http.Client.open(req)?
+        let (status,_,body) = stream.into_parts()
+        defer { let _ = try http.Client.close_body(move body) }
+        if status!=200 { return false }
+        let frames = ""
+        while !frames.contains("hello") {
+            let frame = http.Client.read_body(mut body,65536)?
+            frames.push(std.text.from_utf8_lossy(frame.data))
+            if frame.done { return false }
+        }
+        if !frames.contains("full") { return false }
+        step = "input"
+        let input = http.ClientRequest.post("$url/api/terminal/$id/input").with_bearer(token)?
+        if http.Client.execute(input.with_json_body(r#"{"text":"answer\n"}"#))?.status!=200 { return false }
+        while !frames.contains("exit_code") {
+            let frame = http.Client.read_body(mut body,65536)?
+            frames.push(std.text.from_utf8_lossy(frame.data))
+            if frame.done { return false }
+        }
+        terminal = id.clone()
+        frames.contains("finished")
+    } catch { _ => {
+        std.sys.Stdio.eprintln("terminal wire failed at $step")
+        false
+    }}
+}
+
+test "phase four route ranks" {
+    assert required_rank(182)==1 && required_rank(190)==2
+    for i in 183..=189 { assert required_rank(i.to_u32())==5 }
+}
+const BASELINE_PR: str = r#"{"number":7,"url":"https://github.com/acme/demo/pull/7","title":"phase4","state":"OPEN","headRefOid":"a","mergeable":"MERGEABLE","reviews":[{}],"comments":[{"id":"old"}],"statusCheckRollup":[{"name":"tests","conclusion":"FAILURE"}]}"#
+
+layer MockForge(root: str): flesh.gitops.ForgeRunner {
+    fn run(cwd: str,op: str,_args: flesh.a2ui.JsonVal) -> Result<str,str> {
+        if cwd!=root { return .Err("wrong checkout") }
+        match op {
+            "pr_read" => .Ok(BASELINE_PR)
+            "issue_read" => .Ok(r#"{"number":7,"title":"demo","url":"https://github.com/acme/demo/issues/7","state":"OPEN"}"#)
+            "pr_create" | "pr_list" | "pr_review" | "pr_merge" | "ci_logs" | "ci_rerun" | "issue_list" | "issue_create" => .Ok(op.clone())
+            _ => .Err("unexpected forge operation")
+        }
+    }
+}
+
+layer MockBrowser: flesh.agents.Browser {
+    fn call(method: str,_params: flesh.a2ui.JsonVal) -> Result<str,str> { .Ok(method.clone()) }
+}
+
+fn tool_result(res: http.Response) -> str {
+    if res.body is .Text(s) { return s.clone() }
+    ""
+}
+
+@timeout(ms: 30000)
+test "all forge and preview MCP tools dispatch against a scoped checkout with plan gates" {
+    provide { MeshTools.Off, std.sys.Host, std.tasks.PoolTasks, http.SseHub.Memory(.{}), flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("dev","host",1700000000) } {
+        let tmp = std.r#test.TempDir.with_prefix("forge-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let root = "$home/demo"
+        std.sys.Fs.make_dir_all(root)?
+        let o = flesh.agents.orchestrator_new([root.clone()])
+        let run = flesh.agents.AgentRequest { kind: .Claude, provider_id: "claude", agent_id: "workspace", project_id: "demo",
+            thread_id: "main/demo",prompt: "watch",cwd: root.clone(),permission_mode: "plan" }
+        assert register_run(mut o,mut run,flesh.mesh.Crypto.random_hex(32),1700000000)
+        let scope_plan = lookup_run(o,run.run_token,1700000000) ?? flesh.agents.RunScope {}
+        assert scope_plan.run_id!=0
+        let state = std.sync.Shared.new_mutex(move o)
+        defer std.sync.Shared.release_mutex(move state)
+        let cursor = std.sync.Shared.new_mutex(CursorState {})
+        defer std.sync.Shared.release_mutex(move cursor)
+        let inbox = std.sync.Channel.new<Envelope>(32)
+        defer { std.sync.Channel.close_drain(move inbox) { move item => drop_envelope(move item) } }
+        let ready = std.sync.Channel.new<str>(1)
+        defer std.sync.Channel.release(move ready)
+        let wake = std.sync.Channel.new<u64>(4)
+        defer std.sync.Channel.release(move wake)
+        let sink = wake.sink()
+        defer std.sync.Sink.release(move sink)
+        let gen = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move gen)
+        scope {
+            let owner = fork { try { serve_store(home,"",state,inbox,ready,cursor)?
+                true } catch { _ => {
+                    std.sys.Stdio.eprintln("Forge test store failed")
+                    false
+                }} }
+            defer { std.sync.Channel.close(inbox)
+                assert owner.join_ok() }
+            let _ = ready.recv()?
+            provide { StoreClient(inbox), MockForge(root), MockBrowser } {
+                assert Store.call(DbCommand { op: "sync" }).status==200
+                let schemas = mcp_tools_list_json()
+                let _ = flesh.a2ui.parse_json_val(schemas)?
+                let tools: Vec<str> = ["pr_create","pr_list","pr_read","pr_review","pr_merge","ci_logs","ci_rerun","pr_link","pr_watch","pr_unwatch","pr_unlink","issue_create","issue_list","issue_read","issue_link",
+                    "preview_status","preview_open","preview_navigate","preview_snapshot","preview_click","preview_type","preview_evaluate","preview_screenshot","preview_close"]
+                for op in tools {
+                    assert schemas.contains("\"flesh_$op\"")
+                    let req = r#"{"id":1,"method":"tools/call","params":{"name":"flesh_OP","arguments":{"number":7}}}"#.replace("OP",op)
+                    let result = tool_result(handle_mcp_request(req,state,gen,sink))
+                    assert result.contains("\"isError\":false")
+                    if op.starts_with("preview_") { assert result.contains(op.replace("preview_","preview/")) }
+                    if op=="pr_watch" { assert result.contains("watching") && result.contains("fail") }
+                    let limited = tool_result(handle_mcp_request(req,state,gen,sink,scope_plan))
+                    let denied = op=="pr_create" || op=="pr_review" || op=="pr_merge" || op=="ci_rerun" || op=="pr_link" || op=="pr_unlink" || op=="pr_watch" || op=="pr_unwatch" || op=="issue_create" || op=="issue_link" || op=="preview_click" || op=="preview_type" || op=="preview_evaluate"
+                    assert limited.contains("Plan mode")==denied
+                }
+                let outside = r#"{"id":1,"method":"tools/call","params":{"name":"flesh_pr_read","arguments":{"thread_id":"main/other"}}}"#
+                assert tool_result(handle_mcp_request(outside,state,gen,sink,scope_plan)).contains("outside this run")
+                assert Store.call(DbCommand { op: "forge_checkout",thread: "main/demo",scope_id: "other" }).status==403
+            }
+        }
+    }
+}
+
+test "watch baseline, stale response, transaction dedup, restart and deactivation" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let tmp = std.r#test.TempDir.with_prefix("watch-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = flesh.store.database_path(tmp.path())?
+        let state = std.sync.Shared.new_mutex(flesh.agents.Orchestrator { projects: [] })
+        defer std.sync.Shared.release_mutex(move state)
+        let poll = DbCommand { op: "forge_poll",thread: "t",payload: BASELINE_PR,revision: 1 }
+        provide { sql.sqlite.Open(path,flesh.store.open_options()) } {
+            let epoch = flesh.store.initialize()?
+            let _ = flesh.store.Project.insert(flesh.store.Project { id: "p",path: "/tmp",name: "demo" })?
+            let _ = flesh.store.Thread.insert(flesh.store.Thread { id: "t",project_id: "p",title: "demo" })?
+            let watch = DbCommand { op: "forge_pr_watch",thread: "t",payload: BASELINE_PR }
+            assert db_apply(watch,epoch,0,state)?.wakes.is_empty()
+            assert db_apply(DbCommand { op: "forge_due" },epoch,89999,state)?.due.is_empty()
+            let due = db_apply(DbCommand { op: "forge_due" },epoch,90000,state)?.due
+            assert due.len()==1
+            poll.run = due[0].id.clone()
+            assert db_apply(poll,epoch,90000,state)?.wakes.is_empty()
+            assert sql.scalar<i64>("SELECT count(*) FROM pr_watch_events",[])?==0
+        }
+        provide { sql.sqlite.Open(path,flesh.store.open_options()) } {
+            let epoch = flesh.store.initialize()?
+            poll.revision = 2
+            assert db_apply(poll,epoch,180000,state)?.wakes.is_empty()
+            poll.payload = BASELINE_PR.replace("FAILURE","SUCCESS").replace("old","new").replace("[{}]","[{},{}]")
+            assert db_apply(poll,epoch,270000,state)?.wakes.is_empty()
+            poll.revision = 3
+            let change = db_apply(poll,epoch,270000,state)?
+            assert change.wakes.len()==3 && change.deltas.len()==3 && change.event=="thread_update"
+            assert change.wakes[0].message.from_handle=="pr-watch" && change.deltas[0].r#type=="notify"
+            assert sql.scalar<i64>("SELECT count(*) FROM queue_items",[])?==3
+            assert sql.scalar<i64>("SELECT count(*) FROM pr_watch_events",[])?==3
+            assert sql.scalar<str>("SELECT ci FROM linked_prs",[])?=="pass"
+            let _ = sql.exec("UPDATE pr_watches SET last_ci_digest='',last_review_count=0,last_comment_id=''",[])?
+            poll.revision = 4
+            assert db_apply(poll,epoch,360000,state)?.wakes.is_empty()
+            poll.revision = 5
+            poll.payload = poll.payload.replace("OPEN","MERGED")
+            assert db_apply(poll,epoch,450000,state)?.wakes.len()==1
+            assert sql.scalar<i64>("SELECT active FROM pr_watches",[])?==0
+            assert db_apply(DbCommand { op: "forge_due" },epoch,900000,state)?.due.is_empty()
+        }
+    }
+}
+// Feed the exact upstream from the Pipe outcome into a second connection
+// against the real peer verifier. No local bearer is present on that request.
+fn terminal_peer_wire(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,id: str) -> bool
+    needs { http.Client,flesh.mesh.Crypto,std.sys.Stdio } {
+    let .Pipe { upstream, .. } = terminal_pipe(mesh,id) else { return false }
+    try {
+        let stream = http.Client.open(upstream.with_timeout(http.ClientTimeout { total_ms: 5000 }))?
+        let (status,_,body) = stream.into_parts()
+        defer { let _ = try http.Client.close_body(move body) }
+        if status!=200 { return false }
+        let frames = ""
+        while !frames.contains("exit_code") {
+            let frame = http.Client.read_body(mut body,65536)?
+            frames.push(std.text.from_utf8_lossy(frame.data))
+            if frame.done { return false }
+        }
+        frames.contains("finished") && frames.contains("full")
+    } catch { _ => {
+        std.sys.Stdio.eprintln("Signed terminal stream failed")
+        false
+    }}
+}

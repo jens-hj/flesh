@@ -22,11 +22,7 @@ pub fn configure(home: &Path, cli: Option<String>, environment: Option<String>) 
     let save = cli.is_some();
     let raw = cli
         .or(environment)
-        .or_else(|| {
-            let data = fs::read(&config).ok()?;
-            let saved: Value = serde_json::from_slice(&data).ok()?;
-            Some(saved["server_url"].as_str()?.to_owned())
-        })
+        .or_else(|| Some(settings(home)["server_url"].as_str()?.to_owned()))
         .unwrap_or_default();
     let raw = raw.trim();
     let url = Url::parse(if raw.is_empty() { DEFAULT_SERVER } else { raw })?;
@@ -42,13 +38,32 @@ pub fn configure(home: &Path, cli: Option<String>, environment: Option<String>) 
     }
     if save {
         fs::create_dir_all(home.join(".config/flesh"))?;
-        let data = json!({"server_url": url.as_str().trim_end_matches('/')});
+        let mut data = settings(home);
+        if !data.is_object() {
+            data = json!({});
+        }
+        data["server_url"] = json!(url.as_str().trim_end_matches('/'));
         fs::write(config, data.to_string())?;
     }
     Ok(url)
 }
 
-fn is_local(url: &Url) -> bool {
+fn settings(home: &Path) -> Value {
+    fs::read(home.join(".config/flesh/desktop.json"))
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_default()
+}
+
+/// Off unless requested. FLESH_TRAY overrides the saved setting.
+pub fn tray_enabled(home: &Path, environment: Option<&str>) -> bool {
+    match environment {
+        Some(value) => value == "1",
+        None => settings(home)["tray"] == true,
+    }
+}
+
+pub fn is_local(url: &Url) -> bool {
     matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
@@ -104,9 +119,10 @@ fn start_daemon(home: &Path, port: u16) -> Result<()> {
     Ok(())
 }
 
-fn action(arg: &str) -> Result<(&'static str, Value)> {
+/// Turn a launcher argument into a pairing URI or an absolute path.
+pub fn resolve(arg: &str) -> Result<String> {
     if arg.starts_with("flesh-pair://") {
-        return Ok(("mesh/join", json!({"uri": arg})));
+        return Ok(arg.to_owned());
     }
     let path = if arg.starts_with("file://") {
         Url::parse(arg)?
@@ -115,10 +131,15 @@ fn action(arg: &str) -> Result<(&'static str, Value)> {
     } else {
         path::absolute(arg)?
     };
-    Ok((
-        "projects/open",
-        json!({"path": path.to_str().ok_or("Invalid UTF-8 path")?}),
-    ))
+    Ok(path.to_str().ok_or("Invalid UTF-8 path")?.to_owned())
+}
+
+fn action(target: &str) -> (&'static str, Value) {
+    if target.starts_with("flesh-pair://") {
+        ("mesh/join", json!({"uri": target}))
+    } else {
+        ("projects/open", json!({"path": target}))
+    }
 }
 
 // Bind the credential to the exact origin. A remote --server must never
@@ -167,8 +188,8 @@ pub fn connect(home: &Path, url: &Url, actions: Vec<String>) -> Result<()> {
     }
 
     session.set_timeout(15);
-    for arg in actions {
-        let (endpoint, body) = action(&arg)?;
+    for target in actions {
+        let (endpoint, body) = action(&target);
         let req = Message::new("POST", &format!("{api}/{endpoint}"))?;
         // Never forward a pairing invite or project path to a redirect target.
         req.set_flags(MessageFlags::NO_REDIRECT);
@@ -235,6 +256,14 @@ mod tests {
         );
         assert!(configure(&home, Some("file:///tmp".into()), None).is_err());
         assert_eq!(configure(&home, None, None).unwrap().as_str(), cli);
+
+        assert!(!tray_enabled(&home, None));
+        assert!(tray_enabled(&home, Some("1")));
+        fs::write(&config, r#"{"tray": true}"#).unwrap();
+        configure(&home, Some(cli.into()), None).unwrap();
+        assert_eq!(configure(&home, None, None).unwrap().as_str(), cli);
+        assert!(tray_enabled(&home, None));
+        assert!(!tray_enabled(&home, Some("0")));
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -265,18 +294,19 @@ mod tests {
 
     #[test]
     fn launcher_arguments_are_json_encoded() {
+        let action = |arg| action(&resolve(arg).unwrap());
         let uri = "flesh-pair://v1/test";
-        assert_eq!(action(uri).unwrap(), ("mesh/join", json!({"uri": uri})));
+        assert_eq!(action(uri), ("mesh/join", json!({"uri": uri})));
         let name = "project \"A\"";
         assert_eq!(
-            action(name).unwrap(),
+            action(name),
             (
                 "projects/open",
                 json!({"path": env::current_dir().unwrap().join(name)})
             )
         );
         assert_eq!(
-            action("file:///tmp/project%20A").unwrap(),
+            action("file:///tmp/project%20A"),
             ("projects/open", json!({"path": "/tmp/project A"}))
         );
     }

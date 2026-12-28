@@ -1,0 +1,228 @@
+namespace flesh.gitops
+
+pub fn safe_relative(path: str, peer: bool = false) -> bool {
+    if path.is_empty() || path.contains("\\") || path.contains(":") || path.contains("\u{0}") { return false }
+    for raw in path.split("/") {
+        let p = raw.lower()
+        if p.is_empty() || p.ends_with(".") || p.ends_with(" ") || p==".git" || peer && p.starts_with(".env") { return false }
+        let base = p.split(".")[0].trim()
+        if base=="con" || base=="prn" || base=="aux" || base=="nul" || base=="conin$$" || base=="conout$$" { return false }
+        if base.len()==4 && (base.starts_with("com") || base.starts_with("lpt")) && base.byte(3)>=48 && base.byte(3)<=57 { return false }
+    }
+    true
+}
+
+pub fn contained(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if !safe_relative(path) { return .None }
+    let base = std.sys.Fs.resolve(root) ?? return .None
+    let full = std.path.join(base,path)
+    let real = std.sys.Fs.resolve(full) ?? return .None
+    // Reject even in-tree symlinks. Otherwise an alias can hide .git or .env.
+    if real!=full || !(real==base || real.starts_with("$base/")) { return .None }
+    .Some(full)
+}
+
+fn allowed(repo: Repo, path: str, peer: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !safe_relative(path,peer) { return false }
+    if !peer { return true }
+    if git(repo,["rev-parse","--is-inside-work-tree"]).is_none() {
+        return !(std.sys.Fs.exists(std.path.join(repo.root,".git")) ?? true)
+    }
+    git(repo,["check-ignore","--no-index","-q","--",path.clone()],1).is_some()
+}
+
+fn extension(path: str) -> str {
+    let parts = path.split(".")
+    if parts.len()<2 { "" } else { parts[parts.len()-1].trim().lower() }
+}
+
+@derive(std.Json)
+pub struct File {
+    pub path: str
+    pub size: u64
+    pub encoding: str = "utf8"
+    pub text: str = ""
+    pub truncated: bool = false
+    pub sha256: str = ""
+    pub lines: u64 = 0
+    pub language: str = ""
+}
+
+fn digest(data: [u8]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("openssl")
+    cmd.args = ["dgst","-sha256","-r"]
+    let child = std.sys.spawn_stdin(cmd) ?? return ""
+    child.write_all(data) catch { _ => {
+        std.sys.PipeChild.abort(move child)
+        return ""
+    }}
+    let out = std.sys.PipeChild.close(move child) ?? return ""
+    let hex = out.stdout.split(" ")[0].clone()
+    if hex.len()==64 && std.enc.is_lower_hex(hex) { hex } else { "" }
+}
+
+pub fn read_file(repo: Repo, path: str, peer: bool, start: u64 = 0, end: u64 = 0) -> Option<File> needs { std.sys.Fs, std.sys.Process } {
+    if !allowed(repo,path,peer) { return .None }
+    let full = contained(repo.root,path) ?? return .None
+    let st = std.sys.Fs.lstat(full) ?? return .None
+    let f = File { path: path.clone(), size: st.len, language: extension(path) }
+    let data = if st.len>2097152 {
+        let fd = std.sys.Fs.open(full,.ReadNonBlockNoFollow) ?? return .None
+        defer std.sys.Fs.close_quiet(move fd)
+        let actual = std.sys.Fs.stat_fd(fd) ?? return .None
+        if !(actual.kind is .File) { return .None }
+        let prefix = std.bytes.Bytes.with_capacity(2097152)
+        let _ = std.sys.Fs.read_at(fd,0,2097152,mut prefix) ?? return .None
+        f.size = actual.len
+        f.truncated = actual.len>prefix.len()
+        prefix
+    } else { std.sys.Fs.read_regular_bounded_nofollow(full,2097152) ?? return .None }
+    if !f.truncated { f.size = data.len() }
+    f.sha256 = digest(data.view_of())
+    if (try data.to_str()).ok() is .Some(text) {
+        if !text.contains("\u{0}") {
+            let lines = text.lines()
+            f.lines = lines.len()
+            if start>0 || end>0 {
+                let lo = std.num.min(f.lines,std.num.max(start,1)-1)
+                let hi = if end==0 { f.lines } else { std.num.clamp(end,lo,f.lines) }
+                f.text = std.text.join(lines.slice(lo,hi),"\n")
+            } else { f.text = text }
+            return .Some(f)
+        }
+    }
+    f.encoding = "base64"
+    f.text = std.enc.base64_str(data.view_of(),.Standard)
+    .Some(f)
+}
+
+@derive(std.Json)
+pub struct Entry {
+    pub path: str
+    pub name: str
+    pub dir: bool
+    pub size: u64
+}
+
+pub fn list_files(repo: Repo, dir: str, q: str, limit: u64, peer: bool) -> Option<Vec<Entry>> needs { std.sys.Fs, std.sys.Process } {
+    let base = repo.root.clone()
+    if !dir.is_empty() {
+        if !allowed(repo,dir,peer) { return .None }
+        base = contained(repo.root,dir) ?? return .None
+    }
+    let items = std.sys.Fs.list(base) ?? return .None
+    let out: Vec<Entry> = []
+    for item in items {
+        if !item.name.lower().contains(q.lower()) { continue }
+        let path = if dir.is_empty() { item.name.clone() } else { "$dir/${item.name}" }
+        if !allowed(repo,path,peer) { continue }
+        let full = contained(repo.root,path) ?? continue
+        let st = std.sys.Fs.lstat(full) ?? continue
+        out.push(Entry { path, name: item.name.clone(), dir: st.kind is .Dir, size: st.len })
+        if out.len()>=std.num.clamp(limit,1,500) { break }
+    }
+    .Some(out)
+}
+
+@derive(std.Json)
+struct Token {
+    start: u64
+    end: u64
+    tone: str
+}
+
+@derive(std.Json)
+struct Row {
+    kind: str = "Meta"
+    text: str = ""
+    @std.Json(omit_empty) section: str = ""
+    a_start: u64 = 0
+    a_count: u64 = 0
+    b_start: u64 = 0
+    b_count: u64 = 0
+    spans: Vec<Token> = []
+}
+
+fn rows(patch: str) -> str {
+    let items = diff.patch_rows(patch)
+    let out: Vec<Row> = []
+    let lexer = syntax.start("")
+    let tokens: Vec<syntax.Span> = []
+    while items.next() is .Some(item) {
+        let row = Row {}
+        match item {
+            .OldFile { label, .. } => {
+                row.kind = "OldFile"
+                row.text = std.text.from_utf8_lossy(label.slice(patch))
+                lexer = syntax.start(extension(row.text))
+            }
+            .NewFile { label, .. } => {
+                row.kind = "NewFile"
+                row.text = std.text.from_utf8_lossy(label.slice(patch))
+                if row.text!="/dev/null" { lexer = syntax.start(extension(row.text)) }
+            }
+            .HunkHeader { header,section,.. } => {
+                row.kind = "HunkHeader"
+                row.section = std.text.from_utf8_lossy(section.slice(patch))
+                row.a_start = header.a_start
+                row.a_count = header.a_count
+                row.b_start = header.b_start
+                row.b_count = header.b_count
+            }
+            .NoNewline { .. } => { row.kind = "NoNewline" }
+            .Meta { text,.. } => {
+                let line = std.text.from_utf8_lossy(text.slice(patch))
+                // The raw parser retains binary, pure rename and mode-only records.
+                if line.starts_with("Binary files ") || line.starts_with("rename from ") || line.starts_with("old mode ") {
+                    return "{\"patch\":${std.json.encode(patch)}}"
+                }
+                continue
+            }
+            .Context { text,.. } | .Add { text,.. } | .Delete { text,.. } => {
+                row.kind = if item is .Add { .. } { "Add" } else if item is .Delete { .. } { "Delete" } else { "Context" }
+                row.text = std.text.from_utf8_lossy(text.slice(patch))
+                tokens.clear()
+                syntax.lex_line(mut lexer,row.text,mut tokens)
+                for token in tokens {
+                    if token.tone==.Space || token.tone==.Plain { continue }
+                    row.spans.push(Token { start: token.start, end: token.end, tone: "${token.tone}".replace("Tone.","") })
+                }
+            }
+        }
+        out.push(move row)
+    }
+    "{\"rows\":${std.json.encode(out)}}"
+}
+
+pub fn status(repo: Repo, peer: bool) -> str needs { std.sys.Process, std.sys.Fs } {
+    if !is_checkout(repo) { return r#"{"status":"unsupported"}"# }
+    let changes: Vec<str> = []
+    let raw = git(repo,["status","--porcelain=v1","-z","--no-renames"]) ?? ""
+    for item in raw.split("\u{0}") {
+        if item.len()>3 && allowed(repo,item[3..item.len()].clone(),peer) { changes.push(item.clone()) }
+    }
+    let branch = (git(repo,["branch","--show-current"]) ?? "").trim()
+    "{\"status\":\"ok\",\"head\":${std.json.encode(head(repo))},\"branch\":${std.json.encode(branch)},\"changes\":${std.json.encode(changes)}}"
+}
+
+pub fn changes(repo: Repo, a: str, b: str, path: str, peer: bool) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if !is_checkout(repo) || !oid(a) || (!b.is_empty() && !oid(b)) { return .None }
+    let args: Vec<str> = ["diff","--no-ext-diff","--no-textconv","--no-color","-M",a.clone()]
+    if !b.is_empty() { args.push(b.clone()) }
+    args.push("--")
+    if !path.is_empty() {
+        if !allowed(repo,path,peer) { return .None }
+        args.push(":(literal)$path")
+    }
+    if peer { args.push(":(exclude,glob,icase)**/.env*") }
+    let patch = git(repo,args) ?? return .None
+    if peer {
+        for line in patch.lines() {
+            if line.starts_with("--- ") || line.starts_with("+++ ") {
+                let p = line[4..line.len()].clone().split("\t")[0].clone()
+                if p!="/dev/null" && (!p.starts_with("a/") && !p.starts_with("b/") || !allowed(repo,p[2..p.len()].clone(),true)) { return .None }
+            }
+        }
+    }
+    .Some(rows(patch))
+}

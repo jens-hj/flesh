@@ -1,0 +1,85 @@
+namespace flesh.daemon
+
+fn relay_target(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>) -> Option<(str,flesh.mesh.StoredPeer)> {
+    std.sync.Shared.with_mutex(mesh,{ m =>
+        let id = m.active_machine_id
+        let local = m.local.machine_id
+        if id==local || id.is_empty() || flesh.mesh.mesh_access_rank(flesh.mesh.mesh_link_access(m,local,id))<5 { return .None }
+        let .Some(peer) = flesh.mesh.mesh_find_stored_peer(m,id) else { return .None }
+        .Some((local.clone(),peer))
+    })
+}
+
+fn relay_once(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>, local: str, sp: flesh.mesh.StoredPeer,
+    stop: std.sync.Channel<u64>) -> u16 needs { http.Client, http.SseHub, flesh.mesh.Crypto } {
+    let path = "/api/mesh/events"
+    let topic = "peer:${sp.peer.machine_id}"
+    if !flesh.mesh.valid_endpoint(sp.peer.endpoint) { return 400 }
+    let ts = flesh.mesh.Crypto.now_unix_sec()
+    let sig = flesh.mesh.mesh_sign_request(sp.shared_secret,ts,"GET",path,"")
+    if !flesh.mesh.valid_hex(sig,64) { return 401 }
+    let req = try {
+        http.ClientRequest.get("${sp.peer.endpoint}$path")
+            .with_header("X-Flesh-Peer",local)?
+            .with_header("X-Flesh-Ts","$ts")?
+            .with_header("X-Flesh-Sig",sig)?
+            .with_header("Accept","text/event-stream")?
+            .with_timeout(http.ClientTimeout { total_ms: 0, connect_ms: 5000, headers_ms: 8000, idle_ms: 20000 })
+    } catch { _ => return 400 }
+    let opened = http.Client.open(req) ?? return 502
+    let (status,_,body) = opened.into_parts()
+    defer { let _ = try http.Client.close_body(move body) }
+    if status!=200 { return status }
+    let parser = http.SseParser.new()
+    let frame_bytes: u64 = 0
+    loop {
+        if stop.is_closed() || http.SseHub.subscriber_count(topic)==0 { break }
+        let chunk = http.Client.read_body(mut body,16384) ?? break
+        let pos: u64 = 0
+        while pos<chunk.data.len() {
+            let from = pos
+            let event = parser.step(chunk.data,mut pos) ?? return 502
+            frame_bytes += pos-from
+            if frame_bytes>132096 || pos==from { return 502 }
+            if event is .Some(e) {
+                frame_bytes = 0
+                let .Some((_,active)) = relay_target(mesh) else { return 403 }
+                if active.peer.machine_id != sp.peer.machine_id || active.shared_secret != sp.shared_secret { return 403 }
+                if e.data.len()>131072 || e.event.contains("\r") || e.id.contains("\r") { return 502 }
+                if e.event=="resync_required" {
+                    let frame = std.json.Cursor.new(e.data)
+                    let reason = try { frame.field("d")?.field("reason")?.as_str()? } catch { _ => "" }
+                    if reason=="access_revoked" { return 403 }
+                }
+                let _ = http.SseHub.publish(topic,http.SseFrame { event: e.event, data: e.data, id: e.id })
+            }
+        }
+        if chunk.done { break }
+    }
+    200
+}
+
+fn relay_loop(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>, stop: std.sync.Channel<u64>) needs { http.Client, http.SseHub, flesh.mesh.Crypto } {
+    let delay: u64 = 250_000_000
+    loop {
+        if stop.recv_timeout(delay) is .Err(.Closed) { break }
+        delay = 500_000_000
+        let .Some((local,sp)) = relay_target(mesh) else { continue }
+        let topic = "peer:${sp.peer.machine_id}"
+        if http.SseHub.subscriber_count(topic)==0 { continue }
+        let status = relay_once(mesh,local,sp,stop)
+        if status!=200 {
+            let data = frame_data("",0,"resync_required","","",db_now(),true,"{\"fallback\":\"/api/workspace\",\"status\":$status}")
+            let _ = http.SseHub.publish(topic,http.SseFrame { event: "resync_required", data })
+            delay = if status==404 { 30_000_000_000 } else { 2_000_000_000 }
+        }
+    }
+}
+
+// ClientFetch.open buffers to EOF. Use the streaming reactor for the same
+// LAN transport policy so an indefinite event stream can deliver its hello.
+fn mesh_client_config() -> http.ClientReactorConfig {
+    let policy = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    http.ClientReactorConfig.default().with_allow_http(policy.allow_http)
+        .with_allow_private_ips(policy.allow_private_ips).with_max_stream_body_bytes(.None)
+}

@@ -1,0 +1,236 @@
+namespace flesh.store
+
+@derive(Show)
+pub struct ImportError {
+    pub file: str
+    pub reason: str
+}
+
+@derive(std.Json)
+struct LegacyChat {
+    pub turns: Vec<flesh.agents.ChatTurn> = []
+    pub sessions: Vec<flesh.agents.HarnessSession> = []
+}
+
+@derive(std.Json)
+struct LegacySchedules {
+    pub schedules: Vec<flesh.agents.ScheduledTask>
+}
+
+fn decode_file<T: std.Json>(file: str, raw: str) -> T fails { ImportError } {
+    std.json.decode<T>(raw) catch { e => fail ImportError { file: file.clone(), reason: e.format() } }
+}
+
+/// Keep exact source bytes, including unknown fields and numeric precision.
+/// Only fixed filenames and simple workspace basenames enter the archive.
+priv fn read_legacy(dir: str, file: str, fallback: str) -> str needs { sql.Db, std.sys.Fs } fails { ImportError, sql.Error, std.sys.IoError } {
+    let path = std.path.join(dir,file)
+    if !std.sys.Fs.exists(path)? { return fallback.clone() }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail ImportError { file: path, reason: "invalid UTF-8" }
+        _ => ?
+    }
+    let key = "legacy/$file"
+    let _ = sql"INSERT INTO kv(key,value) VALUES($key,$raw)".exec()?
+    raw
+}
+
+priv fn insert_project(move p: Project, now: i64) needs { sql.Db } fails { sql.Error } {
+    let main = "main/${p.id}"
+    p.default_thread_id = .Some(main.clone())
+    p.created_at = now
+    p.updated_at = now
+    let _ = Project.insert(p)?
+    let _ = Thread.insert(Thread {
+        id: main, permission_ceiling: "full-access", project_id: p.id, title: p.name, created_at: now, last_activity_at: now
+    })?
+}
+
+// Closed projects can leave turns, agents and goals behind. Keep them accessible
+// as archived projects instead of discarding history or guessing a checkout.
+priv fn legacy_thread(id: str, now: i64) -> str needs { sql.Db } fails { sql.Error } {
+    if Project.find(id)?.is_none() {
+        insert_project(Project {
+            id: id.clone(), path: "legacy://$id", name: id.clone(), archived_at: .Some(now),
+            position: sql.scalar<i64>("SELECT count(*) FROM projects",[])?
+        },now)?
+    }
+    "main/$id"
+}
+
+priv fn import_projects(home: str, dir: str, now: i64) needs { sql.Db, std.sys.Fs } fails { ImportError, sql.Error, std.sys.IoError } {
+    let paths = decode_file<Vec<str>>("projects.json",read_legacy(dir,"projects.json","[]")?)?
+    let archived = decode_file<Vec<str>>("archived_projects.json",read_legacy(dir,"archived_projects.json","[]")?)?
+    let configs = decode_file<Vec<flesh.agents.ProjectConfig>>("project-configs.json",read_legacy(dir,"project-configs.json","[]")?)?
+    for path in archived { if !paths.contains(path) { paths.push(path.clone()) } }
+    let known: Vec<flesh.project.Profile> = []
+    let base = flesh.agents.default_projects_base_dir(flesh.agents.settings_default(),home)
+    let seen: Set<str> = Set.new()
+    for raw in paths {
+        let bare = !flesh.agents.looks_like_project_path(raw)
+        let path = if bare { std.path.join(base,flesh.agents.slugify_project_name(raw)) } else { flesh.agents.expand_user_path(raw,home) }
+        if !seen.insert(path.clone()) { continue }
+        let p = flesh.project.detect_project(path)
+        p.id = flesh.agents.unique_project_id(known,configs,p)
+        if bare { p.name = raw.clone() }
+        insert_project(Project {
+            id: p.id.clone(), path, name: p.name.clone(), kind: flesh.project.project_kind_label(p.kind),
+            archived_at: if archived.contains(raw) { .Some(now) } else { .None },
+            position: known.len().to_i64()
+        },now)?
+        known.push(move p)
+    }
+    for cfg in configs {
+        let thread = legacy_thread(cfg.project_id,now)?
+        let settings: Option<str> = if cfg.settings_override is .Some(s) { .Some(std.json.encode(s)) } else { .None }
+        let _ = sql"UPDATE projects SET name=${cfg.name},settings_override=$settings WHERE id=${cfg.project_id}".exec()?
+        let _ = sql"UPDATE threads SET title=${cfg.name} WHERE id=$thread".exec()?
+        let key = "root/${cfg.project_id}"
+        let _ = sql"INSERT INTO kv(key,value) VALUES($key,${cfg.root_override})".exec()?
+        let keys: Set<str> = Set.new()
+        for i in 0..cfg.links.len() {
+            let link = cfg.links[i]
+            link.kind = link.kind.trim().lower()
+            link.target = flesh.agents.normalized_target(link.kind,link.target,home)
+            if !keys.insert(std.json.encode<Vec<str>>([link.kind.clone(),link.target.clone()])) { continue }
+            let _ = ProjectLink.insert(ProjectLink {
+                owner_root: link.owner_root, id: link.id, project_id: cfg.project_id.clone(), label: link.label,
+                kind: link.kind, target: link.target, notes: link.notes, position: i.to_i64()
+            })?
+        }
+    }
+}
+
+priv fn import_chat(dir: str, now: i64) needs { sql.Db, std.sys.Fs } fails { ImportError, sql.Error, std.sys.IoError } {
+    let chat = decode_file<LegacyChat>("chat-history.json",read_legacy(dir,"chat-history.json","{\"turns\":[]}")?)?
+    for i in 0..chat.turns.len() {
+        let t = chat.turns[i]
+        let thread = legacy_thread(t.project_id,now)?
+        let _ = Message.insert(Message {
+            id: "legacy/$i", thread_id: thread, role: t.role, agent: t.agent, model: t.model, text: t.text, created_at: now
+        })?
+    }
+    for s in chat.sessions {
+        save_session(HarnessSession {
+            thread_id: legacy_thread(s.project_id,now)?, harness: s.harness.clone(),
+            session_id: s.session_id.clone(), synced_turn_count: s.synced_turn_count.to_i64()
+        })?
+    }
+    let goals = decode_file<Vec<flesh.agents.ProjectGoal>>("goals.json",read_legacy(dir,"goals.json","[]")?)?
+    for goal in goals {
+        let thread = legacy_thread(goal.project_id,now)?
+        let body = std.json.encode(goal)
+        let _ = sql"UPDATE threads SET goal_json=$body WHERE id=$thread".exec()?
+    }
+}
+
+priv fn import_agents(dir: str, now: i64) needs { sql.Db, std.sys.Fs } fails { ImportError, sql.Error, std.sys.IoError } {
+    let agents = decode_file<Vec<flesh.agents.AgentNode>>("agents.json",read_legacy(dir,"agents.json","[]")?)?
+    // Insert roots first and connect parents in a second pass. Input order is arbitrary.
+    for a in agents {
+        let main = legacy_thread(a.project_id,now)?
+        let state = match a.status {
+            "running" | "failed" => "failed"
+            "settled" => "settled"
+            "waiting" => "waiting"
+            _ => "idle"
+        }
+        let _ = Thread.insert(Thread {
+            id: a.id.clone(), project_id: a.project_id.clone(), kind: "agent", title: a.title.clone(),
+            parent_thread_id: .Some(main), status: state, depth: a.depth.to_i64(), handle: a.handle.clone(),
+            isolation: a.isolation.clone(), permission_ceiling: a.permission_mode.clone(),
+            worktree_path: a.worktree_path.clone(), worktree_pending: a.worktree_pending,
+            harness: a.harness.clone(), model: a.model.clone(), effort: a.effort.clone(),
+            agent_json: .Some(std.json.encode(a)), created_at: now, last_activity_at: now,
+            archived_at: if a.status == "archived" { .Some(now) } else { .None }
+        })?
+        if !a.session_id.is_empty() {
+            save_session(HarnessSession { thread_id: a.id.clone(), harness: a.harness.clone(), session_id: a.session_id.clone() })?
+        }
+        for i in 0..a.message_queue.len() {
+            let m = a.message_queue[i]
+            let _ = QueueItem.insert(QueueItem { id: "legacy/${a.id}/$i", thread_id: a.id.clone(), position: i.to_i64(),
+                mode: m.mode.clone(), message_json: std.json.encode(m), created_at: now })?
+        }
+    }
+    for a in agents {
+        if a.parent_id.is_empty() { continue }
+        if Thread.find(a.parent_id)? is .Some(parent) {
+            if parent.project_id == a.project_id && parent.depth < a.depth.to_i64() {
+                let _ = sql"UPDATE threads SET parent_thread_id=${a.parent_id} WHERE id=${a.id}".exec()?
+            }
+        }
+    }
+    let tasks = decode_file<LegacySchedules>("schedules.json",read_legacy(dir,"schedules.json","{\"schedules\":[]}")?)?
+    for task in tasks.schedules {
+        let project = task.project_id.clone()
+        if project.is_empty() && !task.project_path.is_empty() {
+            project = sql"SELECT id FROM projects WHERE path=${task.project_path}".scalar_opt<str>()? ?? ""
+        }
+        let target: Option<str> = .None
+        if !project.is_empty() { target = .Some(legacy_thread(project,now)?) }
+        if task.target_agent != "workspace" {
+            if flesh.agents.find_agent_idx(agents,task.target_agent) is .Some(i) {
+                if agents[i].project_id == project { target = .Some(agents[i].id.clone()) }
+            }
+        }
+        if task.next_run_unix > 9_223_372_036_854_775u64 {
+            fail ImportError { file: "schedules.json", reason: "timestamp out of range" }
+        }
+        let _ = Schedule.insert(Schedule {
+            id: task.id.clone(), project_id: if project.is_empty() { .None } else { .Some(project) },
+            thread_id: target, enabled: task.status == "active", next_run_at: task.next_run_unix.to_i64() * 1000,
+            spec_json: std.json.encode(task), created_at: now
+        })?
+    }
+}
+
+priv fn import_workspaces(dir: str, now: i64) needs { sql.Db, std.sys.Fs } fails { ImportError, sql.Error, std.sys.IoError } {
+    let folder = std.path.join(dir,"workspaces")
+    if !std.sys.Fs.exists(folder)? { return }
+    let ids: Map<str,str> = Map.new()
+    for p in projects()? { ids.insert(flesh.agents.sanitize_workspace_id(p.id),p.id.clone()) }
+    for entry in std.sys.Fs.list(folder)? {
+        let name = entry.name
+        let meta = name.ends_with(".meta.json")
+        if !meta && !name.ends_with(".jsonl") { continue }
+        let suffix = if meta { 10u64 } else { 6u64 }
+        let key = name[0..name.len()-suffix].clone()
+        let file = "workspaces/$name"
+        let raw = read_legacy(dir,file,"")?
+        let id = ids.get(key) ?? key.clone()
+        let thread = legacy_thread(id,now)?
+        if meta {
+            let _ = decode_file<flesh.agents.SavedWorkspaceMeta>(file,raw)?
+            let _ = sql"UPDATE threads SET curation=$raw WHERE id=$thread".exec()?
+        } else {
+            for line in raw.lines() {
+                if line.trim().is_empty() { continue }
+                let c = std.json.Cursor.new(line)
+                c.skip_value() catch { e => fail ImportError { file: file.clone(), reason: e.format() } }
+                if !c.at_end() { fail ImportError { file: file.clone(), reason: "trailing JSONL data" } }
+            }
+            let _ = sql"UPDATE threads SET a2ui_jsonl=$raw,a2ui_rev=1 WHERE id=$thread".exec()?
+        }
+    }
+}
+
+/// No source writes. Parsing, normalized rows, original bytes and the completion
+/// marker share a single transaction. A failed import can be retried immediately.
+pub fn import_legacy(home: str, now: i64) -> bool needs { sql.Db, std.sys.Fs } fails { ImportError, sql.Error, std.sys.IoError } {
+    let dir = std.path.join(home,".config/flesh")
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            if sql.scalar_opt<str>("SELECT value FROM kv WHERE key='import_json_v1'",[])?.is_some() {
+                false
+            } else {
+                import_projects(home,dir,now)?
+                import_chat(dir,now)?
+                import_agents(dir,now)?
+                import_workspaces(dir,now)?
+                let _ = sql.exec("INSERT INTO kv(key,value) VALUES('import_json_v1','1')",[])?
+                true
+            }
+        }
+    })?
+}

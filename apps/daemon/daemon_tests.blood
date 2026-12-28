@@ -33,11 +33,11 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
         let wakeup_sink = wakeup_ch.sink()
         defer std.sync.Sink.release(move wakeup_sink)
 
-        provide { DaemonApp(shared, shared_mesh, cancel_gen, wakeup_sink, "/web", test_auth()), http.Call.Loopback } {
+        provide { std.sys.SystemProcess, DaemonApp(shared, shared_mesh, cancel_gen, wakeup_sink, "/web", test_auth()), http.Call.Loopback } {
             let h = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8787/api/health"))?
             assert h.status == 200u16
             let health = h.json<flesh.agents.HealthResp>()?
-            assert health.ok
+            assert health.ok && health.daemon_version == flesh.agents.DAEMON_VERSION && health.a2ui_version == health.version
 
             let w = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8787/api/workspace").with_header("Authorization", "Bearer ${test_auth().token}")?)?
             assert w.status == 200u16
@@ -108,6 +108,7 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
             // Simulate active run, then test Ctrl+Enter queue vs default Enter steer + promote/remove/cancel
             std.sync.Shared.with_mutex(shared, { mut o =>
                 o.is_running = true
+                o.active_job_project_id = flesh.agents.orchestrator_active_profile(o).id
                 o.active_prompt = "long running task"
             })
             let gen_before = std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) })
@@ -250,7 +251,7 @@ test "daemon persists dynamic A2UI workspaces across project switches and daemon
             let wakeup_sink = wakeup_ch.sink()
             defer std.sync.Sink.release(move wakeup_sink)
 
-            provide { DaemonApp(shared, shared_mesh, cancel_gen, wakeup_sink, "/web", test_auth()), http.Call.Loopback } {
+            provide { std.sys.SystemProcess, DaemonApp(shared, shared_mesh, cancel_gen, wakeup_sink, "/web", test_auth()), http.Call.Loopback } {
                 // 1. Agent prompt + worker run adds `agent-proposal` surface
                 let p_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/agent/prompt").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.PromptReq {
                     prompt: "Adapt workspace for proj-one"
@@ -303,7 +304,7 @@ test "daemon persists dynamic A2UI workspaces across project switches and daemon
             let wakeup_sink2 = wakeup_ch2.sink()
             defer std.sync.Sink.release(move wakeup_sink2)
 
-            provide { DaemonApp(shared2, shared_mesh2, cancel_gen2, wakeup_sink2, "/web", test_auth()), http.Call.Loopback } {
+            provide { std.sys.SystemProcess, DaemonApp(shared2, shared_mesh2, cancel_gen2, wakeup_sink2, "/web", test_auth()), http.Call.Loopback } {
                 let w = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8787/api/workspace").with_header("Authorization", "Bearer ${test_auth().token}")?)?
                 assert w.status == 200u16
                 let snap = w.json<flesh.agents.WorkspaceSnapshot>()?
@@ -376,7 +377,7 @@ test "single setting field sync and per-project settings override" {
             let wakeup_sink = wakeup_ch.sink()
             defer std.sync.Sink.release(move wakeup_sink)
 
-            provide { DaemonApp(shared, shared_mesh, cancel_gen, wakeup_sink, "/web", test_auth()), http.Call.Loopback } {
+            provide { std.sys.SystemProcess, DaemonApp(shared, shared_mesh, cancel_gen, wakeup_sink, "/web", test_auth()), http.Call.Loopback } {
                 let ov = flesh.agents.settings_default()
                 ov.permission_mode = "auto"
                 ov.agent_timeout_sec = 600u64
@@ -452,7 +453,7 @@ test "loopback project discovery, bulk import, duplicate links, archive restore 
         defer std.sync.Channel.release(move ch)
         let sink = ch.sink()
         defer std.sync.Sink.release(move sink)
-        provide { DaemonApp(shared, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
+        provide { std.sys.SystemProcess, DaemonApp(shared, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
             let discover = "http://127.0.0.1:8787/api/projects/discover"
             let bulk = "http://127.0.0.1:8787/api/projects/import"
             let scan = http.Call.execute(http.ClientRequest.post(discover).with_header("Authorization", "Bearer ${test_auth().token}")?.with_text_body("{}"))?
@@ -522,7 +523,7 @@ test "C1 C2 origin owner and large signed bodies" {
         defer std.sync.Channel.release(move ch)
         let sink = ch.sink()
         defer std.sync.Sink.release(move sink)
-        provide { DaemonApp(state, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
+        provide { std.sys.SystemProcess, DaemonApp(state, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
             let url = "http://127.0.0.1:8787"
             let auth = "Bearer ${test_auth().token}"
             let preflight = http.ClientRequest { method: http.Method.Options, url: "$url/api/agent/prompt" }
@@ -546,6 +547,13 @@ test "C1 C2 origin owner and large signed bodies" {
             buf.push_str("{}")
             let body = buf.to_str() ?? ""
             let ping = "/api/mesh/ping"
+            let bare = signed_call(peer,ping,"{}")?
+            bare.url = "$url$ping?thread=other"
+            assert http.Call.execute(bare)?.status==401
+            let signed = http.Call.execute(signed_call(peer,"$ping?thread=a%2Fb&topic=x","{}")?)?
+            assert signed.status==200
+            assert signed.json<flesh.mesh.PingResp>()?.caps==["query_sig","sse","tasks1","handoff1","self_update1"]
+
             let unsigned = http.ClientRequest.post("$url$ping").with_header("X-Flesh-Peer", id)?.with_header("X-Flesh-Ts", "1700000000")?.with_text_body(body)
             assert http.Call.execute(unsigned)?.status == 401
             assert http.Call.execute(signed_call(peer, ping, body)?)?.status == 200
@@ -580,7 +588,7 @@ test "C3 M1 M3 signed links only decrease and never disclose invites" {
         defer std.sync.Channel.release(move ch)
         let sink = ch.sink()
         defer std.sync.Sink.release(move sink)
-        provide { DaemonApp(state, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
+        provide { std.sys.SystemProcess, DaemonApp(state, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
             let .Some(active) = std.sync.Shared.with_mutex(mesh, { mut m => flesh.mesh.mesh_create_invite(mut m) }) else { assert false }
             let path = "/api/mesh/link-sync"
             let update = flesh.mesh.PeerLinkSyncReq { from_id: id.clone(), to_id: local.clone(), access: "Auto" }
@@ -638,7 +646,7 @@ test "H1 H2 H3 directional route matrix and queued ceilings" {
         defer std.sync.Channel.release(move ch)
         let sink = ch.sink()
         defer std.sync.Sink.release(move sink)
-        provide { DaemonApp(state, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
+        provide { std.sys.SystemProcess, DaemonApp(state, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
             let prompt = "/api/agent/prompt"
             let plain = r#"{"prompt":"review","agent":"claude","mode":"queue"}"#
             let settings = std.json.encode(flesh.agents.settings_default())
@@ -668,7 +676,7 @@ test "H1 H2 H3 directional route matrix and queued ceilings" {
                     assert http.Call.execute(signed_call(peer, prompt, req)?)?.status == allowed
                 }
                 let run = r#"{"surface_id":"s","component_id":"c","action":"run_command"}"#
-                assert http.Call.execute(signed_call(peer, "/api/a2ui/action", run)?)?.status == allowed
+                assert http.Call.execute(signed_call(peer, "/api/a2ui/action", run)?)?.status == 403
                 assert http.Call.execute(signed_call(peer, "/api/settings", settings)?)?.status == allowed
                 assert http.Call.execute(signed_call(peer, "/api/projects/settings-override", r#"{"project_id":"proj"}"#)?)?.status == allowed
                 let approve = http.Call.execute(signed_call(peer, "/api/prompts/approve", r#"{"prompt_id":"none","decision":"approved"}"#)?)?
@@ -718,7 +726,7 @@ test "H2 H4 project override clamp and local agent callbacks" {
         defer std.sync.Channel.release(move ch)
         let sink = ch.sink()
         defer std.sync.Sink.release(move sink)
-        provide { DaemonApp(state, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
+        provide { std.sys.SystemProcess, DaemonApp(state, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
             std.sync.Shared.with_mutex(mesh, { mut m =>
                 flesh.mesh.mesh_set_link(mut m, flesh.mesh.Link { from_id: id.clone(), to_id: local.clone(), access: "Auto-accept edits", transport: "Direct Peer" })
                 flesh.mesh.mesh_select_active(mut m, id)
@@ -805,7 +813,7 @@ test "provider routes save, redact, toggle, select and delete" {
         defer std.sync.Channel.release(move ch)
         let sink = ch.sink()
         defer std.sync.Sink.release(move sink)
-        provide { DaemonApp(state, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
+        provide { std.sys.SystemProcess, DaemonApp(state, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
             let api = "http://127.0.0.1:8787/api"
             let auth = "Bearer ${test_auth().token}"
             assert http.Call.execute(http.ClientRequest.get("$api/providers"))?.status == 401
@@ -870,5 +878,728 @@ test "provider routes save, redact, toggle, select and delete" {
             }
             assert std.sync.Shared.with_mutex(state, { o => o.subagents[0].harness.clone() }) == "roo"
         }
+    }
+}
+
+fn run_tool(token: str, tool: str, args: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let rpc = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"TOOL","arguments":ARGS}}"#
+    http.ClientRequest.post("http://127.0.0.1:9881/mcp").with_header("Authorization", "Bearer $token")?.with_text_body(rpc.replace("TOOL", tool).replace("ARGS", args))
+}
+
+test "run MCP grants bind identity project and permissions and support persistent project link CRUD" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a", "box", 1700000000u64),
+    } {
+        let o = flesh.agents.orchestrator_new_with_home(["/first", "/second"], "/h")
+        o.daemon_url = "http://127.0.0.1:9881"
+        o.settings.permission_mode = "full-access"
+        let .Ok(parent) = flesh.agents.orchestrator_spawn_agent(mut o, flesh.agents.SpawnAgentReq { task: "parent", permission_mode: "auto" }) else { assert false }
+        let .Some((_, req, _)) = flesh.agents.orchestrator_begin_next_subagent_job(mut o, o.daemon_url.clone()) else { assert false }
+        let token = flesh.mesh.Crypto.random_hex(32u64)
+        let now = flesh.mesh.Crypto.now_unix_sec()
+        assert register_run(mut o, mut req, token, now)
+        assert req.run_token == token && req.daemon_url.ends_with(":9881") && req.agent_id == parent.id
+        assert lookup_run(o, token, now + 86400u64).is_some() && lookup_run(o, "", now).is_none()
+        assert !std.json.encode(flesh.agents.orchestrator_snapshot(o)).contains(token)
+        let second = "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd"
+        let wr = flesh.agents.AgentRequest {
+            kind: .Claude, provider_id: "claude", agent_id: "workspace", project_id: "first"
+            prompt: "review", cwd: "/first", permission_mode: "plan"
+        }
+        wr.timeout_ms = 7200000
+        assert register_run(mut o, mut wr, second, now)
+        assert lookup_run(o, second, now + 7199u64).is_some()
+        assert lookup_run(o, second, now + 7201u64).is_none()
+        flesh.agents.orchestrator_select_project(mut o, 1)
+        let state = std.sync.Shared.new_mutex(move o)
+        defer std.sync.Shared.release_mutex(move state)
+        let mesh = std.sync.Shared.new_mutex(flesh.mesh.mesh_init("", test_auth().endpoint, 9881u16))
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(16u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let auth = test_auth()
+        auth.port = 9881u16
+        provide { std.sys.SystemProcess, DaemonApp(state, mesh, cancel, sink, "/web", auth), http.Call.Loopback } {
+            let base = "http://127.0.0.1:9881"
+            let outside = http.ClientRequest.get("$base/api/workspace").with_header("Authorization", "Bearer $token")?
+            assert http.Call.execute(outside)?.status == 401
+            let init = http.ClientRequest.post("$base/mcp").with_header("Authorization", "Bearer $token")?.with_text_body(r#"{"id":1,"method":"initialize"}"#)
+            assert http.Call.execute(init)?.text()?.contains(flesh.agents.DAEMON_VERSION)
+            let catalog = http.ClientRequest.post("$base/mcp").with_header("Authorization", "Bearer $token")?.with_text_body(r#"{"id":2,"method":"tools/list"}"#)
+            let tools = http.Call.execute(catalog)?.text()?
+            let _ = flesh.a2ui.parse_json_val(tools)?
+            for name in ["list_project_links", "add_project_link", "update_project_link", "remove_project_link"] {
+                assert tools.contains("flesh_$name")
+            }
+            let add = r#"{"kind":"repo","target":"/external","label":"A","note":"canary-note"}"#
+            assert http.Call.execute(run_tool(second, "flesh_add_project_link", add)?)?.text()?.contains("Plan mode")
+            assert http.Call.execute(run_tool(token, "flesh_add_project_link", add)?)?.text()?.contains("canary-note")
+            let list = http.Call.execute(run_tool(token, "flesh_list_project_links", "{}")?)?.text()?
+            assert list.contains("/external") && !list.contains("/second")
+            let forbidden = r#"{"project_id":"second"}"#
+            assert http.Call.execute(run_tool(token, "flesh_list_project_links", forbidden)?)?.text()?.contains("outside this run")
+            let lid = std.sync.Shared.with_mutex(state, { o => o.project_configs[0].links[1].id.clone() })
+            let update = r#"{"id":"LINK","label":"Changed"}"#.replace("LINK", lid)
+            let updated = http.Call.execute(run_tool(token, "flesh_update_project_link", update)?)?.text()?
+            assert updated.contains("Changed") && updated.contains("/external") && updated.contains("canary-note")
+            let saved = flesh.agents.orchestrator_new_with_home(["/first", "/second"], "/h")
+            assert saved.project_configs[0].links[1].label == "Changed"
+            assert http.Call.execute(run_tool(token, "flesh_remove_project_link", update)?)?.text()?.contains("Removed")
+            assert !http.Call.execute(run_tool(token, "flesh_list_project_links", "{}")?)?.text()?.contains("/external")
+            let spawn = r#"{"task":"test","parent_id":"spoof","permission_mode":"full-access"}"#
+            assert http.Call.execute(run_tool(token, "flesh_spawn_agent", spawn)?)?.text()?.contains("ag-2")
+            let child = std.sync.Shared.with_mutex(state, { o => o.subagents[1].clone() })
+            assert child.parent_id == parent.id && child.project_id == "first" && child.permission_mode == "auto"
+            std.sync.Shared.with_mutex(state, { mut o =>
+                let _ = flesh.agents.orchestrator_archive_agent(mut o, "ag-2")
+                o.is_running = true
+                o.active_job_project_id = "second"
+                o.active_prompt = "other-project"
+            })
+            let follow = r#"{"target":"ag-2","message":"continue","from_id":"user"}"#
+            assert http.Call.execute(run_tool(token, "flesh_unarchive_agent", follow)?)?.text()?.contains("ag-2")
+            let msg = std.sync.Shared.with_mutex(state, { o => o.subagents[1].message_queue[0].clone() })
+            assert msg.from_id == parent.id && msg.from_handle == parent.handle
+            assert msg.body == "[Message from @${parent.handle}]: continue"
+            let steer = r#"{"target":"@workspace","message":"urgent"}"#
+            assert http.Call.execute(run_tool(token, "flesh_message_agent", steer)?)?.text()?.contains("workspace")
+            let qid = std.sync.Shared.with_mutex(state, { o =>
+                assert o.message_queue[0].project_id == "first" && o.message_queue[0].prev_prompt.is_empty()
+                o.message_queue[0].id
+            })
+            let force = r#"{"target":"@workspace","ids":[ID]}"#.replace("ID", "$qid")
+            assert http.Call.execute(run_tool(token, "flesh_force_send_agent_queue", force)?)?.text()?.contains("urgent")
+            assert std.sync.Shared.with(cancel, { a => a.load(std.sync.Ordering.Acquire) }) == 0
+            let question = r#"{"agent_id":"ag-2","questions":[{"question":"choose?"}]}"#
+            assert http.Call.execute(run_tool(token, "flesh_ask_user_async", question)?)?.text()?.contains("ask-1")
+            std.sync.Shared.with_mutex(state, { mut o =>
+                assert o.user_prompts[0].agent_id == parent.id && o.active_idx == 1
+                let _ = flesh.agents.orchestrator_resolve_question(mut o, flesh.agents.RespondQuestionReq {
+                    prompt_id: "ask-1"
+                    answers: [flesh.agents.QuestionAnswer { question_id: "q1", other_text: "answer-canary" }]
+                })
+            })
+            let target = r#"{"target":"ag-1"}"#
+            assert !http.Call.execute(run_tool(token, "flesh_read_agent", target)?)?.text()?.contains("answer-canary")
+            assert http.Call.execute(run_tool(token, "flesh_get_agent_queue", target)?)?.text()?.contains("private replies")
+            let poll = r#"{"prompt_id":"ask-1"}"#
+            assert http.Call.execute(run_tool(token, "flesh_check_question", poll)?)?.text()?.contains("answer-canary")
+            assert !http.Call.execute(run_tool(second, "flesh_check_question", poll)?)?.text()?.contains("answer-canary")
+            assert !http.Call.execute(run_tool(second, "flesh_check_question", "{}")?)?.text()?.contains("answer-canary")
+            std.sync.Shared.with_mutex(state, { mut o => revoke_run(mut o, token) })
+            assert http.Call.execute(run_tool(token, "flesh_check_question", poll)?)?.status == 401
+            // A new turn by the same agent can poll its own prompt at the original ceiling.
+            for mode in ["plan", "auto"] {
+                let fresh = flesh.mesh.Crypto.random_hex(32u64)
+                let next_req = req.clone()
+                next_req.permission_mode = mode.clone()
+                std.sync.Shared.with_mutex(state, { mut o =>
+                    let next = next_req.clone()
+                    assert register_run(mut o, mut next, fresh, now)
+                })
+                let answer = http.Call.execute(run_tool(fresh, "flesh_check_question", poll)?)?.text()?
+                assert answer.contains("answer-canary") == (mode == "auto")
+                std.sync.Shared.with_mutex(state, { mut o => revoke_run(mut o, fresh) })
+            }
+            assert http.Call.execute(run_tool(auth.token, "flesh_list_project_links", "{}")?)?.status == 200
+        }
+    }
+}
+
+test "busy wakeup traffic preserves scheduler deadline" {
+    let started = 100u64
+    for i in 0..100u64 {
+        assert scheduler_wait_ns(started, started + i * 10_000_000u64) == (100u64 - i) * 10_000_000u64
+    }
+    assert scheduler_wait_ns(started, started + 1_000_000_000u64) == 0
+    assert scheduler_wait_ns(started, started + 1_500_000_000u64) == 0
+}
+
+// Exercise the actual offload lane without binding a port or starting the daemon.
+priv layer EventExchange: http.Exchange needs { http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/events", 1, .Discard)?
+        b.add_with_plan(.Post, "/command", 2, .Worker { max_bytes: .Some(4096) })?
+    }
+
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 1 { return .Sse { head: http.ResponseHead.sse() } }
+        .Reply(http.Response.status(404))
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if meta.route_id == 1 && head.status == 200 {
+            let _ = http.SseHub.subscribe(meta.conn_id, "events")
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _why: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+    }
+}
+
+priv layer EventWorker: http.WorkerHandler needs { http.SseHub, flesh.mesh.Crypto } {
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let stamp = flesh.mesh.Crypto.hmac_sha256_hex("aa", "signed")
+        let e = flesh.agents.StreamEvent {
+            epoch: "test", seq: 1, prev_seq: 0, ts: 1, r#type: .Notify, d: .Str(stamp)
+        }
+        let _ = http.SseHub.publish("events", http.SseFrame {
+            id: "${e.seq}", event: e.r#type.wire_name(), data: e.data()
+        })
+        .Reply(http.Response.status(204))
+    }
+}
+
+@timeout(ms: 10000)
+test "Exchange SSE subscription receives a WorkerPool event through SseHub.Memory" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.SseHub.Memory(.{}),
+        flesh.mesh.Crypto.Stub("worker","host",1), EventWorker, EventExchange
+    } {
+        let server = http.TestServer.new()?
+        let res = server.get("/events")
+        assert res.status == 200 && http.SseHub.subscriber_count("events") == 1
+        let pool = http.WorkerPool.new(http.WorkerConfig { workers: 1, offload: http.OffloadOptions { max_in_flight: 2 } })?
+        defer pool.release()
+        provide { http.WorkerLane.FromPool(pool) } {
+            let poll = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut poll) ?? () }
+            let wake = http.OffloadWake.from_waker(poll.waker(std.sys.WAKE_TOKEN)?)
+            assert http.WorkerLane.claim_reactor(1, move wake)
+            defer http.WorkerLane.release_reactor(1)
+            let rx = std.bytes.Bytes.new()
+            rx.push_str("POST /command HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\n\r\n")
+            let scan: u64 = 0
+            let .Whole { req } = http.next_request(rx.view_of(), mut scan, rx.len()) else { fail std.Malformed { at: 0 } }
+            let request = http.Request.from_wire(req, move rx)
+            let conn = http.ConnId { slot: 2, gen: 1 }
+            let meta = http.RequestMeta { route_id: 2, conn_id: conn }
+            assert http.WorkerLane.try_submit(1, conn, meta, move request, .Empty).is_ok()
+            scope {
+                let serving = fork { pool.run() }
+                let results: Vec<http.OffloadResult<http.Outcome>> = []
+                let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+                while http.WorkerLane.drain_into(1, mut results) == 0 {
+                    let ready = std.sys.Poll.wait(mut poll, mut events, .Some(5_000_000_000)) ?? 0
+                    if ready == 0 && !poll.was_interrupted() { break }
+                }
+                pool.close()
+                serving.join_ok()
+                assert results.len() == 1
+                let pending = http.SseHub.drain_pending()
+                assert pending.len() == 1 && pending[0].frame.event == "notify"
+                assert pending[0].frame.data.contains("\"epoch\":\"test\"")
+                http.SseHub.unsubscribe_all(pending[0].conn)
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "store actor commits thread CRUD, forks, cursors, idempotency, events and replay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.Memory(.{}), flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("dev","host",1700000000) } {
+        let tmp = std.r#test.TempDir.with_prefix("flesh-owner")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let root = "$home/demo"
+        std.sys.Fs.make_dir_all(root)?
+        let state = std.sync.Shared.new_mutex(flesh.agents.orchestrator_new([root]))
+        defer std.sync.Shared.release_mutex(move state)
+        let cursor = std.sync.Shared.new_mutex(CursorState {})
+        defer std.sync.Shared.release_mutex(move cursor)
+        let inbox = std.sync.Channel.new<Envelope>(32)
+        defer { std.sync.Channel.close_drain(move inbox) { move item => drop_envelope(move item) } }
+        let ready = std.sync.Channel.new<str>(1)
+        defer std.sync.Channel.release(move ready)
+        scope {
+            let owner = fork { try { serve_store(home,"",state,inbox,ready,cursor)?
+                true } catch { _ => false } }
+            defer { std.sync.Channel.close(inbox)
+                assert owner.join_ok() }
+            let epoch = ready.recv()?
+            provide { StoreClient(inbox) } {
+                assert Store.call(DbCommand { op: "sync" }).status==200
+                let conn = http.ConnId { slot: 1, gen: 1 }
+                assert http.SseHub.subscribe(conn,"all")
+                let cmd = DbCommand {
+                    route: ROUTE_THREAD_CREATE, args: flesh.a2ui.parse_json_val(r#"{"project_id":"demo","title":"Alpha"}"#)?,
+                    receipt: .Some(flesh.store.Receipt { command_id: "command", actor: "owner", route: "/api/threads/create", body_sha256: "hash" })
+                }
+                let created = Store.call(cmd.clone())
+                assert created.status==200 && !created.thread.is_empty()
+                assert Store.call(cmd.clone()).json==created.json
+                cmd.receipt = .Some(flesh.store.Receipt { command_id: "command", actor: "owner", route: "/api/threads/create", body_sha256: "other" })
+                assert Store.call(move cmd).status==409
+                let pending = http.SseHub.drain_pending()
+                assert pending.len()==1 && pending[0].frame.data.contains(epoch)
+                let args = flesh.a2ui.parse_json_val("{\"thread_id\":${std.json.encode(created.thread)},\"action\":\"pin\"}")?
+                let pinned = Store.call(DbCommand { route: ROUTE_THREAD_ORGANIZE,args })
+                assert pinned.json.contains("\"pinned\":true")
+                let list = Store.call(DbCommand { route: ROUTE_THREADS, args: flesh.a2ui.parse_json_val(r#"{"q":"lph","archived":false}"#)? })
+                assert list.json.contains("Alpha") && !list.json.contains("main/demo")
+                let started = Store.call(DbCommand { op: "start", thread: "main/demo", job: .Some(flesh.agents.QueuedMessage { id: 1, agent: "claude", prompt: "seed" }) })
+                assert !started.run.is_empty()
+                assert Store.call(DbCommand { op: "lock", thread: created.thread.clone() }).status==409
+                let done = Store.call(DbCommand { op: "finish", run: started.run, thread: "main/demo", finish: .Some(flesh.store.RunFinish { status: "ok", final_text: "answer", ended_at: 1 }) })
+                assert done.status==200
+                let child = Store.call(DbCommand { route: ROUTE_THREAD_FORK, args: flesh.a2ui.parse_json_val(r#"{"from_thread_id":"main/demo"}"#)? })
+                let query = flesh.a2ui.json_obj_set(.Obj([]),"thread_id",.Str(child.thread))
+                let page = Store.call(DbCommand { route: ROUTE_MESSAGES, args: query.clone() })
+                assert page.json.contains("seed") && page.json.contains("answer")
+                let first = arg(flesh.a2ui.parse_json_val(page.json)?,"messages/0/id")
+                let more = Store.call(DbCommand { route: ROUTE_MESSAGES, args: flesh.a2ui.json_obj_set(move query,"after_id",.Str(first)) })
+                assert !more.json.contains("seed") && more.json.contains("answer")
+                let events = Store.call(DbCommand { route: ROUTE_REPLAY })
+                assert events.json.contains("thread_update") && events.json.contains("\"head_seq\":3")
+                let boot = Store.call(DbCommand { route: ROUTE_BOOTSTRAP })
+                assert boot.json.contains(epoch) && boot.json.contains("\"snapshot\":")
+                let prompt = flesh.a2ui.parse_json_val("{\"thread_id\":${std.json.encode(created.thread)},\"prompt\":\"turn one\"}")?
+                let accepted = Store.call(DbCommand { route: ROUTE_PROMPT, args: prompt })
+                assert accepted.status==200
+                let picked = Store.call(DbCommand { op: "claim" })
+                let .Some(work) = picked.work else { assert false }
+                assert work.t.id==created.thread && work.job.prompt=="turn one"
+                assert Store.call(DbCommand { op: "claim" }).work.is_none()
+                execute_thread(state,picked.run,work,[])
+                let saved = Store.call(DbCommand { op: "checkout", thread: created.thread.clone() })
+                assert saved.checkpoints.len()==2 && saved.checkpoints[0].status=="unsupported"
+                assert Store.call(DbCommand { op: "lock", thread: created.thread.clone() }).status==200
+                assert Store.call(DbCommand { op: "unlock", thread: created.thread.clone() }).status==200
+                let forbidden = Store.call(DbCommand { route: ROUTE_MESSAGES, ceiling: "plan",scope_id:"demo",args: flesh.a2ui.json_obj_set(.Obj([]),"thread_id",.Str(created.thread.clone())) })
+                assert forbidden.status==403
+                let ui = DbCommand { op: "thread_ui", thread: created.thread.clone(), scope_id: "demo",
+                    spec: .Some(flesh.a2ui.UiInjectSpec { surface_id: "extra", position: "new_tab", title: "Test", anchor_id: "", components_json: r#"[{"id":"html","component":"HtmlFrame","props":{"previewId":"frame"}}]"# }) }
+                let injected = Store.call(move ui)
+                assert injected.status==200 && injected.deltas.len()==1 && injected.deltas[0].payload.contains("HtmlFrame")
+                assert Store.call(DbCommand { route: ROUTE_REPLAY }).json.contains("a2ui_delta")
+                let history = Store.call(DbCommand { route: ROUTE_MESSAGES, args: flesh.a2ui.json_obj_set(.Obj([]),"thread_id",.Str(created.thread)) })
+                assert history.json.contains("turn one") && history.json.contains("assistant")
+                let restored = Store.call(DbCommand { op: "restore" })
+                assert restored.status==200
+                let masked = Store.call(DbCommand { op: "event", event: "prompt_event", thread: "main/demo", payload: r#"{"kind":"secret","value":"forbidden-canary"}"# })
+                assert !masked.data.contains("forbidden-canary")
+                let replay = Store.call(DbCommand { route: ROUTE_REPLAY })
+                assert !replay.json.contains("forbidden-canary")
+                let wrong_epoch = Store.call(DbCommand { route: ROUTE_REPLAY, args: flesh.a2ui.parse_json_val(r#"{"epoch":"expired"}"#)? })
+                assert wrong_epoch.status==410
+                let huge = std.bytes.Bytes.with_capacity(140000)
+                for _ in 0..14000u64 { huge.push_str("aaaaaaaaaa") }
+                let large = Store.call(DbCommand { op: "event",event: "notify",payload: std.json.encode(huge.to_str()?) })
+                assert large.event=="resync_required" && large.data=="{}"
+                assert std.sync.Shared.with_mutex(state,{ o => o.chat_history.len()==2 && o.message_queue.is_empty() })
+
+            }
+        }
+    }
+}
+
+priv layer BlockedWorker(entered: std.sync.Channel<u64>, resume: std.sync.Channel<u64>): http.WorkerHandler {
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let _ = entered.try_send(1)
+        let _ = resume.recv() ?? 0
+        .Reply(http.Response.status(204))
+    }
+}
+
+@timeout(ms: 15000)
+test "health returns through DaemonExchange while the worker lane is blocked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.Memory(.{}), flesh.mesh.Crypto.Stub("a","box",1700000000) } {
+        let cursor = std.sync.Shared.new_mutex(CursorState {})
+        defer std.sync.Shared.release_mutex(move cursor)
+        let mesh = std.sync.Shared.new_mutex(flesh.mesh.mesh_init("","http://127.0.0.1:8787",8787))
+        defer std.sync.Shared.release_mutex(move mesh)
+        let entered = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move entered)
+        let resume = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move resume)
+        let pool = http.WorkerPool.new(http.WorkerConfig { workers: 1, offload: http.OffloadOptions { max_in_flight: 2 } })?
+        defer pool.release()
+        provide { flesh.terminal.Sessions.Off, DaemonExchange(test_auth(),cursor,mesh), BlockedWorker(entered,resume), http.WorkerLane.FromPool(pool) } {
+            let server = http.TestServer.new()?
+            assert http.WorkerLane.claim_reactor(1,http.OffloadWake.none())
+            defer http.WorkerLane.release_reactor(1)
+            let rx = std.bytes.Bytes.new()
+            rx.push_str("POST /api/providers/probe HTTP/1.1\r\nHost: localhost:8787\r\nContent-Length: 0\r\n\r\n")
+            let scan: u64 = 0
+            let .Whole { req } = http.next_request(rx.view_of(),mut scan,rx.len()) else { fail std.Malformed { at: 0 } }
+            let conn = http.ConnId { slot: 1, gen: 1 }
+            let meta = http.RequestMeta { conn_id: conn, route_id: ROUTE_PROVIDERS_PROBE }
+            assert http.WorkerLane.try_submit(1,conn,meta,http.Request.from_wire(req,move rx),.Empty).is_ok()
+            scope {
+                let serving = fork { pool.run() }
+                assert entered.recv_timeout(5_000_000_000) is .Ok(1)
+                let health = server.call(http.TestReq.get("/api/health").host("127.0.0.1:8787"))
+                assert health.status==200
+                std.sync.Channel.close(resume)
+                pool.close()
+                serving.join_ok()
+            }
+        }
+    }
+}
+
+priv layer TestDrain(done: std.sync.Channel<u64>): http.Ticker {
+    fn on_tick(_now: u64) -> http.TickAction {
+        if done.is_closed() { .Stop } else { .Continue }
+    }
+}
+
+fn wire_checks(url: str,token: str) -> bool needs { http.Client, std.sys.Stdio } {
+    let step = "open"
+    try {
+        let open = http.ClientRequest.get("$url/api/events?topics=thread_update").with_bearer(token)?.with_timeout(http.ClientTimeout { total_ms: 5000 })
+        let stream = http.Client.open(open)?
+        let (status,_,body) = stream.into_parts()
+        defer { let _ = try http.Client.close_body(move body) }
+        if status!=200 { std.sys.Stdio.eprintln("SSE status $status")
+            return false }
+        step = "hello"
+        let hello = http.Client.read_body(mut body,65536)?
+        if !std.text.from_utf8_lossy(hello.data).contains("hello") { std.sys.Stdio.eprintln("failed at $step")
+            return false }
+        step = "create"
+        let create = http.ClientRequest.post("$url/api/threads/create").with_bearer(token)?
+            .with_header("X-Flesh-Command","c05e20c7-8fd1-4cee-8b2f-e00b6c66eab8")?
+            .with_json_body(r#"{"project_id":"wire","title":"Wire test"}"#)
+        step = "first"
+        let first = http.Client.execute(create)?
+        if first.status!=200 || !first.text()?.contains("Wire test") { std.sys.Stdio.eprintln("failed at $step")
+            return false }
+        if http.Client.execute(create)?.text()? != first.text()? { std.sys.Stdio.eprintln("failed at $step")
+            return false }
+        step = "changed"
+        let changed = create.clone().with_json_body(r#"{"project_id":"wire","title":"Different"}"#)
+        if http.Client.execute(changed)?.status!=409 { std.sys.Stdio.eprintln("failed at $step")
+            return false }
+        step = "frame"
+        let frame = http.Client.read_body(mut body,65536)?
+        if !std.text.from_utf8_lossy(frame.data).contains("thread_update") { std.sys.Stdio.eprintln("failed at $step")
+            return false }
+        step = "list"
+        let list = http.Client.execute(http.ClientRequest.get("$url/api/threads?q=Wire%20test").with_bearer(token)?)?
+        if list.status!=200 || !list.text()?.contains("Wire test") || list.text()?.contains("main/wire") { std.sys.Stdio.eprintln("failed at $step")
+            return false }
+        step = "boot"
+        let boot = http.Client.execute(http.ClientRequest.get("$url/api/bootstrap").with_bearer(token)?)?
+        if boot.status!=200 || !boot.text()?.contains("\"head_seq\":1") { return false }
+        step = "turn diff"
+        let diff = http.Client.execute(http.ClientRequest.get("$url/api/git/diff?scope=turn&turn=demo&thread=main%2Fwire").with_bearer(token)?)?
+        if diff.status!=200 || !diff.text()?.contains("turn-end") { return false }
+        step = "rollback"
+        let restore = http.ClientRequest.post("$url/api/checkpoints/rollback").with_bearer(token)?
+            .with_json_body(r#"{"thread_id":"main/wire","turn_id":"demo","restore_files":true}"#)
+        let rolled = http.Client.execute(restore)?
+        if rolled.status!=200 || !rolled.text()?.contains("\"head_moved\":false") { return false }
+        step = "legacy receipt"
+        let keyed = http.ClientRequest.post("$url/api/agent/prompt").with_bearer(token)?
+            .with_header("X-Flesh-Command","c05e20c7-8fd1-4cee-8b2f-e00b6c66eab9")?
+        if http.Client.execute(keyed.clone().with_json_body("{bad"))?.status!=400 { return false }
+        let prompt = keyed.with_json_body(r#"{"thread_id":"main/wire","prompt":"receipt-test","mode":"queue"}"#)
+        let first_prompt = http.Client.execute(prompt)?
+        let second_prompt = http.Client.execute(prompt)?
+        if first_prompt.status!=200 || second_prompt.status!=200 { return false }
+        let data = flesh.a2ui.parse_json_val(second_prompt.text()?)?
+        arg(data,"queue/0/prompt")=="receipt-test" && arg(data,"queue/1/prompt").is_empty()
+    } catch { _ => { std.sys.Stdio.eprintln("exception at $step")
+        false } }
+}
+
+// Two identities share the loopback test reactor. The owner watches the
+// peer topic, while the relay authenticates to the signed stream as the peer.
+fn wire_relay(url: str,token: str,server: flesh.mesh.State,terminal: str) -> bool needs { http.Client,http.SseHub,flesh.mesh.Crypto,std.tasks.Tasks,std.sys.Stdio } {
+    let source = server.local.machine_id.clone()
+    let destination = server.stored_peers[0].peer.machine_id.clone()
+    let remote = server.clone()
+    remote.local.machine_id = destination.clone()
+    remote.active_machine_id = source.clone()
+    remote.stored_peers[0].peer.machine_id = source.clone()
+    remote.stored_peers[0].peer.endpoint = url.clone()
+    let mesh = std.sync.Shared.new_mutex(move remote)
+    defer std.sync.Shared.release_mutex(move mesh)
+    let stop = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.release(move stop)
+    let .Some((local,peer)) = relay_target(mesh) else { return false }
+    if !terminal_peer_wire(mesh,terminal) { return false }
+    try {
+        let open = http.ClientRequest.get("$url/api/events?topics=peer:$source").with_bearer(token)?.with_timeout(http.ClientTimeout { total_ms: 5000 })
+        let stream = http.Client.open(open)?
+        let (status,_,body) = stream.into_parts()
+        defer { let _ = try http.Client.close_body(move body) }
+        if status!=200 { return false }
+        let hello = http.Client.read_body(mut body,65536)?
+        if !std.text.from_utf8_lossy(hello.data).contains("hello") { return false }
+        scope {
+            let relay = fork { relay_once(mesh,local,peer,stop) }
+            let forwarded = http.Client.read_body(mut body,65536) catch { _ => {
+                std.sys.Stdio.eprintln("No relayed hello")
+                std.sync.Channel.close(stop)
+                std.tasks.Task.cancel(move relay)
+                return false
+            }}
+            let disabled = try {
+                let request = http.ClientRequest.post("$url/api/mesh/local").with_bearer(token)?.with_json_body(r#"{"enabled":false}"#)
+                http.Client.execute(request)?.status==200
+            } catch { _ => false }
+            let code = relay.join_ok()
+            disabled && code==403 && std.text.from_utf8_lossy(forwarded.data).contains("hello") && http.SseHub.subscriber_count("all")==0
+        }
+    } catch { _ => false }
+}
+
+@timeout(ms: 30000)
+test "Exchange worker serves authenticated bootstrap, command retry, query and SSE over loopback" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(mesh_client_config()),
+        flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a","box",1700000000), http.SseHub.Memory(.{}) } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.with_prefix("flesh-wire")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let root = "$home/wire"
+        std.sys.Fs.make_dir_all(root)?
+        let cmd = std.sys.command("git")
+        cmd.cwd = root.clone()
+        cmd.args = ["init","-q"]
+        let _ = std.sys.Process.run(cmd)?
+        let repo = flesh.gitops.Repo { root: root.clone() }
+        std.sys.write_text("$root/file","turn-start")?
+        let state = std.sync.Shared.new_mutex(flesh.agents.orchestrator_new([root.clone()]))
+        defer std.sync.Shared.release_mutex(move state)
+        let cursor = std.sync.Shared.new_mutex(CursorState {})
+        defer std.sync.Shared.release_mutex(move cursor)
+        let server = flesh.mesh.mesh_init("","http://127.0.0.1:8787",8787)
+        let id = flesh.mesh.Crypto.sha256_hex("key-b")[0..16u64].clone()
+        let .Some(invite) = flesh.mesh.mesh_create_invite(mut server) else { assert false }
+        assert flesh.mesh.mesh_accept_pair(mut server,flesh.mesh.PairHandshakeReq {
+            token: invite.token, machine_id: id.clone(), hostname: "second", endpoint: "https://second.ts.net:8787",
+            fingerprint: id.clone(), pubkey_b64: "key-b"
+        }).ok
+        let mesh = std.sync.Shared.new_mutex(server.clone())
+        defer std.sync.Shared.release_mutex(move mesh)
+        let inbox = std.sync.Channel.new<Envelope>(32)
+        defer { std.sync.Channel.close_drain(move inbox) { move item => drop_envelope(move item) } }
+        let ready = std.sync.Channel.new<str>(1)
+        defer std.sync.Channel.release(move ready)
+        let done = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move done)
+        let gate = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move gate)
+        let wake = std.sync.Channel.new<u64>(8)
+        defer std.sync.Channel.release(move wake)
+        let sink = wake.sink()
+        defer std.sync.Sink.release(move sink)
+        let gen = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move gen)
+        let listener = http.listen(0)?
+        defer { let _ = try std.sys.Net.close(move listener) }
+        let auth = test_auth()
+        auth.port = std.sys.Net.local_port(listener)?
+        let url = "http://127.0.0.1:${auth.port}"
+        let pool = http.WorkerPool.new(http.WorkerConfig { workers: 2, offload: http.OffloadOptions { max_in_flight: 8 } })?
+        defer pool.release()
+        scope {
+            let owner = fork { try { serve_store(home,"",state,inbox,ready,cursor)?
+                true } catch { _ => false } }
+            defer { std.sync.Channel.close(inbox)
+                assert owner.join_ok() }
+            let _ = ready.recv()?
+            let terminals = flesh.terminal.TerminalManager.new(2)
+            defer terminals.release()
+            let fleet = std.sync.Shared.new_mutex(FleetCache {})
+            defer std.sync.Shared.release_mutex(move fleet)
+            provide { TerminalFrames, flesh.terminal.Sessions.Live(terminals), flesh.agents.Browser.Off, flesh.gitops.ForgeRunner.Off, StoreClient(inbox), DaemonWorker(fleet,state,mesh,gen,sink,"",auth,cursor,[],gate),
+                DaemonExchange(auth,cursor,mesh), http.WorkerLane.FromPool(pool), http.PipeLane.Live(http.PipeConfig { client: mesh_client_config() }), TestDrain(done) } {
+                scope {
+                    let readers = fork { terminals.run("/bin/sh") }
+                    defer { terminals.shutdown()
+                        readers.join_ok() }
+                    assert Store.call(DbCommand { op: "sync" }).status==200
+                    assert record_checkpoint(repo,"main/wire","demo","start").is_some()
+                    std.sys.write_text("$root/file","turn-end")?
+                    assert record_checkpoint(repo,"main/wire","demo","end").is_some()
+                    std.sys.write_text("$root/file","later edits")?
+                    let workers = fork { pool.run() }
+                    defer { pool.close()
+                        workers.join_ok() }
+                    let client = fork {
+                        defer std.sync.Channel.close(done)
+                        let terminal = ""
+                        wire_checks(url,auth.token) && terminal_wire(url,auth.token,mut terminal) && wire_relay(url,auth.token,server,terminal)
+                    }
+                    defer { assert client.join_ok() }
+                    http.serve_exchange_on(listener,http.ServeOptions { tick_ms: .Some(50), drain_ms: 100 })?
+                    assert std.sys.Fs.read_text("$root/file")?=="turn-end"
+                    assert Store.call(DbCommand { op: "checkout",thread: "main/wire" }).checkpoints.len()==3
+                }
+            }
+        }
+    }
+}
+
+test "business installer settings containing only no_gore preserve every daemon default" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/home/demo/.config/flesh")?
+        let expected = flesh.agents.orchestrator_new_with_home([],"/home/demo").settings
+        expected.no_gore = true
+        std.sys.write_text("/home/demo/.config/flesh/settings.json",r#"{"no_gore":true}"#)?
+        let loaded = flesh.agents.orchestrator_new_with_home([],"/home/demo")
+        assert loaded.settings==expected
+    }
+}
+
+test "boot restores the project ID by path after a manifest rename" {
+    provide { std.sys.Host, flesh.agents.AgentRunner.Stub } {
+        let tmp = std.r#test.TempDir.with_prefix("rename")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let root = "$home/demo"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/package.json","{\n  \"name\": \"old-name\"\n}")?
+        let initial = flesh.agents.orchestrator_new_with_home([root.clone()],home)
+        let id = initial.projects[0].id.clone()
+        let state = std.sync.Shared.new_mutex(move initial)
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(home)?
+        provide { sql.sqlite.Open(db,flesh.store.open_options()) } {
+            let epoch = flesh.store.initialize()?
+            assert db_apply(DbCommand { op: "sync" },epoch,1,state)?.status==200
+        }
+        std.sys.write_text("$root/package.json","{\n  \"name\": \"new-name\"\n}")?
+        assert flesh.project.detect_project(root).id!=id
+        provide { sql.sqlite.Open(db,flesh.store.open_options()) } {
+            let epoch = flesh.store.initialize()?
+            let paths = db_apply(DbCommand { op: "paths" },epoch,2,state)?
+            let saved = std.json.decode<Option<Vec<str>>>(paths.json)?
+            let next = flesh.agents.orchestrator_new_with_home([],home,saved,paths.project_ids)
+            assert next.projects[0].id==id
+            std.sync.Shared.with_mutex(state,{ mut o => o = next.clone() })
+            assert db_apply(DbCommand { op: "restore" },epoch,2,state)?.status==200
+            assert db_apply(DbCommand { op: "sync" },epoch,2,state)?.status==200
+            assert flesh.store.projects()?.len()==1 && flesh.store.projects()?[0].id==id
+        }
+    }
+}
+
+test "embed script, file and diff routes, preview staging and curatable HTML rendering" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("dev","host",1700000000) } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.with_prefix("embeds")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let root = "$home/demo"
+        std.sys.Fs.make_dir_all("$root/ui-web/embeds")?
+        std.sys.write_text("$root/ui-web/embeds/diff.js","export const x = 1")?
+        let cmd = std.sys.command("git")
+        cmd.cwd = root.clone()
+        cmd.args = ["init","-q"]
+        let _ = std.sys.Process.run(cmd)?
+        cmd.args = ["add","."]
+        let _ = std.sys.Process.run(cmd)?
+        cmd.args = ["-c","user.name=test","-c","user.email=test@example.test","commit","-qm","init"]
+        let _ = std.sys.Process.run(cmd)?
+        std.sys.write_text("$root/ui-web/embeds/diff.js","export const x = 2")?
+        let state = std.sync.Shared.new_mutex(flesh.agents.orchestrator_new_with_home([root.clone()],home))
+        defer std.sync.Shared.release_mutex(move state)
+        let mesh = std.sync.Shared.new_mutex(flesh.mesh.mesh_init("","http://127.0.0.1:8787",8787))
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let wake = std.sync.Channel.new<u64>(8)
+        defer std.sync.Channel.release(move wake)
+        let sink = wake.sink()
+        defer std.sync.Sink.release(move sink)
+        let token = test_auth().token
+        let url = "http://127.0.0.1:8787"
+        provide { DaemonApp(state,mesh,cancel,sink,root,test_auth()), http.Call.Loopback } {
+            let js = http.Call.execute(http.ClientRequest.get("$url/ui-web/embeds/diff.js"))?
+            assert js.status==200 && js.text()?.contains("export const")
+            let file = http.Call.execute(http.ClientRequest.get("$url/api/files/read?thread=main%2Fdemo&path=ui-web%2Fembeds%2Fdiff.js").with_bearer(token)?)?
+            assert file.status==200 && file.text()?.contains("export const x = 2")
+            let upload = http.Call.execute(http.ClientRequest.post("$url/api/attachments/upload").with_bearer(token)?.with_json_body(r#"{"name":"sample.txt","data_b64":"aGVsbG8="}"#))?
+            assert upload.status==200
+            let raw = http.Call.execute(http.ClientRequest.get("$url/api/attachments/att-1/raw").with_bearer(token)?)?
+            assert raw.status==200 && raw.text()?=="hello"
+            let list = http.Call.execute(http.ClientRequest.get("$url/api/files/list?dir=ui-web%2Fembeds&q=diff").with_bearer(token)?)?
+            assert list.status==200 && list.text()?.contains("diff.js")
+            let diff = http.Call.execute(http.ClientRequest.get("$url/api/git/diff?scope=worktree").with_bearer(token)?)?
+            assert diff.status==200 && diff.text()?.contains("HunkHeader")
+            let stage = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"flesh_html_preview","arguments":{"title":"demo","html":"<BASE href='https://example.test/'><META http-equiv='refresh' content='0'><b>ok</b>"}}}"#
+            let made = http.Call.execute(http.ClientRequest.post("$url/mcp").with_bearer(token)?.with_json_body(stage))?
+            let value = arg(flesh.a2ui.parse_json_val(made.text()?)?,"result/content/0/text")
+            let id = arg(flesh.a2ui.parse_json_val(value)?,"preview_id")
+            assert !id.is_empty()
+            let preview = http.Call.execute(http.ClientRequest.get("$url/api/previews/$id").with_bearer(token)?)?
+            assert preview.status==200 && preview.text()?.contains("<b>ok</b>") && !preview.text()?.contains("refresh") && !preview.text()?.contains("BASE")
+            let render = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"flesh_html_render","arguments":{"preview_id":"ID","component_id":"test-frame"}}}"#.replace("ID",id)
+            let shown = http.Call.execute(http.ClientRequest.post("$url/mcp").with_bearer(token)?.with_json_body(render))?
+            assert shown.text()?.contains("\"isError\":false")
+            assert std.sync.Shared.with_mutex(state,{ o => flesh.a2ui.store_export_jsonl(o.store).contains("HtmlFrame") })
+        }
+    }
+}
+
+test "provider registry and MCP routes are nonproxyable with explicit ranks and owner CRUD" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a","box",1700000000u64) } {
+        for rid in 162u32..170u32 {
+            assert !is_proxyable_workspace_route(rid)
+            assert required_rank(rid)==(if rid<=164 { 6u64 } else { 5u64 })
+        }
+        let o = flesh.agents.orchestrator_new_with_home(["/first"],"/home")
+        let state = std.sync.Shared.new_mutex(move o)
+        defer std.sync.Shared.release_mutex(move state)
+        let mesh = std.sync.Shared.new_mutex(flesh.mesh.mesh_init("",test_auth().endpoint,8787u16))
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(16)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        provide { std.sys.SystemProcess, DaemonApp(state,mesh,cancel,sink,"/web",test_auth()), http.Call.Loopback } {
+            let base = "http://127.0.0.1:8787/api"
+            let auth = "Bearer ${test_auth().token}"
+            assert http.Call.execute(http.ClientRequest.get("$base/providers/registry"))?.status==401
+            assert http.Call.execute(http.ClientRequest.get("$base/mcp/servers"))?.status==401
+            let save = r#"{"id":"demo","command":"node","env":[{"key":"API_KEY","value":"unique-canary"}]}"#
+            let request = http.ClientRequest.post("$base/mcp/servers/save").with_header("Authorization",auth)?.with_text_body(save)
+            assert http.Call.execute(request)?.status==200
+            let list = http.Call.execute(http.ClientRequest.get("$base/mcp/servers").with_header("Authorization",auth)?)?.text()?
+            assert list.contains("demo") && !list.contains("unique-canary")
+            for action in ["toggle","delete"] {
+                let post = http.ClientRequest.post("$base/mcp/servers/$action").with_header("Authorization",auth)?.with_text_body(r#"{"id":"demo","enabled":false}"#)
+                assert http.Call.execute(post)?.status==200
+            }
+            assert !http.Call.execute(http.ClientRequest.get("$base/mcp/servers").with_header("Authorization",auth)?)?.text()?.contains("demo")
+        }
+    }
+}
+
+test "MCP server tools respect plan, await approval, apply once and keep credentials private" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a","box",1700000000u64) } {
+        let o = flesh.agents.orchestrator_new_with_home(["/first"],"/h")
+        let state = std.sync.Shared.new_mutex(move o)
+        defer std.sync.Shared.release_mutex(move state)
+        let args = flesh.a2ui.parse_json_val(r#"{"project_id":"first","action":"upsert","server":{"id":"demo","command":"node","args":["server.js"]}}"#)?
+        let caller = flesh.agents.RunScope {}
+        assert mcp_tools_list_json().contains("flesh_mcp_servers_read") && mcp_tools_list_json().contains("flesh_mcp_server_update")
+        let _ = server_tool(state,caller,"flesh_mcp_server_update",args,"2")
+        assert flesh.agents.mcp_config_read("/h").unwrap_or(flesh.agents.McpConfig {}).overrides.is_empty()
+        std.sync.Shared.with_mutex(state,{ mut current => current.settings.runtime_mode = "auto" })
+        let _ = server_tool(state,caller,"flesh_mcp_server_update",args,"3")
+        std.sync.Shared.with_mutex(state,{ mut current =>
+            assert current.pending_mcp.len()==1 && current.user_prompts.len()==1
+            let id = current.user_prompts[0].id.clone()
+            let (item,wake) = flesh.agents.orchestrator_resolve_approval(mut current,flesh.agents.RespondApprovalReq { prompt_id: id.clone(), decision: "approve_once" },1)
+            assert !wake && resolve_server_update(mut current,id,item)==1 && resolve_server_update(mut current,id,item)==0
+        })
+        let _ = server_tool(state,caller,"flesh_mcp_servers_read",args,"4")
+        assert flesh.agents.effective_mcp_servers("/h","first","claude",[]).len()==1
+        assert flesh.agents.effective_mcp_servers("/h","other","claude",[]).is_empty()
     }
 }

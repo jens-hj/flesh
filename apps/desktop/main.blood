@@ -16,6 +16,13 @@ enum SyncEvent {
     SettingsPushJson(str)
     DiscoverJson(str)
     ImportJson(str)
+    McpConfigJson(str)
+    McpTestJson(str)
+    McpDone(str)
+    RegistryJson(str)
+    RegistryDone(str)
+    SelfUpdateJson(str)
+    ThreadPrsJson(str)
     Status(str)
     Connected(bool)
     /// The daemon answered settings edit number N; every later event reflects it
@@ -248,12 +255,38 @@ fn dispatch_rpc_on_worker(
     let ep = rpc.endpoint.clone()
     if !ep.starts_with("/api/") { return }
     let url = "$base_url$ep"
+    let is_get = ep == "/api/mcp/servers"
+        || ep == "/api/providers/registry"
+        || ep.starts_with("/api/providers/registry?")
+        || ep.starts_with("/api/git/prs")
+    if is_get {
+        let timeout_ms = if ep.starts_with("/api/providers/registry") { 20_000u64 } else { 6_000u64 }
+        match http_get_text(credential, url, timeout_ms) {
+            .Some(txt) => {
+                if ep == "/api/mcp/servers" {
+                    let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.McpConfigJson(txt))
+                } else if ep.starts_with("/api/providers/registry") {
+                    let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.RegistryJson(txt))
+                } else if ep.starts_with("/api/git/prs") {
+                    let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.ThreadPrsJson(txt))
+                }
+            }
+            .None => {
+                if ep == "/api/mcp/servers" {
+                    let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.McpConfigJson("Could not load MCP servers"))
+                } else if ep.starts_with("/api/providers/registry") {
+                    let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.RegistryJson("Could not load ACP registry"))
+                }
+            }
+        }
+        return
+    }
     let timeout_ms = if ep == "/api/mesh/join" || ep == "/api/mesh/check" || ep == "/api/mesh/settings/fetch" || ep == "/api/mesh/settings/push" || ep == "/api/mesh/settings/all" || ep == "/api/mesh/settings/sync-field" {
         10_000u64
     } else if ep == "/api/models/refresh" || ep == "/api/usage/refresh" || ep == "/api/settings" {
         // `/api/settings` also waits for the fan-out to every peer, offline ones included
         15_000u64
-    } else if ep == "/api/providers/probe" || ep == "/api/projects/discover" || ep == "/api/projects/import" {
+    } else if ep == "/api/providers/probe" || ep == "/api/projects/discover" || ep == "/api/projects/import" || ep == "/api/providers/registry/install" || ep == "/api/mcp/servers/test" {
         60_000u64
     } else {
         6_000u64
@@ -265,11 +298,32 @@ fn dispatch_rpc_on_worker(
         let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.SettingsDone(rpc.settings_seq))
     }
     let provider_edit = ep == "/api/providers/save" || ep == "/api/providers/toggle" || ep == "/api/providers/delete"
+    let mcp_edit = ep == "/api/mcp/servers/save" || ep == "/api/mcp/servers/delete" || ep == "/api/mcp/servers/toggle"
+    let reg_edit = ep == "/api/providers/registry/install" || ep == "/api/providers/registry/uninstall"
     if reply is .Err(e) {
         let detail = e.clone()
         if ep == "/api/providers/probe" {
             let raw = std.json.encode(flesh.agents.ProviderProbeResp { ok: false, error: detail })
             let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.ProviderProbeJson(raw))
+            return
+        }
+        if ep == "/api/mcp/servers/test" {
+            let raw = std.json.encode(flesh.ui.McpTestResp { ok: false, error: detail })
+            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.McpTestJson(raw))
+            return
+        }
+        if mcp_edit {
+            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.McpDone(detail))
+            return
+        }
+        if reg_edit {
+            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.RegistryDone(detail))
+            return
+        }
+        if ep == "/api/mesh/self-update" {
+            let unsup = detail.lower().contains("unavailable")
+            let raw = std.json.encode(flesh.ui.SelfUpdateResultDto { ok: false, unsupported: unsup, message: "Update failed: $detail" })
+            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.SelfUpdateJson(raw))
             return
         }
         if provider_edit {
@@ -285,6 +339,18 @@ fn dispatch_rpc_on_worker(
         let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.Connected(true))
         if ep == "/api/providers/probe" {
             let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.ProviderProbeJson(resp_txt))
+        } else if ep == "/api/mcp/servers/test" {
+            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.McpTestJson(resp_txt))
+        } else if mcp_edit {
+            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.McpDone(""))
+            if http_get_text(credential, "$base_url/api/mcp/servers", 4_000u64) is .Some(cfg_txt) {
+                let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.McpConfigJson(cfg_txt))
+            }
+        } else if reg_edit {
+            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.RegistryDone(""))
+        } else if ep == "/api/mesh/self-update" {
+            let raw = std.json.encode(flesh.ui.SelfUpdateResultDto { ok: true, message: "Update started on target machine" })
+            let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.SelfUpdateJson(raw))
         } else if ep == "/api/mesh/settings/fetch" {
             let _ = std.sync.Sink.try_send(ev_sink, SyncEvent.PeerSettingsJson(resp_txt))
         } else if ep == "/api/mesh/settings/all" {
@@ -489,6 +555,7 @@ fn active_desktop_cursor(s: flesh.ui.FleshState) -> ui.PointerCursor {
         || s.show_model_picker
         || s.show_add_project
         || s.show_import
+        || s.show_palette
     if !modal_open && (s.sidebar_resizing || s.sidebar_resize_hover) {
         ui.PointerCursor.ResizeEW
     } else {
@@ -675,6 +742,34 @@ pub fn main() -> u8 {
                                         let _ = flesh.ui.remote_apply_import_resp(mut a.client.state, j)
                                         a.client.dirty = true
                                     }
+                                    SyncEvent.McpConfigJson(j) => {
+                                        let _ = flesh.ui.remote_apply_mcp_config(mut a.client.state, j)
+                                        a.client.dirty = true
+                                    }
+                                    SyncEvent.McpTestJson(j) => {
+                                        let _ = flesh.ui.remote_apply_mcp_test(mut a.client.state, j)
+                                        a.client.dirty = true
+                                    }
+                                    SyncEvent.McpDone(detail) => {
+                                        flesh.ui.remote_mcp_done(mut a.client.state, detail)
+                                        a.client.dirty = true
+                                    }
+                                    SyncEvent.RegistryJson(j) => {
+                                        let _ = flesh.ui.remote_apply_registry(mut a.client.state, j)
+                                        a.client.dirty = true
+                                    }
+                                    SyncEvent.RegistryDone(detail) => {
+                                        flesh.ui.remote_registry_done(mut a.client.state, detail)
+                                        a.client.dirty = true
+                                    }
+                                    SyncEvent.SelfUpdateJson(j) => {
+                                        let _ = flesh.ui.remote_apply_self_update_result(mut a.client.state, j)
+                                        a.client.dirty = true
+                                    }
+                                    SyncEvent.ThreadPrsJson(j) => {
+                                        let _ = flesh.ui.threads_apply_prs_json(mut a.client.state, j)
+                                        a.client.dirty = true
+                                    }
                                     SyncEvent.Status(st_msg) => {
                                         a.client.state.status_banner = st_msg
                                         a.client.dirty = true
@@ -750,6 +845,12 @@ pub fn main() -> u8 {
                                         a.pending_haptic = true
                                     } else if rpc.endpoint == "__local__:open_file_picker" {
                                         a.pending_file_pick = true
+                                    } else if rpc.endpoint == "__local__:open_external_url"
+                                        || rpc.endpoint == "__local__:thread_selected"
+                                        || rpc.endpoint == "__local__:attention_set_prefs"
+                                        || rpc.endpoint == "__local__:attention_enable_notify"
+                                        || rpc.endpoint == "__local__:pick_folder" {
+                                        // Local-only web hints; native desktop keeps workspace state synchronized via daemon
                                     } else {
                                         if flesh.ui.remote_is_settings_rpc(rpc.endpoint) {
                                             a.settings_sent += 1u64

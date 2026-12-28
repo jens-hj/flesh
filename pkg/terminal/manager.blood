@@ -1,0 +1,307 @@
+namespace flesh.terminal
+
+pub enum TermCmd {
+    Open { cwd: str, command: str, size: pty.WinSize }
+    Write(Vec<u8>)
+    Key(vt.KeyEvent)
+    Paste(str)
+    Resize(pty.WinSize)
+    Signal(pty.Signal)
+    Scroll(i64)
+    Close
+}
+
+pub shareable service Frames {
+    fn send(id: str, event: str, data: str)
+}
+
+pub shareable service Sessions default Sessions.Off {
+    fn list() -> str { "[]" }
+    fn open(_id: str, _thread: str, _cwd: str, _args: flesh.a2ui.JsonVal) -> u16 { 503 }
+    fn send(_id: str, _cmd: TermCmd) -> u16 { 404 }
+    fn exists(_id: str) -> bool { false }
+    fn refresh(_id: str) {}
+}
+
+pub layer Sessions.Off: Sessions {}
+
+struct Info {
+    id: str = ""
+    thread: str = ""
+    refresh: bool = false
+    opening: bool = false
+    closing: bool = false
+    screen: str = ""
+    exit: str = ""
+}
+
+struct Slot {
+    state: std.sync.Mutex<Info>
+    inbox: std.sync.Channel<TermCmd>
+    ready: std.sync.Channel<bool>
+}
+
+pub struct TerminalManager {
+    slots: Vec<Slot>
+}
+
+pub fn TerminalManager.new(count: u64) -> TerminalManager {
+    let slots = Vec.new_linear<Slot>()
+    for _i in 0..count {
+        slots.push_linear(Slot { state: std.sync.Mutex.new(Info {}), inbox: std.sync.Channel.new<TermCmd>(64), ready: std.sync.Channel.new<bool>(1) })
+    }
+    TerminalManager { slots: move slots }
+}
+
+pub fn TerminalManager.shutdown(m: TerminalManager) {
+    for i in 0..m.slots.len_linear() {
+        std.sync.Channel.close(m.slots.view_linear()[i].inbox)
+        std.sync.Channel.close(m.slots.view_linear()[i].ready)
+    }
+}
+
+pub fn TerminalManager.release(move m: TerminalManager) {
+    for slot in move m.slots {
+        let _ = std.sync.Mutex.into_inner(move slot.state)
+        std.sync.Channel.release(move slot.inbox)
+        std.sync.Channel.release(move slot.ready)
+    }
+}
+
+pub layer Sessions.Live(m: TerminalManager): Sessions needs { Frames } {
+    fn list() -> str { manager_list(m.slots.view_linear()) }
+    fn open(id: str, thread: str, cwd: str, args: flesh.a2ui.JsonVal) -> u16 { manager_open(m.slots.view_linear(),id,thread,cwd,args) }
+    fn send(id: str, cmd: TermCmd) -> u16 { manager_send(m.slots.view_linear(),id,cmd) }
+    fn exists(id: str) -> bool { manager_exists(m.slots.view_linear(),id) }
+    fn refresh(id: str) { manager_refresh(m.slots.view_linear(),id) }
+}
+
+fn manager_list(slots: [Slot]) -> str {
+    let rows: Vec<str> = []
+    for i in 0..slots.len() {
+        let item = slot_list(slots[i])
+        if !item.is_empty() { rows.push(item) }
+    }
+    "[${std.text.join(rows,",")}]"
+}
+
+fn slot_list(slot: Slot) -> str {
+    slot.state.with { s =>
+        if s.id.is_empty() || !s.exit.is_empty() || s.opening { return "" }
+        "{\"id\":${std.json.encode(s.id)},\"thread_id\":${std.json.encode(s.thread)}}"
+    }
+}
+
+fn manager_open(slots: [Slot],id: str, thread: str, cwd: str, args: flesh.a2ui.JsonVal) -> u16 {
+    let dims = if field(args,"/rows").is_empty() && field(args,"/cols").is_empty() { pty.WinSize.new(24,80) }
+        else { size(args) ?? return 400 }
+    if id.is_empty() || cwd.is_empty() { return 400 }
+    // Prefer unused slots, retaining a bounded final frame for short commands.
+    if manager_exists(slots,id) { return 409 }
+    let result: u16 = 429
+    for pass in 0..2 {
+        if result!=429 { break }
+        for i in 0..slots.len() {
+            let status = slot_open(slots[i],pass,id,thread,cwd,args,dims)
+            if status!=0 {
+                result = status
+                break
+            }
+        }
+    }
+    result
+}
+
+fn slot_open(slot: Slot,pass: u64,id: str,thread: str,cwd: str,args: flesh.a2ui.JsonVal,dims: pty.WinSize) -> u16 {
+    let acquired = slot.state.with { mut s =>
+        if s.opening || !s.id.is_empty() && (pass==0 || s.exit.is_empty()) { return false }
+        s = Info { id: id.clone(), thread: thread.clone(), opening: true }
+        true
+    }
+    if !acquired { return 0 }
+    if slot.inbox.try_send(.Open { cwd: cwd.clone(), command: field(args,"/command"), size: dims }).is_err() { return 503 }
+    let ok = slot.ready.recv() ?? false
+    slot.state.with { mut s =>
+        s.opening = false
+        if !ok { s = Info {} }
+    }
+    if ok { 200 } else { 500 }
+}
+
+fn manager_exists(slots: [Slot],id: str) -> bool {
+    let found = false
+    for i in 0..slots.len() {
+        if slot_exists(slots[i],id) { found = true }
+    }
+    found
+}
+
+fn slot_exists(slot: Slot,id: str) -> bool {
+    slot.state.with { s => !id.is_empty() && s.id==id && !s.opening }
+}
+
+fn manager_send(slots: [Slot],id: str, cmd: TermCmd) -> u16 {
+    let result: u16 = 404
+    for i in 0..slots.len() {
+        let code = slot_send(slots[i],id,cmd)
+        if code!=404 { result = code }
+    }
+    result
+}
+
+fn slot_send(slot: Slot,id: str,cmd: TermCmd) -> u16 {
+    slot.state.with { mut s =>
+        if id.is_empty() || s.id!=id || s.opening || s.closing || !s.exit.is_empty() { return 404u16 }
+        // Give close priority even when a paste is backpressured.
+        if cmd is .Close { s.closing = true }
+        if slot.inbox.try_send(cmd.clone()).is_ok() || s.closing { 200u16 } else { 429u16 }
+    }
+}
+
+fn manager_refresh(slots: [Slot],id: str) needs { Frames } {
+    for i in 0..slots.len() {
+        slot_refresh(slots[i],id)
+    }
+}
+
+fn slot_refresh(slot: Slot,id: str) needs { Frames } {
+    let (screen,exit) = slot.state.with { mut s =>
+        if s.id!=id { return ("","") }
+        s.refresh = true
+        (s.screen.clone(),s.exit.clone())
+    }
+    if !exit.is_empty() {
+        Frames.send(id,"full",screen)
+        Frames.send(id,"exit",exit)
+    }
+}
+
+fn resize(mut term: vt.Terminal, dims: pty.WinSize) {
+    let pixels: Option<vt.PixelSize> = if dims.xpixel>0 && dims.ypixel>0 { Option.Some(vt.PixelSize { width: dims.xpixel.to_u32(), height: dims.ypixel.to_u32() }) } else { Option.None }
+    term.resize_with_pixels(vt.GridSize { rows: dims.rows.to_u64(), cols: dims.cols.to_u64() },pixels)
+}
+
+fn read_session(slot: Slot, id: str, mut child: pty.Pty, mut term: vt.Terminal, mut snap: vt.Snapshot) -> u64
+    needs { Frames, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let chunk = std.bytes.Bytes.new()
+    let pending = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    let events: Vec<vt.Event> = []
+    let gen: u64 = 0
+    let last = std.sys.Clock.now()
+    let full = true
+    let changed = true
+    let password = false
+    let sync_start: u64 = 0
+    loop {
+        if slot.inbox.is_closed() { break }
+        let (refresh,closing) = slot.state.with { mut s => (std.mem.replace(mut s.refresh,false),s.closing) }
+        if closing { break }
+        full = refresh || full
+        if pending.is_empty() && slot.inbox.try_recv() is .Ok(cmd) {
+            match move cmd {
+                .Write(bytes) => pending.push_bytes(bytes)
+                .Paste(text) => pending = term.encode_paste(text)
+                .Key(ev) => pending = term.encode_key(ev,.Both)
+                .Resize(dims) => {
+                    child.resize(dims) catch { std.sys.IoError { .. } => break }
+                    resize(mut term,dims)
+                    full = true
+                }
+                .Signal(sig) => { child.signal(sig) catch { std.sys.IoError { .. } => break } }
+                .Scroll(delta) => {
+                    term.scroll(.Delta(delta))
+                    full = true
+                }
+                .Close => break
+                .Open { .. } => {}
+            }
+            if !pending.is_empty() && term.viewport_offset()>0 {
+                term.scroll(.Bottom)
+                full = true
+            }
+        }
+        // A stopped process must never block the reader (or shutdown) on paste.
+        if offset<pending.len() {
+            let n = child.write_some(pending.view_of()[offset..pending.len()]) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0u64
+                std.sys.IoError { .. } => break
+            }
+            offset += n
+            if offset==pending.len() {
+                pending.clear()
+                offset = 0
+            }
+        }
+        chunk.clear()
+        let n = child.read_within(mut chunk,std.time.millis(8)) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => 0u64
+            std.sys.IoError { .. } => break
+        }
+        if n>0 {
+            term.feed(chunk.view_of())
+            changed = true
+            events.clear()
+            term.drain_events(mut events)
+            for event in events {
+                if event is .Reply(bytes) && pending.len()<2097152 { pending.push_bytes(bytes.view_of()) }
+            }
+        }
+        if child.is_eof() { break }
+        let pwd = child.line_mode().is_password_prompt()
+        let now = std.sys.Clock.now()
+        if !term.modes().sync_output { sync_start = 0 }
+        else if sync_start==0 { sync_start = now }
+        if (changed || full || password!=pwd) && now-last>=16000000 && (sync_start==0 || now-sync_start>=100000000) {
+            sync_start = 0
+            password = pwd
+            term.snapshot_into(mut snap)
+            gen += 1
+            Frames.send(id,if full { "full" } else { "delta" },screen_json(snap,term.title(),pwd,gen,full))
+            term.clear_dirty()
+            full = false
+            changed = false
+            last = now
+        }
+    }
+    gen
+}
+
+fn reader(slot: Slot, shell: str) needs { Frames, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    loop {
+        let cmd = slot.inbox.recv() ?? break
+        let .Open { cwd,command,size } = move cmd else { continue }
+        if slot.inbox.is_closed() { break }
+        let id = slot.state.with { s => s.id.clone() }
+        let args: Vec<str> = if command.is_empty() { ["-i"] } else { ["-c",command] }
+        let child = pty.Pty.spawn(shell,args,pty.SpawnOptions { cwd, size, env: .Overlay { set: [("TERM","xterm-256color"),("COLORTERM","truecolor")] } }) catch { std.sys.IoError { .. } => {
+            let _ = slot.ready.send(false)
+            continue
+        }}
+        let _ = slot.ready.send(true)
+        let term = vt.Terminal.new(size.rows.to_u64(),size.cols.to_u64())
+        let snap = vt.Snapshot.empty()
+        let gen = read_session(slot,id,mut child,mut term,mut snap)
+        term.snapshot_into(mut snap)
+        let screen = screen_json(snap,term.title(),false,gen+1,true)
+        let status = child.close()
+        let exit = "{\"exit_code\":${std.json.encode(status.code())},\"signal\":${std.json.encode(status.signal())}}"
+        slot.state.with { mut s =>
+            while slot.inbox.try_recv().is_ok() {}
+            s.screen = screen.clone()
+            s.exit = exit.clone()
+        }
+        Frames.send(id,"full",screen)
+        Frames.send(id,"exit",exit)
+    }
+}
+
+pub fn TerminalManager.run(m: TerminalManager, shell: str) needs { Frames, std.sys.Clock, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+    run_readers(m.slots.view_linear(),shell)
+}
+
+fn run_readers(slots: [Slot],shell: str) needs { Frames, std.sys.Clock, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+    if !slots.is_empty() {
+        std.tasks.for_n_unordered(slots.len(),slots.len(),{ i => reader(slots[i],shell) })
+    }
+}

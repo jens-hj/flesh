@@ -23,10 +23,10 @@ chmod +x "$MACOS_DIR/flesh-desktop" "$MACOS_DIR/flesh-daemon"
 
 # Bundle web UI assets (so local flesh-daemon also serves Tailscale mobile/web UI cleanly)
 cp -R "$WEB_ROOT"/. "$RES_DIR/web/"
-# Bundle peer join/leave/node scripts so /join.sh, /leave.sh, /node/flesh-node.mjs work from FLESH.app
+# Bundle peer scripts and the browser sidecar the daemon resolves next to join.sh
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$RES_DIR/web/scripts"
-for s in join.sh leave.sh flesh-node.mjs; do
+for s in join.sh leave.sh flesh-node.mjs flesh-browser-sidecar.mjs; do
   if [ -f "$SCRIPT_DIR/$s" ]; then
     cp "$SCRIPT_DIR/$s" "$RES_DIR/web/scripts/$s"
   fi

@@ -1,0 +1,251 @@
+namespace flesh.daemon
+
+@derive(sql.Row,std.Json)
+struct RemoteTask {
+    id: str
+    peer: str
+    direction: str
+    agent: str
+    project: str
+    state: str
+    seq: i64
+    detail: str
+    updated: i64
+}
+
+@derive(std.Json)
+struct TaskWire {
+    task_id: str = ""
+    control_id: str = ""
+    environment_id: str = ""
+    project_id: str = ""
+    remote_project_id: str = ""
+    task: str = ""
+    name: str = ""
+    harness: str = ""
+    model: str = ""
+    effort: str = ""
+    permission_mode: str = "plan"
+    action: str = ""
+    message: str = ""
+    prompt_id: str = ""
+    decision: str = ""
+    seq: i64 = 0
+    status: str = ""
+    summary: str = ""
+    command: str = ""
+    details: str = ""
+}
+
+fn task_event_status(prev: i64,next: i64) -> u16 {
+    if next<=prev { 200 } else if next-prev==1 { 202 } else { 409 }
+}
+
+fn task_snapshot(o: flesh.agents.Orchestrator,row: RemoteTask) -> Option<TaskWire> {
+    let i = flesh.agents.find_agent_idx(o.subagents,row.agent) ?? return .None
+    let n = o.subagents[i]
+    let w = TaskWire { task_id: row.id.clone(),status: n.status.clone(),summary: n.result_summary.clone(),details: flesh.agents.truncate_str_safe(n.result_details,131072) }
+    if !n.message_queue.is_empty() { w.status = "queued" }
+    for p in o.user_prompts {
+        if p.agent_id==n.id && p.status=="pending" && p.kind=="approval" && p.source!="mcp_update" {
+            w.status = "waiting"
+            w.prompt_id = p.id.clone()
+            w.command = p.command.clone()
+            break
+        }
+    }
+    .Some(w)
+}
+
+fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply
+    needs { sql.Db,std.sys.Random,std.sys.Fs } fails { sql.Error } {
+    let op = c.op
+    if op=="remote_due" { return pending_delivery(now)? }
+    if op=="remote_ack" {
+        let _ = sql"DELETE FROM mesh_outbox WHERE id=${c.revision}".exec()?
+        return DbReply {}
+    }
+    if op=="remote_retry" {
+        let due = now+retry_ms(std.num.parse_i64(c.payload) ?? 0)
+        let _ = sql"UPDATE mesh_outbox SET attempts=attempts+1,due=$due WHERE id=${c.revision}".exec()?
+        return DbReply {}
+    }
+    if op=="remote_list" {
+        let rows = sql"SELECT * FROM remote_tasks ORDER BY updated DESC".query_as<RemoteTask>()?
+        return DbReply { json: "{\"tasks\":${std.json.encode(rows)}}" }
+    }
+    if op=="remote_poll" {
+        let rows = sql"SELECT * FROM remote_tasks WHERE direction='in' AND state NOT IN ('failed','settled','archived','canceled')".query_as<RemoteTask>()?
+        for row in rows {
+            let w = std.sync.Shared.with_mutex(state,{ o => task_snapshot(o,row) }) ?? continue
+            let detail = std.json.encode(w)
+            if detail==row.detail { continue }
+            w.seq = row.seq+1
+            let _ = sql"UPDATE remote_tasks SET seq=${w.seq},state=${w.status},detail=$detail,updated=$now WHERE id=${row.id}".exec()?
+            enqueue(row.id,"/api/mesh/task/event",std.json.encode(w),now)?
+        }
+        return DbReply {}
+    }
+    let w = std.json.decode<TaskWire>(c.payload) ?? return db_error(400,"invalid task")
+    let id = w.task_id
+    if !flesh.mesh.valid_hex(id,32) { return db_error(400,"invalid task id") }
+    let rows = sql"SELECT * FROM remote_tasks WHERE id=$id".query_as<RemoteTask>()?
+    if op=="remote_new" || op=="remote_submit" {
+        let proxy = op=="remote_new"
+        let peer = c.scope_id
+        let dir = if proxy { "out" } else { "in" }
+        if !rows.is_empty() {
+            if rows[0].peer!=peer || rows[0].direction!=dir { return db_error(403,"task owner mismatch") }
+            return DbReply { json: std.json.encode(rows[0]) }
+        }
+        let project = if proxy { w.project_id.clone() } else { w.remote_project_id.clone() }
+        let .Some(p) = flesh.store.Project.find(project)? else { return db_error(404,"unknown project") }
+        if p.archived_at.is_some() || w.task.is_empty() || w.task.len()>262144 { return db_error(400,"invalid project or task") }
+        let result = std.sync.Shared.with_mutex(state,{ mut o =>
+            let spawn = flesh.agents.SpawnAgentReq { task: w.task.clone(),project: project.clone(),name: w.name.clone(),
+                harness: if proxy { "" } else { w.harness.clone() },model: w.model.clone(),effort: w.effort.clone(),
+                permission_mode: w.permission_mode.clone(),parent_id: if proxy { c.run.clone() } else { "" } }
+            let .Ok(node) = flesh.agents.orchestrator_spawn_for_provider(mut o,spawn,"",c.thread) else { return "" }
+            if proxy {
+                let i = o.subagents.len()-1
+                o.subagents[i].environment_id = peer.clone()
+                o.subagents[i].remote_id = id.clone()
+                o.subagents[i].message_queue = []
+                o.subagents[i].pending_prompt = ""
+                o.subagents[i].status = "running"
+                o.subagents[i].harness = w.harness.clone()
+            } else {
+                let i = o.subagents.len()-1
+                o.subagents[i].remote_origin = peer.clone()
+            }
+            flesh.agents.save_agents_disk(o.home_dir,o.subagents)
+            node.id.clone()
+        })
+        if result.is_empty() { return db_error(409,"agent unavailable") }
+        let _ = sql"INSERT INTO remote_tasks(id,peer,direction,agent,project,state,updated) VALUES($id,$peer,$dir,$result,$project,'queued',$now)".exec()?
+        if proxy { enqueue(id,"/api/mesh/task/submit",std.json.encode(w),now)? }
+        let _ = sync_state(DbCommand { op: "sync" },state,now)?
+        return DbReply { json: "{\"task_id\":${std.json.encode(id)},\"agent_id\":${std.json.encode(result)}}" }
+    }
+    if rows.is_empty() { return db_error(404,"unknown task") }
+    let row = rows[0]
+    if op=="remote_send" {
+        if row.direction!="out" || (!c.scope_id.is_empty() && c.scope_id!=row.project) { return db_error(403,"task outside scope") }
+        if w.action=="answer" && (w.decision!="approve_once" && w.decision!="deny") { return db_error(400,"invalid decision") }
+        if w.action!="answer" && w.action!="cancel" && w.action!="message" && w.action!="status" { return db_error(400,"invalid control") }
+        w.control_id = db_uuid()?
+        enqueue(id,"/api/mesh/task/control",std.json.encode(w),now)?
+        return DbReply {}
+    }
+    if row.peer!=c.scope_id { return db_error(403,"task owner mismatch") }
+    if op=="remote_event" {
+        if row.direction!="out" { return db_error(403,"wrong direction") }
+        let code = task_event_status(row.seq,w.seq)
+        if code!=202 { return DbReply { status: code } }
+        let statuses: Vec<str> = ["queued","running","idle","waiting","failed","settled","archived","canceled","completed","cancelled"]
+        if !statuses.contains(w.status) { return db_error(400,"invalid state") }
+        let _ = sql"UPDATE remote_tasks SET seq=${w.seq},state=${w.status},detail=${w.summary},updated=$now WHERE id=$id".exec()?
+        std.sync.Shared.with_mutex(state,{ mut o =>
+            if flesh.agents.find_agent_idx(o.subagents,row.agent) is .Some(i) {
+                if w.status=="archived" && row.state!="archived" {
+                    let _ = flesh.agents.orchestrator_return_result(mut o,flesh.agents.ReturnResultReq {
+                        agent_id: row.agent.clone(),summary: w.summary.clone(),details: w.details.clone() })
+                } else {
+                    o.subagents[i].status = w.status.clone()
+                    o.subagents[i].result_summary = w.summary.clone()
+                }
+                o.user_prompts = o.user_prompts.filter { p => p.source!="remote" || p.agent_id!=row.agent }
+                if !w.prompt_id.is_empty() {
+                    o.user_prompts.push(flesh.agents.UserPromptItem { id: "remote/$id/${w.prompt_id}",kind: "approval",source: "remote",
+                        agent_id: row.agent.clone(),project_id: row.project.clone(),title: "Remote action on ${row.peer}",command: w.command.clone() })
+                }
+            }
+        })
+    } else {
+        if row.direction!="in" { return db_error(403,"wrong direction") }
+        if w.action=="status" { return DbReply { json: std.json.encode(row) } }
+        let receipt = "control/$id/${w.control_id}"
+        if !w.control_id.is_empty() && sql"SELECT value FROM kv WHERE key=$receipt".scalar_opt<str>()?.is_some() { return DbReply {} }
+        let ok = std.sync.Shared.with_mutex(state,{ mut o =>
+            if w.action=="cancel" { return flesh.agents.orchestrator_cancel_subagent(mut o,row.agent).is_ok() }
+            if w.action=="message" && !w.message.is_empty() {
+                return flesh.agents.orchestrator_message_agent(mut o,flesh.agents.MessageAgentReq { target: row.agent.clone(),message: w.message.clone(),mode: "queue" }).is_ok()
+            }
+            if w.action=="answer" && (w.decision=="approve_once" || w.decision=="deny") {
+                let allowed = false
+                for p in o.user_prompts { if p.id==w.prompt_id && p.agent_id==row.agent && p.kind=="approval" && p.source!="mcp_update" && p.status=="pending" { allowed = true } }
+                if allowed {
+                    let _ = flesh.agents.orchestrator_resolve_approval(mut o,flesh.agents.RespondApprovalReq { prompt_id: w.prompt_id.clone(),decision: w.decision.clone() },(now/1000).to_u64())
+                    return true
+                }
+            }
+            false
+        })
+        if !ok { return db_error(409,"control refused") }
+        if !w.control_id.is_empty() { let _ = sql"INSERT INTO kv(key,value) VALUES($receipt,'ok')".exec()? }
+        let _ = sql"UPDATE remote_tasks SET state='running',detail='',updated=$now WHERE id=$id".exec()?
+    }
+    let _ = sync_state(DbCommand { op: "sync" },state,now)?
+    DbReply {}
+}
+
+fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
+    wakeup: std.sync.Sink<u64>,env: Vec<(str,str)>,web: str,rid: u32,peer: str,args: flesh.a2ui.JsonVal,
+    caller: flesh.agents.RunScope = flesh.agents.RunScope {}) -> DbReply
+    needs { std.sys.Fs,std.sys.Process,Store,flesh.mesh.Crypto,http.Client } {
+    let (local,enabled) = std.sync.Shared.with_mutex(mesh,{ m => (m.local.machine_id.clone(),m.local_enabled) })
+    if !enabled && !peer.is_empty() { return db_error(403,"remote access disabled") }
+    if rid==170 {
+        let view = std.sync.Shared.with_mutex(mesh,{ m => flesh.mesh.mesh_snapshot(m) })
+        view.active_invite_uri = ""
+        view.active_invite_expires_in_s = 0
+        return DbReply { json: std.json.encode(view) }
+    }
+    if rid==171 { return Store.call(DbCommand { op: "remote_list" }) }
+    let home = std.sync.Shared.with_mutex(state,{ o => o.home_dir.clone() })
+    let raw = flesh.a2ui.json_encode_val(args)
+    if rid==177 { return receive_handoff(peer,home,env,raw) }
+    if rid==178 {
+        let target = arg(args,"environment_id")
+        if !target.is_empty() && target!=local {
+            if !peer.is_empty() { return db_error(403,"cannot relay an update") }
+            let found = std.sync.Shared.with_mutex(mesh,{ m =>
+                if flesh.mesh.mesh_access_rank(flesh.mesh.mesh_link_access(m,local,target))<5 { return Option.None }
+                flesh.mesh.mesh_find_stored_peer(m,target)
+            })
+            let .Some(sp) = found else { return db_error(403,"full access link required") }
+            if !sp.caps.contains("self_update1") { return db_error(409,"update unavailable") }
+            let resp = send_signed_mesh_post(local,sp,"/api/mesh/self-update",raw) ?? return db_error(502,"peer unreachable")
+            return DbReply { status: resp.status,json: resp.text() ?? "{}" }
+        }
+        return self_update(args,local,home,web,env)
+    }
+    if rid==172 || rid==176 {
+        let target = arg(args,"environment_id")
+        let (rank,found) = std.sync.Shared.with_mutex(mesh,{ m =>
+            (flesh.mesh.mesh_access_rank(flesh.mesh.mesh_link_access(m,local,target)),flesh.mesh.mesh_find_stored_peer(m,target)) })
+        let .Some(sp) = found else { return db_error(404,"unknown environment") }
+        if rank<5 { return db_error(403,"full access link required") }
+        if rid==176 { return send_handoff(local,sp,args,env,home,caller) }
+        if !sp.caps.contains("tasks1") { return db_error(409,"peer lacks tasks1") }
+        let w = std.json.decode<TaskWire>(raw) ?? return db_error(400,"invalid task")
+        if !w.task_id.is_empty() && !w.action.is_empty() {
+            if caller.run_id!=0 { return db_error(403,"use agent messaging tools") }
+            return Store.call(DbCommand { op: "remote_send",scope_id: caller.project_id.clone(),payload: std.json.encode(w) })
+        }
+        w = TaskWire { task_id: flesh.mesh.Crypto.random_hex(16),task: w.task.clone(),name: w.name.clone(),harness: w.harness.clone(),
+            model: w.model.clone(),effort: w.effort.clone(),permission_mode: w.permission_mode.clone(),project_id: w.project_id.clone(),
+            remote_project_id: w.remote_project_id.clone() }
+        if caller.run_id!=0 {
+            w.project_id = caller.project_id.clone()
+            w.permission_mode = flesh.agents.clamp_permission_mode(w.permission_mode,caller.effective_permission_mode)
+        }
+        if w.project_id.is_empty() { w.project_id = std.sync.Shared.with_mutex(state,{ o => flesh.agents.orchestrator_active_profile(o).id }) }
+        if w.remote_project_id.is_empty() { w.remote_project_id = w.project_id.clone() }
+        return Store.call(DbCommand { op: "remote_new",scope_id: target,payload: std.json.encode(w),run: caller.agent_id.clone(),thread: caller.thread_id.clone() })
+    }
+    let op = if rid==173 { "remote_submit" } else if rid==174 { "remote_control" } else { "remote_event" }
+    let out = Store.call(DbCommand { op,scope_id: peer.clone(),payload: raw })
+    if out.status==200 { let _ = wakeup.try_send(if rid==175 { 1u64 } else { 2u64 }) }
+    out
+}

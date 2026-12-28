@@ -1,0 +1,187 @@
+namespace flesh.daemon
+
+const ROUTE_EMBEDS: u32 = 154
+const ROUTE_GIT_STATUS: u32 = 155
+const ROUTE_GIT_DIFF: u32 = 156
+const ROUTE_FILES_LIST: u32 = 157
+const ROUTE_FILES_READ: u32 = 158
+const ROUTE_RAW: u32 = 159
+const ROUTE_PREVIEW: u32 = 160
+const ROUTE_ROLLBACK: u32 = 161
+
+fn checkout_path(t: flesh.store.Thread) -> str needs { sql.Db } fails { sql.Error } {
+    if !t.worktree_path.is_empty() { return t.worktree_path.clone() }
+    sql"SELECT path FROM projects WHERE id=${t.project_id}".scalar<str>()?
+}
+
+fn checkout_command(c: DbCommand, now: i64) -> DbReply needs { sql.Db } fails { sql.Error } {
+    let id = c.thread
+    let .Some(t) = flesh.store.Thread.find(id)? else { return db_error(404,"unknown thread") }
+    let root = checkout_path(t)?
+    let key = "rollback/$root"
+    if c.op=="unlock" {
+        let _ = sql"DELETE FROM kv WHERE key=$key".exec()?
+        return DbReply {}
+    }
+    if c.op=="clear_sessions" {
+        if t.agent_json is .Some(raw) {
+            let agent = std.json.decode<flesh.agents.AgentNode>(raw) ?? fail sql.Error.Decode
+            agent.session_id = ""
+            let encoded = std.json.encode(agent)
+            let _ = sql"UPDATE threads SET agent_json=$encoded WHERE id=$id".exec()?
+        }
+        let _ = sql"DELETE FROM harness_sessions WHERE thread_id=$id".exec()?
+        return thread_result(t)
+    }
+    if c.op=="worktree" {
+        let .Some(w) = c.saved else { fail sql.Error.Usage }
+        let _ = sql"UPDATE threads SET worktree_path=${w.worktree_path},worktree_pending=0,branch=${w.branch},base_ref=${w.base_ref} WHERE id=$id".exec()?
+        return thread_result(w)
+    }
+    if c.op=="checkpoint" {
+        let .Some(cp) = c.checkpoint else { fail sql.Error.Usage }
+        cp.created_at = now
+        cp.shared_checkout = t.worktree_path.is_empty()
+        let _ = flesh.store.Checkpoint.insert(cp)?
+        let expired: Vec<flesh.store.Checkpoint> = []
+        let kept: Set<str> = Set.new()
+        for old in sql"SELECT * FROM checkpoints WHERE thread_id=$id ORDER BY rowid DESC".query_as<flesh.store.Checkpoint>()? {
+            if kept.contains(old.turn_id) { continue }
+            if kept.len()<50 { let _ = kept.insert(old.turn_id.clone()) }
+            else {
+                let _ = flesh.store.Checkpoint.delete(old.id)?
+                expired.push(old.clone())
+            }
+        }
+        return DbReply { checkpoints: expired }
+    }
+    if t.worktree_pending { return db_error(409,"checkout pending") }
+    let out = DbReply { thread: id.clone(), root, saved: .Some(t), checkpoints: sql"SELECT * FROM checkpoints WHERE thread_id=$id ORDER BY rowid".query_as<flesh.store.Checkpoint>()? }
+    if c.op=="lock" {
+        if sql"SELECT value FROM kv WHERE key=$key".scalar_opt<str>()?.is_some() { return db_error(409,"rollback in progress") }
+        for active in sql.query_as<flesh.store.Thread>("SELECT t.* FROM runs r JOIN threads t ON t.id=r.thread_id WHERE r.status='running'",[])? {
+            let path = checkout_path(active)?
+            if path==out.root { return db_error(409,"checkout busy") }
+            out.active_paths.push(path)
+        }
+        let _ = sql"INSERT INTO kv(key,value) VALUES($key,$id)".exec()?
+    }
+    out
+}
+
+fn record_checkpoint(repo: flesh.gitops.Repo, thread: str, turn: str, phase: str) -> Option<flesh.gitops.Snapshot> needs { Store, std.sys.Process, std.sys.Fs } {
+    if turn.is_empty() || !Store.enabled() { return .None }
+    let snap = flesh.gitops.capture(repo,thread,turn,phase)
+    let cp = flesh.store.Checkpoint {
+        id: "$thread/$turn/$phase", thread_id: thread.clone(), turn_id: turn.clone(), phase: phase.clone(),
+        run_id: if phase=="pre_rollback" { .None } else { .Some(turn.clone()) },
+        ref_name: snap.ref_name.clone(), commit_oid: snap.commit.clone(), tree_oid: snap.tree.clone(),
+        head_oid: snap.head.clone(), checkout_path: repo.root.clone(), status: snap.status.clone(),
+        skipped_json: std.json.encode(snap.skipped)
+    }
+    let saved = Store.call(DbCommand { op: "checkpoint", thread: thread.clone(), checkpoint: .Some(move cp) })
+    if saved.status!=200 { return .None }
+    for old in saved.checkpoints {
+        if old.checkout_path==repo.root { let _ = flesh.gitops.forget(repo,old.ref_name) }
+    }
+    .Some(snap)
+}
+
+fn capture_run(thread: str, run: str, phase: str, env: Vec<(str,str)>) needs { Store, std.sys.Process, std.sys.Fs } {
+    if run.is_empty() { return }
+    let out = Store.call(DbCommand { op: "checkout", thread: thread.clone() })
+    if out.status!=200 || out.root.is_empty() { return }
+    let _ = record_checkpoint(flesh.gitops.Repo { root: out.root, env: env.clone() },thread,run,phase)
+}
+
+fn raw_attachment(dir: str,id: str) -> http.Response needs { std.sys.Fs } {
+    if !id.starts_with("att-") || (std.num.parse_u64(id[4..id.len()]) ?? 0)==0 { return http.Response.status(400) }
+    let files = std.sys.Fs.list(dir) ?? return http.Response.status(404)
+    for f in files {
+        if !f.name.starts_with("$id-") { continue }
+        let path = flesh.gitops.contained(dir,f.name) ?? continue
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path,8388608) ?? continue
+        let parts = f.name.lower().split(".")
+        let mime = match parts[parts.len()-1] {
+            "png" => "image/png"
+            "jpg" | "jpeg" => "image/jpeg"
+            "webp" => "image/webp"
+            "gif" => "image/gif"
+            "avif" => "image/avif"
+            "bmp" => "image/bmp"
+            "ico" => "image/x-icon"
+            "svg" => "image/svg+xml"
+            "pdf" => "application/pdf"
+            "txt" => "text/plain"
+            _ => "application/octet-stream"
+        }
+        return protected_response(http.Response.bytes(200,std.bytes.Bytes.into_vec(move data)).with_content_type(mime).with_header("Content-Disposition","attachment"))
+    }
+    http.Response.status(404)
+}
+
+fn artifact_request(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, req: http.Request, rid: u32, peer: bool, env: Vec<(str,str)>) -> http.Response needs { std.sys.Fs, std.sys.Process, Store, flesh.mesh.Crypto } {
+    let (active,dir,home) = std.sync.Shared.with_mutex(state,{ o => (flesh.agents.orchestrator_active_profile(o),o.attachment_dir.clone(),o.home_dir.clone()) })
+    if rid==ROUTE_RAW { return raw_attachment(dir,req.param(0) ?? "") }
+    if rid==ROUTE_PREVIEW { return fetch_preview(home,req.param(0) ?? "") }
+    let rollback = rid==ROUTE_ROLLBACK
+    let args = if rollback { flesh.a2ui.parse_json_val(std.text.from_utf8_slice(req.body_bytes()) ?? "") ?? return http.Response.status(400) } else { query_args(req) }
+    let id = arg(args,if rollback { "thread_id" } else { "thread" })
+    if id.is_empty() {
+        if rollback { return http.Response.status(400) }
+        id = "main/${active.id}"
+    }
+    let out = if !Store.enabled() && id=="main/${active.id}" && !rollback { DbReply { root: active.path.clone() } }
+        else { Store.call(DbCommand { op: if rollback { "lock" } else { "checkout" }, thread: id.clone() }) }
+    if out.status!=200 { return db_response(out) }
+    defer { if rollback { let _ = Store.call(DbCommand { op: "unlock", thread: id.clone() }) } }
+    let repo = flesh.gitops.Repo { root: out.root.clone(), env: env.clone() }
+    let path = arg(args,"path")
+    if rid==ROUTE_FILES_READ {
+        let start = std.num.parse_u64(arg(args,"start")) ?? 0
+        let end = std.num.parse_u64(arg(args,"end")) ?? 0
+        let file = flesh.gitops.read_file(repo,path,peer,start,end) ?? return db_response(db_error(404,"file unavailable"))
+        return json_ok(file)
+    }
+    if rid==ROUTE_FILES_LIST {
+        let limit = std.num.parse_u64(arg(args,"limit")) ?? 100
+        let list = flesh.gitops.list_files(repo,arg(args,"dir"),arg(args,"q"),limit,peer) ?? return db_response(db_error(404,"directory unavailable"))
+        return db_response(DbReply { json: "{\"files\":${std.json.encode(list)}}" })
+    }
+    if rid==ROUTE_GIT_STATUS { return db_response(DbReply { json: flesh.gitops.status(repo,peer) }) }
+    let scope = arg(args,"scope")
+    let turn = arg(args,if rollback { "turn_id" } else { "turn" })
+    let a = ""
+    let b = ""
+    let target_head = ""
+    for cp in out.checkpoints {
+        if cp.status!="ok" || cp.checkout_path!=repo.root { continue }
+        if cp.phase=="start" && (scope=="thread" && a.is_empty() || scope=="turn" && cp.turn_id==turn) { a = cp.commit_oid.clone() }
+        if cp.phase=="end" && (scope=="thread" || cp.turn_id==turn) {
+            b = cp.commit_oid.clone()
+            target_head = cp.head_oid.clone()
+        }
+    }
+    if rollback {
+        if turn.is_empty() || b.is_empty() { return db_response(db_error(404,"checkpoint not found")) }
+        let base = std.sys.Fs.resolve(repo.root) ?? return http.Response.status(409)
+        for other in out.active_paths { if (std.sys.Fs.resolve(other) ?? base.clone())==base { return http.Response.status(409) } }
+        let key = flesh.mesh.Crypto.random_hex(16)
+        if key.is_empty() { return http.Response.status(500) }
+        let snap = record_checkpoint(repo,id,key,"pre_rollback") ?? return http.Response.status(500)
+        if snap.status!="ok" { return db_response(db_error(409,"unable to snapshot checkout")) }
+        let restore = mcp_bool_arg(args,"restore_files",false)
+        if restore && !flesh.gitops.restore(repo,snap.commit,b) { return db_response(db_error(409,"checkout changed or obstructed")) }
+        std.sync.Shared.with_mutex(state,{ mut o => flesh.agents.forget_thread_session(mut o,id) })
+        let cleared = Store.call(DbCommand { op: "clear_sessions", thread: id.clone() })
+        if cleared.status!=200 { return db_response(cleared) }
+        return db_response(DbReply { json: "{\"ok\":true,\"head_moved\":${target_head!=snap.head},\"pre_rollback\":\"$key\"}" })
+    }
+    if scope.is_empty() || scope=="worktree" {
+        a = flesh.gitops.head(repo)
+        b = ""
+    } else if scope!="turn" && scope!="thread" { return http.Response.status(400) }
+    else if a.is_empty() || b.is_empty() { return db_response(db_error(404,"missing checkpoint")) }
+    let json = flesh.gitops.changes(repo,a,b,path,peer) ?? return db_response(db_error(409,"diff unavailable"))
+    db_response(DbReply { json })
+}

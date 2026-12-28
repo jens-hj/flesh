@@ -1,0 +1,457 @@
+namespace flesh.ui
+
+// ============================================================================
+// LIVE FLEET TOPOLOGY VIEW (HARNESSES -> MODELS -> MACHINES & WORKLOADS)
+// Top-level full-width view opened by the Environments bottom-dock icon.
+// Modes: `Live | Map | List` via `flesh_sliding_pill` (defaults to `Live`).
+// ============================================================================
+
+@derive(std.Json, Eq)
+pub struct FleetHostMetrics {
+    pub cpu_pm: i64 = -1
+    pub ram_used_mib: i64 = -1
+    pub ram_total_mib: i64 = -1
+    pub disk_used_mib: i64 = -1
+    pub disk_total_mib: i64 = -1
+    pub gpu_pm: i64 = -1
+    pub gpu_name: str = ""
+    pub vram_used_mib: i64 = -1
+    pub vram_total_mib: i64 = -1
+    pub unified_memory: bool = false
+    pub gpu_temp_c: i64 = -1
+    pub cpu_temp_c: i64 = -1
+    pub gpu_power_w: i64 = -1
+}
+
+@derive(std.Json, Eq)
+pub struct FleetLock {
+    pub resource: str = ""
+    pub owner: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct FleetWorkload {
+    pub id: str = ""
+    pub harness_id: str = ""
+    pub harness_label: str = ""
+    pub model_id: str = ""
+    pub model_label: str = ""
+    pub effort: str = ""
+    pub status: str = "idle"
+    pub title: str = ""
+    pub project_id: str = ""
+    pub project_name: str = ""
+    pub agent_id: str = ""
+    pub thread_id: str = ""
+    pub branch: str = ""
+    pub worktree: bool = false
+    pub phase: str = ""
+    pub elapsed_s: i64 = -1
+    pub cpu_pm: i64 = -1
+    pub ram_mib: i64 = -1
+    pub count: u64 = 1
+    pub approximate: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct FleetMachine {
+    pub machine_id: str = ""
+    pub hostname: str = ""
+    pub form: str = "desktop"
+    pub os_arch: str = ""
+    pub version: str = ""
+    pub state: str = "online"
+    pub is_local: bool = false
+    pub latency_ms: i64 = 0
+    pub age_ms: i64 = 0
+    pub truncated: u64 = 0
+    pub host: FleetHostMetrics = FleetHostMetrics {}
+    pub locks: Vec<FleetLock> = []
+    pub workloads: Vec<FleetWorkload> = []
+}
+
+@derive(std.Json, Eq)
+pub struct FleetSnapshot {
+    pub generated_ms: i64 = 0
+    pub machines: Vec<FleetMachine> = []
+}
+
+@derive(Eq)
+pub struct FleetPendingJump {
+    pub machine_id: str = ""
+    pub project_id: str = ""
+    pub agent_id: str = ""
+    pub thread_id: str = ""
+    pub mesh_switched: bool = false
+}
+
+@derive(std.Json)
+struct FleetEventDto {
+    r#type: str = ""
+    machine_id: str = ""
+    project_id: str = ""
+    agent_id: str = ""
+    thread_id: str = ""
+    key: str = ""
+    expanded: bool = false
+}
+
+fn fleet_workload_is_active(status: str) -> bool {
+    status == "running" || status == "waiting" || status == "queued"
+}
+
+/// Applies the multi-project, Active/Idle, and machine search filters to `s.fleet_snapshot`.
+pub fn fleet_filtered_snapshot(s: FleshState) -> FleetSnapshot {
+    let q = s.fleet_search_field.value.trim().lower()
+    let has_proj_filter = !s.fleet_filter_projects.is_empty()
+    let status_mode = s.fleet_filter_status // 0 = All, 1 = Active, 2 = Idle
+    let out_machines: Vec<FleetMachine> = []
+
+    for mi in 0..s.fleet_snapshot.machines.len() {
+        let m = s.fleet_snapshot.machines[mi].clone()
+        if !q.is_empty()
+            && !m.hostname.lower().contains(q)
+            && !m.machine_id.lower().contains(q)
+            && !m.os_arch.lower().contains(q)
+        {
+            continue
+        }
+        let kept_w: Vec<FleetWorkload> = []
+        for wi in 0..m.workloads.len() {
+            let w = m.workloads[wi].clone()
+            if has_proj_filter && !s.fleet_filter_projects.contains(w.project_id) {
+                continue
+            }
+            if status_mode == 1u64 && !fleet_workload_is_active(w.status) {
+                continue
+            }
+            if status_mode == 2u64 && fleet_workload_is_active(w.status) {
+                continue
+            }
+            kept_w.push(move w)
+        }
+        // When filtering by project or Active/Idle, drop machines with zero matching workloads
+        if (has_proj_filter || status_mode != 0u64) && kept_w.is_empty() {
+            continue
+        }
+        m.workloads = move kept_w
+        out_machines.push(move m)
+    }
+
+    FleetSnapshot {
+        generated_ms: s.fleet_snapshot.generated_ms
+        machines: move out_machines
+    }
+}
+
+/// Rebuilds `s.fleet_view_json` for `flesh_get_fleet_view` and bumps `s.fleet_rev` on change.
+pub fn fleet_rebuild_view_json(mut s: FleshState) {
+    let filtered = fleet_filtered_snapshot(s)
+    let encoded = std.json.encode(filtered)
+    if encoded != s.fleet_view_json {
+        s.fleet_view_json = move encoded
+        s.fleet_rev += 1u64
+    }
+}
+
+/// Applies raw `/api/telemetry/fleet` JSON into `FleshState`.
+pub fn fleet_apply_snapshot_json(mut s: FleshState, json_text: str) -> bool {
+    try {
+        let snap = std.json.decode<FleetSnapshot>(json_text)?
+        s.fleet_snapshot = move snap
+        fleet_rebuild_view_json(mut s)
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// Handles DOM event JSON from `fleet.js` (`jump`, `pin`, `expand`).
+pub fn fleet_parse_event(mut s: FleshState, json_text: str) -> Option<Msg> {
+    let ev = try { std.json.decode<FleetEventDto>(json_text)? } catch { std.json.Bad { .. } => return .None }
+    if ev.r#type == "jump" {
+        return .Some(Msg.FleetJump {
+            machine_id: ev.machine_id
+            project_id: ev.project_id
+            agent_id: ev.agent_id
+            thread_id: ev.thread_id
+        })
+    }
+    if ev.r#type == "pin" {
+        s.fleet_pinned_key = ev.key
+        return .None
+    }
+    if ev.r#type == "expand" && !ev.machine_id.is_empty() {
+        if ev.expanded {
+            if !s.fleet_expanded_machines.contains(ev.machine_id) {
+                s.fleet_expanded_machines.push(ev.machine_id)
+            }
+        } else {
+            s.fleet_expanded_machines = s.fleet_expanded_machines.filter { x => x != ev.machine_id }
+        }
+    }
+    .None
+}
+
+/// Collects `(project_id, project_name)` pairs across open projects and live fleet workloads.
+fn fleet_known_projects(s: FleshState) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let seen: Vec<str> = []
+    for i in 0..s.orch.projects.len() {
+        let p = s.orch.projects[i].clone()
+        if !p.id.is_empty() && !seen.contains(p.id) {
+            seen.push(p.id.clone())
+            out.push((p.id, p.name))
+        }
+    }
+    for mi in 0..s.fleet_snapshot.machines.len() {
+        let m = s.fleet_snapshot.machines[mi].clone()
+        for wi in 0..m.workloads.len() {
+            let w = m.workloads[wi].clone()
+            if !w.project_id.is_empty() && !seen.contains(w.project_id) {
+                seen.push(w.project_id.clone())
+                let name = if w.project_name.is_empty() { w.project_id.clone() } else { w.project_name }
+                out.push((w.project_id, name))
+            }
+        }
+    }
+    out
+}
+
+fn fleet_pill_chip(mut v: ui.View<Msg>, th: Theme, key: str, label: str, active: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { th.fg_primary } else { th.bg_track })
+        hover_bg: .Some(if active { th.fg_primary_hover } else { th.bg_elevated })
+        pressed_bg: .Some(if active { th.fg_primary_pressed } else { th.bg_selected })
+        border: .Some(if active { th.fg_primary } else { th.border })
+        border_w: 1.0
+        radius: 13.0
+        pad: ui.Insets.xy(10.0, 0.0)
+        color: .Some(if active { th.fg_on_primary } else { th.fg_muted })
+        font: ui.Font.sized(11.8, FACE_BODY_MED)
+        text_align: .Some(.Center)
+        text_trim: .Cap
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 26.0 }, st, move msg)
+}
+
+fn fleet_machine_icon_name(form: str) -> str {
+    match form {
+        "laptop" => "machine_laptop"
+        "server" => "machine_server"
+        _ => "machine_desktop"
+    }
+}
+
+fn fleet_fmt_meter(used: i64, total: i64) -> str {
+    if used < 0i64 || total <= 0i64 { return "—" }
+    let pct = (used * 100i64) / total
+    "${pct}%"
+}
+
+/// Stacked Blood card fallback rendered on `<892px` mobile viewports and native desktop.
+fn draw_fleet_stacked_cards(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
+    let filtered = fleet_filtered_snapshot(s)
+    let body_st = style_body(mut v, th)
+    let muted_st = style_muted(mut v, th)
+    let code_st = style_code(mut v, th)
+
+    v.scroll("fleet_cards_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        if filtered.machines.is_empty() {
+            flesh_card(mut v, th, "fl_empty", "No machines match", "Adjust project/status filters or link a machine in Map/List.") { mut v =>
+                v.text_box("fl_e_t", "Active and idle agents across your mesh appear here.", .Fill, .Hug, muted_st)
+            }
+            return
+        }
+        for mi in 0..filtered.machines.len() {
+            let m = filtered.machines[mi].clone()
+            let title = if m.hostname.is_empty() { m.machine_id.clone() } else { m.hostname.clone() }
+            let sub = if m.os_arch.is_empty() { m.state.upper() } else { "${m.os_arch} · ${m.state.upper()}" }
+            flesh_card_with_right(
+                mut v,
+                th,
+                "fl_m_${mi}",
+                title,
+                sub,
+                { mut v =>
+                    let ver_lbl = peer_display_version(s, m.machine_id, m.version, m.is_local)
+                    let can_upd = peer_can_self_update(s, m.machine_id, m.version, m.state, m.is_local)
+                    flesh_inline_icon(mut v, "fm_ic", fleet_machine_icon_name(m.form), th.fg_muted)
+                    flesh_badge(mut v, th, "fm_ver", ver_lbl, if can_upd { "warn" } else { "muted" })
+                    if can_upd {
+                        let cur_v = peer_raw_version(s, m.machine_id, m.version, m.is_local)
+                        let tgt_v = latest_mesh_version(s)
+                        let host_n = if m.hostname.is_empty() { m.machine_id.clone() } else { m.hostname.clone() }
+                        flesh_icon_button(
+                            mut v,
+                            th,
+                            "fm_upd_${mi}",
+                            "update",
+                            "Update $host_n to v$tgt_v",
+                            false,
+                            "secondary",
+                            26.0,
+                            Msg.SelfUpdateOpen(SelfUpdateTarget {
+                                machine_id: m.machine_id.clone()
+                                hostname: host_n
+                                current_version: cur_v
+                                target_version: tgt_v
+                            }),
+                        )
+                    }
+                    let st_tone = if m.state == "online" { "ok" } else if m.state == "offline" { "danger" } else { "warn" }
+                    flesh_badge(mut v, th, "fm_st", m.state.upper(), st_tone)
+                },
+                { mut v =>
+                    let cpu_s = if m.host.cpu_pm < 0i64 { "—" } else { "${m.host.cpu_pm / 10i64}%" }
+                    let ram_s = fleet_fmt_meter(m.host.ram_used_mib, m.host.ram_total_mib)
+                    let gpu_s = if m.host.gpu_pm < 0i64 { "—" } else { "${m.host.gpu_pm / 10i64}%" }
+                    v.row("fm_met", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+                        v.text("mc", "CPU $cpu_s", code_st)
+                        v.text("mr", "RAM $ram_s", code_st)
+                        v.text("mg", "GPU $gpu_s", code_st)
+                    }
+                    if m.workloads.is_empty() {
+                        v.text_box("fm_now", "No workloads", .Fill, .Hug, muted_st)
+                    } else {
+                        for wi in 0..m.workloads.len() {
+                            let w = m.workloads[wi].clone()
+                            let r_st = v.style(ui.Style {
+                                bg: .Some(th.bg_panel)
+                                hover_bg: .Some(th.bg_elevated)
+                                border: .Some(th.border_soft)
+                                border_w: 1.0
+                                radius: 10.0
+                                pad: ui.Insets.xy(10.0, 8.0)
+                            })
+                            let tone = match w.status {
+                                "running" => "ok"
+                                "waiting" => "warn"
+                                "failed" => "danger"
+                                "queued" => "bone"
+                                _ => "muted"
+                            }
+                            let mid_c = m.machine_id.clone()
+                            v.col_ix(wi, ui.Box { w: .Fill, gap: 3.0, style: r_st }) { mut v =>
+                                v.on_click(Msg.FleetJump {
+                                    machine_id: mid_c
+                                    project_id: w.project_id.clone()
+                                    agent_id: w.agent_id.clone()
+                                    thread_id: w.thread_id.clone()
+                                })
+                                v.row("wt", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                                    v.row("wtl", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                                        flesh_badge(mut v, th, "wb", w.status.upper(), tone)
+                                        let wt_lbl = if w.title.is_empty() { w.id.clone() } else { w.title.clone() }
+                                        v.text_box("wtt", wt_lbl, .Fill, .Hug, body_st)
+                                    }
+                                    v.text("wm", if w.model_label.is_empty() { w.model_id.clone() } else { w.model_label.clone() }, muted_st)
+                                }
+                                let p_lbl = if w.project_name.is_empty() { w.project_id.clone() } else { w.project_name.clone() }
+                                let h_lbl = if w.harness_label.is_empty() { w.harness_id.clone() } else { w.harness_label.clone() }
+                                v.text_box("wsub", "$h_lbl · $p_lbl ${if !w.phase.is_empty() { "· ${w.phase}" } else { "" }}", .Fill, .Hug, muted_st)
+                            }
+                        }
+                    }
+                },
+            )
+        }
+    }
+}
+
+/// Top-level full-width Environments & Live Fleet view (`Live | Map | List`).
+pub fn draw_fleet_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
+    let vw = if v.width() > 1.0f32 { v.width() } else { 1280.0f32 }
+    let is_mobile = vw < 780.0f32
+    let sep_st = style_hairline(mut v, th)
+    let title_st = style_title(mut v, th)
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(th.bg_header)
+        pad: if is_mobile { ui.Insets.xy(10.0, 9.0) } else { ui.Insets.xy(18.0, 10.0) }
+    })
+    let filter_st = v.style(ui.Style {
+        bg: .Some(th.bg_panel)
+        pad: if is_mobile { ui.Insets.xy(10.0, 8.0) } else { ui.Insets.xy(18.0, 8.0) }
+    })
+
+    v.col("fleet_root", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        // Top header bar: title + Live | Map | List segmented pill + Close
+        v.row("fleet_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0, style: hdr_st }) { mut v =>
+            v.row("fh_l", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                if is_mobile {
+                    flesh_icon_button(mut v, th, "fm_menu", "menu", "Open menu", false, "ghost", 30.0, Msg.ToggleMobileDrawer)
+                }
+                flesh_inline_icon(mut v, "fh_ic", "environments", th.fg_primary)
+                v.text("fh_t", if is_mobile { "Fleet" } else { "Environments & Fleet" }, title_st)
+            }
+            v.row("fh_r", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                flesh_sliding_pill(
+                    mut v,
+                    th,
+                    "fleet_mode_seg",
+                    ["Live", "Map", "List"],
+                    s.fleet_view_tab,
+                    s.seg_fleet_tab_pos,
+                    if is_mobile { 54.0f32 } else { 66.0f32 },
+                    26.0f32,
+                    false,
+                    { idx => Msg.SetFleetViewTab(idx) },
+                )
+                flesh_icon_button(mut v, th, "fh_close", "close", "Close fleet view", false, "ghost", 30.0, Msg.CloseFleet)
+            }
+        }
+        v.rect("fleet_hdr_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+
+        if s.fleet_view_tab == 0u64 {
+            // Live Fleet filter bar: [All] + multi-select project pills + All | Active | Idle + machine search
+            let known = fleet_known_projects(s)
+            v.col("fleet_filters", ui.Box { w: .Fill, gap: 8.0, style: filter_st }) { mut v =>
+                v.row("ff_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                    v.row("ff_projs", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        fleet_pill_chip(mut v, th, "fp_all", "All", s.fleet_filter_projects.is_empty(), Msg.FleetClearProjectFilters)
+                        let max_chips = if is_mobile { 3u64 } else { 8u64 }
+                        let lim = if known.len() < max_chips { known.len() } else { max_chips }
+                        for i in 0..lim {
+                            let (pid, pname) = known[i].clone()
+                            let on = s.fleet_filter_projects.contains(pid)
+                            fleet_pill_chip(mut v, th, "fp_${i}", settings_truncate_label(pname, 18u64), on, Msg.FleetToggleProjectFilter(pid))
+                        }
+                    }
+                    flesh_sliding_pill(
+                        mut v,
+                        th,
+                        "ff_status_seg",
+                        ["All", "Active", "Idle"],
+                        s.fleet_filter_status,
+                        s.seg_fleet_status_pos,
+                        if is_mobile { 52.0f32 } else { 64.0f32 },
+                        24.0f32,
+                        false,
+                        { idx => Msg.FleetSetStatusFilter(idx) },
+                    )
+                }
+                v.row("ff_search_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    flesh_field(
+                        mut v,
+                        th,
+                        "fleet_search",
+                        "Filter machines by hostname, ID, or arch...",
+                        s.fleet_search_field,
+                        { move ch => Msg.FleetSearchInput(move ch) },
+                    )
+                }
+            }
+            v.rect("fleet_filt_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+
+            // Live Fleet Topology surface (`0xF0001`) on Web >= 892px; stacked Blood card fallback on <892px / native desktop
+            if !s.native_mode && vw >= 892.0f32 {
+                v.surface("fleet", FLEET_SLOT, .Fill, .Fill)
+            } else {
+                draw_fleet_stacked_cards(s, mut v, th)
+            }
+        } else {
+            // Map (1) and List (2) reuse the full Environments tab
+            v.scroll("fleet_env_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(if is_mobile { 12.0 } else { 18.0 }) }) { mut v =>
+                draw_environments_tab(s, mut v, th)
+            }
+        }
+    }
+}

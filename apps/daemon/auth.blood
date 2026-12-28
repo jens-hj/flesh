@@ -51,19 +51,28 @@ fn trusted_origin(req: http.Request, auth: OwnerAuth) -> bool {
 
 fn public_route(rid: u32) -> bool {
     rid == ROUTE_HEALTH || rid == ROUTE_MESH_PAIR || rid == ROUTE_INDEX || rid == ROUTE_STATIC
-        || rid == ROUTE_STATIC_UIWEB || rid == ROUTE_STATIC_FONTS || rid == ROUTE_STATIC_LOGOS
+        || rid == ROUTE_EMBEDS || rid == ROUTE_STATIC_UIWEB || rid == ROUTE_STATIC_FONTS || rid == ROUTE_STATIC_LOGOS
         || rid == ROUTE_STATIC_ICONS || rid == ROUTE_STATIC_NODE
 }
 
 fn signed_only(rid: u32) -> bool {
-    rid == ROUTE_MESH_PING || rid == ROUTE_MESH_LINK_SYNC || rid == ROUTE_MESH_REVOKE_NOTIFY
+    (rid>=173 && rid<=175) || rid==177 || rid == ROUTE_MESH_EVENTS || rid == ROUTE_MESH_PING || rid == ROUTE_MESH_LINK_SYNC || rid == ROUTE_MESH_REVOKE_NOTIFY
         || rid == ROUTE_MESH_SETTINGS_GET || rid == ROUTE_MESH_SETTINGS_SYNC || rid == ROUTE_MESH_SETTINGS_SYNC_FIELD_PEER
 }
 
 // Rank 6 means owner only. Unlisted workspace mutations require Full access,
 // including spawn, schedules, queue manipulation, settings, approvals and A2UI.
 fn required_rank(rid: u32) -> u64 {
+    if rid==179 { return 1 }
+    if rid==174 || rid==175 { return 0 }
+    if rid==178 { return 5 }
     if rid == ROUTE_MESH_REVOKE_NOTIFY || rid == ROUTE_MESH_LINK_SYNC { return 0u64 }
+    if rid==ROUTE_TERM_LIST { return 1 }
+    if rid>=ROUTE_TERM_OPEN && rid<=ROUTE_TERM_CLOSE { return 5 }
+    if rid==ROUTE_GIT_PRS { return 2 }
+    if rid>=ROUTE_REGISTRY && rid<=ROUTE_REGISTRY_UNINSTALL { return 6 }
+    if rid>=ROUTE_SERVERS && rid<=ROUTE_SERVERS_TEST { return 5 }
+    if rid>=ROUTE_GIT_STATUS && rid<=ROUTE_PREVIEW { return 2 }
     if is_read_only_workspace_route(rid) || rid == ROUTE_MESH_PING { return 1u64 }
     if rid == ROUTE_PROMPT { return 2u64 }
     if signed_only(rid) || is_proxyable_workspace_route(rid) { return 5u64 }
@@ -85,4 +94,83 @@ fn apply_peer_link(mut m: flesh.mesh.State, peer: str, link: flesh.mesh.PeerLink
         flesh.mesh.mesh_remove_link(mut m, link.from_id, link.to_id)
     }
     true
+}
+
+/// An opaque random bearer is valid only for /mcp, while the worker or warm session is
+/// running. Cold grants are also bounded by the turn timeout. Never persist it in a snapshot or argv.
+fn register_run(mut o: flesh.agents.Orchestrator, mut req: flesh.agents.AgentRequest, token: str, now: u64) -> bool {
+    if now == 0 || !flesh.mesh.valid_hex(token, 64u64) { return false }
+    for g in o.run_grants { if flesh.mesh.ct_eq_str(g.token, token) { return false } }
+    let scope = flesh.agents.RunScope {
+        thread_id: req.thread_id.clone()
+        run_id: o.next_run_seq
+        agent_id: req.agent_id.clone()
+        project_id: req.project_id.clone()
+        provider_id: req.provider_id.clone()
+        effective_permission_mode: req.permission_mode.clone()
+        // Unlimited turns (including persistent goals) live until explicit revocation.
+        // Include the partial second at issuance so the grant lasts the entire timeout.
+        expires_at: if req.session_epoch!=0 || req.timeout_ms == 0 { 0u64 } else { now + (req.timeout_ms - 1u64) / 1000u64 + 2u64 }
+    }
+    o.next_run_seq += 1u64
+    o.run_grants.push(flesh.agents.RunGrant { token: token.clone(), scope })
+    req.daemon_url = o.daemon_url.clone()
+    req.run_token = token.clone()
+    true
+}
+
+fn start_run(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, mut req: flesh.agents.AgentRequest) -> bool needs { flesh.mesh.Crypto, flesh.agents.AgentRunner } {
+    flesh.agents.normalize_request(mut req)
+    let home = std.sync.Shared.with_mutex(state,{ o => o.home_dir.clone() })
+    req.mcp_servers = flesh.agents.AgentRunner.mcp_servers(home,req)
+    let (epoch,existing) = flesh.agents.AgentRunner.prepare_session(req)
+    req.session_epoch = epoch
+    // Live entropy may invoke OpenSSL. Keep this outside the state mutex.
+    let token = if existing.is_empty() { flesh.mesh.Crypto.random_hex(32u64) } else { existing.clone() }
+    let now = flesh.mesh.Crypto.now_unix_sec()
+    let prepared = std.sync.Shared.with_mutex(state, { mut o =>
+        let copy = req.clone()
+        if !existing.is_empty() { revoke_run(mut o,existing) }
+        if register_run(mut o, mut copy, token, now) { Option.Some(move copy) } else { Option.None }
+    })
+    let .Some(run) = move prepared else {
+        req.run_token = existing
+        flesh.agents.AgentRunner.abandon_session(req)
+        return false
+    }
+    req = move run
+    true
+}
+
+fn lookup_run(o: flesh.agents.Orchestrator, token: str, now: u64) -> Option<flesh.agents.RunScope> {
+    if now == 0 || !flesh.mesh.valid_hex(token, 64u64) { return .None }
+    for g in o.run_grants {
+        if (g.scope.expires_at == 0 || now < g.scope.expires_at) && flesh.mesh.ct_eq_str(g.token, token) {
+            return .Some(g.scope.clone())
+        }
+    }
+    .None
+}
+
+fn revoke_run(mut o: flesh.agents.Orchestrator, token: str) {
+    let kept: Vec<flesh.agents.RunGrant> = []
+    for g in o.run_grants {
+        if !flesh.mesh.ct_eq_str(g.token, token) { kept.push(g.clone()) }
+    }
+    o.run_grants = move kept
+}
+
+fn run_auth_failure() -> flesh.agents.AgentRunResult {
+    flesh.agents.AgentRunResult {
+        ok: false, exit_code: -1i32, stdout: "", stderr: "", extracted_a2ui: []
+        summary: "Failed to issue a private run credential"
+    }
+}
+
+fn run_is_current(o: flesh.agents.Orchestrator, caller: flesh.agents.RunScope) -> bool {
+    if caller.project_id.is_empty() || flesh.agents.project_index(o, caller.project_id).is_none() { return false }
+    for g in o.run_grants {
+        if g.scope == caller { return true }
+    }
+    false
 }

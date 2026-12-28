@@ -146,14 +146,14 @@ test "business mode renders, hides the Flesh tab, and never swells" {
         let sh = ui.FakeShell {}
         let cmds = ui.Cmds.new<Msg>()
 
-        handle_msg(mut s, Msg.OpenSettings(4u64), mut cmds)
-        assert settings_tab_shown(s) == 4u64
+        handle_msg(mut s, Msg.OpenSettings(5u64), mut cmds)
+        assert settings_tab_shown(s) == 5u64
         handle_msg(mut s, Msg.SetThemeMode("light"), mut cmds)
         assert s.orch.settings.theme_mode == "light"
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         handle_msg(mut s, Msg.SetNoGore(true), mut cmds)
         assert s.orch.settings.no_gore
-        assert settings_tab_shown(s) == 3u64
+        assert settings_tab_shown(s) == 4u64
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
         s.blood_swell_pending = false
@@ -164,7 +164,7 @@ test "business mode renders, hides the Flesh tab, and never swells" {
         handle_msg(mut s, Msg.SetThemeMode("sepia"), mut cmds)
         assert s.orch.settings.theme_mode == "dark"
         handle_msg(mut s, Msg.SetNoGore(false), mut cmds)
-        assert settings_tab_shown(s) == 4u64
+        assert settings_tab_shown(s) == 5u64
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     }
 }
@@ -176,4 +176,72 @@ test "over-pace usage bars bleed in Flesh and stay clean in Business" {
     assert usage_active_bleed_emitters(s, 1340.0f32, 860.0f32).len() == 1
     s.orch.settings.no_gore = true
     assert usage_active_bleed_emitters(s, 1340.0f32, 860.0f32).is_empty()
+}
+
+test "phase 3/4/5 UI: MCP tab, ACP registry, orthogonal modes, PR badge, and peer self-update render cleanly" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let s = state_demo()
+        let w = ui.Scene.open<Msg>(256, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let cmds = ui.Cmds.new<Msg>()
+
+        // 1. Orthogonal interaction_mode x runtime_mode & dynamic model_options
+        handle_msg(mut s, Msg.SetRuntimeMode("auto"), mut cmds)
+        handle_msg(mut s, Msg.SetInteractionMode("plan"), mut cmds)
+        assert ui_effective_interaction_mode(s.orch.settings) == "plan"
+        assert ui_effective_runtime_mode(s.orch.settings) == "auto"
+        assert s.orch.settings.permission_mode == "plan"
+        handle_msg(mut s, Msg.SetInteractionMode("default"), mut cmds)
+        assert s.orch.settings.permission_mode == "auto"
+        handle_msg(mut s, Msg.SetModelOption { key: "fast_mode", value: "true" }, mut cmds)
+        handle_msg(mut s, Msg.ToggleModelPicker, mut cmds)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        handle_msg(mut s, Msg.CloseModelPicker, mut cmds)
+
+        // 2. Thread PR / CI badge in header
+        let tid = active_thread_id(s)
+        let pr_json = "{\"thread_id\":${std.json.encode(tid)},\"prs\":[{\"id\":\"pr1\",\"thread_id\":${std.json.encode(tid)},\"url\":\"https://github.com/org/repo/pull/123\",\"title\":\"Ship v0.2.0\",\"state\":\"OPEN\",\"number\":123,\"ci\":\"pass\",\"watching\":true}],\"active_watches\":[\"pr1\"]}"
+        assert threads_apply_prs_json(mut s, pr_json)
+        assert active_thread_primary_pr(s).is_some()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        // 3. Settings -> MCP Servers tab + editor + test result
+        handle_msg(mut s, Msg.OpenSettings(2u64), mut cmds)
+        assert remote_apply_mcp_config(mut s, "{\"servers\":[{\"id\":\"github\",\"enabled\":true,\"command\":\"npx\",\"args\":[\"-y\",\"@mcp/github\"]}],\"overrides\":[]}")
+        assert remote_apply_mcp_test(mut s, "{\"id\":\"github\",\"ok\":true,\"tool_count\":14,\"latency_ms\":42}")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        handle_msg(mut s, Msg.McpEditServer("github"), mut cmds)
+        assert s.mcp_editor_open
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        handle_msg(mut s, Msg.McpCloseEditor, mut cmds)
+
+        // 4. Settings -> Harnesses -> ACP Registry collapsible section
+        handle_msg(mut s, Msg.SelectSettingsTab(1u64), mut cmds)
+        handle_msg(mut s, Msg.ToggleRegistryPanel, mut cmds)
+        assert remote_apply_registry(mut s, "[{\"id\":\"pi-acp\",\"name\":\"Pi ACP\",\"version\":\"0.1.0\",\"description\":\"Pi agent\",\"distributions\":[{\"kind\":\"npx\",\"spec\":\"pi-acp@0.1.0\"},{\"kind\":\"binary\",\"archive\":\"https://example.com/pi.tar.gz\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"command\":\"pi\"}]}]")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        // 5. Settings -> Appearance -> Per-device Notifications & Sound
+        handle_msg(mut s, Msg.SelectSettingsTab(4u64), mut cmds)
+        assert remote_apply_attention_prefs(mut s, "{\"sound\":true,\"notify\":true,\"permission\":\"granted\"}")
+        assert s.attn_sound && s.attn_notify
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        // 6. Machine version comparison & Self-Update confirm modal
+        assert version_is_older("0.1.6", "0.1.7")
+        assert !version_is_older("0.1.7", "0.1.7")
+        s.mesh.peers[1].version = "0.1.5"
+        handle_msg(mut s, Msg.SelectSettingsTab(0u64), mut cmds)
+        assert peer_can_self_update(s, s.mesh.peers[1].machine_id, s.mesh.peers[1].version, s.mesh.peers[1].status, false)
+        handle_msg(mut s, Msg.SelfUpdateOpen(SelfUpdateTarget {
+            machine_id: s.mesh.peers[1].machine_id.clone()
+            hostname: s.mesh.peers[1].hostname.clone()
+            current_version: "0.1.5"
+            target_version: local_daemon_version(s)
+        }), mut cmds)
+        assert s.self_update_modal.is_some()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        handle_msg(mut s, Msg.SelfUpdateCancel, mut cmds)
+        assert s.self_update_modal.is_none()
+    }
 }

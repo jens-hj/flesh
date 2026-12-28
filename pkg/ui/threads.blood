@@ -1,0 +1,428 @@
+namespace flesh.ui
+
+// ============================================================================
+// MULTI-THREAD SIDEBAR & THREAD MANAGEMENT (Phase 1B /api/threads contract)
+// ============================================================================
+
+@derive(std.Json, Eq)
+pub struct ThreadSummary {
+    pub id: str = ""
+    pub project_id: str = ""
+    pub title: str = ""
+    pub status: str = "idle"
+    pub isolation: str = "shared"
+    pub branch: str = ""
+    pub worktree_path: str = ""
+    pub pinned: bool = false
+    pub settled: bool = false
+    pub snoozed_until: i64 = 0
+    pub archived: bool = false
+    pub unread: bool = false
+    pub updated_at: i64 = 0
+    pub created_at: i64 = 0
+    pub harness: str = ""
+    pub model: str = ""
+    pub active_run_id: str = ""
+}
+
+@derive(std.Json)
+pub struct ThreadsListResp {
+    pub threads: Vec<ThreadSummary> = []
+}
+
+@derive(std.Json)
+pub struct ThreadSingleResp {
+    pub thread: ThreadSummary = ThreadSummary {}
+}
+
+@derive(std.Json, Eq)
+pub struct ThreadPrBadge {
+    pub id: str = ""
+    pub thread_id: str = ""
+    pub url: str = ""
+    pub title: str = ""
+    pub state: str = ""
+    pub head_oid: str = ""
+    pub updated_at: i64 = 0
+    pub number: i64 = 0
+    pub ci: str = ""
+    pub mergeable: str = ""
+    pub watching: bool = false
+}
+
+@derive(std.Json)
+pub struct ThreadPrsResp {
+    pub thread_id: str = ""
+    pub prs: Vec<ThreadPrBadge> = []
+    pub active_watches: Vec<str> = []
+}
+
+/// Applies `GET /api/git/prs?thread=<tid>` response JSON into `FleshState`.
+pub fn threads_apply_prs_json(mut s: FleshState, json_text: str) -> bool {
+    try {
+        let resp = std.json.decode<ThreadPrsResp>(json_text)?
+        let target = if !resp.thread_id.is_empty() {
+            resp.thread_id
+        } else if !resp.prs.is_empty() {
+            resp.prs[0].thread_id.clone()
+        } else {
+            active_thread_id(s)
+        }
+        s.thread_prs_for = target
+        s.thread_prs = resp.prs
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// Returns the primary linked PR for the currently active thread, if any.
+pub fn active_thread_primary_pr(s: FleshState) -> Option<ThreadPrBadge> {
+    let tid = active_thread_id(s)
+    if tid.is_empty() { return .None }
+    for i in 0..s.thread_prs.len() {
+        let p = s.thread_prs[i].clone()
+        if p.thread_id == tid && !p.url.is_empty() {
+            return .Some(move p)
+        }
+    }
+    if s.thread_prs_for == tid && !s.thread_prs.is_empty() && !s.thread_prs[0].url.is_empty() {
+        return .Some(s.thread_prs[0].clone())
+    }
+    .None
+}
+
+@derive(std.Json)
+pub struct CreateThreadReq {
+    pub project_id: str
+    pub title: str = ""
+    pub isolation: str = "shared"
+    pub base_ref: str = ""
+    pub branch: str = ""
+    pub harness: str = ""
+    pub model: str = ""
+}
+
+@derive(std.Json)
+pub struct ForkThreadReq {
+    pub from_thread_id: str
+    pub from_turn_id: str = ""
+    pub title: str = ""
+}
+
+@derive(std.Json)
+pub struct OrganizeThreadReq {
+    pub thread_id: str
+    pub action: str
+    pub title: str = ""
+    pub snoozed_until: i64 = 0
+}
+
+pub fn default_thread_id_for_project(project_id: str) -> str {
+    if project_id.is_empty() { "" } else { "main/$project_id" }
+}
+
+pub fn active_thread_id(s: FleshState) -> str {
+    let prof = flesh.agents.orchestrator_active_profile(s.orch)
+    if !s.active_thread_id.is_empty() {
+        // Guard against stale cross-project thread IDs
+        let wrong_proj = false
+        for i in 0..s.threads.len() {
+            if s.threads[i].id == s.active_thread_id {
+                if !s.threads[i].project_id.is_empty() && !prof.id.is_empty() && s.threads[i].project_id != prof.id {
+                    wrong_proj = true
+                }
+                break
+            }
+        }
+        if !wrong_proj {
+            return s.active_thread_id.clone()
+        }
+    }
+    default_thread_id_for_project(prof.id)
+}
+
+pub fn active_thread_title(s: FleshState) -> str {
+    let tid = active_thread_id(s)
+    for i in 0..s.threads.len() {
+        if s.threads[i].id == tid {
+            let t = s.threads[i].title.trim()
+            if !t.is_empty() { return t }
+            break
+        }
+    }
+    if tid.starts_with("main/") || tid.is_empty() { "Main thread" } else { tid }
+}
+
+/// Returns visible threads for `project_id`, falling back to a synthetic default `main/<project_id>`
+/// entry if `/api/threads` has not populated one yet.
+pub fn threads_for_project(s: FleshState, project_id: str) -> Vec<ThreadSummary> {
+    let out: Vec<ThreadSummary> = []
+    let has_default = false
+    let def_id = default_thread_id_for_project(project_id)
+    for i in 0..s.threads.len() {
+        let th = s.threads[i].clone()
+        if th.project_id != project_id { continue }
+        if th.archived && !s.show_archived_projects { continue }
+        if th.id == def_id { has_default = true }
+        out.push(move th)
+    }
+    if !has_default && !project_id.is_empty() {
+        let is_active_proj = s.orch.active_idx < s.orch.projects.len()
+            && s.orch.projects[s.orch.active_idx].id == project_id
+        out.push(ThreadSummary {
+            id: def_id
+            project_id: project_id.clone()
+            title: "Main"
+            status: if is_active_proj && s.orch.is_running { "running" } else { "idle" }
+            isolation: "shared"
+        })
+    }
+    out
+}
+
+/// Computes `(has_running, has_waiting, has_unread)` across all non-archived threads of `project_id`.
+pub fn project_thread_indicators(s: FleshState, project_id: str) -> (bool, bool, bool) {
+    let has_run = false
+    let has_wait = false
+    let has_unread = false
+    for i in 0..s.threads.len() {
+        let t = s.threads[i].clone()
+        if t.project_id != project_id || t.archived { continue }
+        if t.status == "running" { has_run = true }
+        if t.status == "waiting" { has_wait = true }
+        if t.unread && t.id != s.active_thread_id { has_unread = true }
+    }
+    (has_run, has_wait, has_unread)
+}
+
+/// Applies `GET /api/threads` response JSON into `FleshState`.
+pub fn threads_apply_list_json(mut s: FleshState, json_text: str) -> bool {
+    try {
+        let resp = std.json.decode<ThreadsListResp>(json_text)?
+        s.threads = resp.threads
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// Upserts a single `ThreadSummary` (from create/fork/organize or SSE `thread_update`).
+pub fn threads_upsert(mut s: FleshState, move item: ThreadSummary) {
+    if item.id.is_empty() { return }
+    for i in 0..s.threads.len() {
+        if s.threads[i].id == item.id {
+            s.threads[i] = move item
+            return
+        }
+    }
+    s.threads.push(move item)
+}
+
+/// Finds the previous (`delta < 0`) or next (`delta > 0`) thread in the active project.
+pub fn threads_adjacent_id(s: FleshState, delta: i32) -> Option<str> {
+    let prof = flesh.agents.orchestrator_active_profile(s.orch)
+    let list = threads_for_project(s, prof.id)
+    if list.len() <= 1u64 { return .None }
+    let cur = active_thread_id(s)
+    let idx: u64 = 0u64
+    for i in 0..list.len() {
+        if list[i].id == cur {
+            idx = i
+            break
+        }
+    }
+    let next_idx = if delta < 0i32 {
+        if idx == 0u64 { list.len() - 1u64 } else { idx - 1u64 }
+    } else {
+        if idx + 1u64 >= list.len() { 0u64 } else { idx + 1u64 }
+    }
+    .Some(list[next_idx].id.clone())
+}
+
+/// Renders a project's threads underneath its sidebar row (clean, icon-forward, no agent list).
+pub fn draw_project_threads(
+    s: FleshState,
+    mut v: ui.View<Msg>,
+    th: Theme,
+    proj: flesh.project.Profile,
+    prefix: str,
+    is_mobile: bool,
+) {
+    let list = threads_for_project(s, proj.id)
+    let cur_tid = active_thread_id(s)
+    let body_st = style_body(mut v, th)
+    let muted_st = style_muted(mut v, th)
+    let sec_st = style_section_label(mut v, th)
+    let unread_dot_st = v.style(ui.Style { bg: .Some(th.accent_bright), radius: 99.0 })
+    let run_dot_st = v.style(ui.Style { bg: .Some(th.vital), radius: 99.0 })
+    let wait_dot_st = v.style(ui.Style { bg: .Some(th.warn), radius: 99.0 })
+    let creating_here = s.show_new_thread_for == proj.id
+
+    v.col("${prefix}_th_wrap_${proj.id}", ui.Box {
+        w: .Fill
+        gap: 4.0
+        pad: ui.Insets { top: 2.0, bottom: 2.0, left: 10.0, right: 0.0 }
+    }) { mut v =>
+        // Compact threads header row with quick `+` new-thread icon button
+        v.row("th_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+            v.text("th_lbl", "THREADS (${list.len()})", sec_st)
+            flesh_icon_button(
+                mut v,
+                th,
+                "th_add",
+                "plus",
+                "New thread",
+                creating_here,
+                "ghost",
+                22.0,
+                Msg.ToggleNewThread(proj.id.clone()),
+            )
+        }
+
+        // Inline quick-create thread card (Shared | Worktree segmented pill + optional title)
+        // Concentric outer radius: 22px pill radius (11) + 6px pad = 17px
+        if creating_here {
+            let box_st = v.style(ui.Style {
+                bg: .Some(th.bg_panel)
+                border: .Some(th.border_strong)
+                border_w: 1.0
+                radius: 17.0
+                pad: ui.Insets.all(6.0)
+            })
+            v.col("th_new_box", ui.Box { w: .Fill, gap: 6.0, style: box_st }) { mut v =>
+                flesh_field(
+                    mut v,
+                    th,
+                    "th_new_title",
+                    "Thread title (optional)...",
+                    s.new_thread_title_field,
+                    { move ch => Msg.NewThreadTitleInput(move ch) },
+                )
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.SubmitNewThread(proj.id.clone()))
+                v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.ToggleNewThread(""))
+                v.row("th_new_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                    let iso_idx = if s.new_thread_worktree { 1u64 } else { 0u64 }
+                    flesh_sliding_pill(
+                        mut v,
+                        th,
+                        "th_iso",
+                        ["Shared", "Worktree"],
+                        iso_idx,
+                        iso_idx.to_f32(),
+                        66.0f32,
+                        22.0f32,
+                        false,
+                        { idx => Msg.SetNewThreadWorktree(idx == 1u64) },
+                    )
+                    flesh_button(mut v, th, "th_go", "Create", "primary", Msg.SubmitNewThread(proj.id.clone()))
+                }
+            }
+        }
+
+        // Thread rows
+        for ti in 0..list.len() {
+            let item = list[ti].clone()
+            let tid = item.id.clone()
+            let is_sel = !s.show_settings && !s.show_fleet && !s.show_usage && tid == cur_tid
+            let is_run = item.status == "running"
+            let is_wait = item.status == "waiting"
+            let is_unread = item.unread && !is_sel
+            let is_default = tid == default_thread_id_for_project(proj.id)
+            let row_st = v.style(ui.Style {
+                bg: if is_sel { .Some(th.bg_selected) } else { .None }
+                hover_bg: .Some(ui.Color.with_alpha(th.bg_elevated, 0.75f32))
+                border: if is_sel { .Some(th.border_primary) } else { .None }
+                border_w: if is_sel { 1.0 } else { 0.0 }
+                radius: 8.0
+                pad: ui.Insets.xy(7.0, 5.0)
+            })
+            let title_lbl = if item.title.trim().is_empty() {
+                if is_default { "Main" } else { tid.clone() }
+            } else {
+                item.title.clone()
+            }
+            let max_chars = if is_mobile { 22u64 } else { 18u64 }
+            v.col_ix(ti, ui.Box { w: .Fill, gap: 3.0, style: row_st }) { mut v =>
+                v.on_click(Msg.SelectThread { project_id: proj.id.clone(), thread_id: tid.clone() })
+                v.row("tr_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                    v.row("tr_l", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                        if is_run {
+                            v.rect("td_r", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: run_dot_st })
+                        } else if is_wait {
+                            v.rect("td_w", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: wait_dot_st })
+                        } else if is_unread {
+                            v.rect("td_u", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: unread_dot_st })
+                        }
+                        if item.pinned {
+                            flesh_inline_icon(mut v, "tpin", "pin", th.fg_primary)
+                        }
+                        v.text_box("tnm", settings_truncate_label(title_lbl, max_chars), .Fill, .Hug, if is_sel { body_st } else { muted_st })
+                    }
+                    v.row("tr_r", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                        if is_run {
+                            flesh_badge(mut v, th, "br", "RUN", "ok")
+                        } else if is_wait {
+                            flesh_badge(mut v, th, "bw", "WAIT", "warn")
+                        } else if item.settled {
+                            flesh_badge(mut v, th, "bs", "DONE", "muted")
+                        }
+                        if is_sel || is_mobile {
+                            flesh_icon_button(
+                                mut v,
+                                th,
+                                "tfk",
+                                "fork",
+                                "Fork thread",
+                                false,
+                                "ghost",
+                                20.0,
+                                Msg.ForkThread(tid.clone()),
+                            )
+                            flesh_icon_button(
+                                mut v,
+                                th,
+                                "tpn",
+                                "pin",
+                                if item.pinned { "Unpin thread" } else { "Pin thread" },
+                                item.pinned,
+                                "ghost",
+                                20.0,
+                                Msg.OrganizeThread { thread_id: tid.clone(), action: if item.pinned { "unpin" } else { "pin" } },
+                            )
+                            if !is_run {
+                                flesh_icon_button(
+                                    mut v,
+                                    th,
+                                    "tst",
+                                    "check",
+                                    if item.settled { "Reopen thread" } else { "Settle thread" },
+                                    item.settled,
+                                    "ghost",
+                                    20.0,
+                                    Msg.OrganizeThread { thread_id: tid.clone(), action: if item.settled { "unsettle" } else { "settle" } },
+                                )
+                            }
+                            if !is_default {
+                                flesh_icon_button(
+                                    mut v,
+                                    th,
+                                    "tar",
+                                    "archive",
+                                    if item.archived { "Unarchive thread" } else { "Archive thread" },
+                                    false,
+                                    "ghost",
+                                    20.0,
+                                    Msg.OrganizeThread { thread_id: tid.clone(), action: if item.archived { "unarchive" } else { "archive" } },
+                                )
+                            }
+                        }
+                    }
+                }
+                if item.isolation == "worktree" || !item.branch.is_empty() {
+                    v.row("tr_br", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                        flesh_inline_icon(mut v, "bric", "branch", th.fg_dim)
+                        let br_lbl = if !item.branch.is_empty() { item.branch.clone() } else { "worktree" }
+                        v.text_box("brnm", settings_truncate_label(br_lbl, 24u64), .Fill, .Hug, muted_st)
+                    }
+                }
+            }
+        }
+    }
+}

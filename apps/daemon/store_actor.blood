@@ -1,0 +1,315 @@
+namespace flesh.daemon
+
+struct DbCommand {
+    revision: i64 = 0
+    spec: Option<flesh.a2ui.UiInjectSpec> = .None
+    checkpoint: Option<flesh.store.Checkpoint> = .None
+    route: u32 = 0
+    args: flesh.a2ui.JsonVal = .Obj([])
+    scope_id: str = ""
+    ceiling: str = "full-access"
+    receipt: Option<flesh.store.Receipt> = .None
+    op: str = ""
+    thread: str = ""
+    run: str = ""
+    payload: str = "{}"
+    event: str = ""
+    saved: Option<flesh.store.Thread> = .None
+    session: str = ""
+    job: Option<flesh.agents.QueuedMessage> = .None
+    finish: Option<flesh.store.RunFinish> = .None
+}
+
+struct DbReply {
+    machine: flesh.telemetry.MachineTelemetry = flesh.telemetry.MachineTelemetry {}
+    procs: Vec<flesh.telemetry.RunProc> = []
+    due: Vec<DuePr> = []
+    wakes: Vec<WatchWake> = []
+    changed: Vec<str> = []
+    deltas: Vec<flesh.store.RunEvent> = []
+    delivered: u64 = 0
+    private_jobs: Map<str,str> = Map.new()
+    claimed: str = ""
+    active_paths: Vec<str> = []
+    root: str = ""
+    saved: Option<flesh.store.Thread> = .None
+    checkpoints: Vec<flesh.store.Checkpoint> = []
+    project_ids: Map<str,str> = Map.new()
+    status: u16 = 200
+    json: str = "{}"
+    event: str = ""
+    thread: str = ""
+    run: str = ""
+    work: Option<ThreadJob> = .None
+    interrupt: str = ""
+    seq: i64 = 0
+    data: str = "{}"
+}
+
+fn db_error(status: u16, error: str) -> DbReply {
+    DbReply { status, json: "{\"error\":${std.json.encode(error)}}" }
+}
+
+fn db_uuid() -> str needs { std.sys.Random } fails { sql.Error } {
+    let uuid = std.Uuid.v4() catch { _ => fail sql.Error.Internal }
+    uuid.text()
+}
+
+fn db_now() -> i64 needs { flesh.mesh.Crypto } {
+    flesh.mesh.Crypto.now_unix_sec().to_i64() * 1000
+}
+
+struct Envelope {
+    command: DbCommand
+    reply: std.sync.Sink<DbReply>
+}
+
+shareable service Store {
+    fn call(move c: DbCommand) -> DbReply
+    fn enabled() -> bool { true }
+}
+
+layer NoStore: Store {
+    fn enabled() -> bool { false }
+    fn call(move _c: DbCommand) -> DbReply { DbReply {} }
+}
+
+layer StoreClient(inbox: std.sync.Channel<Envelope>): Store {
+    fn call(move c: DbCommand) -> DbReply {
+        let answers = std.sync.Channel.new<DbReply>(1)
+        defer std.sync.Channel.release(move answers)
+        let env = Envelope { command: move c, reply: answers.sink() }
+        match inbox.send(move env) {
+            .Ok(_) => answers.recv() ?? db_error(503,"store closed")
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                drop_envelope(move item)
+                db_error(503,"store unavailable")
+            }
+        }
+    }
+}
+
+fn drop_envelope(move env: Envelope) {
+    let Envelope { command: _, reply } = move env
+    std.sync.Sink.release(move reply)
+}
+
+fn head_seq() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='run_events'),0)",[])?
+}
+
+fn db_apply(c: DbCommand, epoch: str, now: i64, state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply needs { std.sys.Fs, sql.Db, std.sys.Random } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> DbReply {
+        provide { sql.InTx(tx.id()) } {
+            if c.receipt is .Some(receipt) {
+                let r = receipt.clone()
+                match flesh.store.check_receipt(r)? {
+                    .Cached(old) => {
+                        if old.status==202 && (c.op=="sync" || c.op=="abandon") {
+                            let _ = sql"DELETE FROM command_receipts WHERE actor=${r.actor} AND command_id=${r.command_id}".exec()?
+                        } else if old.status==202 { return db_error(409,"command pending, refresh workspace") }
+                        else { return DbReply { status: old.status.to_u16(), json: old.response_json } }
+                    }
+                    .Conflict => return db_error(409,"command id reused")
+                    .New => {
+                        if c.op=="reserve" {
+                            r.created_at = now
+                            r.status = 202
+                            r.response_json = "{}"
+                            flesh.store.record_receipt(r)?
+                            return DbReply { status: 0 }
+                        }
+                    }
+                }
+            }
+            if c.op=="busy" {
+                let n = sql"SELECT count(*) FROM runs WHERE status='running'".scalar_opt<i64>()? ?? 0
+                return DbReply { json: "$n" }
+            }
+            if c.op=="fleet" { return local_workloads(now)? }
+            if c.op.starts_with("remote_") { return remote_db(c,now,state)? }
+            if c.op.starts_with("handoff_") { return handoff_db(c,now)? }
+            if c.op=="abandon" { return DbReply {} }
+            if c.op=="restore" { return restore_state(state)? }
+            if c.op=="paths" {
+                let paths = DbReply { json: sql.scalar_opt<str>("SELECT value FROM kv WHERE key='open_paths'",[])? ?? "null" }
+                for p in flesh.store.projects()? { paths.project_ids.insert(p.path.clone(),p.id.clone()) }
+                return paths
+            }
+            if c.op=="start" && flesh.store.Thread.find(c.thread)? is .Some(t) {
+                let key = "rollback/${checkout_path(t)?}"
+                if sql"SELECT value FROM kv WHERE key=$key".scalar_opt<str>()?.is_some() { return db_error(409,"checkout busy") }
+            }
+            let out = if c.op.starts_with("forge_") {
+                forge_command(c,now,state)?
+            } else if c.op=="thread_goal" || c.op=="thread_ui" {
+                thread_edit(c,now)?
+            } else if c.op=="checkout" || c.op=="lock" || c.op=="unlock" || c.op=="clear_sessions" || c.op=="worktree" || c.op=="checkpoint" {
+                checkout_command(c,now)?
+            } else if c.op == "sync" || c.op == "start" || c.op == "finish" {
+                sync_state(c,state,now)?
+            } else if c.op=="claim" {
+                claim_thread(now)?
+            } else if c.op=="complete" {
+                complete_thread(c,now)?
+            } else if c.route==ROUTE_PROMPT || c.route==ROUTE_CANCEL {
+                queue_thread(c,now)?
+            } else if c.route == ROUTE_REPLAY {
+                replay_events(c.args,epoch)?
+            } else if c.route == ROUTE_BOOTSTRAP {
+                bootstrap(c,state,epoch)?
+            } else if c.op == "head" {
+                DbReply { seq: head_seq()? }
+            } else if c.op == "event" {
+                DbReply { event: c.event.clone(), thread: c.thread.clone(), run: c.run.clone(), data: c.payload.clone() }
+            } else {
+                thread_command(c,now)?
+            }
+            for w in out.wakes {
+                let event = flesh.store.RunEvent { thread_id: w.thread.clone(),r#type: "notify",created_at: now,payload: std.json.encode(w.notification) }
+                event.seq = flesh.store.append_in_tx(tx,event)?
+                event.payload = sql"SELECT payload FROM run_events WHERE seq=${event.seq}".scalar<str>()?
+                out.deltas.push(move event)
+            }
+            for id in out.changed {
+                let t = flesh.store.Thread.find(id)? ?? fail sql.Error.NotFound
+                let event = flesh.store.RunEvent { thread_id: id.clone(), r#type: "a2ui_delta", created_at: now,
+                    payload: "{\"a2ui_jsonl\":${std.json.encode(t.a2ui_jsonl)},\"revision\":${t.a2ui_rev}}" }
+                if frame_data(epoch,std.i64.MAX,event.r#type,id,"",now,false,event.payload).len()>131072 {
+                    event.r#type = "resync_required"
+                    event.payload = "{}"
+                }
+                event.seq = flesh.store.append_in_tx(tx,event)?
+                event.payload = sql"SELECT payload FROM run_events WHERE seq=${event.seq}".scalar<str>()?
+                out.deltas.push(move event)
+            }
+            if !out.event.is_empty() {
+                if out.event=="thread_update" {
+                    if flesh.store.Thread.find(out.thread)? is .Some(t) {
+                        out.data = "{\"thread\":${std.json.encode(thread_info(t))}}"
+                    }
+                }
+                if frame_data(epoch,std.i64.MAX,out.event,out.thread,out.run,now,false,out.data).len()>131072 {
+                    out.event = "resync_required"
+                    out.data = "{}"
+                }
+                out.seq = flesh.store.append_in_tx(tx, flesh.store.RunEvent {
+                    thread_id: out.thread.clone(), run_id: if out.run.is_empty() { .None } else { .Some(out.run.clone()) },
+                    r#type: out.event.clone(), payload: out.data.clone(), created_at: now
+                })?
+                // Only publish the sanitized payload that replay will return.
+                out.data = sql"SELECT payload FROM run_events WHERE seq=${out.seq}".scalar<str>()?
+            }
+            if out.status>=200 && out.status<300 && c.receipt is .Some(original) {
+                let r = original.clone()
+                r.status = out.status.to_i64()
+                let revision = if out.seq>0 { out.seq } else { head_seq()? }
+                r.response_json = if c.op=="sync" { "{\"ok\":true,\"revision\":$revision}" } else { out.json.clone() }
+                r.created_at = now
+                flesh.store.record_receipt(r)?
+            }
+            out
+        }
+    })?
+}
+
+fn serve_store(home: str, export_dir: str, state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
+    inbox: std.sync.Channel<Envelope>, ready: std.sync.Channel<str>, cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, flesh.mesh.Crypto, http.SseHub }
+    fails { sql.Error, std.sys.IoError, flesh.store.ImportError } {
+    defer std.sync.Channel.close(ready)
+    defer std.sync.Channel.close(inbox)
+    let path = flesh.store.database_path(home)?
+    provide { sql.sqlite.Open(path, flesh.store.open_options()) } {
+        let epoch = flesh.store.initialize()?
+        let last = db_now()
+        let _ = flesh.store.import_legacy(home,last)?
+        if !export_dir.is_empty() {
+            flesh.store.export_legacy(export_dir)?
+            let _ = ready.send(epoch)
+            return
+        }
+        let _ = flesh.store.interrupt_running_on_boot(last)?
+        let _ = sql.exec("DELETE FROM kv WHERE key LIKE 'rollback/%'",[])?
+        let _ = flesh.store.prune_receipts(last)?
+        // Remove pre-upgrade errors and redact historical snapshot receipts.
+        let _ = sql.exec("DELETE FROM command_receipts WHERE status>=400",[])?
+        let _ = sql.exec("UPDATE command_receipts SET response_json='{}' WHERE instr(response_json,'\"project_configs\":')>0",[])?
+        let _ = flesh.store.prune_old(last-86_400_000)?
+        let seq = head_seq()?
+        std.sync.Shared.with_mutex(cursor,{ mut h => h.epoch = epoch.clone()
+            h.head = seq })
+        let _ = ready.send(epoch.clone())
+        loop {
+            let item = inbox.recv_timeout(30_000_000_000)
+            let now = db_now()
+            match move item {
+                .Err(.Closed) => break
+                .Err(.Timeout) => {}
+                .Ok(env) => {
+                    let Envelope { command, reply } = move env
+                    let out = db_apply(command,epoch,now,state) catch { e => {
+                        std.sys.Stdio.eprintln("Database command ${if command.op.is_empty() { "route ${command.route}" } else { command.op.clone() }} failed: $e")
+                        db_error(500,"database error")
+                    }}
+                    if (command.op=="complete" || command.op=="finish") && out.status>=500 {
+                        for i in 1..=3 {
+                            std.sys.Clock.sleep(std.time.millis(i.to_i64()*25))
+                            out = db_apply(command,epoch,db_now(),state) ?? db_error(500,"completion retry failed")
+                            if out.status<500 { break }
+                        }
+                        if out.status>=500 {
+                            std.sys.Stdio.eprintln("Could not save completion for ${command.run}, marking failed")
+                            let failed = DbCommand { op: "complete", thread: command.thread.clone(), run: command.run.clone(),
+                                finish: .Some(flesh.store.RunFinish { status: "failed", error: "completion write failed", ended_at: now }) }
+                            out = db_apply(failed,epoch,db_now(),state) ?? db_error(500,"failed to mark interrupted run")
+                            if out.status>=500 { std.sys.Stdio.eprintln("Failed to mark ${command.run} failed") }
+                        }
+                    }
+                    if !out.interrupt.is_empty() || command.op=="complete" {
+                        std.sync.Shared.with_mutex(cursor,{ mut h =>
+                            if !out.interrupt.is_empty() {
+                                let _ = h.cancelled.insert(out.interrupt.clone())
+                                if command.route==ROUTE_PROMPT { let _ = h.steering.insert(out.interrupt.clone()) }
+                                else { let _ = h.steering.remove(out.interrupt) }
+                            }
+                            if command.op=="complete" { let _ = h.steering.remove(command.run) }
+                            if command.op=="complete" { let _ = h.cancelled.remove(command.run) }
+                        })
+                    }
+                    if !out.wakes.is_empty() { deliver_watch(state,out.wakes) }
+                    if out.delivered>0 {
+                        std.sync.Shared.with_mutex(state,{ mut o =>
+                            o.thread_followups = o.thread_followups.slice(out.delivered,o.thread_followups.len())
+                            for key in out.private_jobs.keys_view() {
+                                if out.private_jobs.lookup(key) is .Some(body) { o.private_followups.insert(key.clone(),body) }
+                            }
+                        })
+                    }
+                    if !out.claimed.is_empty() && out.work is .Some(claimed_work) {
+                        let work = claimed_work.clone()
+                        let body = std.sync.Shared.with_mutex(state,{ mut o => o.private_followups.remove(out.claimed) })
+                        work.job.prompt = body ?? ""
+                        out.work = .Some(move work)
+                    }
+                    for event in out.deltas {
+                        std.sync.Shared.with_mutex(cursor,{ mut h => h.head = event.seq })
+                        publish_delta(epoch,DbReply { seq: event.seq, event: event.r#type.clone(), thread: event.thread_id.clone(), data: event.payload.clone() },now,false)
+                    }
+                    if out.seq > 0 && !out.event.is_empty() {
+                        std.sync.Shared.with_mutex(cursor,{ mut h => h.head = out.seq })
+                        publish_delta(epoch,out,now,false)
+                    }
+                    let _ = reply.send(move out)
+                    std.sync.Sink.release(move reply)
+                }
+            }
+            if flesh.store.checkpoint(mut last,now,false) ?? false {
+                let _ = try flesh.store.prune_receipts(now)
+                let _ = try flesh.store.prune_old(now-86_400_000)
+            }
+        }
+        let _ = flesh.store.checkpoint(mut last,db_now(),true)?
+    }
+}
+

@@ -1,0 +1,368 @@
+namespace flesh.ui
+
+// ============================================================================
+// EMBED SLOTS (0x10000+) — Bridges A2UI rich primitives + Diff/File/Terminal
+// panes to `apps/web/ui-web/embeds.js`, with clean native Blood fallbacks.
+// ============================================================================
+
+pub const EMBED_SLOT_MIN: u32 = 0x10000u32
+pub const EMBED_SLOT_DIFF: u32 = 0x10000u32
+pub const EMBED_SLOT_FILE: u32 = 0x10001u32
+pub const EMBED_SLOT_TERMINAL: u32 = 0x10002u32
+pub const EMBED_SLOT_A2UI_BASE: u32 = 0x10010u32
+pub const FLEET_SLOT: u32 = 0xF0001u32
+
+@derive(Eq)
+pub struct EmbedMeasuredEntry {
+    pub slot: u32
+    pub height_px: f32
+}
+
+@derive(Eq)
+pub struct EmbedSlotRevEntry {
+    pub slot: u32
+    pub thread_id: str = ""
+    pub props_json: str = ""
+    pub rev: u64 = 1
+}
+
+@derive(Eq)
+pub struct ThreadTerminalEntry {
+    pub thread_id: str = ""
+    pub terminal_id: str = ""
+}
+
+@derive(std.Json)
+struct EmbedEventDto {
+    r#type: str = ""
+    slot: u32 = 0
+    kind: str = ""
+    path: str = ""
+    line_start: u64 = 0
+    line_end: u64 = 0
+    side: str = ""
+    rev: str = ""
+    text: str = ""
+    viewed: bool = false
+    terminal_id: str = ""
+    thread_id: str = ""
+}
+
+/// Allocates a monotonically increasing citation ID (never collides after deletions).
+pub fn next_citation_id(mut s: FleshState, prefix: str) -> str {
+    let seq = if s.next_citation_seq == 0u64 { 1u64 } else { s.next_citation_seq }
+    s.next_citation_seq = seq + 1u64
+    "${prefix}-${seq}"
+}
+
+/// Looks up the active terminal ID bound to `thread_id`, falling back to `s.terminal_pane_id`.
+pub fn embeds_terminal_id_for_thread(s: FleshState, tid: str) -> str {
+    for i in 0..s.terminal_ids_by_thread.len() {
+        if s.terminal_ids_by_thread[i].thread_id == tid {
+            return s.terminal_ids_by_thread[i].terminal_id.clone()
+        }
+    }
+    if tid.is_empty() { s.terminal_pane_id.clone() } else { "" }
+}
+
+/// Persists `terminal_id` for `thread_id` (and updates `s.terminal_pane_id`).
+pub fn embeds_set_terminal_id_for_thread(mut s: FleshState, tid: str, terminal_id: str) {
+    s.terminal_pane_id = terminal_id.clone()
+    for i in 0..s.terminal_ids_by_thread.len() {
+        if s.terminal_ids_by_thread[i].thread_id == tid {
+            s.terminal_ids_by_thread[i].terminal_id = terminal_id.clone()
+            return
+        }
+    }
+    s.terminal_ids_by_thread.push(ThreadTerminalEntry { thread_id: tid.clone(), terminal_id: terminal_id.clone() })
+}
+
+/// Per-slot monotonic revision bumped whenever serialized `props_json` or `thread_id` changes.
+fn embeds_rev_for_slot(mut s: FleshState, slot: u32, thread_id: str, props_json: str) -> u64 {
+    for i in 0..s.embed_slot_revs.len() {
+        if s.embed_slot_revs[i].slot == slot {
+            if s.embed_slot_revs[i].props_json != props_json || s.embed_slot_revs[i].thread_id != thread_id {
+                s.embed_slot_revs[i].props_json = props_json.clone()
+                s.embed_slot_revs[i].thread_id = thread_id.clone()
+                s.embed_slot_revs[i].rev += 1u64
+            }
+            return s.embed_slot_revs[i].rev
+        }
+    }
+    s.embed_slot_revs.push(EmbedSlotRevEntry { slot, thread_id: thread_id.clone(), props_json: props_json.clone(), rev: 1u64 })
+    1u64
+}
+
+fn embed_kind_slug(k: flesh.a2ui.ComponentKind) -> str {
+    match k {
+        flesh.a2ui.ComponentKind.DiffView => "diff"
+        flesh.a2ui.ComponentKind.FilePreview => "file"
+        flesh.a2ui.ComponentKind.Terminal => "terminal"
+        flesh.a2ui.ComponentKind.HtmlFrame => "html"
+        flesh.a2ui.ComponentKind.Chart => "chart"
+        flesh.a2ui.ComponentKind.Image => "image"
+        flesh.a2ui.ComponentKind.Table => "table"
+        _ => ""
+    }
+}
+
+/// Stable slot lookup for an A2UI component (`surface_id:component_id`).
+/// Returns 0 if not yet allocated.
+pub fn embeds_find_slot(s: FleshState, surface_id: str, component_id: str) -> u32 {
+    let key = "${surface_id}:${component_id}"
+    for i in 0..s.embed_slot_keys.len() {
+        if s.embed_slot_keys[i] == key {
+            return EMBED_SLOT_A2UI_BASE + i.to_u32()
+        }
+    }
+    0u32
+}
+
+/// Allocates (or returns existing) stable slot ID `0x10010 + n` for an A2UI component.
+pub fn embeds_ensure_slot(mut s: FleshState, surface_id: str, component_id: str) -> u32 {
+    let key = "${surface_id}:${component_id}"
+    for i in 0..s.embed_slot_keys.len() {
+        if s.embed_slot_keys[i] == key {
+            return EMBED_SLOT_A2UI_BASE + i.to_u32()
+        }
+    }
+    let idx = s.embed_slot_keys.len()
+    s.embed_slot_keys.push(key)
+    EMBED_SLOT_A2UI_BASE + idx.to_u32()
+}
+
+pub fn embeds_height_for_slot(s: FleshState, slot: u32, fallback_h: f32) -> f32 {
+    for i in 0..s.embed_measured.len() {
+        if s.embed_measured[i].slot == slot {
+            let h = s.embed_measured[i].height_px
+            if h >= 80.0f32 && h <= 1200.0f32 { return h }
+        }
+    }
+    if fallback_h < 120.0f32 { 240.0f32 } else if fallback_h > 900.0f32 { 900.0f32 } else { fallback_h }
+}
+
+/// Records ResizeObserver natural height (`h16` in 1/16 window points) reported by `embeds.js`.
+pub fn embeds_record_measured(mut s: FleshState, slot: u32, h16: u32) -> bool {
+    let h = h16.to_f32() / 16.0f32
+    let clamped = if h < 80.0f32 { 80.0f32 } else if h > 1200.0f32 { 1200.0f32 } else { h }
+    for i in 0..s.embed_measured.len() {
+        if s.embed_measured[i].slot == slot {
+            let diff = s.embed_measured[i].height_px - clamped
+            let abs_d = if diff < 0.0f32 { -diff } else { diff }
+            if abs_d < 2.0f32 { return false }
+            s.embed_measured[i].height_px = clamped
+            return true
+        }
+    }
+    s.embed_measured.push(EmbedMeasuredEntry { slot, height_px: clamped })
+    true
+}
+
+fn embeds_descriptor_item_json(
+    slot: u32,
+    kind: str,
+    rev: u64,
+    thread_id: str,
+    surface_id: str,
+    component_id: str,
+    props_json: str,
+) -> str {
+    let props_obj = if props_json.trim().starts_with("{") { props_json.trim() } else { "{}" }
+    "{\"slot\":${slot},\"kind\":${std.json.encode(kind)},\"rev\":${rev},\"thread_id\":${std.json.encode(thread_id)},\"surface_id\":${std.json.encode(surface_id)},\"component_id\":${std.json.encode(component_id)},\"props\":${props_obj}}"
+}
+
+/// Rebuilds the JSON descriptor list for all live embed slots (Diff/File/Terminal panes + A2UI
+/// rich components) and increments `s.embeds_rev` whenever anything changes.
+pub fn embeds_sync_descriptors(mut s: FleshState) {
+    let tid = active_thread_id(s)
+    let items: Vec<str> = []
+
+    // 1. Dedicated pane slots (Diff / File / Terminal)
+    if pane_is_visible(s.pane_layout, PaneKind.Diff) {
+        let p = if s.diff_pane_path.is_empty() {
+            "{\"source\":\"worktree\"}"
+        } else {
+            "{\"source\":\"worktree\",\"path\":${std.json.encode(s.diff_pane_path)}}"
+        }
+        let rev = embeds_rev_for_slot(mut s, EMBED_SLOT_DIFF, tid.clone(), p.clone())
+        items.push(embeds_descriptor_item_json(EMBED_SLOT_DIFF, "diff", rev, tid.clone(), "pane", "diff", p))
+    }
+    if pane_is_visible(s.pane_layout, PaneKind.File) {
+        let fparts: Vec<str> = []
+        if !s.file_pane_path.is_empty() {
+            fparts.push("\"path\":${std.json.encode(s.file_pane_path)}")
+        }
+        if s.file_pane_line_start > 0u64 {
+            fparts.push("\"lineStart\":${s.file_pane_line_start}")
+        }
+        if s.file_pane_line_end > 0u64 {
+            fparts.push("\"lineEnd\":${s.file_pane_line_end}")
+        }
+        let fp = "{${std.text.join(fparts, ",")}}"
+        let rev = embeds_rev_for_slot(mut s, EMBED_SLOT_FILE, tid.clone(), fp.clone())
+        items.push(embeds_descriptor_item_json(EMBED_SLOT_FILE, "file", rev, tid.clone(), "pane", "file", fp))
+    }
+    if pane_is_visible(s.pane_layout, PaneKind.Terminal) {
+        let prof = flesh.agents.orchestrator_active_profile(s.orch)
+        let term_id = embeds_terminal_id_for_thread(s, tid.clone())
+        let tparts: Vec<str> = ["\"cwd\":${std.json.encode(prof.path)}"]
+        if !term_id.is_empty() {
+            tparts.push("\"terminalId\":${std.json.encode(term_id)}")
+        }
+        let tp = "{${std.text.join(tparts, ",")}}"
+        let rev = embeds_rev_for_slot(mut s, EMBED_SLOT_TERMINAL, tid.clone(), tp.clone())
+        items.push(embeds_descriptor_item_json(EMBED_SLOT_TERMINAL, "terminal", rev, tid.clone(), "pane", "terminal", tp))
+    }
+
+    // 2. A2UI rich component slots across active surfaces
+    for si in 0..s.orch.store.surfaces.len() {
+        let surf = s.orch.store.surfaces[si].clone()
+        for ci in 0..surf.components.len() {
+            let c = surf.components[ci].clone()
+            let slug = embed_kind_slug(c.kind)
+            if slug.is_empty() { continue }
+            let slot = embeds_ensure_slot(mut s, surf.id.clone(), c.id.clone())
+            let props = if !c.props_json.trim().is_empty() && c.props_json.trim().starts_with("{") {
+                c.props_json.trim()
+            } else {
+                let fallback = flesh.a2ui.surface_resolve_str(surf, c.text)
+                if fallback.is_empty() { "{}" } else { "{\"text\":${std.json.encode(fallback)}}" }
+            }
+            let rev = embeds_rev_for_slot(mut s, slot, tid.clone(), props.clone())
+            items.push(embeds_descriptor_item_json(slot, slug, rev, tid.clone(), surf.id.clone(), c.id.clone(), props))
+        }
+    }
+
+    let next_json = "[${std.text.join(items, ",")}]"
+    if next_json != s.embed_descriptors_json {
+        s.embed_descriptors_json = move next_json
+        s.embeds_rev += 1u64
+    }
+}
+
+/// Handles an event JSON emitted by `embeds.js` (`cite`, `activate`, `viewed`, etc.).
+pub fn embeds_apply_event_json(mut s: FleshState, json_text: str) -> bool {
+    let ev = try { std.json.decode<EmbedEventDto>(json_text)? } catch { std.json.Bad { .. } => return false }
+    if ev.r#type == "cite" {
+        let prefix = if ev.kind == "hunk" {
+            "hunk"
+        } else if ev.kind == "file" {
+            "file"
+        } else {
+            "quote"
+        }
+        let cid = next_citation_id(mut s, prefix)
+        let meta = UiCitationMeta {
+            id: cid.clone()
+            kind: if ev.kind.is_empty() { "text" } else { ev.kind.clone() }
+            path: ev.path.clone()
+            line_start: ev.line_start
+            line_end: ev.line_end
+            side: ev.side.clone()
+            rev: ev.rev.clone()
+        }
+        let ctx_str = format_ui_citation_context(meta.clone())
+        s.pending_citations.push(flesh.agents.CitationRef {
+            id: cid.clone()
+            source: "agent"
+            text: ev.text.clone()
+            context: ctx_str.clone()
+        })
+        s.citation_metas.push(move meta)
+        s.status_banner = "Cited [$cid] ($ctx_str) — ready in composer"
+        return true
+    }
+    if ev.r#type == "terminal_open" && !ev.terminal_id.is_empty() {
+        let tid = if ev.thread_id.is_empty() { active_thread_id(s) } else { ev.thread_id.clone() }
+        embeds_set_terminal_id_for_thread(mut s, tid, ev.terminal_id.clone())
+        embeds_sync_descriptors(mut s)
+        s.status_banner = "Terminal attached (${ev.terminal_id})"
+        return true
+    }
+    if ev.r#type == "activate" {
+        s.active_embed_slot = ev.slot
+        return false
+    }
+    if ev.r#type == "viewed" && !ev.path.is_empty() {
+        s.status_banner = if ev.viewed { "Marked ${ev.path} viewed" } else { "Unmarked ${ev.path} viewed" }
+        return true
+    }
+    false
+}
+
+/// Renders an A2UI rich primitive (DiffView, FilePreview, Terminal, HtmlFrame, Chart, Image, Table, Unknown).
+/// On web, mounts a DOM `v.surface` slot (except `Unknown` which renders cleanly in Blood);
+/// on native desktop (`s.native_mode`), renders a structured Blood fallback card.
+pub fn render_a2ui_embed_node(
+    mut v: ui.View<Msg>,
+    th: Theme,
+    s: FleshState,
+    surf: flesh.a2ui.Surface,
+    comp: flesh.a2ui.Component,
+    key: str,
+) {
+    let lbl = flesh.a2ui.surface_resolve_str(surf, comp.label)
+    let fallback_txt = flesh.a2ui.surface_resolve_str(surf, comp.text)
+    let kind_name = flesh.a2ui.component_effective_kind_name(comp)
+    let body_st = style_body(mut v, th)
+    let muted_st = style_muted(mut v, th)
+
+    if comp.kind == flesh.a2ui.ComponentKind.Unknown || s.native_mode {
+        let title = if !lbl.is_empty() { lbl } else { kind_name.clone() }
+        flesh_card(mut v, th, key, title, kind_name) { mut v =>
+            if !fallback_txt.is_empty() {
+                v.text_box("fb_txt", fallback_txt, .Fill, .Hug, body_st)
+            } else if !comp.props_json.is_empty() {
+                let preview = if comp.props_json.len() > 220u64 {
+                    let cut = comp.props_json.floor_char_boundary(217u64)
+                    "${comp.props_json[0u64..cut]}..."
+                } else {
+                    comp.props_json.clone()
+                }
+                v.text_box("fb_props", preview, .Fill, .Hug, muted_st)
+            } else {
+                v.text_box("fb_empty", "(${kind_name})", .Fill, .Hug, muted_st)
+            }
+        }
+        return
+    }
+
+    let slot = embeds_find_slot(s, surf.id, comp.id)
+    let def_h = if comp.height_px > 0u64 {
+        comp.height_px.to_f32()
+    } else {
+        match comp.kind {
+            flesh.a2ui.ComponentKind.Terminal => 320.0f32
+            flesh.a2ui.ComponentKind.DiffView => 340.0f32
+            flesh.a2ui.ComponentKind.HtmlFrame => 320.0f32
+            flesh.a2ui.ComponentKind.Chart => 280.0f32
+            flesh.a2ui.ComponentKind.Image => 260.0f32
+            _ => 260.0f32
+        }
+    }
+    let h = if slot != 0u32 { embeds_height_for_slot(s, slot, def_h) } else { def_h }
+    let frame_st = v.style(ui.Style {
+        bg: .Some(th.bg_card)
+        border: .Some(th.border)
+        border_w: 1.0
+        radius: 20.0
+        clip_children: true
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        if !lbl.is_empty() {
+            v.row("ehdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                v.text("et", lbl, style_card_title(mut v, th))
+                flesh_badge(mut v, th, "ek", kind_name, "muted")
+            }
+        }
+        if slot != 0u32 {
+            v.col("eslot_box", ui.Box { w: .Fill, h: .Fixed(h), style: frame_st }) { mut v =>
+                v.surface("emb_${slot}", slot, .Fill, .Fill)
+            }
+        } else {
+            v.col("efallback", ui.Box { w: .Fill, pad: ui.Insets.all(12.0), style: frame_st }) { mut v =>
+                v.text_box("eft", if fallback_txt.is_empty() { "Loading ${kind_name}..." } else { fallback_txt }, .Fill, .Hug, muted_st)
+            }
+        }
+    }
+}

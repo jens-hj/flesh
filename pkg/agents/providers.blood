@@ -38,6 +38,7 @@ pub struct ProviderDef {
     /// "builtin" | "acp_preset" | "custom_acp"
     pub category: str = "builtin"
     /// True only when FLESH passes a sandbox/permission flag this harness is known to honour
+    pub capabilities: ProviderCapabilities = ProviderCapabilities {}
     pub enforces_permissions: bool = false
     pub supports_models: bool = true
     pub accent_hex: str = ""
@@ -77,6 +78,7 @@ pub struct ProviderStateDto {
     pub args: Vec<str> = []
     pub enabled: bool = true
     pub installed: bool = false
+    pub capabilities: ProviderCapabilities = ProviderCapabilities {}
     pub enforces_permissions: bool = false
     pub default_model: str = ""
     pub models: Vec<ModelOption> = []
@@ -105,6 +107,7 @@ pub struct ProviderSelectReq {
 
 @derive(std.Json, Eq)
 pub struct ProviderProbeResp {
+    pub capabilities: ProviderCapabilities = ProviderCapabilities {}
     pub ok: bool
     pub error: str = ""
     pub protocol_version: u64 = 0
@@ -159,6 +162,7 @@ pub struct ProviderSecret {
 /// Result of the last passive `AgentRunner.probe_binary` pass.
 @derive(Eq)
 pub struct ProviderProbe {
+    pub negotiated: Option<ProviderCapabilities> = .None
     pub id: str
     pub installed: bool = false
     /// Resolved command: `command`, or `alt_command` when only that one is installed
@@ -213,6 +217,7 @@ fn acp_preset(id: str, label: str, short_label: str, command: str, args: Vec<str
         id: id.clone()
         label: label.clone()
         short_label: short_label.clone()
+        capabilities: driver_capabilities("acp")
         driver: "acp"
         command: command.clone()
         args: args.clone()
@@ -223,7 +228,7 @@ fn acp_preset(id: str, label: str, short_label: str, command: str, args: Vec<str
 pub fn builtin_provider_catalog() -> Vec<ProviderDef> {
     let cursor = acp_preset("cursor", "Cursor", "Cursor", "cursor-agent", ["acp"])
     cursor.alt_command = "agent"
-    [
+    let catalog: Vec<ProviderDef> = [
         ProviderDef { id: "claude", label: "Claude Code", short_label: "Claude", driver: "claude_cli", command: "claude", enforces_permissions: true },
         ProviderDef { id: "antigravity", label: "Antigravity", short_label: "AGY", driver: "agy_cli", command: "agy", enforces_permissions: true },
         ProviderDef { id: "opencode", label: "OpenCode", short_label: "OpenCode", driver: "opencode_cli", command: "opencode" },
@@ -246,6 +251,8 @@ pub fn builtin_provider_catalog() -> Vec<ProviderDef> {
         acp_preset("vibe", "Mistral Vibe", "Vibe", "vibe-acp", []),
         acp_preset("auggie", "Auggie", "Auggie", "auggie", ["--acp"]),
     ]
+    for def in mut catalog { def.capabilities = driver_capabilities(def.driver) }
+    catalog
 }
 
 /// Maps ids, binary names and the labels older clients send onto a permanent catalog id.
@@ -293,6 +300,7 @@ pub fn resolve_provider(id: str, custom: Vec<AcpProviderConfig>) -> Option<Provi
         id: c.id
         label: c.name.clone()
         short_label: c.name
+        capabilities: driver_capabilities("acp")
         driver: "acp"
         command: c.command
         args: c.args
@@ -422,7 +430,7 @@ fn load_saved_provider_secrets(home_dir: str) -> Vec<ProviderSecret> needs { std
 
 /// Loads `(custom, prefs, secrets)`. A sensitive value hand-written into `providers.json` moves to the
 /// private file on the way in.
-fn load_saved_providers(home_dir: str) -> (Vec<AcpProviderConfig>, Vec<ProviderPref>, Vec<ProviderSecret>) needs { std.sys.Fs } {
+fn load_saved_providers(home_dir: str, mut logs: Vec<str>) -> (Vec<AcpProviderConfig>, Vec<ProviderPref>, Vec<ProviderSecret>) needs { std.sys.Fs } {
     let secrets = load_saved_provider_secrets(home_dir)
     let custom: Vec<AcpProviderConfig> = []
     let prefs: Vec<ProviderPref> = []
@@ -442,7 +450,7 @@ fn load_saved_providers(home_dir: str) -> (Vec<AcpProviderConfig>, Vec<ProviderP
         custom.push(move c)
     }
     prefs = saved.prefs
-    if leaked { let _ = save_providers_disk(home_dir, custom, prefs, secrets) }
+    if leaked { record_save(mut logs, "provider secrets", save_providers_disk(home_dir, custom, prefs, secrets)) }
     (move custom, move prefs, move secrets)
 }
 
@@ -627,6 +635,7 @@ pub fn orchestrator_provider_states(o: Orchestrator) -> Vec<ProviderStateDto> {
             args: def.args.clone()
             enabled: orchestrator_provider_enabled(o, def.id)
             installed: probe.installed
+            capabilities: probe.negotiated ?? def.capabilities.clone()
             enforces_permissions: def.enforces_permissions
             default_model: orchestrator_provider_model(o, o.settings, def.id)
             models: provider_models(o, o.settings, def.id)
@@ -644,6 +653,19 @@ pub fn orchestrator_provider_states(o: Orchestrator) -> Vec<ProviderStateDto> {
 
 /// Adds the provider identity and, for ACP, the launch command with its real secret values.
 fn with_provider(o: Orchestrator, def: ProviderDef, move req: AgentRequest) -> AgentRequest {
+    let settings = orchestrator_effective_settings(o,req.project_id)
+    req.attachment_dir = if o.attachment_dir.is_empty() { ".flesh-attachments" } else { o.attachment_dir.clone() }
+    if settings.interaction_mode=="plan" && req.permission_mode=="plan" {
+        req.interaction_mode = "plan"
+        req.runtime_mode = settings.runtime_mode.clone()
+    }
+    req.model_options = settings.model_options.clone()
+    normalize_request(mut req)
+    if project_index(o,req.project_id) is .Some(i) {
+        for link in orchestrator_project_config_for(o,o.projects[i]).links {
+            if link.kind=="dir" && link.owner_root { req.workspace_dirs.push(link.target.clone()) }
+        }
+    }
     req.provider_id = def.id.clone()
     req.kind = provider_legacy_kind(def.id)
     if def.driver != "acp" { return req }
@@ -797,7 +819,7 @@ pub fn orchestrator_select_provider_model(mut o: Orchestrator, raw: str, model: 
         }
     }
     if !raw.trim().is_empty() { set_active_provider(mut o, def.id) }
-    save_settings_disk(o.home_dir, o.settings)
+    record_save(mut o.logs, "settings", save_settings_disk(o.home_dir, o.settings))
     let eff = orchestrator_provider_model(o, o.settings, def.id)
     let m_lbl = model_display_label_in(provider_models(o, o.settings, def.id), eff)
     let label = provider_label(def)
