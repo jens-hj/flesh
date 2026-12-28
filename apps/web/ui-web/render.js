@@ -1376,6 +1376,20 @@ function getExternalLogo(slot) {
   return entry.loaded && entry.img.naturalWidth > 0 ? entry.img : null
 }
 
+// Recoloured through compositing: WebKit ignores `ctx.filter`, which left the mark bone on bone.
+let darkLogoCanvas = null
+function darkLogo(img, px) {
+  if (darkLogoCanvas?.width === px) return darkLogoCanvas
+  const c = document.createElement('canvas')
+  c.width = c.height = px
+  const g = c.getContext('2d')
+  g.drawImage(img, 0, 0, px, px)
+  g.globalCompositeOperation = 'source-in'
+  g.fillStyle = '#2b2a28'
+  g.fillRect(0, 0, px, px)
+  return (darkLogoCanvas = c)
+}
+
 function hasImageInBand(frame, layer, band) {
   const count = validCount(frame?.images, frame?.imageCount, STRIDE.image)
   if (!count) return false
@@ -1432,10 +1446,8 @@ function paintImages(ink, frame, scale, layer = 'all', wantBand = -1) {
       ink.imageSmoothingQuality = 'high'
       // The bundled OpenCode mark is bone on transparent. Keep its silhouette
       // legible against light cards without changing other brand colors.
-      if (slot === 4 && globalThis.document?.documentElement?.dataset.theme === 'light') {
-        ink.filter = 'brightness(0.18)'
-      }
-      ink.drawImage(img, x, y, w, h)
+      const dark = slot === 4 && globalThis.document?.documentElement?.dataset.theme === 'light'
+      ink.drawImage(dark ? darkLogo(img, Math.ceil(Math.max(w, h) * scale)) : img, x, y, w, h)
     } finally {
       ink.restore()
     }
