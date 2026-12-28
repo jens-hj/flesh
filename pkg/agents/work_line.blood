@@ -1,0 +1,107 @@
+namespace flesh.agents
+
+// The steps of a finished turn, kept in the chat log as one readable entry above the reply:
+//   [work] Worked for 3m 12s · Ran 12 commands and changed 3 files
+//   - command Ran `ls`
+//   - edit! Edit src/a.py          ("!" marks a failed step)
+
+const WORK_TAG: str = "[work] "
+/// Steps kept per finished turn. The totals in the first line always cover all of them.
+const WORK_STEPS_KEPT: u64 = 60
+
+pub struct WorkLine {
+    pub summary: str
+    /// Says how many earlier steps were left out, if any
+    pub note: str = ""
+    pub steps: Vec<ActivityItem> = []
+}
+
+/// The rows of a turn's step list in the order they happened. Leaves out the plan and empty thoughts.
+pub fn turn_steps(acts: Vec<ActivityItem>) -> Vec<ActivityItem> {
+    let out: Vec<ActivityItem> = []
+    for a in acts {
+        if a.kind == "task" || (a.kind == "thinking" && (a.title.trim().is_empty() || a.title == "Thinking")) { continue }
+        out.push(a.clone())
+    }
+    out
+}
+
+fn counted(n: u64, one: str, many: str) -> str { if n == 1u64 { one.clone() } else { many.replace("#", "$n") } }
+
+/// Such as "Ran 4 commands, changed 2 files, and read 1 file". Empty when no tool was used.
+pub fn step_summary(acts: Vec<ActivityItem>) -> str {
+    let cmds: u64 = 0
+    let edits: u64 = 0
+    let reads: u64 = 0
+    let searches: u64 = 0
+    let others: u64 = 0
+    for a in acts {
+        match a.kind {
+            "command" => { cmds += 1u64 }
+            "edit" => { edits += 1u64 }
+            "read" => { reads += 1u64 }
+            "search" => { searches += 1u64 }
+            "thinking" | "task" => {}
+            _ => { others += 1u64 }
+        }
+    }
+    let parts: Vec<str> = []
+    if cmds > 0u64 { parts.push(counted(cmds, "ran 1 command", "ran # commands")) }
+    if edits > 0u64 { parts.push(counted(edits, "changed 1 file", "changed # files")) }
+    if reads > 0u64 { parts.push(counted(reads, "read 1 file", "read # files")) }
+    if searches > 0u64 { parts.push(counted(searches, "ran 1 search", "ran # searches")) }
+    if others > 0u64 { parts.push(counted(others, "used 1 other tool", "used other tools # times")) }
+    if parts.is_empty() { return "" }
+    let last = parts[parts.len() - 1u64].clone()
+    let text = if parts.len() == 1u64 {
+        last
+    } else if parts.len() == 2u64 {
+        "${parts[0]} and $last"
+    } else {
+        "${std.text.join(parts.slice(0u64, parts.len() - 1u64), ", ")}, and $last"
+    }
+    "${text[0u64..1u64].upper()}${text[1u64..text.len()]}"
+}
+
+pub fn elapsed_label(ns: u64) -> str {
+    let s = ns / 1_000_000_000u64
+    if s < 60u64 { "${s}s" } else if s < 3600u64 { "${s / 60u64}m ${s % 60u64}s" } else { "${s / 3600u64}h ${s % 3600u64 / 60u64}m" }
+}
+
+/// The log entry for a finished turn. Empty when the turn used no tools.
+fn work_line(acts: Vec<ActivityItem>, elapsed_ns: u64) -> str {
+    let summary = step_summary(acts)
+    if summary.is_empty() { return "" }
+    let steps = turn_steps(acts)
+    let start = if steps.len() > WORK_STEPS_KEPT { steps.len() - WORK_STEPS_KEPT } else { 0u64 }
+    let out: Vec<str> = ["${WORK_TAG}Worked for ${elapsed_label(elapsed_ns)} · $summary"]
+    if start > 0u64 { out.push("- more $start earlier steps") }
+    for i in start..steps.len() {
+        let mark = if steps[i].status == "error" { "!" } else { "" }
+        out.push("- ${steps[i].kind}$mark ${truncate_str_safe(steps[i].title.replace("\n", " ").trim(), 140u64)}")
+    }
+    std.text.join(out, "\n")
+}
+
+/// Reads an entry written by `work_line`. An agent's reply is logged line by line, so it can never look like one.
+pub fn read_work_line(entry: str) -> Option<WorkLine> {
+    if !entry.starts_with(WORK_TAG) || !entry.contains("\n- ") { return .None }
+    let lines = entry.split("\n")
+    let work = WorkLine { summary: lines[0][WORK_TAG.len()..lines[0].len()].clone() }
+    for i in 1u64..lines.len() {
+        if !lines[i].starts_with("- ") { continue }
+        let .Some((kind, title)) = split_first(lines[i][2u64..lines[i].len()].clone(), " ") else { continue }
+        if kind == "more" {
+            work.note = title
+            continue
+        }
+        let failed = kind.ends_with("!")
+        work.steps.push(ActivityItem {
+            id: "work-$i"
+            kind: if failed { kind[0u64..kind.len() - 1u64].clone() } else { kind }
+            title
+            status: if failed { "error" } else { "done" }
+        })
+    }
+    .Some(work)
+}

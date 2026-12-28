@@ -352,6 +352,8 @@ test "feedback runs the selected agent without tools" {
     }
 }
 
+fn step_item(kind: str, title: str, status: str) -> ActivityItem { ActivityItem { id: title.clone(), kind: kind.clone(), title: title.clone(), status: status.clone() } }
+
 test "a pressed panel button reads as a short line" {
     let action = ActionReq { surface_id: "questions", component_id: "q_new", action: "new_question", payload_json: "{\"a\":1}" }
     let req = action_prompt(action, "")
@@ -361,6 +363,32 @@ test "a pressed panel button reads as a short line" {
     assert line.from == "Panel button" && line.meta == "questions · Queued · Claude Code · Opus 5.6" && line.body == "New question"
     let command = action_prompt(ActionReq { surface_id: "w", component_id: "c", action: "run_command", payload_json: "{\"command\":\"ls\"}" }, "ls")
     assert command.agent == "shell" && command.prompt == "ls" && command.mode == "queue"
+}
+
+test "a finished turn keeps its steps in the chat log" {
+    let acts: Vec<ActivityItem> = [step_item("task", "Plan", "running"), step_item("thinking", "Thinking", "done"), step_item("command", "Run `a\nb`", "done"), step_item("edit", "Edit x.py", "error"), step_item("read", "Read y", "done")]
+    let line = work_line(acts, 192_000_000_000)
+    assert line == "[work] Worked for 3m 12s · Ran 1 command, changed 1 file, and read 1 file\n- command Run `a b`\n- edit! Edit x.py\n- read Read y"
+    let work = read_work_line(line) ?? WorkLine { summary: "none" }
+    assert work.steps.len() == 3 && work.steps[1].kind == "edit" && work.steps[1].status == "error" && work.steps[2].title == "Read y"
+    assert work_line([step_item("thinking", "Hm", "done")], 1).is_empty()
+    assert read_work_line("[work] said by an agent").is_none() && read_work_line("[Claude Code] done").is_none()
+    let many: Vec<ActivityItem> = []
+    for i in 0..100u64 { many.push(step_item("command", "Run $i", "done")) }
+    let long = read_work_line(work_line(many, 4_000_000_000_000)) ?? WorkLine { summary: "none" }
+    assert long.summary == "Worked for 1h 6m · Ran 100 commands" && long.steps.len() == 60 && long.steps[59].title == "Run 99" && long.note == "40 earlier steps"
+
+    // Many steps stay listed; only the recent ones keep their output
+    let p = stream_parser_new(AgentKind.Claude)
+    for i in 0..450u64 {
+        let _ = upsert_activity(mut p, ActivityItem { id: "t$i", kind: "command", title: "Run $i", detail: "out", status: "done" })
+    }
+    assert p.activities.len() == 400 && p.activities[399].title == "Run 449" && p.activities[399].detail == "out" && p.activities[300].detail.is_empty()
+
+    let logs: Vec<str> = []
+    let store = flesh.a2ui.store_new()
+    let _ = apply_agent_result(mut store, "Claude Code", AgentRunResult { ok: true, exit_code: 0, stdout: "hello", stderr: "", extracted_a2ui: [], summary: "done", work: line.clone() }, mut logs)
+    assert logs.len() == 3 && logs[0] == line && logs[2] == "hello"
 }
 
 fn read_line(line: str) -> TurnLine { read_turn_line(line) ?? TurnLine { from: "none" } }
