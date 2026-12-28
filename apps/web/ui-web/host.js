@@ -1,7 +1,7 @@
 import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE, QUAD, QUAD_KIND, QUAD_OVERLAY, QUAD_CLIP_INDEX, QUAD_FROST, CLIP } from './abi.js'
 import { bindEditor } from './editor.js'
 import { openWindow } from './window.js'
-import { load, renderer, setFontStacks } from './render.js'
+import { load, renderer, setFontStacks, forgetTextWidths, textAdvances } from './render.js'
 import { createMarkdownPromptOverlay, isPromptControl } from './md_editor.js'
 import { createTextSelectionOverlay } from './selection.js'
 import { createBloodFluid } from './blood_fluid.js'
@@ -2300,13 +2300,21 @@ export async function start(opts = {}) {
           document.fonts.load(`400 13px ${primaryBody}`),
           document.fonts.load(`600 13px ${primaryBody}`),
           document.fonts.load(`400 12px ${primaryMono}`),
-        ]).then(() => {
-          if (!tornDown && !ui.dead) send(EV.tick, 0, 0, 0)
-        })
+        ]).then(sendGlyphWidths)
       }
       if (!tornDown && !ui.dead) send(EV.tick, 0, 0, 0)
     }
     window.__fleshSetFonts = applyFonts
+    // Blood lays out text without seeing these fonts, so it needs their real widths. Again whenever one has loaded.
+    const sendGlyphWidths = () => {
+      if (tornDown || ui.dead) return
+      forgetTextWidths()
+      if (pushWasmJson('flesh_set_glyph_widths', textAdvances()) === 1) window.__fleshRedraw?.()
+    }
+    if (document.fonts) {
+      listen(document.fonts, 'loadingdone', sendGlyphWidths)
+      document.fonts.ready.then(sendGlyphWidths)
+    }
     window.__fleshSetUiScale = pct => {
       const n = Number(pct)
       const clamped = Number.isFinite(n) && n >= 75 && n <= 150 ? Math.round(n) : 100

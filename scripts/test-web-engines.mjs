@@ -1364,6 +1364,14 @@ test('fleet view: updates reuse elements; narrow widths stack with inline paths'
   view.destroy()
 })
 
+test('glyph widths: as many per face as Blood expects', async () => {
+  const { textAdvances } = await import(new URL('render.js', DIR))
+  const all = textAdvances({ font: '', measureText: () => ({ width: 60 }) })
+  const perFace = Number(/const MD_GLYPHS: u64 = (\d+)/.exec(readFileSync(new URL('../pkg/ui/markdown.blood', import.meta.url), 'utf8'))[1])
+  assert.equal(all.length, 6 * perFace)
+  assert.equal(all[0], 0.6)
+})
+
 // ---------------------------------------------------------------------------------- feedback
 test('feedback: the GitHub address stays short enough and whole', async () => {
   const { issueUrl, MARK } = await import(new URL('feedback.js', DIR))

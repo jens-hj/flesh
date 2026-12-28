@@ -47,9 +47,30 @@ const FACES = {
   26: `800 {s}px ${WORDMARK_STACK}`,
 }
 
+// Order of faces and characters in `Theme.glyph_widths`, see `md_glyph_index` in markdown.blood
+const ADVANCE_FACES = [20, 21, 22, 18, 19, 24]
+const ADVANCE_RANGES = [[32, 127], [160, 384], [0x2010, 0x2040], [0x2190, 0x2194]]
+/** Width of every common character in the current fonts, in em. */
+export function textAdvances(ctx = document.createElement('canvas').getContext('2d')) {
+  const out = []
+  for (const face of ADVANCE_FACES) {
+    ctx.font = getFaceFont(face, 100)
+    for (const [from, to] of ADVANCE_RANGES) {
+      for (let cp = from; cp < to; cp++) out.push(Math.round(ctx.measureText(String.fromCharCode(cp)).width * 10) / 1000)
+    }
+  }
+  return out
+}
+
 export function getFaceFont(face, size) {
   const tpl = FACES[face] ?? FACES[0]
   return tpl.replace('{s}', String(size))
+}
+
+/** Widths measured before a font has loaded are those of its stand-in. */
+export function forgetTextWidths() {
+  capHeightCache.clear()
+  textWidthCache.clear()
 }
 
 export function setFontStacks(bodyKey = 'ibm-plex-sans', monoKey = 'jetbrains-mono') {
@@ -73,8 +94,7 @@ export function setFontStacks(bodyKey = 'ibm-plex-sans', monoKey = 'jetbrains-mo
   FACES[24] = `400 {s}px ${m}`
   FACES[25] = `600 {s}px ${m}`
   FACES[26] = `800 {s}px ${WORDMARK_STACK}`
-  capHeightCache.clear()
-  textWidthCache.clear()
+  forgetTextWidths()
   return { display: DISPLAY_STACK, body: b, mono: m }
 }
 

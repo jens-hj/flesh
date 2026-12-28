@@ -493,6 +493,7 @@ fn md_parse_inline(raw: str) -> Vec<MdSpan> {
 fn md_span_font(kind: MdSpanKind, size: f32, default_italic: bool) -> ui.Font {
     match kind {
         MdSpanKind.Bold => ui.Font.sized(size, FACE_BODY_SEMI)
+        MdSpanKind.Link => ui.Font.sized(size, FACE_BODY_MED)
         MdSpanKind.Italic => ui.Font.sized(size, 18u8)
         MdSpanKind.BoldItalic => ui.Font.sized(size, 19u8)
         MdSpanKind.Code => ui.Font.sized(size - 0.8f32, FACE_MONO_REG)
@@ -522,7 +523,7 @@ fn md_split_words(s: str) -> Vec<str> {
     out
 }
 
-/// Browser-calibrated width estimator matching real IBM Plex Sans / JetBrains Mono
+/// Estimates for when the page has not sent its glyph widths. They match IBM Plex Sans / JetBrains Mono
 /// metrics so inline Markdown tokens never leave giant gaps (proportional OutlineText
 /// over-estimation) or spill outside inline code pills (mono OutlineText under-estimation).
 fn md_count_utf8_chars(s: str) -> u64 {
@@ -534,6 +535,54 @@ fn md_count_utf8_chars(s: str) -> u64 {
         }
     }
     count
+}
+
+/// Code points in `Theme.glyph_widths`, in this order for every face. `textAdvances` in render.js sends the same list.
+fn md_glyph_index(cp: u32) -> Option<u64> {
+    if cp >= 32u32 && cp < 127u32 { return .Some((cp - 32u32).to_u64()) }
+    if cp >= 160u32 && cp < 384u32 { return .Some((cp - 160u32).to_u64() + 95u64) }
+    if cp >= 0x2010u32 && cp < 0x2040u32 { return .Some((cp - 0x2010u32).to_u64() + 319u64) }
+    if cp >= 0x2190u32 && cp < 0x2194u32 { return .Some((cp - 0x2190u32).to_u64() + 367u64) }
+    .None
+}
+
+const MD_GLYPHS: u64 = 371
+
+fn md_face_index(face: u8) -> u64 {
+    if face == FACE_BODY_MED { 1u64 }
+    else if face == FACE_BODY_SEMI { 2u64 }
+    else if face == FACE_BODY_ITALIC { 3u64 }
+    else if face == FACE_BODY_SEMI_ITALIC { 4u64 }
+    else if face == FACE_MONO_REG { 5u64 }
+    else { 0u64 }
+}
+
+/// Width of `s` as the page will draw it. The toolkit cannot measure the browser's fonts, so every guess here shows
+/// as a gap before the next piece of the line, or as an overlap.
+fn md_text_width(th: Theme, s: str, face: u8, size: f32) -> f32 {
+    let base = md_face_index(face) * MD_GLYPHS
+    if th.glyph_widths.len() < base + MD_GLYPHS {
+        return if face == FACE_MONO_REG { md_mono_width(s, size) } else {
+            md_prop_width(s, size, face == FACE_BODY_MED || face == FACE_BODY_SEMI || face == FACE_BODY_SEMI_ITALIC)
+        }
+    }
+    let em = 0.0f32
+    for cp in s.chars() {
+        if md_glyph_index(cp) is .Some(ix) {
+            em += th.glyph_widths[base + ix]
+        } else if cp == 0x200Du32 || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32) || (cp >= 0x300u32 && cp < 0x370u32) {
+            continue
+        } else if cp >= 0x1F000u32 {
+            em += 1.3f32
+        } else if cp >= 0x2E80u32 && cp < 0xFFF0u32 {
+            em += 1.0f32
+        } else if face == FACE_MONO_REG {
+            em += th.glyph_widths[base]
+        } else {
+            em += 0.6f32
+        }
+    }
+    em * size
 }
 
 fn md_mono_width(s: str, size: f32) -> f32 {
@@ -598,21 +647,18 @@ fn md_prop_width(s: str, size: f32, is_bold: bool) -> f32 {
     if w < 3.0f32 { 3.0f32 } else { w }
 }
 
-fn md_calibrated_span_w(sp: MdSpan, size: f32) -> f32 {
-    match sp.kind {
-        MdSpanKind.Code => md_mono_width(sp.text, size - 0.8f32) + 14.0f32
-        MdSpanKind.Token => md_prop_width(sp.text, size - 0.5f32, true) + 14.0f32
-        MdSpanKind.Bold | MdSpanKind.BoldItalic | MdSpanKind.Link => md_prop_width(sp.text, size, true)
-        _ => md_prop_width(sp.text, size, false)
-    }
+/// Width of one piece of a line, without the pill around code and tokens.
+fn md_span_width(th: Theme, kind: MdSpanKind, text: str, size: f32, default_italic: bool) -> f32 {
+    let font = md_span_font(kind, size, default_italic)
+    md_text_width(th, text, font.face, font.size_pt)
 }
 
 /// Splits words wider than a whole line (URLs, paths), which could not wrap otherwise.
-fn md_break_long_words(words: Vec<str>, size: f32, is_bold: bool, avail: f32) -> Vec<str> {
+fn md_break_long_words(th: Theme, words: Vec<str>, kind: MdSpanKind, size: f32, default_italic: bool, avail: f32) -> Vec<str> {
     let out: Vec<str> = []
     for wi in 0..words.len() {
         let word = words[wi].clone()
-        let w = md_prop_width(word, size, is_bold)
+        let w = md_span_width(th, kind, word, size, default_italic)
         if w <= avail || word.len() < 8u64 {
             out.push(word)
             continue
@@ -652,7 +698,7 @@ fn md_render_inline_wrapped(
     for si in 0..spans.len() {
         let sp = spans[si].clone()
         if sp.kind == MdSpanKind.Code || sp.kind == MdSpanKind.Token {
-            let w = md_calibrated_span_w(sp, size)
+            let w = md_span_width(th, sp.kind, sp.text, size, default_italic) + 14.0f32
             if !cur_line.is_empty() && cur_w + w > avail {
                 lines.push(move cur_line)
                 cur_line = []
@@ -661,15 +707,14 @@ fn md_render_inline_wrapped(
             cur_line.push(sp)
             cur_w += w
         } else {
-            let is_b = sp.kind == MdSpanKind.Bold || sp.kind == MdSpanKind.BoldItalic || sp.kind == MdSpanKind.Link
-            let pieces = md_break_long_words(md_split_words(sp.text), size, is_b, avail)
+            let pieces = md_break_long_words(th, md_split_words(sp.text), sp.kind, size, default_italic, avail)
             for pi in 0..pieces.len() {
                 let piece = pieces[pi].clone()
                 let is_sp = !piece.is_empty() && md_is_space(std.bytes.of_str(piece)[0])
                 if is_sp && cur_line.is_empty() {
                     continue
                 }
-                let pw = md_prop_width(piece, size, is_b)
+                let pw = md_span_width(th, sp.kind, piece, size, default_italic)
                 if !is_sp && !cur_line.is_empty() && cur_w + pw > avail {
                     lines.push(move cur_line)
                     cur_line = []
@@ -744,7 +789,7 @@ fn md_render_inline_wrapped(
                     let sp = line[si].clone()
                     match sp.kind {
                         MdSpanKind.Code => {
-                            let mw = md_mono_width(sp.text, size - 0.8f32)
+                            let mw = md_span_width(th, sp.kind, sp.text, size, default_italic)
                             let capped_mw = if mw > avail - 14.0f32 { avail - 14.0f32 } else { mw }
                             let file_loc = md_parse_file_loc(sp.text)
                             v.row("cw_${si}", ui.Box { w: .Hug, h: .Hug, align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
@@ -757,7 +802,7 @@ fn md_render_inline_wrapped(
                             }
                         }
                         MdSpanKind.Token => {
-                            let tw = md_prop_width(sp.text, size - 0.5f32, true)
+                            let tw = md_span_width(th, sp.kind, sp.text, size, default_italic)
                             v.row("kw_${si}", ui.Box { w: .Hug, h: .Hug, align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
                                 v.row("k_${si}", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: tok_pill_st }) { mut v =>
                                     v.text_box("kt", sp.text, .Fixed(tw), .Hug, tok_txt_st)
@@ -765,31 +810,31 @@ fn md_render_inline_wrapped(
                             }
                         }
                         MdSpanKind.Bold => {
-                            let sw = md_prop_width(sp.text, size, true)
+                            let sw = md_span_width(th, sp.kind, sp.text, size, default_italic)
                             v.row("b_${si}", ui.Box { w: .Fixed(sw), h: .Fixed(line_h), align: .Center }) { mut v =>
                                 v.text_box("t", sp.text, .Fixed(sw), .Fixed(line_h), bold_st)
                             }
                         }
                         MdSpanKind.Italic => {
-                            let sw = md_prop_width(sp.text, size, false)
+                            let sw = md_span_width(th, sp.kind, sp.text, size, default_italic)
                             v.row("i_${si}", ui.Box { w: .Fixed(sw), h: .Fixed(line_h), align: .Center }) { mut v =>
                                 v.text_box("t", sp.text, .Fixed(sw), .Fixed(line_h), italic_st)
                             }
                         }
                         MdSpanKind.BoldItalic => {
-                            let sw = md_prop_width(sp.text, size, true)
+                            let sw = md_span_width(th, sp.kind, sp.text, size, default_italic)
                             v.row("bi_${si}", ui.Box { w: .Fixed(sw), h: .Fixed(line_h), align: .Center }) { mut v =>
                                 v.text_box("t", sp.text, .Fixed(sw), .Fixed(line_h), bi_st)
                             }
                         }
                         MdSpanKind.Strike => {
-                            let sw = md_prop_width(sp.text, size, false)
+                            let sw = md_span_width(th, sp.kind, sp.text, size, default_italic)
                             v.row("s_${si}", ui.Box { w: .Fixed(sw), h: .Fixed(line_h), align: .Center }) { mut v =>
                                 v.text_box("t", sp.text, .Fixed(sw), .Fixed(line_h), strike_st)
                             }
                         }
                         MdSpanKind.Link => {
-                            let sw = md_prop_width(sp.text, size, true)
+                            let sw = md_span_width(th, sp.kind, sp.text, size, default_italic)
                             let href_c = sp.href.clone()
                             let loc_opt = if !href_c.is_empty() {
                                 md_parse_file_loc(href_c.clone())
@@ -807,7 +852,7 @@ fn md_render_inline_wrapped(
                             }
                         }
                         MdSpanKind.Plain => {
-                            let sw = md_prop_width(sp.text, size, false)
+                            let sw = md_span_width(th, sp.kind, sp.text, size, default_italic)
                             v.row("p_${si}", ui.Box { w: .Fixed(sw), h: .Fixed(line_h), align: .Center }) { mut v =>
                                 v.text_box("t", sp.text, .Fixed(sw), .Fixed(line_h), plain_st)
                             }

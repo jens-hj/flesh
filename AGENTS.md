@@ -111,6 +111,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
 ## 6. Blood `pkg/ui` & `ui.web` gotchas
 
 - **Text clipping:** `v.text(...)` hugs `OutlineText` width. Inside cards, columns, metrics, and rails, prefer `v.text_box(key, text, .Fill, .Hug, style)`. `apps/web/ui-web/render.js` also fits browser font metrics to `r.w`.
+- **Inline Markdown widths:** The toolkit cannot measure browser fonts, so the page sends its real glyph widths (`textAdvances` in `render.js`, `md_text_width` in `markdown.blood`). Keep both character lists the same.
 - **Icon-only buttons:** Never call `v.label(...)` inside `flesh_icon_button` — `v.label` paints visible body text! Use `v.describe(0u8, a11y_label)` for accessibility metadata instead.
 - **`on_input` vs. `on_click`:** `v.on_click` goes *inside* the container block; `v.on_input` attaches to the **just-closed** node and must be called *immediately after* the container's closing `}`.
 - **`on_key` vs. `key`:** Attach `v.on_key` immediately after `flesh_field(...)` to intercept `Tab` / `Up` / `Down` / `Escape` before toolkit focus traversal. Window-level `v.key` runs after field defaults.
