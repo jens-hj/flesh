@@ -191,7 +191,8 @@ pub fn active_thread_title(s: FleshState) -> str {
     for i in 0..s.threads.len() {
         if s.threads[i].id == tid {
             let t = s.threads[i].title.trim()
-            if !t.is_empty() { return t }
+            // The daemon names the main thread after its project
+            if !t.is_empty() && tid != default_thread_id_for_project(s.threads[i].project_id) { return t }
             break
         }
     }
@@ -286,7 +287,7 @@ pub fn threads_adjacent_id(s: FleshState, delta: i32) -> Option<str> {
     .Some(list[next_idx].id.clone())
 }
 
-/// Renders a project's threads underneath its sidebar row (clean, icon-forward, no agent list).
+/// Renders a project's threads underneath its sidebar row. A thread with subagents expands to show their tree.
 pub fn draw_project_threads(
     s: FleshState,
     mut v: ui.View<Msg>,
@@ -297,6 +298,7 @@ pub fn draw_project_threads(
 ) {
     let list = threads_for_project(s, proj.id)
     let cur_tid = active_thread_id(s)
+    let thread_ids = list.map { t => t.id.clone() }
     let body_st = style_body(mut v, th)
     let muted_st = style_muted(mut v, th)
     let sec_st = style_section_label(mut v, th)
@@ -370,11 +372,15 @@ pub fn draw_project_threads(
         for ti in 0..list.len() {
             let item = list[ti].clone()
             let tid = item.id.clone()
-            let is_sel = !s.show_settings && !s.show_fleet && !s.show_usage && tid == cur_tid
+            let is_sel = !s.show_settings && !s.show_fleet && !s.show_usage && s.active_subagent_id.is_empty() && tid == cur_tid
+            let is_default = tid == default_thread_id_for_project(proj.id)
+            let agents = flesh.agents.thread_agent_ids(s.orch.subagents, proj.path, tid, thread_ids, is_default)
+            let (agents_total, agents_run) = flesh.agents.agent_tree_counts(s.orch.subagents, agents)
+            let tree_key = "thread:$tid"
+            let is_exp = is_tree_expanded(s.expanded_tree_keys, tree_key)
             let is_run = item.status == "running"
             let is_wait = item.status == "waiting"
             let is_unread = item.unread && !is_sel
-            let is_default = tid == default_thread_id_for_project(proj.id)
             let row_st = v.style(ui.Style {
                 bg: if is_sel { .Some(th.bg_selected) } else { .None }
                 hover_bg: .Some(ui.Color.with_alpha(th.bg_elevated, 0.75f32))
@@ -383,94 +389,119 @@ pub fn draw_project_threads(
                 radius: 8.0
                 pad: ui.Insets.xy(7.0, 5.0)
             })
-            let title_lbl = if item.title.trim().is_empty() {
-                if is_default { "Main" } else { tid.clone() }
+            let title_lbl = if is_default && (item.title.trim().is_empty() || item.title == proj.name) {
+                "Main"
+            } else if item.title.trim().is_empty() {
+                tid.clone()
             } else {
                 item.title.clone()
             }
             let max_chars = if is_mobile { 22u64 } else { 18u64 }
-            v.col_ix(ti, ui.Box { w: .Fill, gap: 3.0, style: row_st }) { mut v =>
-                v.on_click(Msg.SelectThread { project_id: proj.id.clone(), thread_id: tid.clone() })
-                v.row("tr_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
-                    v.row("tr_l", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
-                        if is_run {
-                            v.rect("td_r", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: run_dot_st })
-                        } else if is_wait {
-                            v.rect("td_w", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: wait_dot_st })
-                        } else if is_unread {
-                            v.rect("td_u", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: unread_dot_st })
-                        }
-                        if item.pinned {
-                            flesh_inline_icon(mut v, "tpin", "pin", th.fg_primary)
-                        }
-                        v.text_box("tnm", settings_truncate_label(title_lbl, max_chars), .Fill, .Hug, if is_sel { body_st } else { muted_st })
-                    }
-                    v.row("tr_r", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
-                        if is_run {
-                            flesh_badge(mut v, th, "br", "RUN", "ok")
-                        } else if is_wait {
-                            flesh_badge(mut v, th, "bw", "WAIT", "warn")
-                        } else if item.settled {
-                            flesh_badge(mut v, th, "bs", "DONE", "muted")
-                        }
-                        if is_sel || is_mobile {
-                            flesh_icon_button(
-                                mut v,
-                                th,
-                                "tfk",
-                                "fork",
-                                "Fork thread",
-                                false,
-                                "ghost",
-                                20.0,
-                                Msg.ForkThread(tid.clone()),
-                            )
-                            flesh_icon_button(
-                                mut v,
-                                th,
-                                "tpn",
-                                "pin",
-                                if item.pinned { "Unpin thread" } else { "Pin thread" },
-                                item.pinned,
-                                "ghost",
-                                20.0,
-                                Msg.OrganizeThread { thread_id: tid.clone(), action: if item.pinned { "unpin" } else { "pin" } },
-                            )
-                            if !is_run {
-                                flesh_icon_button(
-                                    mut v,
-                                    th,
-                                    "tst",
-                                    "check",
-                                    if item.settled { "Reopen thread" } else { "Settle thread" },
-                                    item.settled,
-                                    "ghost",
-                                    20.0,
-                                    Msg.OrganizeThread { thread_id: tid.clone(), action: if item.settled { "unsettle" } else { "settle" } },
-                                )
+            v.col_ix(ti, ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                v.col("tr_card", ui.Box { w: .Fill, gap: 3.0, style: row_st }) { mut v =>
+                    v.on_click(Msg.SelectThread { project_id: proj.id.clone(), thread_id: tid.clone() })
+                    v.row("tr_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                        v.row("tr_l", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                            if is_run {
+                                v.rect("td_r", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: run_dot_st })
+                            } else if is_wait {
+                                v.rect("td_w", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: wait_dot_st })
+                            } else if is_unread {
+                                v.rect("td_u", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: unread_dot_st })
                             }
-                            if !is_default {
+                            if item.pinned {
+                                flesh_inline_icon(mut v, "tpin", "pin", th.fg_primary)
+                            }
+                            v.text_box("tnm", settings_truncate_label(title_lbl, max_chars), .Fill, .Hug, if is_sel { body_st } else { muted_st })
+                        }
+                        v.row("tr_r", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                            if is_run {
+                                flesh_badge(mut v, th, "br", "RUN", "ok")
+                            } else if is_wait {
+                                flesh_badge(mut v, th, "bw", "WAIT", "warn")
+                            } else if item.settled {
+                                flesh_badge(mut v, th, "bs", "DONE", "muted")
+                            }
+                            if is_sel || is_mobile {
                                 flesh_icon_button(
                                     mut v,
                                     th,
-                                    "tar",
-                                    "archive",
-                                    if item.archived { "Unarchive thread" } else { "Archive thread" },
+                                    "tfk",
+                                    "fork",
+                                    "Fork thread",
                                     false,
                                     "ghost",
                                     20.0,
-                                    Msg.OrganizeThread { thread_id: tid.clone(), action: if item.archived { "unarchive" } else { "archive" } },
+                                    Msg.ForkThread(tid.clone()),
+                                )
+                                flesh_icon_button(
+                                    mut v,
+                                    th,
+                                    "tpn",
+                                    "pin",
+                                    if item.pinned { "Unpin thread" } else { "Pin thread" },
+                                    item.pinned,
+                                    "ghost",
+                                    20.0,
+                                    Msg.OrganizeThread { thread_id: tid.clone(), action: if item.pinned { "unpin" } else { "pin" } },
+                                )
+                                if !is_run {
+                                    flesh_icon_button(
+                                        mut v,
+                                        th,
+                                        "tst",
+                                        "check",
+                                        if item.settled { "Reopen thread" } else { "Settle thread" },
+                                        item.settled,
+                                        "ghost",
+                                        20.0,
+                                        Msg.OrganizeThread { thread_id: tid.clone(), action: if item.settled { "unsettle" } else { "settle" } },
+                                    )
+                                }
+                                if !is_default {
+                                    flesh_icon_button(
+                                        mut v,
+                                        th,
+                                        "tar",
+                                        "archive",
+                                        if item.archived { "Unarchive thread" } else { "Archive thread" },
+                                        false,
+                                        "ghost",
+                                        20.0,
+                                        Msg.OrganizeThread { thread_id: tid.clone(), action: if item.archived { "unarchive" } else { "archive" } },
+                                    )
+                                }
+                            }
+                            if !agents.is_empty() {
+                                if agents_run > 0u64 {
+                                    flesh_badge(mut v, th, "tarun", "$agents_run", "accent")
+                                } else {
+                                    v.text("tacnt", "$agents_total", muted_st)
+                                }
+                                flesh_icon_button(
+                                    mut v,
+                                    th,
+                                    "texp",
+                                    if is_exp { "chevron_down" } else { "chevron_right" },
+                                    if is_exp { "Collapse subagents" } else { "Expand subagents" },
+                                    false,
+                                    "ghost",
+                                    22.0,
+                                    Msg.ToggleTreeExpand(tree_key.clone()),
                                 )
                             }
                         }
                     }
-                }
-                if item.isolation == "worktree" || !item.branch.is_empty() {
-                    v.row("tr_br", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
-                        flesh_inline_icon(mut v, "bric", "branch", th.fg_dim)
-                        let br_lbl = if !item.branch.is_empty() { item.branch.clone() } else { "worktree" }
-                        v.text_box("brnm", settings_truncate_label(br_lbl, 24u64), .Fill, .Hug, muted_st)
+                    if item.isolation == "worktree" || !item.branch.is_empty() {
+                        v.row("tr_br", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                            flesh_inline_icon(mut v, "bric", "branch", th.fg_dim)
+                            let br_lbl = if !item.branch.is_empty() { item.branch.clone() } else { "worktree" }
+                            v.text_box("brnm", settings_truncate_label(br_lbl, 24u64), .Fill, .Hug, muted_st)
+                        }
                     }
+                }
+                if is_exp {
+                    draw_agent_tree(s, mut v, th, agents, 1u64, prefix.clone(), is_mobile)
                 }
             }
         }
