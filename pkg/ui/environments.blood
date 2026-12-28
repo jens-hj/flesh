@@ -32,6 +32,86 @@ fn peer_index_in(peers: Vec<flesh.mesh.Peer>, machine_id: str) -> Option<u64> {
     .None
 }
 
+/// Two machines where at least one may use the other. `up` and `down` are access ranks, 0 for none.
+struct AccessPair {
+    /// Rows of the two cards, `top` above `bottom`
+    top: u64
+    bottom: u64
+    /// What the bottom machine may do on the top one, and the other way round
+    up: u64 = 0
+    down: u64 = 0
+    lane: u64 = 0
+}
+
+/// One pair per two linked machines, on lanes that never share a line. Short ones get the inner lanes.
+fn access_pairs(from: Vec<u64>, to: Vec<u64>, rank: Vec<u64>, rows: u64) -> Vec<AccessPair> {
+    let found: Vec<AccessPair> = []
+    for k in 0..from.len() {
+        let top = if from[k] < to[k] { from[k] } else { to[k] }
+        let bottom = if from[k] < to[k] { to[k] } else { from[k] }
+        let at = found.len()
+        for i in 0..found.len() {
+            if found[i].top == top && found[i].bottom == bottom { at = i }
+        }
+        if at == found.len() { found.push(AccessPair { top, bottom }) }
+        if from[k] == top { found[at].down = rank[k] } else { found[at].up = rank[k] }
+    }
+    let out: Vec<AccessPair> = []
+    for span in 1u64..rows {
+        for i in 0..found.len() {
+            let p = found[i].clone()
+            if p.bottom - p.top != span { continue }
+            let lane = 0u64
+            while out.any({ o => o.lane == lane && o.top <= p.bottom && p.top <= o.bottom }) { lane += 1u64 }
+            p.lane = lane
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// The pairs that end at card `row`, from top to bottom, in the order that keeps their lines from crossing.
+fn access_ports(pairs: Vec<AccessPair>, row: u64, rows: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for step in 1u64..row + 1u64 {
+        for i in 0..pairs.len() {
+            if pairs[i].bottom == row && pairs[i].top + step == row { out.push(i) }
+        }
+    }
+    for step in 0u64..rows {
+        for i in 0..pairs.len() {
+            if pairs[i].top == row && pairs[i].bottom + step + 1u64 == rows { out.push(i) }
+        }
+    }
+    out
+}
+
+fn access_port_h(count: u64) -> f32 {
+    if count > 5u64 { 126.0f32 / count.to_f32() } else { 25.0f32 }
+}
+
+/// Where pair `pair` meets card `row`, measured from the middle of the card.
+fn access_port_y(pairs: Vec<AccessPair>, pair: u64, row: u64, rows: u64) -> f32 {
+    let ports = access_ports(pairs, row, rows)
+    for i in 0..ports.len() {
+        if ports[i] == pair {
+            return (i.to_f32() - (ports.len() - 1u64).to_f32() * 0.5f32) * access_port_h(ports.len())
+        }
+    }
+    0.0f32
+}
+
+fn access_short_label(rank: u64) -> str {
+    match rank {
+        0u64 => "No access"
+        1u64 => "Read only"
+        2u64 => "Supervised"
+        3u64 => "Auto-edits"
+        4u64 => "Auto"
+        _ => "Full access"
+    }
+}
+
 fn draw_legend_swatch(mut v: ui.View<Msg>, th: Theme, key: str, color: ui.Color, label: str) {
     let sw_st = v.style(ui.Style { bg: .Some(color), radius: 2.0 })
     let lbl_st = style_muted(mut v, th)
@@ -222,12 +302,38 @@ pub fn draw_environments_tab(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                 }
             }
 
+            let pairs = access_pairs(cross_from, cross_to, cross_tier, filtered.len())
+            let hot_row = filtered.len()
+            let lanes = 1u64
+            for i in 0..pairs.len() {
+                if pairs[i].lane + 1u64 > lanes { lanes = pairs[i].lane + 1u64 }
+            }
+            let lane_gap = if lanes > 5u64 { 60.0f32 / lanes.to_f32() } else { 12.0f32 }
+            let ports_w = if pairs.is_empty() { 0.0f32 } else { 190.0f32 }
+            // The cards give way first, then the routes on the left, then the lines, so nothing leaves the map
+            let wide_lines = 16.0f32 + lanes.to_f32() * lane_gap
+            let space = v.width() - (if s.sidebar_collapsed { 64.0f32 } else { s.sidebar_width }) - (if s.show_settings { 260.0f32 } else { 0.0f32 }) - 90.0f32 - ports_w - 13.0f32
+            let show_lines = !pairs.is_empty() && space - wide_lines >= 380.0f32
+            let lines_w = if show_lines { wide_lines } else { 0.0f32 }
+            let room = space - lines_w
+            let edges_w = if pairs.is_empty() { 210.0f32 } else { 110.0f32 }
+            let show_routes = pairs.is_empty() || room >= 164.0f32 + edges_w + 440.0f32
+            let card_room = if show_routes { room - 164.0f32 - edges_w } else { room }
+            let card_max = if v.width() > 1180.0f32 { 548.0f32 } else { 440.0f32 }
+            let card_w_px = if pairs.is_empty() || card_room > card_max { card_max } else if card_room < 280.0f32 { 280.0f32 } else { card_room }
+
             v.col("map_box", ui.Box { gap: 12.0, style: map_bg }) { mut v =>
                 // Column captions
                 v.row("map_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.text("mh_l", "This app", muted_st)
-                    v.text("mh_m", "Encrypted Routes & Directional Access", muted_st)
-                    v.text("mh_r", "Environments (${filtered.len()})", muted_st)
+                    if pairs.is_empty() {
+                        v.text("mh_l", "This app", muted_st)
+                        v.text("mh_m", "Encrypted Routes & Directional Access", muted_st)
+                        v.text("mh_r", "Environments (${filtered.len()})", muted_st)
+                    } else {
+                        v.text("mh_l", if show_routes { "This app" } else { "Environments (${filtered.len()})" }, muted_st)
+                        if show_routes { v.text("mh_m", "Environments (${filtered.len()})", muted_st) }
+                        v.text("mh_r", "Who may use it", muted_st)
+                    }
                 }
 
                 // Active click-to-link banner (when user clicked + without dragging)
@@ -259,89 +365,90 @@ pub fn draw_environments_tab(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
 
                 // 3-column graph: [This device hub] — [Bezier canvas] — [Unlimited machine cards]
                 v.row("map_stage", ui.Box { w: .Fill, h: .Fixed(graph_h), align: .Center, justify: .Center, gap: 0.0 }) { mut v =>
-                    // Left hub: "This device" pill (boney-white rimmed hub)
-                    let hub_st = v.style(ui.Style {
-                        bg: .Some(th.bg_elevated)
-                        border: .Some(th.border_primary)
-                        border_w: 1.2
-                        radius: 99.0
-                        pad: ui.Insets.xy(16.0, 12.0)
-                    })
-                    let dot_on = style_pulse_dot(mut v, th, true)
-                    v.col("hub_col", ui.Box { w: .Fixed(164.0), h: .Fill, justify: .Center, align: .Center }) { mut v =>
-                        v.row("hub_pill", ui.Box { w: .Fill, align: .Center, justify: .Center, gap: 8.0, style: hub_st }) { mut v =>
-                            v.rect("hd", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot_on })
-                            v.text("hl", "This device", body_st)
+                    if show_routes {
+                        // Left hub: "This device" pill (boney-white rimmed hub)
+                        let hub_st = v.style(ui.Style {
+                            bg: .Some(th.bg_elevated)
+                            border: .Some(th.border_primary)
+                            border_w: 1.2
+                            radius: 99.0
+                            pad: ui.Insets.xy(16.0, 12.0)
+                        })
+                        let dot_on = style_pulse_dot(mut v, th, true)
+                        v.col("hub_col", ui.Box { w: .Fixed(164.0), h: .Fill, justify: .Center, align: .Center }) { mut v =>
+                            v.row("hub_pill", ui.Box { w: .Fill, align: .Center, justify: .Center, gap: 8.0, style: hub_st }) { mut v =>
+                                v.rect("hd", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot_on })
+                                v.text("hl", "This device", body_st)
+                            }
                         }
+
+                        // Center vector canvas: smooth cubic Bezier links + endpoint rings + peer arrows
+                        let canvas_w = edges_w
+                        v.canvas_static("mesh_edges", ui.Size { w: canvas_w, h: graph_h }, { mut ctx =>
+                            let y0 = graph_h * 0.5f32
+                            let p0 = ui.canvas.Pt.new(0.0f32, y0)
+                            let n = peer_statuses.len()
+                            let stride = row_h + row_gap
+                            let total_rows_h = if n == 0u64 { 0.0f32 } else { n.to_f32() * row_h + (n - 1u64).to_f32() * row_gap }
+                            let top_off = if graph_h > total_rows_h { (graph_h - total_rows_h) * 0.5f32 } else { 0.0f32 }
+
+                            for i in 0..n {
+                                let y1 = top_off + i.to_f32() * stride + row_h * 0.5f32
+                                // Stop Bezier cleanly at the left rim of the endpoint ring (never pierce through it)
+                                let p1 = ui.canvas.Pt.new(canvas_w - 8.5f32, y1)
+                                let c1 = ui.canvas.Pt.new(canvas_w * 0.42f32, y0)
+                                let c2 = ui.canvas.Pt.new(canvas_w * 0.58f32, y1)
+                                let st_name = peer_statuses[i].clone()
+                                let is_in_use = st_name == "in_use"
+                                let is_off = st_name == "offline"
+                                let route_col = if is_in_use {
+                                    th.vital
+                                } else if is_off {
+                                    th.border_strong
+                                } else {
+                                    th.accent_text
+                                }
+
+                                if is_in_use {
+                                    // Arterial glow underlay + bright vital line
+                                    ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
+                                        width: 5.0f32
+                                        ink: ui.Color.with_alpha(th.vital, 0.18f32)
+                                    })
+                                    ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
+                                        width: 2.2f32
+                                        ink: route_col
+                                    })
+                                } else if is_off {
+                                    ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
+                                        width: 1.5f32
+                                        ink: route_col
+                                        dash_period: 8.0f32
+                                        dash_duty: 0.45f32
+                                    })
+                                } else {
+                                    ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
+                                        width: 1.7f32
+                                        ink: route_col
+                                    })
+                                }
+
+                                // Endpoint node ring in exact matching route color
+                                ctx.arc(
+                                    ui.canvas.Pt.new(canvas_w - 5.2f32, y1),
+                                    3.0f32,
+                                    0.0f32,
+                                    6.28318f32,
+                                    ui.canvas.StrokeStyle {
+                                        width: 1.9f32
+                                        ink: route_col
+                                    },
+                                )
+                            }
+                        })
                     }
 
-                    // Center vector canvas: smooth cubic Bezier links + endpoint rings + peer arrows
-                    let canvas_w = 210.0f32
-                    v.canvas_static("mesh_edges", ui.Size { w: canvas_w, h: graph_h }, { mut ctx =>
-                        let y0 = graph_h * 0.5f32
-                        let p0 = ui.canvas.Pt.new(0.0f32, y0)
-                        let n = peer_statuses.len()
-                        let stride = row_h + row_gap
-                        let total_rows_h = if n == 0u64 { 0.0f32 } else { n.to_f32() * row_h + (n - 1u64).to_f32() * row_gap }
-                        let top_off = if graph_h > total_rows_h { (graph_h - total_rows_h) * 0.5f32 } else { 0.0f32 }
-
-                        for i in 0..n {
-                            let y1 = top_off + i.to_f32() * stride + row_h * 0.5f32
-                            // Stop Bezier cleanly at the left rim of the endpoint ring (never pierce through it)
-                            let p1 = ui.canvas.Pt.new(canvas_w - 8.5f32, y1)
-                            let c1 = ui.canvas.Pt.new(canvas_w * 0.42f32, y0)
-                            let c2 = ui.canvas.Pt.new(canvas_w * 0.58f32, y1)
-                            let st_name = peer_statuses[i].clone()
-                            let is_in_use = st_name == "in_use"
-                            let is_off = st_name == "offline"
-                            let route_col = if is_in_use {
-                                th.vital
-                            } else if is_off {
-                                th.border_strong
-                            } else {
-                                th.accent_text
-                            }
-
-                            if is_in_use {
-                                // Arterial glow underlay + bright vital line
-                                ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
-                                    width: 5.0f32
-                                    ink: ui.Color.with_alpha(th.vital, 0.18f32)
-                                })
-                                ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
-                                    width: 2.2f32
-                                    ink: route_col
-                                })
-                            } else if is_off {
-                                ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
-                                    width: 1.5f32
-                                    ink: route_col
-                                    dash_period: 8.0f32
-                                    dash_duty: 0.45f32
-                                })
-                            } else {
-                                ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
-                                    width: 1.7f32
-                                    ink: route_col
-                                })
-                            }
-
-                            // Endpoint node ring in exact matching route color
-                            ctx.arc(
-                                ui.canvas.Pt.new(canvas_w - 5.2f32, y1),
-                                3.0f32,
-                                0.0f32,
-                                6.28318f32,
-                                ui.canvas.StrokeStyle {
-                                    width: 1.9f32
-                                    ink: route_col
-                                },
-                            )
-                        }
-                    })
-
                     // Right column: Unlimited machine cards + right-edge live-draggable circular `+` link handle
-                    let card_w_px = if v.width() > 1180.0f32 { 548.0f32 } else { 440.0f32 }
                     let has_multi = s.mesh.peers.len() >= 2u64
                     let col_w_px = if has_multi { card_w_px + 13.0f32 } else { card_w_px }
                     v.col("nodes_col", ui.Box { w: .Fixed(col_w_px), h: .Fill, gap: row_gap, justify: .Center }) { mut v =>
@@ -378,6 +485,8 @@ pub fn draw_environments_tab(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                                 "${p.links_out} links out"
                             }
                             v.stack_ix(i, ui.Box { w: .Fixed(col_w_px), h: .Fixed(row_h) }) { mut v =>
+                                let card_id = v.scope_id()
+                                if v.hover_within(card_id) { hot_row = i }
                                 v.col("ncard", ui.Box { w: .Fixed(card_w_px), h: .Fixed(row_h), gap: 4.0, justify: .SpaceBetween, style: node_st }) { mut v =>
                                     v.row("ntop", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
                                         v.row("nl", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
@@ -387,8 +496,8 @@ pub fn draw_environments_tab(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                                         v.row("nr", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
                                             let ver_lbl = peer_display_version(s, p.machine_id, p.version, p.is_local)
                                             let can_upd = peer_can_self_update(s, p.machine_id, p.version, p.status, p.is_local)
-                                            flesh_badge(mut v, th, "ver", ver_lbl, if can_upd { "warn" } else { "muted" })
-                                            flesh_badge(mut v, th, "tr", p.transport.clone(), if is_active { "ok" } else { "muted" })
+                                            if card_w_px >= 380.0f32 || can_upd { flesh_badge(mut v, th, "ver", ver_lbl, if can_upd { "warn" } else { "muted" }) }
+                                            if card_w_px >= 380.0f32 { flesh_badge(mut v, th, "tr", p.transport.clone(), if is_active { "ok" } else { "muted" }) }
                                             flesh_badge(
                                                 mut v,
                                                 th,
@@ -398,7 +507,7 @@ pub fn draw_environments_tab(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                                             )
                                         }
                                     }
-                                    let os_str = if p.os_arch.is_empty() { "" } else { "${p.os_arch} · " }
+                                    let os_str = if p.os_arch.is_empty() || card_w_px < 380.0f32 { "" } else { "${p.os_arch} · " }
                                     v.col("nmeta_blk", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                                         v.text_box(
                                             "nmeta_ep",
@@ -407,7 +516,7 @@ pub fn draw_environments_tab(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                                             .Hug,
                                             muted_st,
                                         )
-                                        let ag_tail = if p.available_agents.is_empty() {
+                                        let ag_tail = if p.available_agents.is_empty() || card_w_px < 380.0f32 {
                                             ""
                                         } else {
                                             " · ${std.text.join(p.available_agents.clone(), ", ")}"
@@ -502,6 +611,9 @@ pub fn draw_environments_tab(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                                         }
                                     }
                                 }
+
+                                // Without a handler the empty parts of the card do not count as hovered
+                                v.on_input({ move _ev => ui.Reply.Pass })
 
                                 // Live-draggable circular `+` handle perched on the right edge of the machine card
                                 if has_multi {
@@ -601,59 +713,74 @@ pub fn draw_environments_tab(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                         }
                     }
 
-                    // Dedicated right-side canvas for directional peer-to-peer access arrows (keeps left routes uncluttered)
-                    if !cross_from.is_empty() {
-                        let links_canvas_w = 104.0f32
-                        let n_peers_r = filtered.len()
-                        v.canvas_static("peer_links", ui.Size { w: links_canvas_w, h: graph_h }, { mut ctx =>
-                            let stride = row_h + row_gap
-                            let total_rows_h = if n_peers_r == 0u64 { 0.0f32 } else { n_peers_r.to_f32() * row_h + (n_peers_r - 1u64).to_f32() * row_gap }
-                            let top_off = if graph_h > total_rows_h { (graph_h - total_rows_h) * 0.5f32 } else { 0.0f32 }
-                            for k in 0..cross_from.len() {
-                                let fi = cross_from[k]
-                                let ti = cross_to[k]
-                                let tier = cross_tier[k]
-                                let is_ro = tier <= 1u64
-                                let is_full = tier >= 5u64
-                                let yf = top_off + fi.to_f32() * stride + row_h * 0.5f32 + 16.0f32
-                                let yt = top_off + ti.to_f32() * stride + row_h * 0.5f32 - 16.0f32
-                                let x_rail = 26.0f32 + (k % 5u64).to_f32() * 16.0f32
-                                let rad = 8.0f32
-                                let dir_y = if yt > yf { 1.0f32 } else { -1.0f32 }
-                                let arrow_col = if is_full { th.fg_primary } else if is_ro { th.fg_muted } else { th.accent_text }
-                                let link_st = if is_ro {
-                                    ui.canvas.StrokeStyle { width: 1.7f32, ink: arrow_col, caps: 1u32, dash_period: 7.0f32, dash_duty: 0.52f32 }
-                                } else if is_full {
-                                    ui.canvas.StrokeStyle { width: 2.1f32, ink: arrow_col, caps: 1u32 }
-                                } else {
-                                    ui.canvas.StrokeStyle { width: 1.9f32, ink: arrow_col, caps: 1u32 }
+                    // Who may use which machine. An arrow into a card names the machine that may use it and how far it may
+                    // go, and one line per pair leads back to that machine's card.
+                    if !pairs.is_empty() {
+                        let rows = filtered.len()
+                        let name_st = v.style(ui.Style { color: .Some(th.fg_primary), font: ui.Font.sized(11.5, FACE_BODY_MED) })
+                        let off_st = v.style(ui.Style { color: .Some(th.fg_dim), font: ui.Font.sized(11.0, FACE_BODY_REG) })
+                        let ro_st = v.style(ui.Style { color: .Some(th.fg_muted), font: ui.Font.sized(11.0, FACE_BODY_REG) })
+                        let mid_st = v.style(ui.Style { color: .Some(th.accent_text), font: ui.Font.sized(11.0, FACE_BODY_MED) })
+                        let full_st = v.style(ui.Style { color: .Some(th.vital), font: ui.Font.sized(11.0, FACE_BODY_MED) })
+                        v.col("ports_col", ui.Box { w: .Fixed(ports_w), h: .Fill, gap: row_gap, justify: .Center }) { mut v =>
+                            for i in 0..rows {
+                                let ports = access_ports(pairs, i, rows)
+                                let port_h = access_port_h(ports.len())
+                                v.col_ix(i, ui.Box { w: .Fill, h: .Fixed(row_h), justify: .Center }) { mut v =>
+                                    for k in 0..ports.len() {
+                                        let p = pairs[ports[k]].clone()
+                                        let other = if p.top == i { p.bottom } else { p.top }
+                                        let rank = if p.top == i { p.up } else { p.down }
+                                        let ink = if rank == 0u64 { th.fg_dim } else if rank == 1u64 { th.fg_muted } else if rank >= 5u64 { th.vital } else { th.accent_text }
+                                        let cy = port_h * 0.5f32
+                                        v.row_ix(k, ui.Box { w: .Fill, h: .Fixed(port_h), align: .Center, gap: 6.0 }) { mut v =>
+                                            v.canvas_static("arr", ui.Size { w: 20.0f32, h: port_h }, { mut ctx =>
+                                                let st = ui.canvas.StrokeStyle { width: 1.8f32, ink, caps: 1u32 }
+                                                if rank == 0u64 {
+                                                    ctx.line(ui.canvas.Pt.new(14.0f32, cy), ui.canvas.Pt.new(18.0f32, cy), st)
+                                                } else {
+                                                    ctx.line(ui.canvas.Pt.new(4.0f32, cy), ui.canvas.Pt.new(18.0f32, cy), st)
+                                                    ctx.line(ui.canvas.Pt.new(8.5f32, cy - 4.2f32), ui.canvas.Pt.new(4.0f32, cy), st)
+                                                    ctx.line(ui.canvas.Pt.new(8.5f32, cy + 4.2f32), ui.canvas.Pt.new(4.0f32, cy), st)
+                                                }
+                                            })
+                                            let who = settings_truncate_label(filtered[other].hostname.clone(), 14u64)
+                                            let may = access_short_label(rank)
+                                            let who_w = md_text_width(th, who, FACE_BODY_MED, 11.5) + 1.0f32
+                                            let may_w = md_text_width(th, may, FACE_BODY_MED, 11.0) + 1.0f32
+                                            v.text_box("who", who, .Fixed(who_w), .Hug, if rank == 0u64 { off_st } else { name_st })
+                                            v.text_box("may", may, .Fixed(may_w), .Hug, if rank == 0u64 { off_st } else if rank == 1u64 { ro_st } else if rank >= 5u64 { full_st } else { mid_st })
+                                            if show_lines { v.rect("lead", ui.Box { w: .Fill, h: .Fixed(1.5), style: v.style(ui.Style { bg: .Some(if hot_row == i || hot_row == other { th.fg_primary } else { th.border_strong }) }) }) }
+                                        }
+                                    }
                                 }
-                                let head_st = ui.canvas.StrokeStyle { width: 2.0f32, ink: arrow_col, caps: 1u32 }
-                                let dot_st = ui.canvas.StrokeStyle { width: 4.4f32, ink: arrow_col, caps: 1u32 }
-                                // Origin dot at source machine's right edge
-                                ctx.line(ui.canvas.Pt.new(4.0f32, yf), ui.canvas.Pt.new(4.1f32, yf), dot_st)
-                                // Rounded bracket looping cleanly down/up the right margin
-                                ctx.line(ui.canvas.Pt.new(5.0f32, yf), ui.canvas.Pt.new(x_rail - rad, yf), link_st)
-                                ctx.quad_bezier(
-                                    ui.canvas.Pt.new(x_rail - rad, yf),
-                                    ui.canvas.Pt.new(x_rail, yf),
-                                    ui.canvas.Pt.new(x_rail, yf + dir_y * rad),
-                                    link_st,
-                                )
-                                ctx.line(ui.canvas.Pt.new(x_rail, yf + dir_y * rad), ui.canvas.Pt.new(x_rail, yt - dir_y * rad), link_st)
-                                ctx.quad_bezier(
-                                    ui.canvas.Pt.new(x_rail, yt - dir_y * rad),
-                                    ui.canvas.Pt.new(x_rail, yt),
-                                    ui.canvas.Pt.new(x_rail - rad, yt),
-                                    link_st,
-                                )
-                                ctx.line(ui.canvas.Pt.new(x_rail - rad, yt), ui.canvas.Pt.new(5.0f32, yt), link_st)
-                                // Crisp stroke chevron arrowhead pointing left into the target machine
-                                ctx.line(ui.canvas.Pt.new(11.5f32, yt - 4.8f32), ui.canvas.Pt.new(4.0f32, yt), head_st)
-                                ctx.line(ui.canvas.Pt.new(11.5f32, yt + 4.8f32), ui.canvas.Pt.new(4.0f32, yt), head_st)
                             }
-                        })
+                        }
+                        if show_lines {
+                            v.canvas_static("peer_links", ui.Size { w: lines_w, h: graph_h }, { mut ctx =>
+                                let stride = row_h + row_gap
+                                let rows_h = rows.to_f32() * row_h + (rows - 1u64).to_f32() * row_gap
+                                let mid = (graph_h - rows_h) * 0.5f32 + row_h * 0.5f32
+                                let rad = 8.0f32
+                                for k in 0..pairs.len() {
+                                    let p = pairs[k].clone()
+                                    let y0 = mid + p.top.to_f32() * stride + access_port_y(pairs, k, p.top, rows)
+                                    let y1 = mid + p.bottom.to_f32() * stride + access_port_y(pairs, k, p.bottom, rows)
+                                    let x = 12.0f32 + p.lane.to_f32() * lane_gap
+                                    let hot = hot_row == p.top || hot_row == p.bottom
+                                    let st = ui.canvas.StrokeStyle { width: 1.5f32, ink: if hot { th.fg_primary } else { th.border_strong } }
+                                    ctx.line(ui.canvas.Pt.new(0.0f32, y0), ui.canvas.Pt.new(x - rad, y0), st)
+                                    ctx.quad_bezier(ui.canvas.Pt.new(x - rad, y0), ui.canvas.Pt.new(x, y0), ui.canvas.Pt.new(x, y0 + rad), st)
+                                    ctx.line(ui.canvas.Pt.new(x, y0 + rad), ui.canvas.Pt.new(x, y1 - rad), st)
+                                    ctx.quad_bezier(ui.canvas.Pt.new(x, y1 - rad), ui.canvas.Pt.new(x, y1), ui.canvas.Pt.new(x - rad, y1), st)
+                                    ctx.line(ui.canvas.Pt.new(x - rad, y1), ui.canvas.Pt.new(0.0f32, y1), st)
+                                }
+                            })
+                        }
                     }
+                }
+                if !pairs.is_empty() {
+                    v.text_box("arrow_help", if show_lines { "An arrow into a machine shows who may run agents on it, and how freely. Point at a machine to see its lines." } else { "An arrow into a machine shows who may run agents on it, and how freely." }, .Fill, .Hug, muted_st)
                 }
 
                 // Interactive Directional Access Links bar (5-tier segmented control + concentric circular trash button)
@@ -697,7 +824,7 @@ pub fn draw_environments_tab(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                         to_col_w = to_col_w * fit
                     }
                     v.col("access_links_bar", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                        v.text("al_hdr", "DIRECTIONAL ACCESS LINKS", sec_st)
+                        v.text("al_hdr", "WHO MAY USE WHICH MACHINE", sec_st)
                         for li in 0..s.mesh.links.len() {
                             let lk = s.mesh.links[li].clone()
                             let rank = flesh.mesh.mesh_access_rank(lk.access)
@@ -762,9 +889,8 @@ pub fn draw_environments_tab(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                 v.row("map_footer", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
                     v.row("leg", ui.Box { w: .Hug, align: .Center, gap: 14.0 }) { mut v =>
                         draw_legend_swatch(mut v, th, "l_use", th.vital, "In use")
-                        draw_legend_swatch(mut v, th, "l_stb", th.accent_text, "Standby / Read-only")
+                        draw_legend_swatch(mut v, th, "l_stb", th.accent_text, "Standby")
                         draw_legend_swatch(mut v, th, "l_off", th.border_strong, "Offline (dashed)")
-                        draw_legend_swatch(mut v, th, "l_lnk", th.fg_primary, "Full access link")
                     }
                     v.text(
                         "cnt",
