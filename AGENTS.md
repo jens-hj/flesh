@@ -89,7 +89,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   - **Joins:** Strokes stop at ring/shape perimeters, never cross through them.
   - **One metaphor per concept:** Same concept = same glyph everywhere; different concepts never share one (`settings` = sliders, `models` = layers, `environments` = peer mesh, `usage` = pulse).
 - **Sidebar & Composer:**
-  - Left rail shows **Projects** + an icon-only bottom dock (**Feedback**, **Usage**, **Environments**, **Settings**, no text labels). Subagents appear only as an expandable tree under the thread that started them; do **not** add a separate agent list.
+  - Left rail shows **Projects** + an icon-only bottom dock (**Feedback**, **Usage**, **Environments**, **Settings**, no text labels). Subagents appear only as an expandable tree under the thread that started them (`draw_agent_tree`: fixed row height and no gaps, so the lines join up); do **not** add a separate agent list. Archived agents and threads stay hidden until **Show archived**; what an archived agent started moves up to its nearest listed parent (`sidebar_agents`).
   - Agent & Model selectors live in the composer toolbar beneath the input.
   - Keep a **single** primary submit button (`Send` / `Steer`, no separate `Adapt UI` button; agents adapt UI proactively or when asked).
   - Left of input: **Paperclip** (`Attach files`); right of input: **Pen** (`Edit Workspace`).
