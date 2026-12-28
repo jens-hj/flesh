@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 
 const DIR = new URL('../apps/web/ui-web/', import.meta.url)
 const RENDERERS = ['diff', 'file', 'html', 'chart', 'table', 'image', 'terminal']
-const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', ...RENDERERS.map(x => `embeds/${x}.js`)]
+const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', ...RENDERERS.map(x => `embeds/${x}.js`)]
 const CSS = ['embeds.css', 'fleet.css', 'feedback.css']
 const read = file => readFileSync(new URL(file, DIR), 'utf8')
 
@@ -1364,6 +1364,22 @@ test('fleet view: updates reuse elements; narrow widths stack with inline paths'
   view.destroy()
 })
 
+// ------------------------------------------------------------------------------- attached images
+test('attached images: shown whole, never blown up, never taller than the room', async () => {
+  const { zoomHeight, fitRect, mixRect } = await import(new URL('attachments.js', DIR))
+  assert.equal(zoomHeight(308, 87, 780, 360), 87)
+  assert.equal(zoomHeight(1600, 800, 800, 600), 400)
+  assert.equal(zoomHeight(1600, 1200, 800, 360), 360)
+  assert.equal(zoomHeight(0, 0, 800, 360), 0)
+  assert.deepEqual(fitRect([10, 20, 800, 360], 1600, 1200), [10, 20, 480, 360])
+  assert.deepEqual(mixRect([0, 0, 36, 36], [10, 40, 436, 236], 0.5), [5, 20, 236, 136])
+})
+test('attached images: their slots are not taken for embeds', () => {
+  assert.equal(em.isEmbedSlot(0x10010), true)
+  assert.equal(em.isEmbedSlot(em.THUMB_SLOT_BASE + 20), false)
+  assert.equal(em.isEmbedSlot(em.ZOOM_SLOT_BASE + 20), false)
+  assert.equal(em.isEmbedSlot(em.FEEDBACK_SLOT), false)
+})
 test('glyph widths: as many per face as Blood expects', async () => {
   const { textAdvances } = await import(new URL('render.js', DIR))
   const all = textAdvances({ font: '', measureText: () => ({ width: 60 }) })

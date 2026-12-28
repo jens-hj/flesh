@@ -12,6 +12,8 @@
 export const EMBED_SLOT_MIN = 0x10000 // lower slots are layout probes (chat scroll 9001-9003)
 export const FLEET_SLOT = 0xF0001 // owned by fleet.js
 export const FEEDBACK_SLOT = 0xF0002 // owned by feedback.js
+export const THUMB_SLOT_BASE = 0xD0000 // owned by attachments.js, plus the attachment's number
+export const ZOOM_SLOT_BASE = 0xE0000
 const GRACE_MS = 10000
 const TOUCH_SLOP = 8
 const MEASURE_EPS = 2
@@ -30,7 +32,7 @@ export const embedKind = kind => {
   return KIND_ALIASES[k] ?? k
 }
 
-export const isEmbedSlot = id => id >= EMBED_SLOT_MIN && id !== FLEET_SLOT && id !== FEEDBACK_SLOT
+export const isEmbedSlot = id => id >= EMBED_SLOT_MIN && id < THUMB_SLOT_BASE
 export const isEmbedTarget = node => !!node?.closest?.('.flesh-embed, .flesh-fleet, .flesh-feedback')
 
 const px = v => `${Math.round(v * 100) / 100}px`

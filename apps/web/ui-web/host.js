@@ -10,6 +10,7 @@ import { createModifierTracker } from './modifiers.js'
 import { createEmbedHost, isEmbedTarget } from './embeds.js'
 import { createFleetView } from './fleet.js'
 import { createFeedbackView } from './feedback.js'
+import { createAttachmentImages } from './attachments.js'
 
 // Browsers wrap `setTimeout` delays past signed 32-bit int max to 1 ms.
 export const MAX_TIMEOUT_MS = 2_147_483_647
@@ -948,6 +949,7 @@ export async function start(opts = {}) {
   let embedHost = null
   let fleetView = null
   let feedbackView = null
+  let attachedImages = null
   let lastEmbedsRev = -1
   let cachedEmbedDescriptors = []
   let lastFleetRev = -1
@@ -1120,6 +1122,9 @@ export async function start(opts = {}) {
     if (feedbackView && typeof br?.exports?.flesh_feedback_progress === 'function') {
       feedbackView.sync(frame, uiScale, br.exports.flesh_feedback_progress(br.handle) >>> 0, lastClickClient.x)
     }
+    if (attachedImages && typeof br?.exports?.flesh_zoom_progress === 'function') {
+      attachedImages.sync(frame, uiScale, br.exports.flesh_zoom_progress(br.handle) >>> 0)
+    }
   }
   let lastClickClient = {
     x: typeof window !== 'undefined' ? window.innerWidth * 0.72 : 900,
@@ -1213,6 +1218,8 @@ export async function start(opts = {}) {
     fleetView = null
     feedbackView?.destroy()
     feedbackView = null
+    attachedImages?.destroy()
+    attachedImages = null
     mdPrompt?.destroy()
     mdPrompt = null
     sync?.destroy()
@@ -1494,6 +1501,21 @@ export async function start(opts = {}) {
           send(EV.tick, 0, 0, 0)
           window.__fleshOnStep?.()
         },
+      })
+      const attachedLayer = document.createElement('div')
+      attachedLayer.id = 'attached'
+      accessOverlay.before(attachedLayer)
+      attachedImages = createAttachmentImages({
+        container: attachedLayer,
+        apiFetch: embedApiFetch,
+        // Not during the frame that asked for it
+        onHeight: h16 => queueMicrotask(() => {
+          const br = typeof window !== 'undefined' ? window.__fleshWasm : null
+          if (tornDown || ui.dead || typeof br?.exports?.flesh_zoom_height !== 'function') return
+          br.exports.flesh_zoom_height(br.handle, h16)
+          send(EV.tick, 0, 0, 0)
+          window.__fleshOnStep?.()
+        }),
       })
       fleetView = createFleetView({
         container: embedsLayer,

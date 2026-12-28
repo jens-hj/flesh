@@ -99,6 +99,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   - `Enter` steers by default (interrupts active child process group via `cancel_gen` and jumps to front with steering context). `Ctrl+Enter` / `Cmd+Enter` queues FIFO without interrupting.
   - Never run CLI agents synchronously while holding the `Orchestrator` mutex in HTTP handlers — route through the background worker (`orchestrator_submit_message` + `wakeup` sink).
 - **Inline Attachments:** Paperclip picker, window drag-and-drop, and clipboard `paste` upload to `POST /api/attachments/upload` (base64 decoded natively, sanitized filename, 8 MB limit, saved to `~/.cache/flesh/attachments/`). Allow attachment-only sends.
+  - Attached images show a thumbnail in their chip. Clicking it grows the picture inside the composer (`ui-web/attachments.js` draws it, `zoom_step` animates it). No lightbox.
 - **Workspace Edit Mode & Incremental A2UI:**
   - Starter templates are mutable unless curated. In Edit Mode, hover (desktop) or tap (mobile) reveals 4 edge-snapped vector icon buttons: **Lock** (hard-protected in prompt + runtime), **Like** (keep & polish only), **Change** (inserts `@ui[surface:comp] ` into composer; bare ref lets agent decide), **Remove** (instant discard via `POST /api/ui/remove`).
   - Always inject `store_summarize_for_prompt` via `a2ui_system_prompt_with_state` and apply agent updates through `store_apply_with_curation` so agents make targeted edits and cannot drop locked/liked subtrees.
