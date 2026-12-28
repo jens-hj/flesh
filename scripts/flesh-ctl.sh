@@ -100,6 +100,24 @@ build_ui() {
   echo "Updated apps/web/surface.wasm live (zero downtime; refresh browser)."
 }
 
+build_desktop() {
+  [[ "$(uname -s)" == Linux ]] || { echo "ERROR: desktop builds the Linux app only" >&2; exit 1; }
+  local home="${FLESH_HOME:-$HOME/.flesh}" bin="$ROOT/apps/linux-shell/target/release/flesh-desktop"
+  cd "$ROOT"
+  CARGO_TARGET_DIR="$ROOT/apps/linux-shell/target" nix develop .#linux-shell -c \
+    cargo build --release --locked --manifest-path apps/linux-shell/Cargo.toml
+  # The app links to the Nix store: register its libraries so garbage collection keeps them.
+  local roots="$home/desktop-libs" libs
+  mapfile -t libs < <({ ldd "$bin"; cat "$bin"; } | grep -aoE '/nix/store/[a-z0-9]{32}-[A-Za-z0-9+._?=-]+' | sort -u)
+  mkdir -p "$home/bin" "$roots"
+  find "$roots" -maxdepth 1 -type l -name 'lib*' -delete
+  [[ ${#libs[@]} -eq 0 ]] || nix-store --realise "${libs[@]}" --add-root "$roots/lib" >/dev/null
+  # A rename also works while the app is running.
+  install -m755 "$bin" "$home/bin/flesh-desktop.next"
+  mv -f "$home/bin/flesh-desktop.next" "$home/bin/flesh-desktop"
+  echo "Updated $home/bin/flesh-desktop (close and reopen the FLESH window)."
+}
+
 cmd="${1:-status}"
 case "$cmd" in
   start|restart)
@@ -111,6 +129,9 @@ case "$cmd" in
     ;;
   ui)
     build_ui
+    ;;
+  desktop)
+    build_desktop
     ;;
   deploy|update|rebuild)
     build_all
@@ -125,7 +146,7 @@ case "$cmd" in
     tailscale serve status 2>&1 | grep -A2 "${PORT}" || true
     ;;
   *)
-    echo "Usage: $0 {start|stop|restart|ui|deploy|logs|status}" >&2
+    echo "Usage: $0 {start|stop|restart|ui|desktop|deploy|logs|status}" >&2
     exit 2
     ;;
 esac

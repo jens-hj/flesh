@@ -53,6 +53,8 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   `nix run --override-input nixpkgs nixpkgs .#fhs -- -c 'blood check'`
 - **UI-only live update (zero downtime — hot swaps `surface.wasm`):**
   `./scripts/flesh-ctl.sh ui`
+- **Linux desktop app (builds `apps/linux-shell`, installs to `~/.flesh/bin`; reopen the window):**
+  `./scripts/flesh-ctl.sh desktop`
 - **Full live deploy (atomic rebuild of daemon + WASM + systemd restart):**
   `./scripts/flesh-ctl.sh deploy`
 - **Service inspection:**
