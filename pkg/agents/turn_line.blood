@@ -1,0 +1,87 @@
+namespace flesh.agents
+
+/// A message line of the chat log, such as `> [QUEUED] [Claude Code · Opus 5.6] text`.
+@derive(Eq)
+pub struct TurnLine {
+    /// Who wrote it: "@handle", "Scheduled task", … Empty when the user did.
+    pub from: str = ""
+    /// How it was sent, such as "Queued · Claude Code · Opus 5.6"
+    pub meta: str = ""
+    pub body: str = ""
+}
+
+fn text_after(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..s.len()].trim()) } else { .None }
+}
+
+/// Splits `s` before and after the first `sep`.
+fn split_first(s: str, sep: str) -> Option<(str, str)> {
+    let at = try { s.find(sep)? } catch { NotFound { .. } => return .None }
+    .Some((s[0u64..at].trim(), s[at + sep.len()..s.len()].trim()))
+}
+
+/// Reads the header that everything not typed by the user starts with. `.None` for the user's own text.
+fn read_sender(text: str) -> Option<TurnLine> {
+    if text_after(text, "[Result from subagent @") is .Some(rest) {
+        let (head, body) = split_first(rest, "]: ")?
+        let handle = match split_first(head, " (") {
+            .Some((name, _)) => name
+            .None => head
+        }
+        return if handle.is_empty() { .None } else { .Some(TurnLine { from: "@$handle", meta: "Result", body }) }
+    }
+    if text_after(text, "[Message from @") is .Some(rest) {
+        let (handle, body) = split_first(rest, "]: ")?
+        return if handle.is_empty() || handle.lower() == "user" { .None } else { .Some(TurnLine { from: "@$handle", meta: "Message", body }) }
+    }
+    if text_after(text, "[Scheduled task '") is .Some(rest) {
+        let (head, body) = split_first(rest, "]: ")?
+        let title = match split_first(head, "' (") {
+            .Some((name, _)) => name
+            .None => head
+        }
+        return .Some(TurnLine { from: "Scheduled task", meta: title, body })
+    }
+    if text_after(text, "[System event from ") is .Some(rest) {
+        let (name, body) = split_first(rest, "] ")?
+        return .Some(TurnLine { from: name, meta: "System event", body })
+    }
+    if text_after(text, "[Goal Mode · ") is .Some(rest) {
+        let (round, body) = split_first(rest, "] ")?
+        return .Some(TurnLine { from: "Goal mode", meta: round, body })
+    }
+    .None
+}
+
+/// Reads a chat log line that carries a message. `.None` for anything else, such as an agent's reply.
+pub fn read_turn_line(line: str) -> Option<TurnLine> {
+    let trimmed = line.trim()
+    let tags: Vec<str> = []
+    let is_turn = trimmed.starts_with("> ")
+    let rest = if is_turn { trimmed[2u64..trimmed.len()].trim() } else if trimmed.starts_with(">> [") { trimmed[3u64..trimmed.len()].trim() } else if trimmed.starts_with("+ [") { trimmed[2u64..trimmed.len()].trim() } else { trimmed.clone() }
+    for (tag, label) in [("[STEER] ", "Steered"), ("[QUEUED] ", "Queued"), ("[FORCE SEND] ", "Force sent")] {
+        if text_after(rest, tag) is .Some(after) {
+            tags.push(label.clone())
+            rest = after
+            break
+        }
+    }
+    // Only a started turn names the harness and model, always right here and with a dot between
+    if is_turn && rest.starts_with("[") && read_sender(rest).is_none() {
+        if split_first(rest, "] ") is .Some((vessel, after)) && vessel.contains(" · ") {
+            tags.push(vessel[1u64..vessel.len()].trim())
+            rest = after
+        }
+    }
+    if read_sender(rest) is .Some(sent) {
+        if !tags.is_empty() { sent.meta = "${sent.meta} · ${std.text.join(tags, " · ")}" }
+        return .Some(sent)
+    }
+    if is_turn && trimmed.starts_with("> [") { .Some(TurnLine { meta: std.text.join(tags, " · "), body: rest }) } else { .None }
+}
+
+/// A note that a message joined the queue. The queue tray shows it until it is sent, and then it gets its own line.
+pub fn is_queue_note(line: str) -> bool {
+    let trimmed = line.trim()
+    trimmed.starts_with("+ QUEUED (#") || trimmed.starts_with("+ QUEUED [from @")
+}

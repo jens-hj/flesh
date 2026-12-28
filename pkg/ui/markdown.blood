@@ -1163,51 +1163,10 @@ fn flesh_msg_chevron(mut v: ui.View<Msg>, th: Theme, key: str, expanded: bool) {
     })
 }
 
-/// Detects agent-to-agent messages in workspace or subagent transcripts and returns
-/// `.Some((author_handle, meta_tag, body))`. User messages return `.None`.
+/// `.Some((author, meta, body))` for a message that the user did not write, such as an agent's result.
 fn md_extract_agent_msg(trimmed: str) -> Option<(str, str, str)> {
-    // 1. `[Result from subagent @handle (id)]: body`
-    if trimmed.starts_with("[Result from subagent @") {
-        let end_b = try { trimmed.find("]: ")? } catch { NotFound { .. } => return .None }
-        let hdr = trimmed[23u64..end_b].clone()
-        let sp = hdr.find(" ") ?? hdr.len()
-        let author = hdr[0u64..sp].trim()
-        let body = trimmed[end_b + 3u64..trimmed.len()].trim()
-        if !author.is_empty() {
-            return .Some(("@$author", "Result", body))
-        }
-    }
-
-    // 2. `[Message from @sender]: body` (optionally prefixed by `> [Agent · Model] `, `>> [STEER] `, `+ [QUEUED] `, `>> [FORCE SEND] `, `> `)
-    let marker = "[Message from @"
-    if trimmed.contains(marker) {
-        let m_pos = try { trimmed.find(marker)? } catch { NotFound { .. } => return .None }
-        let after_at = m_pos + marker.len()
-        let rest = trimmed[after_at..trimmed.len()].clone()
-        let end_rel = try { rest.find("]: ")? } catch { NotFound { .. } => return .None }
-        let sender = rest[0u64..end_rel].trim()
-        if sender.is_empty() || sender.lower() == "user" {
-            return .None
-        }
-        let body = rest[end_rel + 3u64..rest.len()].trim()
-        let meta = if trimmed.starts_with(">> [FORCE SEND]") {
-            "Force Sent"
-        } else if trimmed.starts_with(">> [STEER]") {
-            "Steered"
-        } else if trimmed.starts_with("+ [QUEUED]") {
-            "Queued"
-        } else if trimmed.starts_with("> [") {
-            if md_find_str(trimmed, "] ", 3u64) is .Some(eb) && eb < m_pos {
-                trimmed[3u64..eb].clone()
-            } else {
-                "Agent message"
-            }
-        } else {
-            "Agent message"
-        }
-        return .Some(("@$sender", meta, body))
-    }
-    .None
+    let turn = flesh.agents.read_turn_line(trimmed)?
+    if turn.from.is_empty() { .None } else { .Some((turn.from, turn.meta, turn.body)) }
 }
 
 fn md_single_line_preview(s: str, max_chars: u64) -> str {
@@ -1293,6 +1252,11 @@ pub fn flesh_render_chat_stream_full(
                 let ln = lines[i].clone()
                 let trimmed = ln.trim()
 
+                if flesh.agents.is_queue_note(trimmed) {
+                    i += 1u64
+                    continue
+                }
+
                 // Agent-to-agent messages: show author badge + collapsed pill by default (click to expand)
                 if md_extract_agent_msg(trimmed) is .Some((author, meta, body)) {
                     let mkey = "${key}_am_${turn_ix}"
@@ -1358,18 +1322,13 @@ pub fn flesh_render_chat_stream_full(
 
                 // User message: `> [Agent · Model] prompt...`
                 if trimmed.starts_with("> [") {
-                    let header = "YOU"
-                    let body = trimmed[2u64..trimmed.len()].clone()
-                    if md_find_str(trimmed, "] ", 3u64) is .Some(end_br) {
-                        header = trimmed[3u64..end_br].clone()
-                        body = trimmed[end_br + 2u64..trimmed.len()].clone()
-                    }
+                    let turn = flesh.agents.read_turn_line(trimmed) ?? flesh.agents.TurnLine { body: trimmed.clone() }
                     v.col("usr_${turn_ix}", ui.Box { w: .Fill, gap: 6.0, style: user_card_st }) { mut v =>
                         v.row("uh", ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
                             flesh_badge(mut v, th, "ub", "YOU", "bone")
-                            v.text("um", header, meta_st)
+                            v.text("um", turn.meta, meta_st)
                         }
-                        flesh_render_markdown(mut v, th, "umd", body, max_w - 28.0f32)
+                        flesh_render_markdown(mut v, th, "umd", turn.body, max_w - 28.0f32)
                     }
                     i += 1u64
                     turn_ix += 1u64
@@ -1393,7 +1352,7 @@ pub fn flesh_render_chat_stream_full(
                 i += 1u64
                 while i < lines.len() {
                     let peek = lines[i].trim()
-                    if md_extract_agent_msg(peek).is_some() {
+                    if md_extract_agent_msg(peek).is_some() || flesh.agents.is_queue_note(peek) {
                         break
                     }
                     if peek.starts_with(">> DISPATCH ") || peek.starts_with(">> STEER ") || peek.starts_with("> [") {
