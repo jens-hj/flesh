@@ -1,0 +1,126 @@
+namespace flesh.ui
+
+// The card above the composer with messages that FLESH will send later.
+
+fn two_digits(n: u64) -> str { if n < 10u64 { "0$n" } else { "$n" } }
+
+/// "28 Dec 19:54", in the user's own time once the page said which one that is, else in UTC.
+fn clock_label(s: FleshState, unix: u64) -> str {
+    let known = s.clock_unix > 0u64
+    let t = unix.to_i64() + (if known { s.clock_offset_min * 60i64 } else { 0i64 })
+    if t < 0i64 || t / 86400i64 > 2000000i64 { return "" }
+    let time = "${two_digits((t % 86400i64 / 3600i64).to_u64())}:${two_digits((t % 3600i64 / 60i64).to_u64())}"
+    let months: Vec<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let d = std.time.civil_from_days(t / 86400i64)
+    "${d.day.to_u64()} ${months[(d.month.to_u64() + 11u64) % 12u64]} $time${if known { "" } else { " UTC" }}"
+}
+
+fn span_label(sec: u64) -> str {
+    if sec < 90u64 { "$sec s" }
+    else if sec < 5400u64 { "${(sec + 30u64) / 60u64} min" }
+    else if sec < 129600u64 { "${(sec + 1800u64) / 3600u64} h" }
+    else { "${(sec + 43200u64) / 86400u64} days" }
+}
+
+/// "Today 19:40 · in 2 min"
+fn schedule_when(s: FleshState, unix: u64) -> str {
+    let at = clock_label(s, unix)
+    if s.clock_unix == 0u64 { return at }
+    let off = s.clock_offset_min * 60i64
+    let days = (unix.to_i64() + off) / 86400i64 - (s.clock_unix.to_i64() + off) / 86400i64
+    let day = if days == 0i64 { "Today ${at[at.len() - 5u64..at.len()]}" } else if days == 1i64 { "Tomorrow ${at[at.len() - 5u64..at.len()]}" } else { at }
+    if unix <= s.clock_unix + 20u64 { "$day · any moment" } else { "$day · in ${span_label(unix - s.clock_unix)}" }
+}
+
+fn schedule_repeats(sc: flesh.agents.ScheduledTask) -> str {
+    let base = if sc.kind == "cron" { "Repeats on the timetable ${sc.cron_expr} (UTC)" } else if sc.kind == "interval" { "Repeats every ${span_label(sc.interval_sec)}" } else { "Happens once" }
+    if sc.kind != "once" && sc.max_runs > 0u64 { "$base, ${sc.run_count} of ${sc.max_runs} done" } else { base }
+}
+
+fn schedule_author(sc: flesh.agents.ScheduledTask) -> str {
+    match sc.created_by {
+        "" | "agent" | "workspace" => "Set by an agent"
+        "user" | "owner" => "Set by you"
+        _ => "Set by ${if sc.created_by.starts_with("@") { "" } else { "@" }}${sc.created_by}"
+    }
+}
+
+/// Who gets the message, and where.
+fn schedule_receiver(s: FleshState, sc: flesh.agents.ScheduledTask, short: bool) -> str {
+    if !flesh.agents.is_workspace_target(sc.target_agent) { return if sc.target_agent.starts_with("@") { sc.target_agent.clone() } else { "@${sc.target_agent}" } }
+    let who = provider_name(s.orch, if sc.provider_id.is_empty() { flesh.agents.orchestrator_active_provider_id(s.orch) } else { sc.provider_id.clone() }, true)
+    let elsewhere = sc.project_id != flesh.agents.orchestrator_active_profile(s.orch).id
+    let place = if elsewhere { for p in s.orch.projects { if p.id == sc.project_id { break " of ${p.name}" } } else { "" } } else { "" }
+    if short && place.is_empty() { who } else { "$who in the main chat$place" }
+}
+
+/// Moves the unfolding card by `dt` ms. True while it still moves.
+pub fn schedule_step(mut s: FleshState, dt: f32) -> bool {
+    let (next, moving) = remote_step_panel(s.sched_open_t, s.sched_open, dt, 190.0f32, 140.0f32)
+    s.sched_open_t = next
+    moving
+}
+
+fn draw_schedules(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobile: bool, width: f32, list: Vec<flesh.agents.ScheduledTask>) {
+    let pad = 6.0f32
+    let inner = 7.0f32
+    let card_st = v.style(ui.Style {
+        bg: .Some(th.bg_overlay)
+        border: .Some(th.border)
+        border_w: 1.0
+        radius: radius_around(inner, pad)
+        pad: ui.Insets.all(pad)
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.with_alpha(th.bg_elevated, 0.0f32))
+        hover_bg: .Some(ui.Color.with_alpha(th.fg_primary, 0.05f32))
+        pressed_bg: .Some(ui.Color.with_alpha(th.fg_primary, 0.09f32))
+        radius: inner
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    let msg_st = v.style(ui.Style { bg: .Some(th.bg_code), border: .Some(th.border_soft), border_w: 1.0, radius: inner, pad: ui.Insets.all(10.0) })
+    let title_st = v.style(ui.Style { color: .Some(th.fg_primary), font: ui.Font.sized(13.0, FACE_BODY_MED) })
+    let when_st = v.style(ui.Style { color: .Some(th.fg_primary), font: ui.Font.sized(12.0, FACE_BODY_REG) })
+    let muted_st = style_muted(mut v, th)
+    v.col("sched_strip", ui.Box { w: .Fill, gap: 2.0, style: card_st }) { mut v =>
+        for si in 0..list.len() {
+            let sc = list[si].clone()
+            let is_this = s.sched_open_id == sc.id
+            let when = schedule_when(s, sc.next_run_unix)
+            v.col("sch_${sc.id}", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.row("top", ui.Box { w: .Fill, align: .Start, gap: 6.0 }) { mut v =>
+                    v.row("what", ui.Box { w: .Fill, align: .Start, gap: 9.0, style: row_st }) { mut v =>
+                        v.on_click(Msg.ToggleSchedule(sc.id.clone()))
+                        v.describe(0u8, "Show what this scheduled message says")
+                        v.row("ic", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center }) { mut v => flesh_inline_icon(mut v, "i", "clock", th.fg_muted) }
+                        v.col("txt", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                            v.row("l1", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                                flesh_cut_line(mut v, "t", sc.title, 20.0f32, title_st)
+                                if !is_mobile { v.text("w", when, when_st) }
+                                act_small_chevron(mut v, th, "c", is_this && s.sched_open)
+                            }
+                            if is_mobile { flesh_cut_line(mut v, "w2", when, 18.0f32, when_st) }
+                            flesh_cut_line(mut v, "l2", if is_mobile { "Then tells ${schedule_receiver(s, sc, true)}: ${sc.prompt}" } else { "Then ${schedule_receiver(s, sc, false)} gets this message: ${sc.prompt}" }, 18.0f32, muted_st)
+                        }
+                    }
+                    // As high as the title line with its padding, so both share one centre line
+                    v.row("x", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center }) { mut v =>
+                        flesh_flat_button(mut v, th, "sch_x", "Cancel", false, Msg.CancelSchedule(sc.id.clone()))
+                    }
+                }
+                if is_this && (s.sched_open || s.sched_open_t > 0.006f32) {
+                    flesh_anim_reveal(mut v, "more", s.sched_open_t, s.sched_open, 230.0f32, false) { mut v, _e =>
+                        v.col("mb", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                            v.row("about", ui.Box { w: .Fill, pad: ui.Insets { top: 0.0, bottom: 0.0, left: 31.0, right: 8.0 } }) { mut v =>
+                                flesh_cut_line(mut v, "a", "${schedule_repeats(sc)} · ${schedule_author(sc)} · The full message:", 18.0f32, muted_st)
+                            }
+                            v.scroll("msg", ui.Box { w: .Fill, h: .Hug, max_h: 180.0, style: msg_st }) { mut v =>
+                                flesh_render_markdown(mut v, th, "m", sc.prompt, width - 40.0f32)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,62 @@
+namespace flesh.daemon
+
+/// Routes that change the messages waiting in a chat. `?thread=` names the chat; without it they mean the main one.
+fn changes_queue(rid: u32) -> bool {
+    rid==ROUTE_QUEUE_EDIT || rid==ROUTE_QUEUE_PROMOTE || rid==ROUTE_QUEUE_REMOVE || rid==ROUTE_QUEUE_REORDER
+        || rid==ROUTE_QUEUE_MERGE || rid==ROUTE_QUEUE_CANCEL_MANY || rid==ROUTE_QUEUE_FORCE_SEND
+}
+
+/// The same for an extra thread, whose queue is in the database. Runs the main chat's own functions on a copy and
+/// writes the outcome back.
+fn change_thread_queue(c: DbCommand, state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, now: i64) -> DbReply needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let id = arg(c.args,"thread_id")
+    let .Some(t) = flesh.store.Thread.find(id)? else { return db_error(404,"unknown thread") }
+    if t.kind!="main" || id.starts_with("main/") { return db_error(400,"use the workspace or agent queue") }
+    let body = flesh.a2ui.json_encode_val(c.args)
+    let o = std.sync.Shared.with_mutex(state,{ current => current.clone() })
+    let rows = flesh.store.queue(id)?.filter { q => q.state=="queued" }
+    o.message_queue = []
+    for row in rows { o.message_queue.push(std.json.decode<flesh.agents.QueuedMessage>(row.message_json) ?? fail sql.Error.Decode) }
+    let before = o.message_queue.clone()
+    o.next_queue_id = sql.scalar<i64>("SELECT coalesce(max(rowid),0)+1 FROM queue_items",[])?.to_u64()
+    for m in before { o.next_queue_id = std.num.max(o.next_queue_id,m.id+1) }
+    let active = sql"SELECT id FROM runs WHERE thread_id=$id AND status='running'".scalar_opt<str>()? ?? ""
+    o.is_running = !active.is_empty()
+    o.active_job_project_id = t.project_id.clone()
+    o.active_prompt = ""
+    let interrupt = false
+    if c.route==ROUTE_QUEUE_EDIT {
+        let req = std.json.decode<flesh.agents.QueueEditReq>(body) ?? return db_error(400,"expected a message id and its new text")
+        if flesh.agents.orchestrator_edit_queued(mut o,req,arg(c.args,"typed_by")) is .Err(reason) {
+            return db_error(if reason==flesh.agents.QUEUE_EDIT_LATE { 409 } else { 403 },reason)
+        }
+    } else if c.route==ROUTE_QUEUE_PROMOTE || c.route==ROUTE_QUEUE_REMOVE {
+        let req = std.json.decode<flesh.agents.QueueItemReq>(body) ?? return db_error(400,"expected a message id")
+        if c.route==ROUTE_QUEUE_REMOVE { let _ = flesh.agents.orchestrator_remove_queued(mut o,req.id) }
+        else { interrupt = flesh.agents.orchestrator_promote_queued(mut o,req.id).interrupt_active }
+    } else {
+        let req = std.json.decode<flesh.agents.QueueIdsReq>(body) ?? return db_error(400,"expected message ids")
+        if c.route==ROUTE_QUEUE_REORDER { let _ = flesh.agents.orchestrator_reorder_queued(mut o,req.ids) }
+        else if c.route==ROUTE_QUEUE_CANCEL_MANY { let _ = flesh.agents.orchestrator_cancel_queued_many(mut o,req.ids) }
+        else if c.route==ROUTE_QUEUE_MERGE { let _ = flesh.agents.orchestrator_merge_queued(mut o,req.ids,req.separator) }
+        else { interrupt = flesh.agents.orchestrator_force_send_queued(mut o,req.ids).interrupt_active }
+    }
+    for i in 0..rows.len() {
+        let mid = before[i].id
+        if !(o.message_queue.any { m => m.id==mid }) { let _ = sql"DELETE FROM queue_items WHERE id=${rows[i].id}".exec()? }
+    }
+    for i in 0..o.message_queue.len() {
+        let m = o.message_queue[i].clone()
+        let (text,mode,pos) = (std.json.encode(m),m.mode.clone(),i.to_i64()+1)
+        let known = for r in 0..rows.len() { if before[r].id==m.id { break rows[r].id.clone() } } else { "" }
+        if known.is_empty() {
+            let _ = flesh.store.QueueItem.insert(flesh.store.QueueItem { id: db_uuid()?, thread_id: id.clone(), message_json: text, mode, position: pos, created_at: now })?
+        } else {
+            let _ = sql"UPDATE queue_items SET message_json=$text,mode=$mode,position=$pos WHERE id=$known".exec()?
+        }
+    }
+    if o.message_queue.is_empty() { let _ = sql"UPDATE threads SET status='idle' WHERE id=$id AND status='queued'".exec()? }
+    let out = thread_result(flesh.store.Thread.find(id)? ?? fail sql.Error.NotFound)
+    if interrupt { out.interrupt = active }
+    out
+}

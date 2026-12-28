@@ -2,7 +2,7 @@ import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE, QUAD, QUA
 import { bindEditor } from './editor.js'
 import { openWindow } from './window.js'
 import { load, renderer, setFontStacks, forgetTextWidths, textAdvances } from './render.js'
-import { createMarkdownPromptOverlay, isPromptControl } from './md_editor.js'
+import { createMarkdownPromptOverlay, isPromptControl, isPromptLabel } from './md_editor.js'
 import { createTextSelectionOverlay } from './selection.js'
 import { createBloodFluid } from './blood_fluid.js'
 import { createRadialOverlay } from './radial_overlay.js'
@@ -2007,8 +2007,7 @@ export async function start(opts = {}) {
       const active = document.activeElement
       if (!active || !isTextTarget(active) || !inSurface(active)) return false
       if (active.classList?.contains('flesh-md-area')) return true
-      const lbl = active.getAttribute?.('aria-label') || active.placeholder || ''
-      return lbl.startsWith('Ask ') || lbl.startsWith('Steer ')
+      return isPromptLabel(active.getAttribute?.('aria-label') || active.placeholder)
     }
     const tickMorph = now => {
       morphRaf = 0

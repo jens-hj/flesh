@@ -2870,7 +2870,6 @@ pub fn orchestrator_save_attachment(mut o: Orchestrator, req: UploadAttachmentRe
         is_image: is_img
         text_preview: preview
     }
-    o.logs.push("+ Attached ${att.name} (${format_byte_size(att.size)}) -> ${att.path}")
     .Ok(move att)
 }
 
@@ -2962,6 +2961,11 @@ priv fn enqueue_followup(mut o: Orchestrator, project_id: str, provider_id: str,
     if !o.is_running { o.queue_paused = false }
 }
 
+/// What a message without words asks for.
+fn text_or_default(text: str, citations: Vec<CitationRef>) -> str {
+    if !text.is_empty() { text.clone() } else if !citations.is_empty() { "Address or explain the cited excerpt(s)." } else { "Inspect the attached file(s)." }
+}
+
 pub fn orchestrator_submit_message(mut o: Orchestrator, req: PromptReq) -> SubmitOutcome needs { std.sys.Fs, AgentRunner } {
     orchestrator_submit_capped(mut o, req, "full-access")
 }
@@ -2980,22 +2984,14 @@ pub fn restricted_prompt_allowed(o: Orchestrator, req: PromptReq) -> bool {
     }
 }
 
-pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: str) -> SubmitOutcome needs { std.sys.Fs, AgentRunner } {
+pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: str, typed_by: str = "") -> SubmitOutcome needs { std.sys.Fs, AgentRunner } {
     let restricted = ceiling != "full-access"
     if restricted && !restricted_prompt_allowed(o, req) { return SubmitOutcome { handled_sync: true } }
     let trimmed = req.prompt.trim()
     if trimmed.is_empty() && req.attachments.is_empty() && req.citations.is_empty() {
         return SubmitOutcome { handled_sync: true }
     }
-    let effective_text = if trimmed.is_empty() {
-        if !req.citations.is_empty() {
-            "Address or explain the cited excerpt(s)."
-        } else {
-            "Inspect the attached file(s)."
-        }
-    } else {
-        trimmed.clone()
-    }
+    let effective_text = text_or_default(trimmed, req.citations)
     let is_agent_switch = req.attachments.is_empty() && parse_prompt_directive(effective_text) is PromptDirective.Agent { .. }
     let def = if is_agent_switch {
         provider_or_placeholder(o, "")
@@ -3031,7 +3027,7 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
                     from_id: ""
                     from_handle: "user"
                     mode: if is_q { "queue" } else { "steer" }
-                })
+                }, typed_by)
                 match res {
                     // The subagent stops through its own `cancel_gen`; the workspace turn keeps running
                     .Ok(_) => return SubmitOutcome { handled_sync: false, interrupt_active: false, wake_worker: true, job_id: o.next_queue_id }
@@ -3082,6 +3078,7 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
         agent: def.id.clone()
         model: model.clone()
         mode: if is_queue { "queue" } else { "steer" }
+        typed_by: typed_by.clone()
         prev_prompt: if !is_queue && o.is_running && project_id == o.active_job_project_id { o.active_prompt.clone() } else { "" }
         attachments: req.attachments.clone()
         citations: req.citations.clone()
@@ -3257,6 +3254,29 @@ pub fn orchestrator_cancel_queued_many(mut o: Orchestrator, ids: Vec<u64>) -> u6
     removed
 }
 
+pub const QUEUE_EDIT_LATE: str = "This message was already sent"
+
+/// Changes a waiting message and keeps its place. `who` must be the person who typed it.
+pub fn orchestrator_edit_queued(mut o: Orchestrator, req: QueueEditReq, who: str) -> Result<(), str> {
+    let text = req.prompt.trim()
+    if text.is_empty() && req.attachments.is_empty() && req.citations.is_empty() { return .Err("Write something, or remove the message") }
+    for i in 0..o.message_queue.len() {
+        let old = o.message_queue[i].clone()
+        if old.id != req.id { continue }
+        if who.is_empty() || old.typed_by != who { return .Err("Only the person who wrote this message can change it") }
+        let prompt = text_or_default(text, req.citations)
+        // The new text must pass the same check as a new message with this access
+        if old.permission_ceiling != "full-access" && !restricted_prompt_allowed(o, PromptReq { prompt: prompt.clone(), agent: old.agent.clone(), model: old.model.clone() }) {
+            return .Err("Full access required for this prompt")
+        }
+        o.message_queue[i].prompt = prompt
+        o.message_queue[i].attachments = req.attachments.clone()
+        o.message_queue[i].citations = req.citations.clone()
+        return .Ok(())
+    }
+    .Err(QUEUE_EDIT_LATE)
+}
+
 /// Atomically merges 2+ queued messages (in the exact order of `ids`) into a single
 /// queued message positioned at the earliest selected slot.
 pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: str) -> Option<QueuedMessage> {
@@ -3285,8 +3305,10 @@ pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: 
     let all_cits: Vec<CitationRef> = []
     let base = picked[0].clone()
     let same_author = true
+    let typed_by = base.typed_by.clone()
     let ceiling = "full-access"
     for pi in 0..picked.len() {
+        if picked[pi].typed_by != typed_by { typed_by = "" }
         if picked[pi].private_delivery || picked[pi].project_id != base.project_id { return .None }
         ceiling = clamp_permission_mode(ceiling, picked[pi].permission_ceiling)
         let m = picked[pi].clone()
@@ -3309,6 +3331,7 @@ pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: 
         model: base.model
         mode: "queue"
         from_handle: if same_author { base.from_handle } else { "user" }
+        typed_by
         prev_prompt: ""
         attachments: move all_atts
         citations: move all_cits

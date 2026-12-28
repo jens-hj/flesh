@@ -58,6 +58,7 @@ fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_post_route(mut b, "/api/agent/queue/promote", ROUTE_QUEUE_PROMOTE)?
         add_post_route(mut b, "/api/agent/queue/remove", ROUTE_QUEUE_REMOVE)?
         add_post_route(mut b, "/api/agent/queue/resume", ROUTE_QUEUE_RESUME)?
+        add_post_route(mut b, "/api/agent/queue/edit", ROUTE_QUEUE_EDIT)?
         add_post_route(mut b, "/api/agent/queue/reorder", ROUTE_QUEUE_REORDER)?
         add_post_route(mut b, "/api/agent/queue/merge", ROUTE_QUEUE_MERGE)?
         add_post_route(mut b, "/api/agent/queue/cancel", ROUTE_QUEUE_CANCEL_MANY)?
@@ -354,7 +355,8 @@ fn dispatch(
         let thread_id = if rid==ROUTE_PROMPT || rid==ROUTE_CANCEL {
             let raw = std.json.Cursor.new(req.body_bytes())
             try { raw.field("thread_id")?.as_str()? } catch { _ => arg(query_args(req),"thread") }
-        } else if rid==ROUTE_ACTION || rid==ROUTE_MUTATE { arg(query_args(req),"thread") } else { "" }
+        } else if rid==ROUTE_ACTION || rid==ROUTE_MUTATE || changes_queue(rid) { arg(query_args(req),"thread") } else { "" }
+        let typed_by = if caller.run_id!=0 { "" } else if is_peer { peer_id.clone() } else { "owner" }
         if rid>=ROUTE_REGISTRY && rid<=ROUTE_SERVERS_TEST {
             return manager_route(state,req,rid,base_env)
         }
@@ -365,7 +367,7 @@ fn dispatch(
         }
         let in_thread = !thread_id.is_empty() && !thread_id.starts_with("main/")
         if in_thread && is_peer && flesh.mesh.mesh_access_rank(access)<5 { return db_response(db_error(403,"full access required")) }
-        let targeted = in_thread && (rid==ROUTE_PROMPT || rid==ROUTE_CANCEL)
+        let targeted = in_thread && (rid==ROUTE_PROMPT || rid==ROUTE_CANCEL || changes_queue(rid))
         let receipted = method_str=="POST" && (rid==ROUTE_THREAD_CREATE || rid==ROUTE_THREAD_FORK || rid==ROUTE_THREAD_ORGANIZE
             || rid==ROUTE_PROMPT || rid==ROUTE_CANCEL || rid==ROUTE_UI_PREF || rid==ROUTE_UI_REMOVE || rid==ROUTE_UI_TEMPLATE
             || rid==ROUTE_GOAL_SET || rid==ROUTE_GOAL_CLEAR || rid==ROUTE_SCHEDULES_CREATE || rid==ROUTE_SCHEDULES_CANCEL
@@ -384,7 +386,10 @@ fn dispatch(
             if rid==ROUTE_THREADS && is_peer && flesh.mesh.mesh_access_rank(access)<5 && !arg(a,"q").is_empty() {
                 return db_response(db_error(403,"message search requires full access"))
             }
-            if targeted { a = flesh.a2ui.json_obj_set(move a,"thread_id",.Str(thread_id.clone())) }
+            if targeted {
+                a = flesh.a2ui.json_obj_set(move a,"thread_id",.Str(thread_id.clone()))
+                a = flesh.a2ui.json_obj_set(move a,"typed_by",.Str(typed_by.clone()))
+            }
             let archive = if rid==ROUTE_THREAD_ORGANIZE && arg(a,"action")=="archive" { arg(a,"thread_id") } else { "" }
             let cmd = DbCommand { receipt, route: rid, args: a, op: if is_peer && flesh.mesh.mesh_access_rank(access)<5 { "redacted" } else { "" } }
             let result = Store.call(move cmd)
@@ -415,9 +420,9 @@ fn dispatch(
         let local = pending.sink()
         defer std.sync.Sink.release(move local)
         let response = if keyed {
-            legacy(base_env,cursor,state,mesh,cancel_gen,local,web_root,auth,req,rid,access,is_peer,peer_id,caller,thread_id)
+            legacy(base_env,cursor,state,mesh,cancel_gen,local,web_root,auth,req,rid,access,is_peer,peer_id,caller,thread_id,typed_by)
         } else {
-            legacy(base_env,cursor,state,mesh,cancel_gen,wakeup,web_root,auth,req,rid,access,is_peer,peer_id,caller,thread_id)
+            legacy(base_env,cursor,state,mesh,cancel_gen,wakeup,web_root,auth,req,rid,access,is_peer,peer_id,caller,thread_id,typed_by)
         }
         if response.status<300 && (rid==ROUTE_SETTINGS || rid==ROUTE_PROJECT_SETTINGS_OVERRIDE || rid==ROUTE_MESH_SETTINGS_SYNC ||
             rid==ROUTE_MESH_SETTINGS_SYNC_FIELD_PEER || rid==ROUTE_WORKSPACE_RESET || rid==ROUTE_ARCHIVE_PROJECT || rid==ROUTE_REMOVE_PROJECT ||
@@ -465,7 +470,7 @@ fn legacy(
     wakeup: std.sync.Sink<u64>,
     web_root: str,
     auth: OwnerAuth,
-    req: http.Request, rid: u32, access: str, is_peer: bool, peer_id: str, caller: flesh.agents.RunScope, thread_id: str,
+    req: http.Request, rid: u32, access: str, is_peer: bool, peer_id: str, caller: flesh.agents.RunScope, thread_id: str, typed_by: str,
 ) -> http.Response needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, flesh.agents.AgentRunner, flesh.mesh.Crypto, http.Client, Store, http.SseHub, flesh.agents.Browser, flesh.gitops.ForgeRunner } {
         if rid == ROUTE_GOAL_SET {
             let body = try { req.json<flesh.agents.SetGoalReq>()? } catch {
@@ -684,7 +689,7 @@ fn legacy(
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\", \"message\": \"...\"}"))
             }
             let res = std.sync.Shared.with_mutex(state, { mut o =>
-                let r = flesh.agents.orchestrator_message_agent(mut o, body.clone())
+                let r = flesh.agents.orchestrator_message_agent(mut o, body.clone(), typed_by)
                 (move r, flesh.agents.orchestrator_snapshot(o))
             })
             let (r, snap) = move res
@@ -970,7 +975,7 @@ fn legacy(
                 if ceiling != "full-access" && !flesh.agents.restricted_prompt_allowed(o, body) {
                     Result.Err(db_error(403,"Full access required for this prompt"))
                 } else {
-                    let out = flesh.agents.orchestrator_submit_capped(mut o, body, ceiling)
+                    let out = flesh.agents.orchestrator_submit_capped(mut o, body, ceiling, typed_by)
                     if out.interrupt_active { bump_cancel_gen(cancel_gen) }
                     let snap = if ceiling == "full-access" { flesh.agents.orchestrator_snapshot(o) } else { flesh.agents.mesh_snapshot(o) }
                     Result.Ok((move snap, out.wake_worker))
@@ -1019,6 +1024,19 @@ fn legacy(
                 flesh.agents.orchestrator_snapshot(o)
             })
             return json_ok(snap)
+        }
+        if rid == ROUTE_QUEUE_EDIT {
+            let body = try { req.json<flesh.agents.QueueEditReq>()? } catch {
+                http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"id\": 1, \"prompt\": \"...\"}"))
+            }
+            return std.sync.Shared.with_mutex(state, { mut o =>
+                let done = if body.target.is_empty() { flesh.agents.orchestrator_edit_queued(mut o, body, typed_by) }
+                    else { flesh.agents.orchestrator_edit_agent_queued(mut o, body, typed_by) }
+                match move done {
+                    .Ok(_) => json_ok(flesh.agents.orchestrator_snapshot(o))
+                    .Err(reason) => db_response(db_error(if reason==flesh.agents.QUEUE_EDIT_LATE { 409 } else { 403 },reason))
+                }
+            })
         }
         if rid == ROUTE_QUEUE_REORDER {
             let body = try { req.json<flesh.agents.QueueReorderReq>()? } catch {

@@ -7,10 +7,9 @@ import { ROLE, CTRL_OVERLAY } from './abi.js'
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
-export function isPromptControl(c) {
-  if (!c || typeof c.name !== 'string') return false
-  return c.name.startsWith('Ask ') || c.name.startsWith('Steer ')
-}
+// The composer is recognised by its placeholder, so a new one in `pkg/ui/app.blood` must be added here too
+export const isPromptLabel = name => /^(Ask|Steer) |^The queued message /.test(name ?? '')
+export const isPromptControl = c => typeof c?.name === 'string' && isPromptLabel(c.name)
 
 function escapeHtml(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')

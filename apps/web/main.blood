@@ -132,6 +132,7 @@ fn execute_radial_action(
         // Queued message actions
         "q_force" => handle_web_msg(mut app, flesh.ui.Msg.QueuePromote(qid), move cmds)
         "q_select" => handle_web_msg(mut app, flesh.ui.Msg.QueueToggleSelect(qid), move cmds)
+        "q_edit" => handle_web_msg(mut app, flesh.ui.Msg.QueueEditStart { id: qid, target: "" }, move cmds)
         "q_cancel" => handle_web_msg(mut app, flesh.ui.Msg.QueueRemove(qid), move cmds)
         "q_resume" => handle_web_msg(mut app, flesh.ui.Msg.QueueResume, move cmds)
         "q_clear_sel" => handle_web_msg(mut app, flesh.ui.Msg.QueueClearSelection, move cmds)
@@ -160,6 +161,9 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
     if flesh.ui.provider_rpc(mut app.state, msg) is .Some(rpc) {
         push_outbound(mut app, rpc.endpoint, rpc.body_json)
     }
+    let (saved, change) = flesh.ui.queue_edit_submit(mut app.state, msg)
+    if change is .Some(rpc) { push_outbound(mut app, rpc.endpoint, rpc.body_json) }
+    if saved { return move cmds }
     match move msg {
         flesh.ui.Msg.NavBack => {
             let prev_idx = app.state.orch.active_idx
@@ -834,11 +838,11 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
         }
         flesh.ui.Msg.QueuePromote(id) => {
             app.state.status_banner = "Steering with queued message #$id..."
-            push_outbound(mut app, "/api/agent/queue/promote", std.json.encode(flesh.agents.QueueItemReq { id }))
+            push_outbound(mut app, thread_scoped_endpoint("/api/agent/queue/promote", app.state), std.json.encode(flesh.agents.QueueItemReq { id }))
         }
         flesh.ui.Msg.QueueRemove(id) => {
             app.state.status_banner = "Removing queued message #$id..."
-            push_outbound(mut app, "/api/agent/queue/remove", std.json.encode(flesh.agents.QueueItemReq { id }))
+            push_outbound(mut app, thread_scoped_endpoint("/api/agent/queue/remove", app.state), std.json.encode(flesh.agents.QueueItemReq { id }))
         }
         flesh.ui.Msg.QueueResume => {
             app.state.status_banner = "Resuming queued messages..."
@@ -847,7 +851,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
         flesh.ui.Msg.QueueMergeSelected => {
             let ids = app.state.selected_queue_ids.clone()
             if ids.len() >= 2u64 {
-                push_outbound(mut app, "/api/agent/queue/merge", std.json.encode(flesh.agents.QueueIdsReq { ids }))
+                push_outbound(mut app, thread_scoped_endpoint("/api/agent/queue/merge", app.state), std.json.encode(flesh.agents.QueueIdsReq { ids }))
             }
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.QueueMergeSelected, mut cmds)
@@ -856,7 +860,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
         flesh.ui.Msg.QueueForceSendSelected => {
             let ids = app.state.selected_queue_ids.clone()
             if !ids.is_empty() {
-                push_outbound(mut app, "/api/agent/queue/force-send", std.json.encode(flesh.agents.QueueIdsReq { ids }))
+                push_outbound(mut app, thread_scoped_endpoint("/api/agent/queue/force-send", app.state), std.json.encode(flesh.agents.QueueIdsReq { ids }))
             }
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.QueueForceSendSelected, mut cmds)
@@ -865,7 +869,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
         flesh.ui.Msg.QueueCancelSelected => {
             let ids = app.state.selected_queue_ids.clone()
             if !ids.is_empty() {
-                push_outbound(mut app, "/api/agent/queue/cancel", std.json.encode(flesh.agents.QueueIdsReq { ids }))
+                push_outbound(mut app, thread_scoped_endpoint("/api/agent/queue/cancel", app.state), std.json.encode(flesh.agents.QueueIdsReq { ids }))
             }
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.QueueCancelSelected, mut cmds)
@@ -938,7 +942,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                 for i in 0..app.state.orch.message_queue.len() {
                     ids.push(app.state.orch.message_queue[i].id)
                 }
-                push_outbound(mut app, "/api/agent/queue/reorder", std.json.encode(flesh.agents.QueueReorderReq { ids: move ids }))
+                push_outbound(mut app, thread_scoped_endpoint("/api/agent/queue/reorder", app.state), std.json.encode(flesh.agents.QueueReorderReq { ids: move ids }))
             }
         }
         flesh.ui.Msg.EditToggleLock { surface_id, component_id } => {
@@ -1834,6 +1838,7 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
         sess.app.state.orch.removed_ui_ids = snap.removed_ui_ids.clone()
         sess.app.state.orch.archived_paths = snap.archived_paths.clone()
         sess.app.state.orch.subagents = snap.subagents.clone()
+        flesh.ui.queue_edit_check(mut sess.app.state)
         sess.app.state.orch.project_goals = snap.goals.clone()
         sess.app.state.orch.user_prompts = snap.user_prompts.clone()
         sess.app.state.orch.approval_rules = snap.approval_rules.clone()
@@ -2371,6 +2376,7 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
     sess.app.state.activity_pill_t = apill_next
     if apill_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
     if flesh.ui.feedback_step(mut sess.app.state, dt) { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+    if flesh.ui.schedule_step(mut sess.app.state, dt) { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
     if flesh.ui.zoom_step(mut sess.app.state, dt) { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
 
     // 1. Sideways permission pill open/close (~220ms)
@@ -3016,6 +3022,7 @@ pub fn flesh_apply_queue(handle: u64, data: [u8]) -> u32 {
     let ok = try {
         let view = std.json.decode_bytes<QueueView>(data)?
         if sess.app.state.drag_queue_id == 0u64 { sess.app.state.orch.message_queue = view.queue }
+        flesh.ui.queue_edit_check(mut sess.app.state)
         sess.app.state.orch.queue_paused = view.queue_paused
         sess.app.state.orch.is_running = view.is_running
         true
@@ -3075,6 +3082,61 @@ pub fn flesh_active_thread_id(handle: u64, mut out: [u8]) -> u32 {
     let n = copy_str_to_out(tid, mut out)
     std.hot.box_put(handle, move sess)
     n
+}
+
+@derive(std.Json)
+struct PageClock { now: u64, offset_min: i64 }
+
+/// The page's clock, for times shown in the user's own time zone. 1 while something on the page counts down.
+@export("flesh_set_clock")
+pub fn flesh_set_clock(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let counting = false
+    if (try std.json.decode_bytes<PageClock>(data)).ok() is .Some(c) {
+        sess.app.state.clock_unix = c.now
+        sess.app.state.clock_offset_min = c.offset_min
+        counting = sess.app.state.orch.schedules.any { x => x.status == "active" }
+        if counting { sess.app.dirty = true }
+    }
+    std.hot.box_put(handle, move sess)
+    if counting { 1u32 } else { 0u32 }
+}
+
+/// Why the daemon did not take a changed queued message. The text goes back into the composer.
+@export("flesh_queue_edit_failed")
+pub fn flesh_queue_edit_failed(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    flesh.ui.queue_edit_failed(mut sess.app.state, std.text.from_utf8_slice(data) ?? "")
+    sess.app.dirty = true
+    std.hot.box_put(handle, move sess)
+    1u32
+}
+
+/// Where the user is, so a page that loads itself again returns there. Empty while something would get lost.
+@export("flesh_resume_point")
+pub fn flesh_resume_point(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let n = copy_str_to_out(flesh.ui.resume_point(sess.app.state), mut out)
+    std.hot.box_put(handle, move sess)
+    n
+}
+
+@export("flesh_resume")
+pub fn flesh_resume(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    if (try std.json.decode_bytes<flesh.ui.ResumePoint>(data)).ok() is .Some(p) {
+        for i in 0..sess.app.state.orch.projects.len() {
+            if sess.app.state.orch.projects[i].id != p.project_id { continue }
+            if p.raw_chat { let _ = handle_web_msg(mut sess.app, flesh.ui.Msg.ProjectOpenRawChat(i), ui.Cmds.new<flesh.ui.Msg>()) }
+            if !p.thread_id.is_empty() && !p.thread_id.starts_with("main/") {
+                let _ = handle_web_msg(mut sess.app, flesh.ui.Msg.SelectThread { project_id: p.project_id.clone(), thread_id: p.thread_id.clone() }, ui.Cmds.new<flesh.ui.Msg>())
+            }
+            break
+        }
+        sess.app.dirty = true
+    }
+    std.hot.box_put(handle, move sess)
+    1u32
 }
 
 @export("flesh_reset_active_thread")

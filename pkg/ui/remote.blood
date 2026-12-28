@@ -358,6 +358,7 @@ fn remote_execute_radial(
         "el_remove" => remote_handle_msg(mut app, Msg.EditRemoveElement { surface_id: surf_id, component_id: comp_id }, mut cmds)
         "q_force" => remote_handle_msg(mut app, Msg.QueuePromote(qid), mut cmds)
         "q_select" => remote_handle_msg(mut app, Msg.QueueToggleSelect(qid), mut cmds)
+        "q_edit" => remote_handle_msg(mut app, Msg.QueueEditStart { id: qid, target: "" }, mut cmds)
         "q_cancel" => remote_handle_msg(mut app, Msg.QueueRemove(qid), mut cmds)
         "q_resume" => remote_handle_msg(mut app, Msg.QueueResume, mut cmds)
         "q_clear_sel" => remote_handle_msg(mut app, Msg.QueueClearSelection, mut cmds)
@@ -384,6 +385,9 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
     if provider_rpc(mut app.state, msg) is .Some(rpc) {
         app.outbound.push(move rpc)
     }
+    let (saved, change) = queue_edit_submit(mut app.state, msg)
+    if change is .Some(rpc) { app.outbound.push(rpc.clone()) }
+    if saved { return }
     match move msg {
         Msg.NavBack => {
             let prev_idx = app.state.orch.active_idx
@@ -1035,11 +1039,11 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
         }
         Msg.QueuePromote(id) => {
             app.state.status_banner = "Steering with queued message #$id..."
-            remote_push(mut app, "/api/agent/queue/promote", std.json.encode(flesh.agents.QueueItemReq { id }))
+            remote_push(mut app, remote_thread_endpoint("/api/agent/queue/promote", app.state), std.json.encode(flesh.agents.QueueItemReq { id }))
         }
         Msg.QueueRemove(id) => {
             app.state.status_banner = "Removing queued message #$id..."
-            remote_push(mut app, "/api/agent/queue/remove", std.json.encode(flesh.agents.QueueItemReq { id }))
+            remote_push(mut app, remote_thread_endpoint("/api/agent/queue/remove", app.state), std.json.encode(flesh.agents.QueueItemReq { id }))
         }
         Msg.QueueResume => {
             app.state.status_banner = "Resuming queued messages..."
@@ -1048,7 +1052,7 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
         Msg.QueueMergeSelected => {
             let ids = app.state.selected_queue_ids.clone()
             if ids.len() >= 2u64 {
-                remote_push(mut app, "/api/agent/queue/merge", std.json.encode(flesh.agents.QueueIdsReq { ids }))
+                remote_push(mut app, remote_thread_endpoint("/api/agent/queue/merge", app.state), std.json.encode(flesh.agents.QueueIdsReq { ids }))
             }
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 handle_msg(mut app.state, Msg.QueueMergeSelected, mut cmds)
@@ -1057,7 +1061,7 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
         Msg.QueueForceSendSelected => {
             let ids = app.state.selected_queue_ids.clone()
             if !ids.is_empty() {
-                remote_push(mut app, "/api/agent/queue/force-send", std.json.encode(flesh.agents.QueueIdsReq { ids }))
+                remote_push(mut app, remote_thread_endpoint("/api/agent/queue/force-send", app.state), std.json.encode(flesh.agents.QueueIdsReq { ids }))
             }
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 handle_msg(mut app.state, Msg.QueueForceSendSelected, mut cmds)
@@ -1066,7 +1070,7 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
         Msg.QueueCancelSelected => {
             let ids = app.state.selected_queue_ids.clone()
             if !ids.is_empty() {
-                remote_push(mut app, "/api/agent/queue/cancel", std.json.encode(flesh.agents.QueueIdsReq { ids }))
+                remote_push(mut app, remote_thread_endpoint("/api/agent/queue/cancel", app.state), std.json.encode(flesh.agents.QueueIdsReq { ids }))
             }
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 handle_msg(mut app.state, Msg.QueueCancelSelected, mut cmds)
@@ -1139,7 +1143,7 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
                 for i in 0..app.state.orch.message_queue.len() {
                     ids.push(app.state.orch.message_queue[i].id)
                 }
-                remote_push(mut app, "/api/agent/queue/reorder", std.json.encode(flesh.agents.QueueReorderReq { ids: move ids }))
+                remote_push(mut app, remote_thread_endpoint("/api/agent/queue/reorder", app.state), std.json.encode(flesh.agents.QueueReorderReq { ids: move ids }))
             }
         }
         Msg.EditToggleLock { surface_id, component_id } => {
@@ -1727,6 +1731,7 @@ pub fn remote_apply_snapshot_value(mut state: FleshState, snap: flesh.agents.Wor
     state.orch.removed_ui_ids = snap.removed_ui_ids.clone()
     state.orch.archived_paths = snap.archived_paths.clone()
     state.orch.subagents = snap.subagents.clone()
+    queue_edit_check(mut state)
     state.orch.project_goals = snap.goals.clone()
     state.orch.user_prompts = snap.user_prompts.clone()
     state.orch.approval_rules = snap.approval_rules.clone()
@@ -1958,6 +1963,7 @@ pub fn remote_tick_fx(mut state: FleshState, dt_ms: f32) -> bool {
     let dt = if dt_ms > 50.0f32 { 50.0f32 } else if dt_ms < 0.0f32 { 0.0f32 } else { dt_ms }
     let changed = false
 
+    if schedule_step(mut state, dt) { changed = true }
     let (mp_next, mp_act) = remote_step_panel(state.model_picker_t, state.show_model_picker, dt, 185.0f32, 135.0f32)
     state.model_picker_t = mp_next
     if mp_act { changed = true }

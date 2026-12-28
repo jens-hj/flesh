@@ -142,6 +142,9 @@ pub enum Msg {
     ToggleActivityGroup
     ToggleAgentMsgExpand(str)
     QueuePromote(u64)
+    /// Moves a waiting message into the composer. `target` is the agent whose queue holds it, empty for the chat
+    QueueEditStart { id: u64, target: str }
+    QueueEditStop
     QueueRemove(u64)
     QueueResume
     QueueToggleSelect(u64)
@@ -249,6 +252,7 @@ pub enum Msg {
     ApprovalRespond { prompt_id: str, decision: str }
     RevokeApprovalRule(str)
     CancelSchedule(str)
+    ToggleSchedule(str)
     DismissNotification(str)
     // Phase 1B-UI & Phase 2: Links, Chat History, Threads, Split Panes, Command Palette, Fleet
     OpenExternalUrl(str)
@@ -393,6 +397,15 @@ pub struct FleshState {
     pub drag_sub_queue_id: u64 = 0
     pub drag_sub_queue_last_y: i64 = 0
     pub expanded_agent_msgs: Vec<str> = []
+    pub queue_edit: QueueEdit = QueueEdit {}
+    /// The last change sent to the daemon, kept until it is known to have arrived
+    pub queue_edit_sent: ComposerDraft = ComposerDraft {}
+    pub sched_open_id: str = ""
+    pub sched_open: bool = false
+    pub sched_open_t: f32 = 0.0
+    /// The page's clock in seconds, 0 where nothing sets it, and its distance from UTC
+    pub clock_unix: u64 = 0
+    pub clock_offset_min: i64 = 0
     pub show_agent_picker: bool = false
     pub show_model_picker: bool = false
     pub picker_top: bool = true
@@ -1597,17 +1610,6 @@ fn draw_settings_header_scope(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_
 }
 
 /// Machine-scope picker popover, same concentric geometry as the project menu below.
-/// "28 Dec 19:54". The page has no clock of its own, so times are in UTC.
-fn change_time(unix: u64) -> str {
-    let months: Vec<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    let days = (unix / 86400u64).to_i64()
-    if days > 2000000i64 { return "" }
-    let d = std.time.civil_from_days(days)
-    let h = unix % 86400u64 / 3600u64
-    let m = unix % 3600u64 / 60u64
-    "${d.day.to_u64()} ${months[(d.month.to_u64() + 11u64) % 12u64]} ${if h < 10u64 { "0" } else { "" }}$h:${if m < 10u64 { "0" } else { "" }}$m UTC"
-}
-
 fn change_title(action: str) -> str {
     match action {
         "settings.update" => "changed the settings"
@@ -1644,7 +1646,7 @@ fn draw_agent_changes(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
             v.col("chg_$i", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                 v.row("top", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
                     flesh_cut_line(mut v, "who", "${c.agent} ${change_title(c.action)}", 20.0f32, body_st)
-                    v.text("when", change_time(c.at_unix), muted_st)
+                    v.text("when", clock_label(s, c.at_unix), muted_st)
                 }
                 let what = if c.project_id.is_empty() { c.detail.clone() } else if c.detail.is_empty() { "from ${c.project_id}" } else { "${c.detail} · from ${c.project_id}" }
                 flesh_cut_line(mut v, "what", what, 18.0f32, muted_st)
@@ -3606,7 +3608,8 @@ fn active_radial_slices(s: FleshState) -> Vec<RadialSlice> {
         }
         if s.rad_kind == "queue" {
             let is_sel = queue_selection_order(s.selected_queue_ids, s.rad_queue_id) > 0u64
-            return radial_queue_slices(is_sel, s.orch.queue_paused)
+            let mine = s.orch.message_queue.any { m => m.id == s.rad_queue_id && queue_may_edit(s, m.typed_by) }
+            return radial_queue_slices(is_sel, s.orch.queue_paused, mine)
         }
         if s.rad_kind == "chat" {
             let has_goal = flesh.agents.orchestrator_active_goal(s.orch).is_some()
@@ -4883,7 +4886,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                                     } else {
                                                                         flesh_badge(mut v, th, "sq_au", "#${sqi + 1}", "muted")
                                                                     }
-                                                                    v.text("sq_txt", cut_line_text(sm.body), muted_st)
+                                                                    v.text("sq_txt", cut_line_text(flesh.agents.strip_msg_sender_prefix(sm.body)), muted_st)
                                                                 }
                                                                 let dragging_sq = s.drag_sub_queue_id != 0u64
                                                                 let wheel_chat = chat_wheel_active(s)
@@ -4904,6 +4907,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                                 })
                                                             }
                                                             v.row("sq_r", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                                                                if queue_may_edit(s, sm.typed_by) && s.queue_edit.id != smid {
+                                                                    flesh_icon_button(mut v, th, "sq_ed1_${sqi}", "edit", "Edit queued message", false, "ghost", 26.0, Msg.QueueEditStart { id: smid, target: ag_id_q.clone() })
+                                                                }
                                                                 flesh_button(mut v, th, "sq_fs1_${sqi}", "Force Send", "ghost", Msg.SubQueueForceSend { target: ag_id_q.clone(), ids: [smid] })
                                                                 flesh_icon_button(mut v, th, "sq_rm1_${sqi}", "close", "Cancel queued message", false, "ghost", 26.0, Msg.SubQueueCancel { target: ag_id_q.clone(), ids: [smid] })
                                                             }
@@ -5135,9 +5141,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                 0.96f32 * die_fade,
                             )
                         } else if !is_chat_viewport && s.activity_pill_hover {
-                            ui.Color.with_alpha(th.bg_overlay, 0.97)
+                            th.bg_overlay
                         } else {
-                            ui.Color.with_alpha(th.bg_overlay, 0.95)
+                            th.bg_overlay
                         }
                         let tray_border = if is_dying && s.orch.message_queue.is_empty() {
                             ui.Color.with_alpha(if th.no_gore { th.border } else { th.accent_bright }, 0.85f32 * die_fade)
@@ -5254,11 +5260,12 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                     let sel_ord = queue_selection_order(s.selected_queue_ids, qid)
                                     let is_qsel = sel_ord > 0u64
                                     let is_qdrag = s.drag_queue_id == qid && qid != 0u64
+                                    let is_qedit = s.queue_edit.id == qid && s.queue_edit.target.is_empty()
                                     let qrow_st = v.style(ui.Style {
-                                        bg: if is_qdrag || is_qsel { .Some(th.bg_selected) } else { .None }
+                                        bg: if is_qdrag || is_qsel || is_qedit { .Some(th.bg_selected) } else { .None }
                                         hover_bg: .Some(ui.Color.with_alpha(th.bg_elevated, 0.65f32))
-                                        border: if is_qdrag || is_qsel { .Some(th.border_primary) } else { .None }
-                                        border_w: if is_qdrag || is_qsel { 1.0 } else { 0.0 }
+                                        border: if is_qedit { .Some(th.border_accent) } else if is_qdrag || is_qsel { .Some(th.border_primary) } else { .None }
+                                        border_w: if is_qdrag || is_qsel || is_qedit { 1.0 } else { 0.0 }
                                         radius: 7.0
                                         pad: ui.Insets.xy(4.0, 2.0)
                                     })
@@ -5267,8 +5274,8 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                             flesh_queue_select_box(mut v, th, "qi_chk_${qi}", sel_ord, Msg.QueueToggleSelect(qid))
                                             v.row("qi_l", ui.Box { w: .Fill, align: .Center, gap: 7.0, style: qclip_st }) { mut v =>
                                                 flesh_grip_icon(mut v, th, "qgrip", is_qdrag)
-                                                let tag = if qm.mode == "steer" { "STEER" } else { "#${qi + 1}" }
-                                                flesh_badge(mut v, th, "qi_b", tag, if qm.mode == "steer" { "accent" } else { "muted" })
+                                                let tag = if is_qedit { "EDITING" } else if qm.mode == "steer" { "STEER" } else { "#${qi + 1}" }
+                                                flesh_badge(mut v, th, "qi_b", tag, if is_qedit || qm.mode == "steer" { "accent" } else { "muted" })
                                                 if !qm.from_handle.is_empty() && qm.from_handle != "user" {
                                                     let qfh_lbl = if qm.from_handle.starts_with("@") { qm.from_handle.clone() } else { "@${qm.from_handle}" }
                                                     flesh_badge(mut v, th, "qi_au", qfh_lbl, "accent")
@@ -5277,7 +5284,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                     flesh_badge(mut v, th, "qi_att", "+${qm.attachments.len()} att", "bone")
                                                 }
                                                 // One line, cut off at the end: a `text_box` here grows with the whole prompt
-                                                v.text("qi_txt", cut_line_text(qm.prompt), muted_st)
+                                                v.text("qi_txt", cut_line_text(flesh.agents.strip_msg_sender_prefix(qm.prompt)), muted_st)
                                             }
                                             let dragging_q = s.drag_queue_id != 0u64
                                             v.on_input({ move ev =>
@@ -5320,6 +5327,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                             })
                                         }
                                         v.row("qi_r", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                                            if queue_may_edit(s, qm.typed_by) && !is_qedit {
+                                                flesh_icon_button(mut v, th, "q_edit_${qi}", "edit", "Edit queued message", false, "ghost", 26.0, Msg.QueueEditStart { id: qm.id, target: "" })
+                                            }
                                             flesh_button(mut v, th, "q_prom_${qi}", "Force Send", "ghost", Msg.QueuePromote(qm.id))
                                             flesh_icon_button(mut v, th, "q_del_${qi}", "close", "Remove queued message", false, "ghost", 26.0, Msg.QueueRemove(qm.id))
                                         }
@@ -5528,6 +5538,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                         pad: ui.Insets.all(8.0)
                     })
                     v.col("composer_box", ui.Box { gap: 6.0, style: minimal_comp_st }) { mut v =>
+                        draw_queue_edit_strip(s, mut v, th, is_mobile)
                         if !s.pending_citations.is_empty() {
                             v.col("cit_strip", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
                                 for ci in 0..s.pending_citations.len() {
@@ -5566,7 +5577,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                         }
 
                         // Borderless multiline live-Markdown prompt area
-                        let ph = if s.orch.is_running {
+                        let ph = if s.queue_edit.id != 0u64 {
+                            "The queued message · Enter saves · Shift+Enter newline"
+                        } else if s.orch.is_running {
                             "Steer ${active_provider_name(s.orch)} (Enter) · Shift+Enter newline · Ctrl+Enter queue"
                         } else {
                             "Ask anything · Markdown, @agents, $$skills, /commands · Shift+Enter newline"
@@ -7038,6 +7051,8 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                     s.show_goal_editor = false
                 } else if s.zoom_open {
                     s.zoom_open = false
+                } else if s.queue_edit.id != 0u64 {
+                    queue_edit_stop(mut s)
                 } else if s.show_add_project {
                     s.show_add_project = false
                     s.add_project_field.set("")
@@ -7415,6 +7430,13 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.ac_selected = 0u64
         }
         Msg.SubmitSteer => {
+            let (saved, change) = queue_edit_submit(mut s, Msg.SubmitSteer)
+            if saved {
+                if change is .Some(rpc) && (try std.json.decode<flesh.agents.QueueEditReq>(rpc.body_json)).ok() is .Some(req) {
+                    if flesh.agents.orchestrator_edit_queued(mut s.orch, req, "owner") is .Err(reason) { queue_edit_failed(mut s, reason) }
+                }
+                return
+            }
             let prompt = prompt_current_text(s).trim()
             if !prompt.is_empty() || !s.pending_attachments.is_empty() || !s.pending_citations.is_empty() {
                 let atts = s.pending_attachments.clone()
@@ -7429,14 +7451,14 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                     s.settings_tab = 0u64
                     s.status_banner = "Opened Settings"
                 } else {
-                    let out = flesh.agents.orchestrator_submit_message(mut s.orch, flesh.agents.PromptReq {
+                    let out = flesh.agents.orchestrator_submit_capped(mut s.orch, flesh.agents.PromptReq {
                         prompt: prompt.clone()
                         agent: flesh.agents.orchestrator_active_provider_id(s.orch)
                         model: flesh.agents.orchestrator_active_model(s.orch)
                         mode: "steer"
                         attachments: move atts
                         citations: move cits
-                    })
+                    }, "full-access", "owner")
                     chat_scroll_pin_bottom(mut s)
                     if out.handled_sync {
                         s.status_banner = "Executed directive"
@@ -7454,6 +7476,13 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             }
         }
         Msg.SubmitQueue => {
+            let (saved, change) = queue_edit_submit(mut s, Msg.SubmitQueue)
+            if saved {
+                if change is .Some(rpc) && (try std.json.decode<flesh.agents.QueueEditReq>(rpc.body_json)).ok() is .Some(req) {
+                    if flesh.agents.orchestrator_edit_queued(mut s.orch, req, "owner") is .Err(reason) { queue_edit_failed(mut s, reason) }
+                }
+                return
+            }
             let prompt = prompt_current_text(s).trim()
             if !prompt.is_empty() || !s.pending_attachments.is_empty() || !s.pending_citations.is_empty() {
                 let atts = s.pending_attachments.clone()
@@ -7468,14 +7497,14 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                     s.settings_tab = 0u64
                     s.status_banner = "Opened Settings"
                 } else {
-                    let out = flesh.agents.orchestrator_submit_message(mut s.orch, flesh.agents.PromptReq {
+                    let out = flesh.agents.orchestrator_submit_capped(mut s.orch, flesh.agents.PromptReq {
                         prompt: prompt.clone()
                         agent: flesh.agents.orchestrator_active_provider_id(s.orch)
                         model: flesh.agents.orchestrator_active_model(s.orch)
                         mode: "queue"
                         attachments: move atts
                         citations: move cits
-                    })
+                    }, "full-access", "owner")
                     if !out.handled_sync {
                         s.status_banner = "Queued follow-up (#${s.orch.message_queue.len()}) — Ctrl+Enter"
                     }
@@ -7992,6 +8021,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.orch.removed_ui_ids = snap.removed_ui_ids
             s.orch.archived_paths = snap.archived_paths
             s.orch.subagents = snap.subagents
+            queue_edit_check(mut s)
             s.orch.project_goals = snap.goals
             s.orch.user_prompts = snap.user_prompts
             s.orch.approval_rules = snap.approval_rules
@@ -8528,6 +8558,13 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             let _ = flesh.agents.orchestrator_cancel_schedule(mut s.orch, sid)
             s.status_banner = "Cancelled schedule"
         }
+        Msg.ToggleSchedule(id) => {
+            s.sched_open = !(s.sched_open && s.sched_open_id == id)
+            if s.sched_open && s.sched_open_id != id { s.sched_open_t = 0.0f32 }
+            s.sched_open_id = id
+        }
+        Msg.QueueEditStart { id, target } => { queue_edit_start(mut s, id, target) }
+        Msg.QueueEditStop => { queue_edit_stop(mut s) }
         Msg.DismissNotification(nid) => {
             let _ = flesh.agents.orchestrator_dismiss_notification(mut s.orch, nid)
         }
@@ -9097,42 +9134,9 @@ fn draw_user_prompts_tray(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobi
         0.0f32
     }
     v.scroll("hitl_tray", ui.Box { w: .Fill, h: .Hug, gap: 8.0, max_h }) { mut v =>
-        // Compact Active Schedules Strip (cron / interval / one-shot timers)
         if !active_scheds.is_empty() {
-            let sch_card_st = v.style(ui.Style {
-                bg: .Some(ui.Color.with_alpha(th.bg_overlay, 0.90))
-                border: .Some(th.border_soft)
-                border_w: 1.0
-                radius: 16.0
-                pad: ui.Insets.xy(12.0, 8.0)
-            })
-            v.col("sched_strip", ui.Box { w: .Fill, gap: 6.0, style: sch_card_st }) { mut v =>
-                v.row("sch_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-                    v.row("sch_hl", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                        flesh_badge(mut v, th, "sch_b", "SCHEDULED", "bone")
-                        v.text("sch_cnt", "${active_scheds.len()} active", muted_st)
-                    }
-                }
-                for si in 0..active_scheds.len() {
-                    let sc = active_scheds[si].clone()
-                    let sid = sc.id.clone()
-                    let meta = if sc.kind == "cron" {
-                        "cron ${sc.cron_expr}"
-                    } else if sc.kind == "interval" {
-                        "every ${sc.interval_sec}s"
-                    } else {
-                        "one-shot"
-                    }
-                    let tgt = if sc.target_agent == "workspace" { "" } else { " · @${sc.target_agent}" }
-                    v.row_ix(si, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-                        v.row("sch_l", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                            v.text_box("sch_t", sc.title.clone(), .Hug, .Hug, body_st)
-                            v.text_box("sch_m", "$meta$tgt", .Fill, .Hug, muted_st)
-                        }
-                        flesh_flat_button(mut v, th, "sch_x", "Cancel", false, Msg.CancelSchedule(sid))
-                    }
-                }
-            }
+            let full = if v.width() > 1.0f32 { v.width() } else { 1280.0f32 }
+            draw_schedules(s, mut v, th, is_mobile, full - (if is_mobile { 20.0f32 } else { s.sidebar_anim_w + 40.0f32 }), active_scheds)
         }
 
         for pi in 0..pending.len() {
@@ -9141,7 +9145,7 @@ fn draw_user_prompts_tray(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobi
             let is_sec = p.kind == "secret"
             let is_apr = p.kind == "approval"
             let card_st = v.style(ui.Style {
-                bg: .Some(ui.Color.with_alpha(th.bg_overlay, 0.96))
+                bg: .Some(th.bg_overlay)
                 border: .Some(if is_sec || is_apr || p.blocking { th.border_accent } else { th.border_strong })
                 border_w: 1.0
                 radius: 20.0

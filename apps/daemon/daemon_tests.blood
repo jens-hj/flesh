@@ -1101,6 +1101,28 @@ test "Exchange SSE subscription receives a WorkerPool event through SseHub.Memor
     }
 }
 
+@derive(std.Json)
+struct QueueProbeItem { id: u64 = 0 }
+@derive(std.Json)
+struct QueueProbeSnapshot { queue: Vec<QueueProbeItem> = [] }
+@derive(std.Json)
+struct QueueProbe { snapshot: QueueProbeSnapshot = QueueProbeSnapshot {} }
+
+fn ask_queue(tid: str, route: u32, extra: str) -> DbReply needs { Store } {
+    Store.call(DbCommand { route, args: flesh.a2ui.parse_json_val("{\"thread_id\":${std.json.encode(tid)},\"typed_by\":\"owner\",$extra}") ?? .Null })
+}
+
+fn queue_boot(tid: str) -> str needs { Store } {
+    Store.call(DbCommand { route: ROUTE_BOOTSTRAP, args: flesh.a2ui.json_obj_set(.Obj([]),"thread",.Str(tid.clone())) }).json
+}
+
+/// The numbers of the waiting messages in a bootstrap answer, in order.
+fn queue_ids(boot: str) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for m in (std.json.decode<QueueProbe>(boot) ?? QueueProbe {}).snapshot.queue { ids.push(m.id) }
+    ids
+}
+
 @timeout(ms: 30000)
 test "store actor commits thread CRUD, forks, cursors, idempotency, events and replay" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.Memory(.{}), flesh.agents.AgentRunner.Stub, flesh.gitops.ForgeRunner.Off, flesh.mesh.Crypto.Stub("dev","host",1700000000) } {
@@ -1197,6 +1219,25 @@ test "store actor commits thread CRUD, forks, cursors, idempotency, events and r
                 let page_two = Store.call(DbCommand { route: ROUTE_BOOTSTRAP, args: flesh.a2ui.json_obj_set(.Obj([]),"thread",.Str(second.thread)) })
                 for part in ["turn one","turn two","answer two","Worked for 3s","agent-console","HtmlFrame"] { assert page_two.json.contains(part) }
                 assert !page_two.json.contains("main chat canary") && !page_two.json.contains("\\\"workspace\\\"")
+                // The queue buttons of an extra thread change its own queue and leave the main chat's alone
+                let tid = saved.thread.clone()
+                let _ = std.sync.Shared.with_mutex(state,{ mut o => o.message_queue.push(flesh.agents.QueuedMessage { id: 1, agent: "claude", prompt: "main canary", typed_by: "owner" }) })
+                for text in ["wait one","wait two","wait three"] { assert ask_queue(tid,ROUTE_PROMPT,"\"mode\":\"queue\",\"prompt\":\"$text\"").status==200 }
+                let ids = queue_ids(queue_boot(tid))
+                assert ids.len()==3
+                assert ask_queue(tid,ROUTE_QUEUE_EDIT,"\"id\":${ids[0]},\"prompt\":\"changed one\"").status==200
+                assert Store.call(DbCommand { route: ROUTE_QUEUE_EDIT, args: flesh.a2ui.parse_json_val("{\"thread_id\":${std.json.encode(saved.thread)},\"typed_by\":\"\",\"id\":${ids[0]},\"prompt\":\"x\"}")? }).status==403
+                assert ask_queue(tid,ROUTE_QUEUE_EDIT,"\"id\":99999,\"prompt\":\"x\"").status==409
+                assert ask_queue(tid,ROUTE_QUEUE_REMOVE,"\"id\":${ids[1]}").status==200
+                assert ask_queue(tid,ROUTE_QUEUE_REORDER,"\"ids\":[${ids[2]},${ids[0]}]").status==200
+                let left = queue_boot(tid)
+                assert left.contains("changed one") && !left.contains("wait one") && !left.contains("wait two")
+                assert queue_ids(left)==[ids[2],ids[0]]
+                assert std.sync.Shared.with_mutex(state,{ mut o => { let kept = o.message_queue.len()==1 && o.message_queue[0].prompt=="main canary"
+                    o.message_queue = []
+                    kept } })
+                assert ask_queue(tid,ROUTE_QUEUE_CANCEL_MANY,"\"ids\":[${ids[2]},${ids[0]}]").status==200
+                assert queue_ids(queue_boot(tid)).is_empty()
                 let restored = Store.call(DbCommand { op: "restore" })
                 assert restored.status==200
                 let masked = Store.call(DbCommand { op: "event", event: "prompt_event", thread: "main/demo", payload: r#"{"kind":"secret","value":"forbidden-canary"}"# })

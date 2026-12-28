@@ -9,6 +9,9 @@ pub struct AgentMessage {
     pub private_delivery: bool = false
     pub from_id: str = ""
     pub from_handle: str = "user"
+    /// Who typed it: "owner" on this machine, else the id of the machine it came from. Empty when no person did
+    /// (agents, schedules, panel buttons). Only that person may change it.
+    pub typed_by: str = ""
     pub body: str
     /// "steer" (default: interrupt active turn & jump to front) | "queue" (FIFO append without interrupting)
     pub mode: str = "steer"
@@ -688,7 +691,7 @@ pub fn orchestrator_finish_subagent_worktree(
 /// - `mode = "queue"`: appends FIFO to the target agent's queue without interrupting its current turn.
 /// Automatically unarchives the target if it is currently archived.
 /// Returns `(updated_agent, should_interrupt_running)`.
-pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq) -> Result<(AgentNode, bool), str> needs { std.sys.Fs } {
+pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typed_by: str = "") -> Result<(AgentNode, bool), str> needs { std.sys.Fs } {
     let body = req.message.trim()
     if body.is_empty() {
         return .Err("message_agent requires a non-empty message")
@@ -795,6 +798,7 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq) -> 
         id: msg_id
         from_id: req.from_id.clone()
         from_handle: sender_handle.clone()
+        typed_by: typed_by.clone()
         private_delivery: req.private_delivery
         body: formatted.clone()
         mode: mode.clone()
@@ -837,7 +841,7 @@ pub fn is_workspace_target(target: str) -> bool {
     low == "workspace" || low == "@workspace" || low == "main" || low == "@main" || low == "root"
 }
 
-fn strip_msg_sender_prefix(body: str) -> str {
+pub fn strip_msg_sender_prefix(body: str) -> str {
     let t = body.trim()
     if t.starts_with("[Message from @") {
         let end_b = try { t.find("]: ")? } catch { NotFound { .. } => return t }
@@ -868,6 +872,26 @@ pub fn orchestrator_get_agent_queue(o: Orchestrator, target: str) -> Result<Vec<
         return .Err("agent not found: $target")
     }
     .Ok(o.subagents[idx].message_queue.clone())
+}
+
+/// Changes a message waiting for a subagent. `who` must be the person who typed it.
+pub fn orchestrator_edit_agent_queued(mut o: Orchestrator, req: QueueEditReq, who: str) -> Result<(), str> needs { std.sys.Fs } {
+    let .Some(idx) = find_agent_idx(o.subagents, req.target) else { return .Err("agent not found: ${req.target}") }
+    let text = req.prompt.trim()
+    if text.is_empty() { return .Err("Write something, or remove the message") }
+    for qi in 0..o.subagents[idx].message_queue.len() {
+        let old = o.subagents[idx].message_queue[qi].clone()
+        if old.id != req.id { continue }
+        if who.is_empty() || old.typed_by != who { return .Err("Only the person who wrote this message can change it") }
+        let head = old.body[0u64..old.body.len() - strip_msg_sender_prefix(old.body).len()].clone()
+        let body = "$head$text"
+        o.subagents[idx].message_queue[qi].body = body.clone()
+        for m in mut o.subagents[idx].inbox { if m.id == req.id { m.body = body.clone() } }
+        if o.subagents[idx].pending_prompt == old.body { o.subagents[idx].pending_prompt = body }
+        record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
+        return .Ok(())
+    }
+    .Err(QUEUE_EDIT_LATE)
 }
 
 /// Cancels 1+ queued messages by ID for a subagent (or `@workspace`).
@@ -945,8 +969,10 @@ pub fn orchestrator_merge_agent_queue(
     }
     let base = picked[0].clone()
     let same_author = true
+    let typed_by = base.typed_by.clone()
     for pi in 0..picked.len() {
         if picked[pi].private_delivery { return .Err("Private replies must be delivered separately") }
+        if picked[pi].typed_by != typed_by { typed_by = "" }
         if picked[pi].from_handle != base.from_handle {
             same_author = false
         }
@@ -972,6 +998,7 @@ pub fn orchestrator_merge_agent_queue(
         id: merged_id
         from_id: base.from_id
         from_handle: base.from_handle
+        typed_by
         body: final_body
         mode: "queue"
         prev_prompt: ""

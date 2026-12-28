@@ -2601,6 +2601,49 @@ test "child followups share the project session only when their ceiling permits 
     }
 }
 
+test "only the person who typed a queued message can change it, until it is sent" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new(["/project"])
+        o.is_running = true
+        let _ = orchestrator_submit_capped(mut o, PromptReq { prompt: "mine", mode: "queue" }, "full-access", "owner")
+        let _ = orchestrator_submit_capped(mut o, PromptReq { prompt: "from an agent", mode: "queue" }, "full-access")
+        let _ = orchestrator_submit_capped(mut o, PromptReq { prompt: "from a laptop", mode: "queue" }, "full-access", "laptop")
+        assert o.message_queue.len() == 3
+        let ids: Vec<u64> = [o.message_queue[0].id, o.message_queue[1].id, o.message_queue[2].id]
+        assert orchestrator_edit_queued(mut o, QueueEditReq { id: ids[0], prompt: " changed " }, "owner").is_ok()
+        assert o.message_queue[0].prompt == "changed" && o.message_queue[0].id == ids[0]
+        assert orchestrator_edit_queued(mut o, QueueEditReq { id: ids[1], prompt: "x" }, "owner").is_err()
+        assert orchestrator_edit_queued(mut o, QueueEditReq { id: ids[1], prompt: "x" }, "").is_err()
+        assert orchestrator_edit_queued(mut o, QueueEditReq { id: ids[2], prompt: "x" }, "owner").is_err()
+        assert orchestrator_edit_queued(mut o, QueueEditReq { id: ids[2], prompt: "x" }, "laptop").is_ok()
+        assert orchestrator_edit_queued(mut o, QueueEditReq { id: ids[0], prompt: "  " }, "owner").is_err()
+        assert o.message_queue[0].prompt == "changed" && o.message_queue[1].prompt == "from an agent"
+        // Two authors in one message: nobody can change it any more
+        let .Some(both) = orchestrator_merge_queued(mut o, [ids[0], ids[1]], "") else { assert false }
+        assert both.typed_by.is_empty()
+        assert orchestrator_remove_queued(mut o, ids[2])
+        let .Err(late) = orchestrator_edit_queued(mut o, QueueEditReq { id: ids[2], prompt: "x" }, "laptop") else { assert false }
+        assert late == QUEUE_EDIT_LATE
+        for line in o.logs { assert !line.contains("Attached") || is_page_note(line) }
+    }
+}
+
+test "a queued message to an agent can be changed by its author and keeps the sender line" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new(["/project"])
+        let .Ok(node) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "worker" }) else { assert false }
+        let _ = orchestrator_message_agent(mut o, MessageAgentReq { target: node.id.clone(), message: "mine", mode: "queue" }, "owner")
+        let _ = orchestrator_message_agent(mut o, MessageAgentReq { target: node.id.clone(), message: "theirs", mode: "queue" })
+        let at = o.subagents[0].message_queue.len() - 2
+        let (mine, theirs) = (o.subagents[0].message_queue[at].id, o.subagents[0].message_queue[at + 1].id)
+        let head = o.subagents[0].message_queue[at].body.replace("mine", "")
+        assert orchestrator_edit_agent_queued(mut o, QueueEditReq { id: mine, target: node.id.clone(), prompt: "better" }, "owner").is_ok()
+        assert o.subagents[0].message_queue[at].body == "${head}better"
+        assert orchestrator_edit_agent_queued(mut o, QueueEditReq { id: theirs, target: node.id.clone(), prompt: "x" }, "owner").is_err()
+        assert orchestrator_edit_agent_queued(mut o, QueueEditReq { id: 999, target: node.id.clone(), prompt: "x" }, "owner").is_err()
+    }
+}
+
 test "private reply promotion and child force send omit bodies from logs" {
     provide { std.sys.MemFs, AgentRunner.Stub } {
         let o = orchestrator_new(["/project"])
