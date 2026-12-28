@@ -350,7 +350,7 @@ fn dispatch(
         let thread_id = if rid==ROUTE_PROMPT || rid==ROUTE_CANCEL {
             let raw = std.json.Cursor.new(req.body_bytes())
             try { raw.field("thread_id")?.as_str()? } catch { _ => arg(query_args(req),"thread") }
-        } else { "" }
+        } else if rid==ROUTE_ACTION || rid==ROUTE_MUTATE { arg(query_args(req),"thread") } else { "" }
         if rid>=ROUTE_REGISTRY && rid<=ROUTE_SERVERS_TEST {
             return manager_route(state,req,rid,base_env)
         }
@@ -359,8 +359,9 @@ fn dispatch(
             if rid==ROUTE_ROLLBACK && response.status<300 { flesh.agents.AgentRunner.evict_sessions("",false) }
             return response
         }
-        let targeted = !thread_id.is_empty() && !thread_id.starts_with("main/")
-        if targeted && is_peer && flesh.mesh.mesh_access_rank(access)<5 { return db_response(db_error(403,"full access required")) }
+        let in_thread = !thread_id.is_empty() && !thread_id.starts_with("main/")
+        if in_thread && is_peer && flesh.mesh.mesh_access_rank(access)<5 { return db_response(db_error(403,"full access required")) }
+        let targeted = in_thread && (rid==ROUTE_PROMPT || rid==ROUTE_CANCEL)
         let receipted = method_str=="POST" && (rid==ROUTE_THREAD_CREATE || rid==ROUTE_THREAD_FORK || rid==ROUTE_THREAD_ORGANIZE
             || rid==ROUTE_PROMPT || rid==ROUTE_CANCEL || rid==ROUTE_UI_PREF || rid==ROUTE_UI_REMOVE || rid==ROUTE_UI_TEMPLATE
             || rid==ROUTE_GOAL_SET || rid==ROUTE_GOAL_CLEAR || rid==ROUTE_SCHEDULES_CREATE || rid==ROUTE_SCHEDULES_CANCEL
@@ -1129,18 +1130,17 @@ fn legacy(
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid action payload"))
             }
             let payload = try { flesh.a2ui.parse_json_val(body.payload_json)? } catch { flesh.a2ui.ParseError { .. } => flesh.a2ui.json_empty_obj() }
-            let preq = if body.action == "run_command" {
-                let cmd = if flesh.a2ui.json_get_path(payload, "/command") is .Some(v) {
-                    flesh.a2ui.json_val_display(v)
-                } else {
-                    "git status -sb"
+            let command = if flesh.a2ui.json_get_path(payload, "/command") is .Some(v) { flesh.a2ui.json_val_display(v) } else { "git status -sb" }
+            let preq = flesh.agents.action_prompt(body, command)
+            // Only the thread that holds the panel hears about it
+            if !thread_id.is_empty() && !thread_id.starts_with("main/") {
+                if body.action == "run_command" && !std.sync.Shared.with_mutex(state, { o => flesh.agents.shell_action_allowed(o) }) {
+                    return protected_response(http.Response.error_json(403u16, "access_denied", "run_command requires full-access"))
                 }
-                flesh.agents.PromptReq { prompt: cmd, agent: "shell", mode: "steer" }
-            } else if body.action == "adapt_workspace" {
-                flesh.agents.PromptReq { prompt: "/adapt", agent: "", mode: "steer" }
-            } else {
-                let prompt = "The user triggered A2UI action '${body.action}' on surface '${body.surface_id}' component '${body.component_id}' with payload ${body.payload_json}. Respond and update the A2UI surface if appropriate."
-                flesh.agents.PromptReq { prompt, agent: "", mode: "steer" }
+                let args = flesh.a2ui.parse_json_val(std.json.encode(preq)) ?? flesh.a2ui.json_empty_obj()
+                let queued = Store.call(DbCommand { route: ROUTE_PROMPT, args: flesh.a2ui.json_obj_set(move args, "thread_id", .Str(thread_id.clone())) })
+                if queued.status == 200 { let _ = wakeup.try_send(3) }
+                return db_response(queued)
             }
             let action = std.sync.Shared.with_mutex(state, { mut o =>
                 if body.action == "run_command" && !flesh.agents.shell_action_allowed(o) { return Option.None }
@@ -1161,6 +1161,9 @@ fn legacy(
         if rid == ROUTE_MUTATE {
             let body = try { req.json<flesh.agents.MutateReq>()? } catch {
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid mutate payload"))
+            }
+            if !thread_id.is_empty() && !thread_id.starts_with("main/") {
+                return db_response(Store.call(DbCommand { op: "thread_data", thread: thread_id.clone(), payload: std.json.encode(body) }))
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 flesh.agents.orchestrator_mutate(mut o, body.clone())
