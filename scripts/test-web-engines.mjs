@@ -353,13 +353,69 @@ test('refresher runs one fetch at a time, keeps a full request and recovers from
   await c.land()
   assert.equal(c.loads.length, 2, 'requests during a fetch cause one more')
   assert.ok(c.applied.includes(true), 'the full request is not downgraded')
-  let fail = true
+})
+
+test('refresher retries a failed or hung fetch without a new request', async () => {
+  const { env, elapse } = daemon()
+  const answers = [() => Promise.reject(new Error('offline')), () => new Promise(() => {}), () => Promise.resolve(1)]
   const seen = []
-  const request = ev.createRefresher({ version: () => 0, load: async () => { if (fail) throw new Error('offline'); return 1 }, apply: s => seen.push(s) })
-  await request()
-  fail = false
-  await request()
-  assert.deepEqual(seen, [1])
+  const request = ev.createRefresher({ env, version: () => 0, load: () => answers.shift()(), apply: (s, m) => seen.push([s, m.full]) })
+  request({ full: true })
+  for (let i = 0; i < 4; i++) { await settle(); elapse(60_000) }
+  await settle()
+  assert.deepEqual(seen, [[1, true]])
+  // A daemon that stays away does not wedge it
+  let up = false
+  const down = ev.createRefresher({ env, version: () => 0, load: async () => { if (!up) throw new Error('down'); return 2 }, apply: s => seen.push(s) })
+  down()
+  for (let i = 0; i < 12; i++) { await settle(); elapse(60_000) }
+  up = true
+  down()
+  await settle()
+  assert.equal(seen.at(-1), 2)
+})
+
+test('late text of a finished run is dropped, text of the next run is not', async () => {
+  const dm = daemon({ '/api/bootstrap': boot(10) })
+  dm.make().start()
+  await settle()
+  const [st] = dm.streams
+  const text = (run_id, seq) => st.send('stream_delta', seq, { text: run_id }, { eph: true, run_id })
+  st.send('hello', 10, { head_seq: 10 })
+  text('r1', 10)
+  st.send('thread_update', 11, { thread: { status: 'running' } }, { run_id: 'r1' })
+  text('r1', 11)
+  st.send('thread_update', 12, { thread: { status: 'idle' } }, { run_id: 'r1' })
+  text('r1', 12)
+  text('r2', 12)
+  await settle()
+  assert.deepEqual(dm.log.events.filter(e => e.eph).map(e => e.d.text), ['r1', 'r1', 'r2'])
+})
+
+test('a replay that never answers is given up and dialled again', async () => {
+  const dm = daemon({
+    '/api/bootstrap': boot(10),
+    '/api/events/replay': (q, n) => n === 1 ? new Promise(() => {}) : [200, { epoch: 'E1', head_seq: 11, next_seq: 11, events: [durable(11)] }],
+  })
+  dm.make().start()
+  await settle()
+  dm.streams[0].send('hello', 11, { head_seq: 11 })
+  await settle()
+  for (let i = 0; i < 2; i++) { dm.elapse(20_000); await settle() }
+  assert.equal(dm.streams.length, 2)
+  dm.streams[1].send('hello', 11, { head_seq: 11 })
+  await settle(12)
+  assert.deepEqual(dm.seqs(), [11])
+})
+
+test('a silent running turn is refetched, an active or idle one is not', () => {
+  let t = 0, on = true, n = 0
+  const w = ev.createTurnWatch({ running: () => on, refresh: () => n++, quietMs: 15, now: () => t })
+  t = 14; w.check(); assert.equal(n, 0)
+  w.touch(); t = 28; w.check(); assert.equal(n, 0)
+  t = 29; w.check(); w.check(); assert.equal(n, 1)
+  t = 44; w.check(); assert.equal(n, 2)
+  on = false; t = 99; w.check(); assert.equal(n, 2)
 })
 
 test('hello ahead of the cursor: replay pages, then drain live frames once each', async () => {

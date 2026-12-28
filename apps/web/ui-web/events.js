@@ -5,6 +5,7 @@
 //   createSseConnection  one resilient stream: backoff, visibility, watchdog (also used by terminal.js)
 //   createEventStream    gap-free workspace events: bootstrap -> hello -> replay -> live
 //   createRefresher      refetches state that events announce but do not carry, such as the queue
+//   createTurnWatch      asks for a refetch when a running turn goes quiet
 //
 // Wire format is `frame_data` in apps/daemon/events.blood. Two properties shape this client:
 //   * `prev_seq` is global (`seq - 1`), not per topic. A stream filtered by thread or topic therefore
@@ -16,6 +17,8 @@ const BACKOFF_MIN = 500
 const BACKOFF_MAX = 15000
 const STABLE_MS = 5000 // a stream must live this long before its backoff resets
 const WATCHDOG_MS = 45000 // three missed 15 s heartbeats
+const REQUEST_TIMEOUT_MS = 20_000
+const REFRESH_ATTEMPTS = 6
 const BUFFER_MAX = 4096
 
 /** Feed decoded text with `push`; complete frames go to `onFrame({ id, event, data })`. */
@@ -112,6 +115,7 @@ export function createSseConnection({ apiFetch, url, onFrame, onStatus, prepare,
     let opened = 0, reason = 'closed'
     try {
       status('connecting')
+      pet()
       if (await prepare?.(mine.signal) === false) {
         if (live()) { running = false; abort() }
         return
@@ -192,6 +196,13 @@ export function createSseConnection({ apiFetch, url, onFrame, onStatus, prepare,
   }
 }
 
+/** Settles like `promise`, or rejects after `ms`, so a request that never answers cannot block its caller. */
+function withTimeout(env, promise, ms = REQUEST_TIMEOUT_MS) {
+  let timer
+  const late = new Promise((_, no) => { timer = env.setTimeout(() => no(new Error('timeout')), ms) })
+  return Promise.race([promise, late]).finally(() => env.clearTimeout(timer))
+}
+
 const isEph = ev => ev.eph === true || ev.eph === 1
 
 /**
@@ -207,10 +218,11 @@ const isEph = ev => ev.eph === true || ev.eph === 1
  * @param keepHidden keep streaming while the tab is hidden. Only for a light alert stream with `topics`:
  *                   the main workspace stream must keep the default and pause.
  */
-export function createEventStream({ apiFetch, onEvent, onSnapshot, onResync, onStatus, getQuery, topics: topicsIn = [], keepHidden = false, env }) {
+export function createEventStream({ apiFetch, onEvent, onSnapshot, onResync, onStatus, getQuery, topics: topicsIn = [], keepHidden = false, env: envIn }) {
+  const env = { ...defaultEnv(), ...envIn }
   let epoch = '', cursor = -1, needBootstrap = true, bootReason = 'initial'
   let mode = 'hello' // hello -> replay -> live
-  let buffer = [], topics = [...topicsIn], session = 0, resyncs = 0, announced = false
+  let buffer = [], topics = [...topicsIn], session = 0, resyncs = 0, announced = false, endedRun = ''
 
   const query = extra => {
     const q = new URLSearchParams()
@@ -226,6 +238,10 @@ export function createEventStream({ apiFetch, onEvent, onSnapshot, onResync, onS
       else resync(ev.d?.reason || 'server')
       return
     }
+    // Buffered text of a finished run would show it as running again
+    if (isEph(ev) && ev.run_id && ev.run_id === endedRun) return
+    const status = ev.type === 'thread_update' && ev.d?.thread?.status
+    if (status && status !== 'running' && ev.run_id) endedRun = ev.run_id
     onEvent?.(ev)
   }
   const wanted = ev => !topics.length || topics.includes(ev.type) || ev.type === 'resync_required'
@@ -276,11 +292,11 @@ export function createEventStream({ apiFetch, onEvent, onSnapshot, onResync, onS
   /** Fetches `(cursor, until]` and applies it. Returns false when a resync or reconnect took over. */
   async function replay(until, mine) {
     while (cursor < until) {
-      const res = await apiFetch(`/api/events/replay${query({ since: cursor, until, epoch })}`)
+      const res = await withTimeout(env, apiFetch(`/api/events/replay${query({ since: cursor, until, epoch })}`))
       if (mine !== session) return false
       if (res.status === 410) { resync('gone'); return false }
       if (!res.ok) throw new Error(`replay HTTP ${res.status}`)
-      const page = await res.json()
+      const page = await withTimeout(env, res.json())
       if (mine !== session) return false
       if (page.epoch && page.epoch !== epoch) { resync('epoch'); return false }
       for (const ev of page.events ?? []) {
@@ -396,34 +412,60 @@ export function createEventStream({ apiFetch, onEvent, onSnapshot, onResync, onS
 }
 
 /**
- * Runs one refetch at a time. `request()` during a fetch causes one more afterwards.
+ * Runs one refetch at a time. `request()` during a fetch causes one more afterwards. A fetch that fails
+ * or hangs is retried a few times.
  *
  * @param load    () => snapshot, or null when there is nothing to apply
  * @param apply   (snapshot, { full }); `full` is true once any caller asked for a full refresh
  * @param version () => a value that changes when a command starts or ends. A snapshot fetched across
  *                such a change may predate it, so it is fetched again instead of applied.
  */
-export function createRefresher({ load, apply, version }) {
+export function createRefresher({ load, apply, version, env: envIn }) {
+  const env = { ...defaultEnv(), ...envIn }
   let wanted = false, full = false, busy = false
   return async function request({ full: wantFull = false } = {}) {
     wanted = true
     full ||= wantFull
     if (busy) return
     busy = true
+    let failures = 0
     try {
       while (wanted) {
         wanted = false
         const before = version()
-        const snapshot = await load()
+        let snapshot
+        try {
+          snapshot = await withTimeout(env, load())
+        } catch {
+          if (++failures >= REFRESH_ATTEMPTS) { full = false; return }
+          wanted = true
+          await new Promise(ok => env.setTimeout(ok, backoffDelay(failures - 1, env.random)))
+          continue
+        }
+        failures = 0
         if (version() !== before) { wanted = true; continue }
         const mode = { full }
         full = false
         if (snapshot) apply(snapshot, mode)
       }
-    } catch {
-      wanted = full = false
     } finally {
       busy = false
     }
+  }
+}
+
+/**
+ * Calls `refresh` when a turn is shown as running but nothing has arrived for `quietMs`, so a missed end
+ * cannot stay on screen. Call `touch()` for every event and `check()` on a timer.
+ */
+export function createTurnWatch({ running, refresh, quietMs = 15_000, now = () => performance.now() }) {
+  let last = now()
+  return {
+    touch() { last = now() },
+    check() {
+      if (now() - last < quietMs || !running()) return
+      last = now()
+      refresh()
+    },
   }
 }
