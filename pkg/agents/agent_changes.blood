@@ -1,0 +1,115 @@
+namespace flesh.agents
+
+/// Something an agent changed in FLESH itself through `flesh_control`, so the user can see who did it.
+@derive(std.Json, Eq)
+pub struct AgentChange {
+    pub at_unix: u64 = 0
+    /// `@handle`, or `@workspace` for the project's main agent
+    pub agent: str = ""
+    pub provider_id: str = ""
+    pub project_id: str = ""
+    /// Name of the action, e.g. `settings.update`
+    pub action: str = ""
+    /// What was changed. Never holds a secret (see `control_detail` in the daemon).
+    pub detail: str = ""
+}
+
+@derive(std.Json)
+struct SavedAgentChanges {
+    pub changes: Vec<AgentChange> = []
+}
+
+const AGENT_CHANGES_KEPT: u64 = 50
+
+fn agent_changes_path(home_dir: str) -> str {
+    if home_dir.is_empty() { "" } else { std.path.join(home_dir, ".config/flesh/agent-changes.json") }
+}
+
+pub fn load_agent_changes(home_dir: str) -> Vec<AgentChange> needs { std.sys.Fs } {
+    let path = agent_changes_path(home_dir)
+    if path.is_empty() { return [] }
+    let .Some(raw) = try_read_text(path) else { return [] }
+    let saved = try { std.json.decode<SavedAgentChanges>(raw)? } catch { std.json.Bad { .. } => return [] }
+    saved.changes
+}
+
+/// Newest last, and not in `o.logs`: those lines end up in the chat. The list is capped, so an agent in a loop cannot grow the file.
+pub fn orchestrator_record_agent_change(mut o: Orchestrator, caller: RunScope, action: str, detail: str, now_unix: u64) needs { std.sys.Fs } {
+    let name = "workspace"
+    if find_agent_idx(o.subagents, caller.agent_id) is .Some(i) { name = o.subagents[i].handle.clone() }
+    o.agent_changes.push(AgentChange {
+        at_unix: now_unix, agent: "@$name", provider_id: caller.provider_id.clone(), project_id: caller.project_id.clone()
+        action: action.clone(), detail: detail.clone()
+    })
+    if o.agent_changes.len() > AGENT_CHANGES_KEPT {
+        let kept: Vec<AgentChange> = []
+        for i in (o.agent_changes.len() - AGENT_CHANGES_KEPT)..o.agent_changes.len() { kept.push(o.agent_changes[i].clone()) }
+        o.agent_changes = move kept
+    }
+    let path = agent_changes_path(o.home_dir)
+    if path.is_empty() { return }
+    let ok = try_make_dir_all(std.path.join(o.home_dir, ".config/flesh"))
+        && try_write_text(path, std.json.encode(SavedAgentChanges { changes: o.agent_changes.clone() }))
+    record_save(mut o.logs, "agent changes", ok)
+}
+
+/// The settings that only change how FLESH looks. Any agent that may change things can set these;
+/// all others decide what agents may do or cost, so they need full access.
+pub fn setting_is_look(key: str) -> bool {
+    match key {
+        "theme_mode" | "no_gore" | "body_font" | "mono_font" | "ui_scale_pct" | "usage_show_remaining" => true
+        "blood_seep_speed_pct" | "blood_fade_reach_pct" | "blood_cursor_response_pct" => true
+        _ => false
+    }
+}
+
+fn one_of(v: flesh.a2ui.JsonVal, allowed: Vec<str>) -> str {
+    let text = flesh.a2ui.json_val_display(v)
+    if allowed.contains(text) { "" } else { "must be one of ${std.text.join(allowed, ", ")}" }
+}
+
+fn in_range(v: flesh.a2ui.JsonVal, low: i64, high: i64) -> str {
+    if v is .Int(n) { if n >= low && n <= high { return "" } }
+    "must be a whole number from $low to $high"
+}
+
+fn setting_problem(key: str, v: flesh.a2ui.JsonVal) -> str {
+    match key {
+        "theme_mode" => one_of(v, ["dark", "light"])
+        "effort_level" => one_of(v, ["low", "medium", "high", "xhigh"])
+        "interaction_mode" => one_of(v, ["default", "plan"])
+        "permission_mode" => one_of(v, ["plan", "supervised", "accept-edits", "auto", "full-access"])
+        "runtime_mode" => one_of(v, ["supervised", "accept-edits", "auto", "full-access"])
+        "body_font" => one_of(v, ["ibm-plex-sans", "inter", "geist", "instrument-sans", "atkinson-hyperlegible", "system"])
+        "mono_font" => one_of(v, ["jetbrains-mono", "ibm-plex-mono", "geist-mono", "fira-code", "source-code-pro", "system-mono"])
+        "ui_scale_pct" => in_range(v, 75, 150)
+        "blood_seep_speed_pct" | "blood_fade_reach_pct" | "blood_cursor_response_pct" => in_range(v, 0, 100)
+        _ => ""
+    }
+}
+
+/// `base` with only the given keys replaced. Err says what is wrong with them.
+pub fn patch_settings(base: HarnessSettings, patch: flesh.a2ui.JsonVal) -> Result<HarnessSettings, str> {
+    let .Obj(changes) = patch else { return .Err("Settings must be an object") }
+    if changes.is_empty() { return .Err("No settings given") }
+    let whole = flesh.a2ui.parse_json_val(std.json.encode(base)) ?? return .Err("Could not read the current settings")
+    let known: Vec<str> = []
+    if whole is .Obj(fields) { for f in fields { known.push(f.key.clone()) } }
+    let mode = ""
+    let split = false
+    for c in changes {
+        if !known.contains(c.key) { return .Err("Unknown setting ${c.key}. Settings: ${std.text.join(known, ", ")}") }
+        let problem = setting_problem(c.key, c.val)
+        if !problem.is_empty() { return .Err("${c.key} $problem") }
+        if c.key == "permission_mode" { mode = flesh.a2ui.json_val_display(c.val) }
+        if c.key == "runtime_mode" || c.key == "interaction_mode" { split = true }
+        whole = flesh.a2ui.json_obj_set(move whole, c.key, c.val.clone())
+    }
+    let next = std.json.decode<HarnessSettings>(flesh.a2ui.json_encode_val(whole)) ?? return .Err("A setting has the wrong type")
+    // permission_mode is derived from the other two, which would otherwise win over it
+    if !mode.is_empty() && !split {
+        next.interaction_mode = if mode == "plan" { "plan" } else { "default" }
+        if mode != "plan" { next.runtime_mode = mode }
+    }
+    .Ok(next)
+}

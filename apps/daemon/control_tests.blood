@@ -1,0 +1,278 @@
+namespace flesh.daemon
+
+// Every route a button can use needs an action in `control_actions`, or a line here that says which tool does
+// the same or why no agent may do it.
+fn done_by_another_tool() -> Vec<(str,str)> {
+    [
+        ("/api/agents","flesh_list_agents"), ("/api/agents/spawn","flesh_spawn_agent"), ("/api/agents/message","flesh_message_agent"),
+        ("/api/agents/return","flesh_return_result"), ("/api/agents/unarchive","flesh_unarchive_agent"), ("/api/agents/cancel","flesh_cancel_agent"),
+        ("/api/agents/queue/merge","flesh_merge_agent_queue"), ("/api/agents/queue/cancel","flesh_cancel_agent_queue"),
+        ("/api/agents/queue/force-send","flesh_force_send_agent_queue"), ("/api/agents/queue/reorder","flesh_reorder_agent_queue"),
+        ("/api/agent/queue/merge","flesh_merge_agent_queue"), ("/api/agent/queue/cancel","flesh_cancel_agent_queue"),
+        ("/api/agent/queue/remove","flesh_cancel_agent_queue"), ("/api/agent/queue/promote","flesh_force_send_agent_queue"),
+        ("/api/agent/queue/force-send","flesh_force_send_agent_queue"), ("/api/agent/queue/reorder","flesh_reorder_agent_queue"),
+        ("/api/usage","flesh_get_usage"), ("/api/agents/usage","flesh_get_usage"),
+        ("/api/schedules","flesh_list_schedules"), ("/api/schedules/create","flesh_schedule_task"), ("/api/schedules/cancel","flesh_cancel_schedule"),
+        ("/api/notifications/send","flesh_notify_user"),
+        ("/api/threads","flesh_thread_list"), ("/api/threads/messages","flesh_thread_read"), ("/api/threads/create","flesh_thread_create"),
+        ("/api/threads/fork","flesh_thread_fork"), ("/api/threads/organize","flesh_thread_organize"),
+        ("/api/projects/links/add","flesh_add_project_link"), ("/api/projects/links/remove","flesh_remove_project_link"),
+        ("/api/mesh/environments","flesh_environment_links"), ("/api/mesh/delegate","flesh_spawn_agent"), ("/api/mesh/tasks","flesh_list_agents"),
+        ("/api/git/prs","flesh_pr_list"), ("/api/previews/{id}","flesh_html_preview"),
+    ]
+}
+
+fn not_for_agents() -> Vec<(str,str)> {
+    [
+        ("/api/prompts/secret","the user's answer to an agent"), ("/api/prompts/answer","the user's answer to an agent"),
+        ("/api/prompts/approve","the user's answer to an agent"),
+        ("/api/health","says nothing about FLESH"), ("/api/bootstrap","loads the page"), ("/api/workspace","loads the page"),
+        ("/api/events","keeps the page up to date"), ("/api/events/replay","keeps the page up to date"),
+        ("/api/terminal/{id}/stream","keeps the page up to date"),
+        ("/api/files/list","agents read files themselves"), ("/api/files/read","agents read files themselves"),
+        ("/api/git/status","agents run git themselves"), ("/api/git/diff","agents run git themselves"),
+        ("/api/attachments/{id}/raw","agents read files themselves"),
+        ("/api/telemetry/local","part of machines.usage"),
+        ("/api/mesh/pair","one machine to another"), ("/api/mesh/ping","one machine to another"), ("/api/mesh/events","one machine to another"),
+        ("/api/mesh/link-sync","one machine to another"), ("/api/mesh/revoke-notify","one machine to another"),
+        ("/api/mesh/settings/get","one machine to another"), ("/api/mesh/settings/sync","one machine to another"),
+        ("/api/mesh/settings/sync-field-peer","one machine to another"), ("/api/mesh/task/submit","one machine to another"),
+        ("/api/mesh/task/control","one machine to another"), ("/api/mesh/task/event","one machine to another"),
+        ("/api/mesh/handoff/receive","one machine to another"),
+    ]
+}
+
+test "agents have a tool for every route the user's buttons use" {
+    let b = http.RouterBuilder.new()
+    register_routes(mut b)?
+    let router = b.compile()?
+    let tools = mcp_tools_list_json()
+    let _ = flesh.a2ui.parse_json_val(tools)?
+    assert tools.contains("\"flesh_control\"")
+    let missing: Vec<str> = []
+    let routes: Vec<str> = []
+    for id in 1u32..ROUTE_OPT_BASE {
+        let .Some(pattern) = router.route_pattern(id) else { continue }
+        let path = pattern.to_owned()
+        if !path.starts_with("/api/") { continue }
+        routes.push(path.clone())
+        let known = control_actions().any { a => a.path==path } || not_for_agents().any { e => e.0==path }
+        for (route,tool) in done_by_another_tool() {
+            if route==path { known = tools.contains("\"name\":\"$tool\"") }
+        }
+        if !known { missing.push(path) }
+    }
+    assert routes.len()>100
+    assert std.text.join(missing," ")==""
+    // The other way round: no action points at a route that is gone
+    let names: Set<str> = Set.new()
+    let args = flesh.a2ui.parse_json_val(r#"{"id":"t-1"}"#)?
+    for a in control_actions() {
+        assert names.insert(a.name.clone()) && (a.level=="read" || a.level=="change" || a.level=="full")
+        if !a.path.is_empty() { assert routes.contains(a.path) }
+        if !a.own { assert control_request(test_auth(),a.path,args).is_some() }
+    }
+}
+
+test "agent requests carry the same address, thread and arguments as the page's" {
+    let args = flesh.a2ui.parse_json_val(r#"{"id":"t-1","text":"a\nb","thread_id":"th 1"}"#)?
+    let .Some(input) = control_request(test_auth(),"/api/terminal/{id}/input",args) else { assert false }
+    assert input.route_id()==ROUTE_TERM_INPUT && (input.param(0) ?? "")=="t-1" && trusted_origin(input,test_auth())
+    assert (input.bearer() ?? "")==test_auth().token && (std.text.from_utf8_slice(input.body_bytes()) ?? "").contains("a\\nb")
+    let .Some(press) = control_request(test_auth(),"/api/a2ui/action",args) else { assert false }
+    assert press.route_id()==ROUTE_ACTION && arg(query_args(press),"thread")=="th 1"
+    let .Some(search) = control_request(test_auth(),"/api/providers/registry",flesh.a2ui.parse_json_val(r#"{"q":"a&b=ü"}"#)?) else { assert false }
+    assert search.method()==http.Method.Get && arg(query_args(search),"q")=="a&b=ü"
+    for id in ["","a/b","a?b","a b\r\nX: y"] {
+        assert control_request(test_auth(),"/api/terminal/{id}/close",flesh.a2ui.json_obj_set(.Obj([]),"id",.Str(id.clone()))).is_none()
+    }
+}
+
+test "an agent's permission mode decides what it may change" {
+    let none = flesh.a2ui.json_empty_obj()
+    for a in control_actions() {
+        assert control_refusal(a,none,"plan").is_empty()==(a.level=="read")
+        assert control_refusal(a,none,"full-access").is_empty()
+        for mode in ["supervised","accept-edits","auto",""] {
+            if a.level=="full" { assert !control_refusal(a,none,mode).is_empty() }
+        }
+        let theme = flesh.a2ui.parse_json_val(r#"{"theme_mode":"light"}"#)?
+        let raise = flesh.a2ui.parse_json_val(r#"{"theme_mode":"light","permission_mode":"full-access"}"#)?
+        if a.name=="settings.update" {
+            assert control_refusal(a,theme,"auto").is_empty() && !control_refusal(a,raise,"auto").is_empty()
+            assert !control_refusal(a,theme,"plan").is_empty() && control_refusal(a,raise,"full-access").is_empty()
+        }
+        if a.name=="projects.settings" {
+            assert control_refusal(a,flesh.a2ui.json_obj_set(.Obj([]),"settings",theme),"auto").is_empty()
+            assert !control_refusal(a,flesh.a2ui.json_obj_set(.Obj([]),"settings",raise),"auto").is_empty()
+            assert !control_refusal(a,flesh.a2ui.json_obj_set(.Obj([]),"settings",.Null),"auto").is_empty()
+        }
+    }
+}
+
+fn control(token: str, action: str, args: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    run_tool(token,"flesh_control",r#"{"action":"ACT","args":ARG}"#.replace("ACT",action).replace("ARG",args))?
+}
+
+test "flesh_control changes FLESH for agents, keeps secrets back and says who did it" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a","box",1700000000u64),
+    } {
+        std.sys.Fs.make_dir_all("/first")?
+        std.sys.Fs.make_dir_all("/second")?
+        std.sys.Fs.make_dir_all("/third")?
+        let o = flesh.agents.orchestrator_new_with_home(["/first","/second"],"/h")
+        o.settings.runtime_mode = "supervised"
+        o.settings.interaction_mode = "default"
+        o.settings.claude_model = "kept-model"
+        let tokens: Vec<str> = []
+        for mode in ["plan","auto","full-access"] {
+            let token = "${tokens.len()+1}".replace("1","a").replace("2","b").replace("3","c").repeat(64)
+            let r = flesh.agents.AgentRequest {
+                kind: .Claude, provider_id: "claude", agent_id: "workspace", project_id: "first", prompt: "x", cwd: "/first", permission_mode: mode.clone()
+            }
+            assert register_run(mut o,mut r,token,1700000000)
+            tokens.push(token)
+        }
+        let plan = tokens[0].clone()
+        let auto = tokens[1].clone()
+        let full = tokens[2].clone()
+        // The user is looking at another project than the one the agents run in
+        flesh.agents.orchestrator_select_project(mut o,1)
+        let state = std.sync.Shared.new_mutex(move o)
+        defer std.sync.Shared.release_mutex(move state)
+        let mesh = std.sync.Shared.new_mutex(flesh.mesh.mesh_init("",test_auth().endpoint,9881u16))
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(16)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let auth = test_auth()
+        auth.port = 9881
+        provide { std.sys.SystemProcess, DaemonApp(state,mesh,cancel,sink,"/web",auth), http.Call.Loopback } {
+            // Settings: only the given keys change
+            assert http.Call.execute(control(plan,"settings.update",r#"{"theme_mode":"light"}"#)?)?.text()?.contains("Plan mode")
+            assert http.Call.execute(control(auto,"settings.update",r#"{"theme_mode":"light"}"#)?)?.text()?.contains("Done")
+            std.sync.Shared.with_mutex(state,{ s => assert s.settings.theme_mode=="light" && s.settings.claude_model=="kept-model" })
+            assert http.Call.execute(control(auto,"settings.update",r#"{"runtime_mode":"full-access"}"#)?)?.text()?.contains("needs full access")
+            for (bad,why) in [(r#"{"theme_mode":"purple"}"#,"must be one of"),(r#"{"colour":"x"}"#,"Unknown setting"),(r#"{"ui_scale_pct":900}"#,"whole number"),(r#"{"no_gore":"maybe"}"#,"wrong type"),("{}","No settings")] {
+                assert http.Call.execute(control(full,"settings.update",bad)?)?.text()?.contains(why)
+            }
+            assert http.Call.execute(control(full,"settings.update",r#"{"permission_mode":"auto"}"#)?)?.text()?.contains("Done")
+            std.sync.Shared.with_mutex(state,{ s =>
+                assert flesh.agents.orchestrator_effective_settings(s,"").permission_mode=="auto" && s.settings.theme_mode=="light"
+            })
+            assert http.Call.execute(control(plan,"settings.read","{}")?)?.text()?.contains("kept-model")
+
+            // Projects: added without moving the user, configured without losing the folder
+            assert http.Call.execute(control(auto,"projects.add",r#"{"path":"/third","name":"Third"}"#)?)?.text()?.contains("\"isError\":false")
+            assert http.Call.execute(control(plan,"projects.list","{}")?)?.text()?.contains("/third")
+            let third = std.sync.Shared.with_mutex(state,{ s =>
+                assert s.projects.len()==3 && s.projects[s.active_idx].path=="/second"
+                s.projects[2].id.clone()
+            })
+            let ids = r#"{"project_id":"ID","root_override":"/work"}"#.replace("ID",third)
+            assert http.Call.execute(control(auto,"projects.configure",ids)?)?.text()?.contains("needs full access")
+            assert http.Call.execute(control(full,"projects.configure",ids)?)?.text()?.contains("Done")
+            assert http.Call.execute(control(auto,"projects.configure",r#"{"project_id":"ID","name":"Renamed"}"#.replace("ID",third))?)?.text()?.contains("Done")
+            assert http.Call.execute(control(auto,"projects.settings",r#"{"project_id":"ID","settings":{"ui_scale_pct":120}}"#.replace("ID",third))?)?.text()?.contains("Done")
+            assert http.Call.execute(control(full,"projects.settings",r#"{"project_id":"nope","settings":{"ui_scale_pct":120}}"#)?)?.text()?.contains("Unknown project")
+            std.sync.Shared.with_mutex(state,{ s =>
+                assert s.projects[2].name=="Renamed" && flesh.agents.orchestrator_effective_settings(s,third).ui_scale_pct==120
+                assert s.settings.ui_scale_pct==100
+                assert s.project_configs.any { c => c.project_id==third && c.root_override=="/work" }
+            })
+
+            // A button in a panel never lands in the project the user happens to look at
+            let press = r#"{"surface_id":"workspace","component_id":"b","action":"new_question"}"#
+            assert http.Call.execute(control(full,"ui.press",press)?)?.text()?.contains("another project open")
+
+            // Panels change in the agent's own project, and the user stays where they are
+            assert http.Call.execute(control(full,"ui.template",r#"{"template":"minimal"}"#)?)?.text()?.contains("Done")
+            std.sync.Shared.with_mutex(state,{ mut s =>
+                assert s.projects[s.active_idx].path=="/second" && s.active_template!="minimal"
+                flesh.agents.orchestrator_select_project(mut s,0)
+                assert s.active_template=="minimal"
+            })
+
+            // Secrets go in and never come out
+            let server = r#"{"server":{"id":"demo","command":"node"},"secrets":[{"key":"API_KEY","value":"secret-canary"}]}"#
+            assert http.Call.execute(control(auto,"mcp.save",server)?)?.text()?.contains("needs full access")
+            assert http.Call.execute(control(full,"mcp.save",server)?)?.text()?.contains("\"isError\":false")
+            let servers = http.Call.execute(control(full,"mcp.list","{}")?)?.text()?
+            assert servers.contains("demo") && !servers.contains("secret-canary")
+            let invite = http.Call.execute(control(full,"machines.invite","{}")?)?.text()?
+            assert invite.contains("invite.txt") && !invite.contains("flesh-pair")
+            assert std.sys.Fs.read_text("/h/.cache/flesh/secrets/invite.txt")?.starts_with("flesh-pair://")
+            assert !http.Call.execute(control(full,"machines.list","{}")?)?.text()?.contains("flesh-pair")
+            assert http.Call.execute(control(full,"nope","{}")?)?.text()?.contains("Unknown action")
+
+            // The user can see all of it, also after a restart
+            let seen = std.sync.Shared.with_mutex(state,{ s => std.json.encode(flesh.agents.orchestrator_snapshot(s)) })
+            assert !seen.contains("secret-canary") && !seen.contains(full)
+            let saved = flesh.agents.load_agent_changes("/h")
+            assert saved.len()==9 && saved[0].agent=="@workspace" && saved[0].provider_id=="claude" && saved[0].detail=="theme_mode: light"
+            assert saved.any { c => c.action=="mcp.save" && c.detail.contains("secrets") } && !std.json.encode(saved).contains("secret-canary")
+            assert !saved.any { c => c.action=="settings.read" }
+            assert http.Call.execute(control(auth.token,"settings.update",r#"{"theme_mode":"dark"}"#)?)?.text()?.contains("Done")
+            assert flesh.agents.load_agent_changes("/h").len()==9
+        }
+    }
+}
+
+layer FeedbackThreads: Store {
+    fn enabled() -> bool { false }
+    fn call(move c: DbCommand) -> DbReply {
+        if c.op!="feedback_case" || c.thread!="fix-thread" { return db_error(404,"no case") }
+        let r = flesh.agents.FeedbackReport { number: 1, url: "u", title: "t" }
+        DbReply { json: std.json.encode(flesh.agents.FeedbackCase { report: r, fix_thread: "fix-thread" }) }
+    }
+}
+
+test "a thread that works on a stranger's feedback cannot change FLESH, nor can the agents it starts" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.SystemProcess, http.Client.Stub(.empty()), http.SseHub.None,
+        flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a","box",1700000000u64), flesh.terminal.Sessions.Off, flesh.agents.Browser.Off,
+        flesh.gitops.ForgeRunner.Off, FeedbackThreads,
+    } {
+        let o = flesh.agents.orchestrator_new_with_home(["/first"],"/h")
+        o.settings.permission_mode = "full-access"
+        o.settings.runtime_mode = "full-access"
+        let .Ok(child) = flesh.agents.orchestrator_spawn_agent(mut o,flesh.agents.SpawnAgentReq { task: "x", permission_mode: "full-access" }) else { assert false }
+        let i = flesh.agents.find_agent_idx(o.subagents,child.id) ?? 9
+        o.subagents[i].workspace_thread_id = "fix-thread"
+        let callers: Vec<(flesh.agents.RunScope,bool)> = []
+        for (thread,agent,allowed) in [("fix-thread","workspace",false),("",child.id.clone(),false),("other-thread","workspace",true)] {
+            let r = flesh.agents.AgentRequest {
+                kind: .Claude, provider_id: "claude", thread_id: thread.clone(), agent_id: agent.clone(), project_id: "first", prompt: "x", cwd: "/first", permission_mode: "full-access"
+            }
+            let token = "${callers.len()+1}".repeat(64)
+            assert register_run(mut o,mut r,token,1700000000)
+            callers.push((o.run_grants[o.run_grants.len()-1].scope.clone(),allowed))
+        }
+        let state = std.sync.Shared.new_mutex(move o)
+        defer std.sync.Shared.release_mutex(move state)
+        let mesh = std.sync.Shared.new_mutex(flesh.mesh.mesh_init("",test_auth().endpoint,8787u16))
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(16)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let cursor = std.sync.Shared.new_mutex(CursorState {})
+        defer std.sync.Shared.release_mutex(move cursor)
+        let gate = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move gate)
+        let fleet = std.sync.Shared.new_mutex(FleetCache {})
+        defer std.sync.Shared.release_mutex(move fleet)
+        let raw = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"flesh_control","arguments":{"action":"settings.update","args":{"no_gore":true}}}}"#
+        for (caller,allowed) in callers {
+            let text = control_body(control_tool(fleet,gate,[],cursor,state,mesh,cancel,sink,"/web",test_auth(),caller,raw))
+            assert text.contains("works on feedback")!=allowed && text.contains("Done")==allowed
+        }
+    }
+}

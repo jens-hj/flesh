@@ -95,8 +95,12 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   - Left of input: **Paperclip** (`Attach files`); right of input: **Pen** (`Edit Workspace`).
 - **Automatic feedback work (`apps/daemon/triage.blood`, off by default, one machine):** New GitHub issues written with the Feedback button get a thread that reads the code and writes a plan, then a `Fix #N` thread that opens a draft pull request. Keep these limits:
   - Anyone can write an issue, so the planning agent only reads the checkout: no shell, no FLESH tools, no token (`feedback_read_only`). The fixing agent gets the plan, never the text of the issue.
-  - Issues from the repository owner go through to the draft. Everyone else's wait for **Fix this**, which only the user can press.
+  - Issues from the repository owner go through to the draft. Everyone else's wait for **Fix this**, which the user presses, or an agent with full access. Threads that work on feedback, and the agents they start, cannot use `flesh_control` to change anything.
   - FLESH does the push itself. It refuses changes to `.github/` and private text, and it never merges.
+- **Agents can do what the user can (`apps/daemon/control.blood`):** Every button has an agent action. New `/api` routes need a row in `control_actions` (or a reason in `control_tests.blood`, which fails otherwise). Do not add a step that waits for a person.
+  - The guard is the permission mode: `read` for all, `change` above plan, `full` for full access. Anything that decides what agents may do, runs commands, reaches other machines or throws something away is `full`. New settings need full access until `setting_is_look` lists them.
+  - Replies never hold secrets, tokens or pairing links. Changes appear under **Settings → Models & Harnesses → Changes made by agents**, without secret values (`control_detail`).
+  - The user's answers to questions, approvals and secret requests stay theirs.
 - **Steer vs. Queue:**
   - `Enter` steers by default (interrupts active child process group via `cancel_gen` and jumps to front with steering context). `Ctrl+Enter` / `Cmd+Enter` queues FIFO without interrupting.
   - Never run CLI agents synchronously while holding the `Orchestrator` mutex in HTTP handlers — route through the background worker (`orchestrator_submit_message` + `wakeup` sink).

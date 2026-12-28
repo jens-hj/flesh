@@ -1,0 +1,31 @@
+namespace flesh.agents
+
+test "a settings patch touches only its own keys and keeps the permission mode in one piece" {
+    let base = settings_default()
+    base.claude_model = "mine"
+    base.runtime_mode = "supervised"
+    let .Ok(light) = patch_settings(base, flesh.a2ui.parse_json_val(r#"{"theme_mode":"light"}"#)?) else { assert false }
+    assert light.theme_mode == "light" && light.claude_model == "mine" && light.claude_models == base.claude_models
+    let .Ok(auto) = patch_settings(base, flesh.a2ui.parse_json_val(r#"{"permission_mode":"auto"}"#)?) else { assert false }
+    assert normalized_settings(auto).permission_mode == "auto"
+    let .Ok(plan) = patch_settings(auto, flesh.a2ui.parse_json_val(r#"{"permission_mode":"plan"}"#)?) else { assert false }
+    assert normalized_settings(plan).permission_mode == "plan" && plan.runtime_mode == "auto"
+    // Settings are told apart by what they do, so a new one needs full access until it is listed as a look
+    let look: u64 = 0
+    let .Obj(fields) = flesh.a2ui.parse_json_val(std.json.encode(base))? else { assert false }
+    for f in fields { if setting_is_look(f.key) { look += 1 } }
+    assert look == 9 && !setting_is_look("permission_mode") && !setting_is_look("allow_agent_usage_access")
+}
+
+test "the list of agent changes is capped and survives a restart" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/first"], "/h")
+        let caller = RunScope { run_id: 1, agent_id: "workspace", provider_id: "codex", project_id: "first" }
+        for i in 0..AGENT_CHANGES_KEPT + 3 { orchestrator_record_agent_change(mut o, caller, "settings.update", "ui_scale_pct: $i", 100 + i) }
+        assert !o.logs.any { l => l.contains("ui_scale_pct") }
+        let again = orchestrator_new_with_home(["/first"], "/h")
+        assert again.agent_changes.len() == AGENT_CHANGES_KEPT && again.agent_changes == o.agent_changes
+        assert again.agent_changes[0].detail == "ui_scale_pct: 3" && mesh_snapshot(o).agent_changes.is_empty()
+        assert orchestrator_snapshot(o).agent_changes.len() == AGENT_CHANGES_KEPT
+    }
+}
