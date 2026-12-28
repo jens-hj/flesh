@@ -259,6 +259,62 @@ fn md_push_span(mut out: Vec<MdSpan>, kind: MdSpanKind, text: str) {
     md_push_span_href(mut out, kind, text, "")
 }
 
+/// Reads an attachment reference at byte `i`: `[IMG #8]` / `[FILE #8]`, or the older `[Image #8: name.png]`.
+/// Returns its short label (`IMG #8`) and the index after the closing bracket.
+fn md_attachment_ref(raw: str, i: u64) -> Option<(str, u64)> {
+    let rest = raw[i..raw.len()]
+    let (kind, skip) = if rest.starts_with("[IMG #") {
+        ("IMG", 6u64)
+    } else if rest.starts_with("[FILE #") {
+        ("FILE", 7u64)
+    } else if rest.starts_with("[Image #") {
+        ("IMG", 8u64)
+    } else if rest.starts_with("[File #") {
+        ("FILE", 7u64)
+    } else {
+        return .None
+    }
+    let .Some(end) = md_find_str(raw, "]", i + skip) else { return .None }
+    let num = raw[i + skip..end].clone()
+    if md_find_str(num, ": ", 0u64) is .Some(colon) {
+        num = num[0u64..colon].clone()
+    }
+    if num.is_empty() || num.contains(" ") || num.contains("\n") { return .None }
+    .Some(("$kind #$num", end + 1u64))
+}
+
+/// Shortens every attachment reference in `text` to its label, for plain one-line text.
+pub fn compact_attachment_refs(text: str) -> str {
+    if !text.contains("[") { return text.clone() }
+    let bs = std.bytes.of_str(text)
+    let out: Vec<str> = []
+    let start = 0u64
+    let i = 0u64
+    while i < bs.len() {
+        if bs[i] == 91u8 && md_attachment_ref(text, i) is .Some((label, end)) {
+            out.push(text[start..i].clone())
+            out.push(label)
+            i = end
+            start = end
+        } else {
+            i += 1u64
+        }
+    }
+    out.push(text[start..text.len()].clone())
+    std.text.join(out, "")
+}
+
+/// `text` on a single line, with attachment references shortened.
+pub fn one_line_text(text: str) -> str {
+    compact_attachment_refs(text).replace("\r\n", " ").replace("\n", " ").trim()
+}
+
+/// `text` for a one-line row that cuts off long text with "…". The web renderer otherwise shrinks text that is
+/// only a little too wide; the trailing zero-width space tells it not to (`CUT_MARK` in `render.js`).
+pub fn cut_line_text(text: str) -> str {
+    "${one_line_text(text)}\u{200B}"
+}
+
 fn md_parse_inline(raw: str) -> Vec<MdSpan> {
     let out: Vec<MdSpan> = []
     let bs = std.bytes.of_str(raw)
@@ -383,6 +439,17 @@ fn md_parse_inline(raw: str) -> Vec<MdSpan> {
                     continue
                 }
             }
+        }
+
+        // Attachment reference
+        if b == 91u8 && md_attachment_ref(raw, i) is .Some((label, end)) {
+            if i > plain_start {
+                md_push_span(mut out, MdSpanKind.Plain, raw[plain_start..i].clone())
+            }
+            md_push_span(mut out, MdSpanKind.Token, label)
+            i = end
+            plain_start = i
+            continue
         }
 
         // FLESH tokens at word boundary: @ui[...], @agent, $skill
@@ -540,6 +607,28 @@ fn md_calibrated_span_w(sp: MdSpan, size: f32) -> f32 {
     }
 }
 
+/// Splits words wider than a whole line (URLs, paths), which could not wrap otherwise.
+fn md_break_long_words(words: Vec<str>, size: f32, is_bold: bool, avail: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    for wi in 0..words.len() {
+        let word = words[wi].clone()
+        let w = md_prop_width(word, size, is_bold)
+        if w <= avail || word.len() < 8u64 {
+            out.push(word)
+            continue
+        }
+        let step = (word.len().to_f32() * avail / w * 0.9f32).to_u64()
+        if step < 4u64 { step = 4u64 }
+        let at = 0u64
+        while at < word.len() {
+            let end = if at + step >= word.len() { word.len() } else { word.floor_char_boundary(at + step) }
+            out.push(word[at..end].clone())
+            at = end
+        }
+    }
+    out
+}
+
 fn md_render_inline_wrapped(
     mut v: ui.View<Msg>,
     th: Theme,
@@ -573,7 +662,7 @@ fn md_render_inline_wrapped(
             cur_w += w
         } else {
             let is_b = sp.kind == MdSpanKind.Bold || sp.kind == MdSpanKind.BoldItalic || sp.kind == MdSpanKind.Link
-            let pieces = md_split_words(sp.text)
+            let pieces = md_break_long_words(md_split_words(sp.text), size, is_b, avail)
             for pi in 0..pieces.len() {
                 let piece = pieces[pi].clone()
                 let is_sp = !piece.is_empty() && md_is_space(std.bytes.of_str(piece)[0])
@@ -1122,7 +1211,7 @@ fn md_extract_agent_msg(trimmed: str) -> Option<(str, str, str)> {
 }
 
 fn md_single_line_preview(s: str, max_chars: u64) -> str {
-    let one = s.replace("\r\n", " ").replace("\n", " ").trim()
+    let one = one_line_text(s)
     if one.len() <= max_chars {
         return one
     }
@@ -1288,7 +1377,7 @@ pub fn flesh_render_chat_stream_full(
                 }
 
                 // Agent status line: `[Antigravity] ...` / `[Claude Code] ...`
-                if trimmed.starts_with("[") && trimmed.contains("] ") && !trimmed.contains("](") {
+                if trimmed.starts_with("[") && trimmed.contains("] ") && !trimmed.contains("](") && md_attachment_ref(trimmed, 0u64).is_none() {
                     v.row("ev_${turn_ix}", ui.Box { w: .Fill, align: .Center, gap: 7.0, pad: ui.Insets.xy(2.0, 2.0) }) { mut v =>
                         v.rect("ed", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: dot_st })
                         v.text_box("et", trimmed, .Fill, .Hug, meta_st)
@@ -1310,7 +1399,7 @@ pub fn flesh_render_chat_stream_full(
                     if peek.starts_with(">> DISPATCH ") || peek.starts_with(">> STEER ") || peek.starts_with("> [") {
                         break
                     }
-                    if peek.starts_with("[") && peek.contains("] ") && !peek.contains("](") {
+                    if peek.starts_with("[") && peek.contains("] ") && !peek.contains("](") && md_attachment_ref(peek, 0u64).is_none() {
                         break
                     }
                     acc = "$acc\n${lines[i]}"

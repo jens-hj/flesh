@@ -64,11 +64,12 @@ function renderInlineMarkdown(raw) {
         }
       }
     }
-    // Inline attachment reference: [Image #1: image.png] / [File #2: notes.txt]
+    // Inline attachment reference: [IMG #1] / [FILE #2]. The brackets stay in the text (the overlay must line
+    // up with it) but are not painted.
     if (raw[i] === '[') {
-      const attMatch = raw.slice(i).match(/^\[((?:Image|File) #[^\]\n]+: [^\]\n]+)\]/)
+      const attMatch = raw.slice(i).match(/^\[((?:IMG|FILE) #[^\]\s]+)\]/)
       if (attMatch) {
-        out += `<span class="fmd-tok-rose"><span class="fmd-dim">[</span>${escapeHtml(attMatch[1])}<span class="fmd-dim">]</span></span>`
+        out += `<span class="fmd-tok-rose"><span class="fmd-hide">[</span>${escapeHtml(attMatch[1])}<span class="fmd-hide">]</span></span>`
         i += attMatch[0].length
         continue
       }

@@ -149,6 +149,7 @@ const ev = await import(new URL('events.js', DIR))
 const at = await import(new URL('attention.js', DIR))
 const em = await import(new URL('embeds.js', DIR))
 const fl = await import(new URL('fleet.js', DIR))
+const { renderLiveMarkdown } = await import(new URL('md_editor.js', DIR))
 const { createModifierTracker } = await import(new URL('modifiers.js', DIR))
 const R = Object.fromEntries(await Promise.all(RENDERERS.map(async x => [x, await import(new URL(`embeds/${x}.js`, DIR))])))
 
@@ -309,6 +310,17 @@ test('a started message leaves the queue whether the event or the send reply lan
     for (let i = 0; i < 4; i++) await c.land()
     assert.deepEqual(c.shown, { queue: [], is_running: true }, `eventFirst ${eventFirst}`)
   }
+})
+
+test('the composer shows an attachment reference as a short label', () => {
+  const plain = html => html.replace(/<span class="fmd-hide">.*?<\/span>/g, '').replace(/<[^>]+>/g, '')
+  for (const [text, label] of [['[IMG #8] look', 'IMG #8 look'], ['see [FILE #12]', 'see FILE #12']]) {
+    const html = renderLiveMarkdown(text)
+    assert.ok(html.includes('fmd-tok-rose'))
+    assert.ok(plain(html).startsWith(label), plain(html))
+    assert.ok(html.replace(/<[^>]+>/g, '').startsWith(text), 'the overlay keeps every character of the text')
+  }
+  assert.ok(!renderLiveMarkdown('[IMG 8] [x]').includes('fmd-tok-rose'))
 })
 
 test('Ctrl/Cmd is held from its keydown to its keyup, whatever the event flags say', () => {

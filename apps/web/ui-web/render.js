@@ -1448,6 +1448,9 @@ function measureCapHeight(ink, fontStr, size) {
   return cap
 }
 
+// Ends a run whose long text is cut off with "…" instead of shrunk to fit (`cut_line_text` in Blood)
+const CUT_MARK = '\u200B'
+
 function paintRun(ink, r, scale) {
   if (!hasRunBox(r)) return
   const { text, face, size, scaleY = 1, align, ink: fill, x, y, w, h, bounds, radii } = r
@@ -1472,7 +1475,7 @@ function paintRun(ink, r, scale) {
     const avail = Math.max(0, Math.max(w, boundsAvail) - 0.5)
     if (measured > avail && avail > 4) {
       const ratio = avail / measured
-      if (ratio >= 0.72 || face === 26) {
+      if ((ratio >= 0.72 && !r.cut) || face === 26) {
         drawSize = Math.max(face === 26 ? 1 : 8, Math.floor(size * ratio * 100) / 100)
         fontStr = tpl.replace('{s}', String(drawSize))
         ink.font = fontStr
@@ -1599,6 +1602,8 @@ export function readRuns(buffer, r, nr, text, nt, clips = null, clipCount = 0) {
     const rawScaleY = banded ? data.getFloat32(p + RUN.clip + 12, true) : 0
     const runScaleY = Number.isFinite(rawScaleY) && rawScaleY > 0 ? rawScaleY : runScale
     const face = data.getUint8(p + RUN.face)
+    const str = decoder.decode(new Uint8Array(buffer, text + start, length))
+    const cut = str.endsWith(CUT_MARK)
     runs.push({
       x: x + data.getFloat32(p + RUN.shift, true), y: y + data.getFloat32(p + RUN.shift + 4, true), w, h,
       bounds, radii, band,
@@ -1609,7 +1614,7 @@ export function readRuns(buffer, r, nr, text, nt, clips = null, clipCount = 0) {
       align: rawAlign & 3,
       overlay: (rawAlign & RUN_OVERLAY) !== 0,
       ink: `rgba(${red},${green},${blue},${alpha / 255})`,
-      text: decoder.decode(new Uint8Array(buffer, text + start, length)),
+      text: cut ? str.slice(0, -1) : str, cut,
     })
   }
   return runs
