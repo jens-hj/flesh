@@ -9,6 +9,7 @@ import { createRadialOverlay } from './radial_overlay.js'
 import { createModifierTracker } from './modifiers.js'
 import { createEmbedHost, isEmbedTarget } from './embeds.js'
 import { createFleetView } from './fleet.js'
+import { createFeedbackView } from './feedback.js'
 
 // Browsers wrap `setTimeout` delays past signed 32-bit int max to 1 ms.
 export const MAX_TIMEOUT_MS = 2_147_483_647
@@ -946,6 +947,7 @@ export async function start(opts = {}) {
   let radialOverlay = null
   let embedHost = null
   let fleetView = null
+  let feedbackView = null
   let lastEmbedsRev = -1
   let cachedEmbedDescriptors = []
   let lastFleetRev = -1
@@ -1115,6 +1117,9 @@ export async function start(opts = {}) {
       }
       fleetView.sync(frame, uiScale)
     }
+    if (feedbackView && typeof br?.exports?.flesh_feedback_progress === 'function') {
+      feedbackView.sync(frame, uiScale, br.exports.flesh_feedback_progress(br.handle) >>> 0, lastClickClient.x)
+    }
   }
   let lastClickClient = {
     x: typeof window !== 'undefined' ? window.innerWidth * 0.72 : 900,
@@ -1206,6 +1211,8 @@ export async function start(opts = {}) {
     embedHost = null
     fleetView?.destroy()
     fleetView = null
+    feedbackView?.destroy()
+    feedbackView = null
     mdPrompt?.destroy()
     mdPrompt = null
     sync?.destroy()
@@ -1475,6 +1482,17 @@ export async function start(opts = {}) {
           const sx = clampI32(-info.dx * mult * 16 / uiScale)
           const sy = clampI32(-info.dy * mult * 16 / uiScale)
           if (sx !== 0 || sy !== 0) dispatchScroll(pt, sx, sy)
+        },
+      })
+      feedbackView = createFeedbackView({
+        container: embedsLayer,
+        apiFetch: embedApiFetch,
+        onEvent: h16 => {
+          const br = typeof window !== 'undefined' ? window.__fleshWasm : null
+          if (tornDown || ui.dead || typeof br?.exports?.flesh_feedback_event !== 'function') return
+          br.exports.flesh_feedback_event(br.handle, h16)
+          send(EV.tick, 0, 0, 0)
+          window.__fleshOnStep?.()
         },
       })
       fleetView = createFleetView({
@@ -2019,8 +2037,6 @@ export async function start(opts = {}) {
     listen(document, 'focusout', () => setTimeout(updateMorphTarget, 0))
     listen(window, 'keydown', e => {
       if (tornDown || ui.dead) return
-      // A web dialog on top owns the keyboard
-      if (document.querySelector('dialog[open]')) return
       const inTerminalEmbed = !!e.target?.closest?.('.flesh-embed[data-kind="terminal"]')
       const inEmbed = isEmbedTarget(e.target)
       // Global FLESH app shortcuts (forwarded to Blood unless focused inside a terminal embed;

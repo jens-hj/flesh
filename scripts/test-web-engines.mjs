@@ -177,7 +177,7 @@ test('CSS shadows are hard-edged: 0px blur, no blurred drop-shadow', () => {
   assert.equal(shadowBlurs('a{box-shadow: 0 4px 12px rgba(0,0,0,.3)}')[0].blur, 12, 'the check itself must catch a blur')
   for (const f of CSS) {
     const css = read(f), shadows = shadowBlurs(css)
-    assert.ok(shadows.length > 0, `${f} has shadows to check`)
+    if (f !== 'feedback.css') assert.ok(shadows.length > 0, `${f} has shadows to check`) // it sits flat in the sidebar
     for (const x of shadows) assert.equal(x.blur, 0, `${f}: ${x.prop}: ${x.value}`)
     assert.doesNotMatch(css, /drop-shadow|[^-]blur\(/, f)
   }
@@ -876,7 +876,7 @@ test('embed host mounts only described slots at or above 0x10000, never the flee
   assert.equal(em.EMBED_SLOT_MIN, 0x10000)
   assert.equal(em.FLEET_SLOT, 0xF0001)
   const { host, container, log } = hostRig()
-  const ids = [9001, 9002, 9003, 0xffff, S1, S1 + 1, S1 + 2, em.FLEET_SLOT]
+  const ids = [9001, 9002, 9003, 0xffff, S1, S1 + 1, S1 + 2, em.FLEET_SLOT, em.FEEDBACK_SLOT]
   host.sync({ surfaces: ids.map(i => surface(i)) }, 1, { descriptors: ids.filter(i => i !== S1 + 2).map(i => desc(i)) })
   await settle()
   assert.deepEqual(container.children.map(x => Number(x.dataset.slot)), [S1, S1 + 1])

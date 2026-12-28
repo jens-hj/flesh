@@ -1,5 +1,7 @@
-// Feedback dialog. The user writes what is wrong; the daemon has an agent write it up; the user reviews the result
-// and posts it. Nothing is published before that last step.
+// Feedback form in the sidebar (slot 0xF0002). It unfolds out of its button and the sidebar makes room for it.
+// The user writes what is wrong; the daemon has an agent write it up; the user reviews the result and posts it.
+// Nothing is published before that last step.
+import { FEEDBACK_SLOT, surfaceStyle, applySurfaceStyle } from './embeds.js'
 
 /** Lets the maintainer's FLESH recognise these issues. GitHub hides it. */
 export const MARK = '<!-- flesh-feedback:1 -->'
@@ -36,11 +38,11 @@ export function issueUrl(issues, title, body) {
 }
 
 const HTML = `
-<form method="dialog" novalidate>
+<form novalidate>
   <h2 id="feedback-h">Send feedback</h2>
   <section data-step="write">
     <label for="feedback-text">What went wrong, or what is missing?</label>
-    <textarea id="feedback-text" rows="6" maxlength="8000" placeholder="Just describe it in your own words. An agent adds the rest."></textarea>
+    <textarea id="feedback-text" rows="5" maxlength="8000" placeholder="In your own words. An agent adds the rest."></textarea>
   </section>
   <section data-step="review">
     <p class="fb-note"></p>
@@ -48,7 +50,7 @@ const HTML = `
     <label for="feedback-title">Title</label>
     <input id="feedback-title" type="text" maxlength="250" autocomplete="off" />
     <label for="feedback-body">Issue</label>
-    <textarea id="feedback-body" rows="13" maxlength="60000"></textarea>
+    <textarea id="feedback-body" rows="11" maxlength="60000"></textarea>
   </section>
   <section data-step="done"><p>Thanks, your feedback is posted. <a target="_blank" rel="noopener noreferrer">View it on GitHub</a></p></section>
   <output role="status"></output>
@@ -58,14 +60,20 @@ const HTML = `
   </footer>
 </form>`
 
-export function createFeedback(apiFetch, win = window) {
+/**
+ * @param container the `#embeds` layer
+ * @param onEvent   (h16) natural height in 1/16 window points, or 0 to close
+ */
+export function createFeedbackView({ container, apiFetch, onEvent, win = window }) {
   const doc = win.document
-  const dialog = doc.createElement('dialog')
-  dialog.id = 'feedback'
-  dialog.setAttribute('aria-labelledby', 'feedback-h')
-  dialog.innerHTML = HTML
-  doc.body.appendChild(dialog)
-  const $ = sel => dialog.querySelector(sel)
+  const root = doc.createElement('div')
+  root.className = 'flesh-feedback'
+  root.setAttribute('role', 'region')
+  root.setAttribute('aria-labelledby', 'feedback-h')
+  root.style.display = 'none'
+  root.innerHTML = HTML
+  container.appendChild(root)
+  const $ = sel => root.querySelector(sel)
   const text = $('#feedback-text')
   const title = $('#feedback-title')
   const body = $('#feedback-body')
@@ -79,7 +87,7 @@ export function createFeedback(apiFetch, win = window) {
   let posted = null
 
   const show = (note = '', failed = false) => {
-    for (const s of dialog.querySelectorAll('[data-step]')) s.hidden = s.dataset.step !== step
+    for (const s of root.querySelectorAll('[data-step]')) s.hidden = s.dataset.step !== step
     status.textContent = note
     status.classList.toggle('fb-failed', failed)
     text.disabled = title.disabled = body.disabled = busy
@@ -107,13 +115,13 @@ export function createFeedback(apiFetch, win = window) {
   const write = async () => {
     if (!text.value.trim()) {
       show('Write a few words first.', true)
-      text.focus()
+      text.focus({ preventScroll: true })
       return
     }
     busy = true
     show('An agent is writing this up. It can take a minute, and you can close this meanwhile.')
     // The disabled text box dropped the focus
-    quiet.focus()
+    quiet.focus({ preventScroll: true })
     try {
       draft = await post('/api/feedback/draft', { text: text.value.trim(), client: describeClient(win) }, 120)
     } catch (err) {
@@ -139,7 +147,7 @@ export function createFeedback(apiFetch, win = window) {
       similar.append('This may already be reported: ', link)
     }
     show()
-    main.focus()
+    main.focus({ preventScroll: true })
   }
 
   const publish = async () => {
@@ -168,7 +176,7 @@ export function createFeedback(apiFetch, win = window) {
     text.value = ''
     $('[data-step=done] a').href = posted.url
     show()
-    main.focus()
+    main.focus({ preventScroll: true })
   }
 
   $('form').addEventListener('submit', e => {
@@ -176,34 +184,77 @@ export function createFeedback(apiFetch, win = window) {
     if (busy) return
     if (step === 'write') write()
     else if (step === 'review') publish()
-    else dialog.close()
+    else onEvent(0)
   })
   quiet.addEventListener('click', () => {
     if (step === 'write') {
-      dialog.close()
+      onEvent(0)
       return
     }
     step = 'write'
     show()
-    text.focus()
+    text.focus({ preventScroll: true })
   })
-  dialog.addEventListener('keydown', e => {
+  root.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !e.isComposing) {
+      e.preventDefault()
+      e.stopPropagation()
+      onEvent(0)
+    }
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) {
       e.preventDefault()
       $('form').requestSubmit()
     }
   })
-  // Pasted and dropped files belong to the composer behind this dialog, never to a public issue
-  for (const type of ['paste', 'dragenter', 'dragover', 'drop']) dialog.addEventListener(type, e => e.stopPropagation())
+  // Pasted and dropped files belong to the composer, never to a public issue
+  for (const type of ['paste', 'dragenter', 'dragover', 'drop', 'wheel']) root.addEventListener(type, e => e.stopPropagation())
+
+  const form = $('form')
+  const cache = {}
+  let scale = 1
+  let shown = false
+  let wanted = false
+  let originX = 0
+  let natural = 0
+  const measure = new ResizeObserver(entries => {
+    const h = entries[0].borderBoxSize?.[0]?.blockSize ?? form.offsetHeight
+    if (h > 0 && Math.abs(h - natural) >= 1) onEvent(Math.max(1, Math.round((natural = h) / scale * 16)))
+  })
+  measure.observe(form)
 
   return {
-    dialog,
-    open() {
-      if (dialog.open) return
-      if (step === 'done') step = 'write'
-      if (!busy) show()
-      dialog.showModal()
-      ;(busy ? quiet : step === 'write' ? text : main).focus()
+    el: root,
+    /** Call in the paint task. `progress` comes from `flesh_feedback_progress`, `clickX` is where the button was pressed. */
+    sync(frame, uiScale, progress, clickX) {
+      const surface = (frame.surfaces ?? []).find(x => x.slotId === FEEDBACK_SLOT && x.visible)
+      const open = progress >= 65536 && !!surface
+      if (!surface) {
+        if (shown) root.style.display = 'none'
+        shown = wanted = false
+        return
+      }
+      scale = uiScale
+      const still = applySurfaceStyle(root, cache, surfaceStyle(surface, uiScale, win.devicePixelRatio || 1)) === false
+      if (!shown) {
+        shown = true
+        root.style.display = 'block'
+        originX = Math.min(cache.w, Math.max(0, clickX - surface.rect[0] * uiScale))
+      }
+      // The visible part widens from the button to both sides while the sidebar makes room upwards
+      const e = (progress % 65536) / 1000
+      const inset = v => `${Math.round(v * (1 - e))}px`
+      form.style.clipPath = e < 1 ? `inset(0 ${inset(cache.w - originX)} 0 ${inset(originX)})` : 'none'
+      form.style.opacity = e < 1 ? String(e) : ''
+      root.classList.toggle('is-tall', e >= 1 && still && natural > cache.h + 2)
+      if (open && !wanted) {
+        if (step === 'done') step = 'write'
+        if (!busy) show()
+        ;(busy ? quiet : step === 'write' ? text : main).focus({ preventScroll: true })
+      } else if (!open && wanted && root.contains(doc.activeElement)) doc.activeElement.blur()
+      wanted = open
+      const inert = !open || (!!frame.modal && !surface.overlay)
+      if (root.inert !== inert) root.inert = inert
     },
+    destroy() { measure.disconnect(); root.remove() },
   }
 }
