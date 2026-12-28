@@ -707,6 +707,7 @@
   <script type="module">
     import { createEventStream, createRefresher, createTurnWatch } from './ui-web/events.js';
     import { createAttention, createAlertTracker } from './ui-web/attention.js';
+    import { createPageRefresh } from './ui-web/fresh.js';
 
     const attention = createAttention({ preferServiceWorker: !window.__fleshIpcNonce });
     window.__fleshAttention = attention;
@@ -719,6 +720,7 @@
     let owner = window.__fleshOwner || '';
     delete window.__fleshOwner;
     try { owner ||= localStorage.getItem('flesh.owner') || ''; } catch {}
+    let ownerKept = Boolean(owner); // else loading the page again would ask for the token
     const secureOrigin = location.protocol === 'https:' ||
       ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
 
@@ -750,11 +752,13 @@
         return false;
       }
       for (;;) {
+        let rejected = false;
         try {
           const check = await apiFetch('/api/mesh/status');
+          rejected = check.status === 401 || check.status === 403;
           if (check.ok) {
             if (dialog.open) {
-              if (remember.checked) { try { localStorage.setItem('flesh.owner', owner); } catch {} }
+              if (remember.checked) { try { localStorage.setItem('flesh.owner', owner); ownerKept = true; } catch {} }
               dialog.close();
             }
             return true;
@@ -762,7 +766,10 @@
           output.textContent = check.status === 401
             ? (owner ? 'Token rejected. Try again.' : '') : 'Check the server address.';
         } catch { output.textContent = 'Server unavailable. Try again.'; }
+        // A daemon that is just starting says nothing about the token
+        if (owner && !rejected) { await new Promise(r => setTimeout(r, 1500)); continue; }
         owner = '';
+        ownerKept = false;
         try { localStorage.removeItem('flesh.owner'); } catch {}
         if (!dialog.open) dialog.showModal();
         await new Promise(resolve => {
@@ -1067,14 +1074,15 @@
       pushJsonToWasm('flesh_apply_mesh_snapshot', text);
     }
 
-    function readActiveThreadIdFromWasm() {
+    const readActiveThreadIdFromWasm = () => readWasmText('flesh_active_thread_id');
+    function readWasmText(name) {
       const bridge = window.__fleshWasm;
-      if (!bridge || typeof bridge.exports?.flesh_active_thread_id !== 'function') return '';
+      if (!bridge || typeof bridge.exports?.[name] !== 'function') return '';
       const cap = 512;
       const ptr = bridge.exports.blood_alloc(cap, 1) >>> 0;
       if (!ptr) return '';
       try {
-        const n = bridge.exports.flesh_active_thread_id(bridge.handle, ptr, cap) >>> 0;
+        const n = bridge.exports[name](bridge.handle, ptr, cap) >>> 0;
         if (n > 0 && n <= cap) {
           return decoder.decode(new Uint8Array(bridge.exports.memory.buffer, ptr, n));
         }
@@ -1336,6 +1344,29 @@
     setInterval(() => {
       if (!document.hidden && !pageSuspended && !sseFallback && !remotePeerActive) turnWatch.check();
     }, 5000);
+    // The page draws times in the user's time zone and counts down to scheduled messages
+    const tellClock = () => pushJsonToWasm('flesh_set_clock', JSON.stringify({ now: Math.floor(Date.now() / 1000), offset_min: -new Date().getTimezoneOffset() }));
+    setInterval(() => { if (!document.hidden && !pageSuspended) tellClock(); }, 20000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) tellClock(); });
+
+    const pageRefresh = createPageRefresh({
+      store: sessionStorage,
+      // The daemon stamps its files, so the headers are enough and the body can be dropped
+      build: async () => (await Promise.all(['/surface.wasm', '/'].map(async file => {
+        const ctl = new AbortController();
+        const res = await fetch(file, { cache: 'no-store', signal: ctl.signal });
+        const stamp = res.ok ? res.headers.get('X-Flesh-File') : null;
+        ctl.abort();
+        if (!stamp) throw new Error('no stamp');
+        return stamp;
+      }))).join(),
+      resumePoint: () => (ownerKept && !remotePeerActive && !syncInFlight ? readWasmText('flesh_resume_point') : ''),
+      reload: () => location.reload(),
+    });
+    let resumeAt = pageRefresh.start();
+    let wasAway = false;
+    for (const type of ['pointerdown', 'keydown', 'wheel', 'touchstart']) addEventListener(type, pageRefresh.touch, { capture: true, passive: true });
+    setInterval(pageRefresh.tick, 2000);
     let bootstrapped = false; // the next "live" follows a new snapshot, not a plain reconnect
 
     function startLiveTransport() {
@@ -1355,6 +1386,12 @@
             if (boot && boot.snapshot) {
               lastWorkspaceSnapText = '';
               applyWorkspaceSnapshotText(JSON.stringify(boot.snapshot));
+              tellClock();
+              if (resumeAt) {
+                pushJsonToWasm('flesh_resume', resumeAt);
+                resumeAt = '';
+                drainOutbound();
+              }
             }
             apiFetch('/api/mesh/status').then(r => r.ok ? r.text() : '').then(text => {
               if (!text) return;
@@ -1395,6 +1432,9 @@
             }
           },
           onStatus: st => {
+            // The daemon was away, perhaps to be replaced by a newer one
+            if (st?.state === 'reconnecting') wasAway = true;
+            else if (st?.state === 'live' && wasAway) { wasAway = false; pageRefresh.check(); }
             if (st?.fallbackToPolling) {
               sseFallback = true;
               stopMeshSlowPoll();
@@ -2015,12 +2055,18 @@
             }));
           }
           console.error('flesh-daemon RPC rejected:', rpc.endpoint, detail);
-          showToast({ id: 'rpc-' + Date.now(), seq: Date.now(), level: 'error', title: `Action failed (${rpc.endpoint})`, body: detail });
+          const queueEdit = rpc.endpoint.startsWith('/api/agent/queue/edit');
+          if (queueEdit) {
+            const why = detail.replace(/ \(\d+\)$/, '');
+            pushJsonToWasm('flesh_queue_edit_failed', why);
+            showToast({ id: 'qe-' + Date.now(), seq: Date.now(), level: 'warning', title: why, body: 'Your changes are in the input box.' });
+          } else showToast({ id: 'rpc-' + Date.now(), seq: Date.now(), level: 'error', title: `Action failed (${rpc.endpoint})`, body: detail });
         }
       } catch (err) {
         if (rpcEndpoint === '/api/mesh/select') {
           bridge.exports.flesh_clear_pending_fleet_jump?.(bridge.handle);
         }
+        if (rpcEndpoint.startsWith('/api/agent/queue/edit')) pushJsonToWasm('flesh_queue_edit_failed', 'FLESH did not answer');
         if (providerEdit) pushJsonToWasm('flesh_provider_done', JSON.stringify(String(err)));
         if (mcpEdit) pushJsonToWasm('flesh_mcp_done', JSON.stringify(String(err)));
         if (rpcEndpoint === '/api/mesh/self-update') {

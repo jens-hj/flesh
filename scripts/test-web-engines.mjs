@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 
 const DIR = new URL('../apps/web/ui-web/', import.meta.url)
 const RENDERERS = ['diff', 'file', 'html', 'chart', 'table', 'image', 'terminal']
-const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', ...RENDERERS.map(x => `embeds/${x}.js`)]
+const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', 'fresh.js', ...RENDERERS.map(x => `embeds/${x}.js`)]
 const CSS = ['embeds.css', 'fleet.css', 'feedback.css']
 const read = file => readFileSync(new URL(file, DIR), 'utf8')
 
@@ -149,7 +149,7 @@ const ev = await import(new URL('events.js', DIR))
 const at = await import(new URL('attention.js', DIR))
 const em = await import(new URL('embeds.js', DIR))
 const fl = await import(new URL('fleet.js', DIR))
-const { renderLiveMarkdown } = await import(new URL('md_editor.js', DIR))
+const { renderLiveMarkdown, isPromptLabel } = await import(new URL('md_editor.js', DIR))
 const { createModifierTracker } = await import(new URL('modifiers.js', DIR))
 const R = Object.fromEntries(await Promise.all(RENDERERS.map(async x => [x, await import(new URL(`embeds/${x}.js`, DIR))])))
 
@@ -321,6 +321,15 @@ test('the composer shows an attachment reference as a short label', () => {
     assert.ok(html.replace(/<[^>]+>/g, '').startsWith(text), 'the overlay keeps every character of the text')
   }
   assert.ok(!renderLiveMarkdown('[IMG 8] [x]').includes('fmd-tok-rose'))
+})
+
+test('the composer is found under every text it can show while empty', () => {
+  const app = readFileSync(new URL('../pkg/ui/app.blood', import.meta.url), 'utf8')
+  const block = /let ph = if s\.queue_edit\.id[\s\S]*?\n {24}}\n/.exec(app)?.[0]
+  const labels = [...(block ?? '').matchAll(/^\s+"(.+)"$/gm)].map(m => m[1])
+  assert.equal(labels.length, 3)
+  for (const label of labels) assert.ok(isPromptLabel(label), label)
+  assert.ok(!isPromptLabel('Search projects...') && !isPromptLabel(undefined))
 })
 
 test('Ctrl/Cmd is held from its keydown to its keyup, whatever the event flags say', () => {
@@ -1389,6 +1398,28 @@ test('glyph widths: as many per face as Blood expects', async () => {
 })
 
 // ---------------------------------------------------------------------------------- feedback
+test('an open page loads a new version once, when nothing is lost, and returns to the same chat', async () => {
+  const { createPageRefresh } = await import(new URL('fresh.js', DIR))
+  const kept = new Map(), store = { getItem: k => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) }
+  let version = 'a', clock = 0, point = '', loads = 0
+  const make = () => createPageRefresh({ build: async () => version, resumePoint: () => point, reload: () => loads++, store, hidden: () => false, now: () => clock })
+  const page = make()
+  assert.equal(page.start(), '')
+  await page.check(); clock = 60000; point = 'chat'
+  assert.equal(page.tick(), false, 'same version')
+  version = 'b'; await page.check(); page.touch()
+  assert.equal(page.tick(), false, 'the user is busy')
+  clock += 9000; point = ''
+  assert.equal(page.tick(), false, 'half finished text')
+  point = 'chat'
+  assert.equal(page.tick(), true); assert.equal(loads, 1)
+  const again = make()
+  assert.equal(again.start(), 'chat')
+  assert.equal(make().start(), '', 'the place is used once')
+  version = 'c'; await again.check(); version = 'b'; clock += 9000
+  assert.equal(again.tick(), true, 'the next version loads too'); assert.equal(loads, 2)
+})
+
 test('feedback: the GitHub address stays short enough and whole', async () => {
   const { issueUrl, MARK } = await import(new URL('feedback.js', DIR))
   const short = new URL(issueUrl('https://github.com/a/b/issues', 'Tabs & "more"', 'Line one\nline #2'))
