@@ -46,10 +46,11 @@ Run inside the Nix flake FHS shell:
 
 ```sh
 nix run --override-input nixpkgs nixpkgs .#fhs -- -c \
-  'blood check && blood test pkg/a2ui pkg/project pkg/agents pkg/mesh apps/daemon'
+  'blood check'
+scripts/test.sh
 ```
 
-*(Note: `pkg/ui` native Linux tests are skipped on Linux due to upstream Blood `v0.0.23` `-fno-gnu-inline-asm` vs `ui_linux.h`; `pkg/ui` is verified by `blood check` + the WASM build in Stage 5.)*
+`scripts/test.sh` runs the tests in small parts under a memory limit; it stops if too little memory is free.
 
 ## Stage 4 — Fix Loop (until 100% green)
 

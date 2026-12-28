@@ -157,7 +157,7 @@ nix develop
 # Typecheck, lint, and run all unit & loopback tests
 blood check
 blood lint
-blood test pkg/a2ui pkg/project pkg/agents pkg/mesh apps/daemon
+scripts/test.sh
 
 # Build daemon + WebAssembly surface
 blood build flesh.daemon.main -o ./flesh-daemon

@@ -48,7 +48,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
 ## 4. Inner loop, verification & live deployment
 
 - **Unit tests (all packages):**
-  `nix run --override-input nixpkgs nixpkgs .#fhs -- -c 'blood test pkg/a2ui pkg/project pkg/agents pkg/mesh pkg/ui apps/daemon'`
+  `scripts/test.sh [package...]` runs one part at a time under a 6 GB memory limit. Never run plain `blood test apps/daemon`: all its tests at once need up to 12 GB. Building the daemon needs 10.5 GB, so check free memory first.
 - **Typecheck (all 8 packages):**
   `nix run --override-input nixpkgs nixpkgs .#fhs -- -c 'blood check'`
 - **UI-only live update (zero downtime — hot swaps `surface.wasm`):**
