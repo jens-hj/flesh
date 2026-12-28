@@ -1,0 +1,60 @@
+namespace flesh.agents
+
+// All agents of one daemon run in one systemd slice with a shared memory limit. What does not fit is swapped
+// to disk, up to the same amount again, so a big build gets slow instead of failing. Past that, Linux kills the
+// greediest process in the slice: a runaway build, never the daemon or the rest of the machine.
+
+/// Names the slice in the daemon's environment. Missing where systemd cannot limit memory.
+const AGENT_SLICE_VAR: str = "FLESH_AGENT_SLICE"
+
+pub fn agent_slice(env: Vec<(str,str)>) -> str {
+    for (k,v) in env { if k==AGENT_SLICE_VAR { return v.clone() } }
+    ""
+}
+
+/// `program` started inside the slice. systemd-run replaces itself with it, so pid, pipes and working directory stay the same.
+/// `OOMPolicy=continue` keeps the agent running when one of its commands is killed.
+fn in_agent_slice(slice: str, program: str, args: Vec<str>) -> (str,Vec<str>) {
+    if slice.is_empty() { return (program.clone(),args.clone()) }
+    let argv: Vec<str> = ["--user","--scope","--quiet","--collect","--slice=$slice","-p","OOMPolicy=continue","--",program.clone()]
+    for a in args { argv.push(a.clone()) }
+    ("systemd-run",move argv)
+}
+
+fn slice_command(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.run_bytes(cmd,65536) ?? return false
+    exit_code_of(out.status)==0 && !out.timed_out
+}
+
+/// Kills what is left in the slice, e.g. agents of a daemon that crashed.
+pub fn stop_agent_slice(env: Vec<(str,str)>) needs { std.sys.Process } {
+    let slice = agent_slice(env)
+    if !slice.is_empty() { let _ = slice_command("systemctl",["--user","kill","-s","KILL",slice]) }
+}
+
+/// The daemon's environment with its slice, if this machine can limit memory. The port keeps daemons apart.
+/// Call it once the port is taken.
+pub fn with_agent_slice(env: Vec<(str,str)>, port: u16) -> Vec<(str,str)> needs { std.sys.Process } {
+    let out: Vec<(str,str)> = []
+    for (k,v) in env { if k!=AGENT_SLICE_VAR { out.push((k.clone(),v.clone())) } }
+    if !std.os.linux() { return out }
+    let slice = "flesh-agents-$port.slice"
+    let (program,args) = in_agent_slice(slice,"true",[])
+    if !slice_command(program,args) { return out }
+    out.push((AGENT_SLICE_VAR,slice))
+    stop_agent_slice(out)
+    out
+}
+
+fn memory_limit_args(slice: str, gb: u64) -> Vec<str> {
+    let amount = if gb==0 { "infinity" } else { "${gb}G" }
+    ["--user","set-property","--runtime",slice.clone(),"MemoryMax=$amount","MemorySwapMax=$amount"]
+}
+
+/// Applies at once, also to agents that are already running. 0 means no limit.
+pub fn set_agent_memory(env: Vec<(str,str)>, gb: u64) -> bool needs { std.sys.Process } {
+    slice_command("systemctl",memory_limit_args(agent_slice(env),gb))
+}

@@ -122,6 +122,7 @@ pub enum Msg {
     SetBloodCursorResponse { pct: u64, dragging: bool, commit: bool }
     SetBloodFadeReach { pct: u64, dragging: bool, commit: bool }
     SetAgentTimeout(u64)
+    SetAgentMemory(u64)
     ActivityPillHover(bool)
     PulseBloodPreview
     TogglePipeSlash
@@ -468,6 +469,7 @@ pub struct FleshState {
     pub seg_project_scope_pos: f32 = 0.0
     pub seg_link_kind_pos: f32 = 0.0
     pub seg_timeout_pos: f32 = 0.0
+    pub seg_memory_pos: f32 = 1.0
     pub seg_settings_tab_pos: f32 = 0.0
     pub seg_theme_mode_pos: f32 = 0.0
     pub seg_no_gore_pos: f32 = 0.0
@@ -969,6 +971,24 @@ fn settings_write_active(mut s: FleshState, move next: flesh.agents.HarnessSetti
     }
 }
 
+const AGENT_MEMORY_CHOICES: [u64; 4] = [4, 8, 16, 0]
+
+fn agent_memory_label(gb: u64) -> str { if gb == 0 { "No limit" } else { "$gb GB" } }
+
+/// The choices, plus the current value when an agent set another one.
+fn agent_memory_choices(gb: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in AGENT_MEMORY_CHOICES { out.push(c) }
+    if !out.contains(gb) { out.push(gb) }
+    out
+}
+
+pub fn agent_memory_index(gb: u64) -> u64 {
+    let all = agent_memory_choices(gb)
+    for i in 0..all.len() { if all[i] == gb { return i } }
+    0
+}
+
 struct SettingDrift {
     label: str
     tooltip: str
@@ -1010,6 +1030,7 @@ fn setting_field_display(hs: flesh.agents.HarnessSettings, field: str) -> str {
         "ui_scale_pct" => "${if hs.ui_scale_pct < 75u64 { 100u64 } else { hs.ui_scale_pct }}%"
         "body_font" => if hs.body_font.is_empty() { "ibm-plex-sans" } else { hs.body_font.clone() }
         "mono_font" => if hs.mono_font.is_empty() { "jetbrains-mono" } else { hs.mono_font.clone() }
+        "agent_memory_gb" => agent_memory_label(hs.agent_memory_gb)
         "agent_timeout_sec" => if hs.agent_timeout_sec == 0u64 { "Unlimited" } else { "${hs.agent_timeout_sec / 60u64}m" }
         "blood_seep_speed_pct" => "${hs.blood_seep_speed_pct}%"
         "blood_fade_reach_pct" => "${hs.blood_fade_reach_pct}%"
@@ -1047,6 +1068,7 @@ fn setting_field_equal(a: flesh.agents.HarnessSettings, b: flesh.agents.HarnessS
             let fb = if b.mono_font.is_empty() { "jetbrains-mono" } else { b.mono_font.clone() }
             fa == fb
         }
+        "agent_memory_gb" => a.agent_memory_gb == b.agent_memory_gb
         "agent_timeout_sec" => a.agent_timeout_sec == b.agent_timeout_sec
         "blood_seep_speed_pct" => a.blood_seep_speed_pct == b.blood_seep_speed_pct
         "blood_fade_reach_pct" => a.blood_fade_reach_pct == b.blood_fade_reach_pct
@@ -1090,6 +1112,7 @@ pub fn setting_apply_field_local(
         "ui_scale_pct" => { dst.ui_scale_pct = src.ui_scale_pct; true }
         "body_font" => { dst.body_font = src.body_font.clone(); true }
         "mono_font" => { dst.mono_font = src.mono_font.clone(); true }
+        "agent_memory_gb" => { dst.agent_memory_gb = src.agent_memory_gb; true }
         "agent_timeout_sec" => { dst.agent_timeout_sec = src.agent_timeout_sec; true }
         "blood_seep_speed_pct" => { dst.blood_seep_speed_pct = src.blood_seep_speed_pct; true }
         "blood_fade_reach_pct" => { dst.blood_fade_reach_pct = src.blood_fade_reach_pct; true }
@@ -1167,6 +1190,7 @@ fn list_setting_differences(s: FleshState, act: flesh.agents.HarnessSettings) ->
         ("body_font", "Body font"),
         ("mono_font", "Monospace font"),
         ("agent_timeout_sec", "Agent timeout"),
+        ("agent_memory_gb", "Agent memory limit"),
         ("blood_seep_speed_pct", "Blood seep speed"),
         ("blood_fade_reach_pct", "Blood fade reach"),
         ("blood_cursor_response_pct", "Blood cursor response"),
@@ -2863,10 +2887,11 @@ fn draw_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                     }
 
                     let to_drift = setting_drift_for(s, act_settings, "agent_timeout_sec")
-                    let adv_sub = if to_drift.is_some() {
-                        "Projects storage directory & agent timeout (out of sync)"
+                    let mem_drift = setting_drift_for(s, act_settings, "agent_memory_gb")
+                    let adv_sub = if to_drift.is_some() || mem_drift.is_some() {
+                        "Project folder, agent time and memory limits (out of sync)"
                     } else {
-                        "Projects storage directory & agent timeout"
+                        "Project folder, agent time and memory limits"
                     }
                     flesh_advanced_card(
                         mut v,
@@ -2875,7 +2900,7 @@ fn draw_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                         adv_sub,
                         s.show_layout_adv,
                         s.layout_adv_t,
-                        230.0f32,
+                        360.0f32,
                         Msg.ToggleLayoutAdv,
                     ) { mut v =>
                         let eff_base = if s.orch.settings.projects_base_dir.trim().is_empty() {
@@ -2927,7 +2952,34 @@ fn draw_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                                 Msg.SetAgentTimeout(secs)
                             },
                         )
-                        v.text_box("to_hint", "Unlimited by default — always ignored when a persistent goal is active.", .Fill, .Hug, muted_st)
+                        let hint_w = if is_mobile { v.width() - 76.0f32 } else { v.width() - 332.0f32 }
+                        flesh_wrapped_text(mut v, "to_hint", "Unlimited by default — always ignored when a persistent goal is active.", hint_w, ui.Font.sized(12.0, FACE_BODY_REG), th.fg_muted, .Start)
+                        flesh_divider(mut v, th, "mem_div")
+                        v.row("mem_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                            v.text("mem_lbl", "AGENT MEMORY LIMIT", sec_st)
+                            flesh_setting_drift_pill(mut v, th, "dr_mem", "agent_memory_gb", mem_drift.clone())
+                        }
+                        if settings_is_project_scoped(s) {
+                            flesh_wrapped_text(mut v, "mem_scope", "All projects share one limit. Pick \"All Projects\" at the top to change it.", hint_w, ui.Font.sized(12.0, FACE_BODY_REG), th.fg_muted, .Start)
+                        } else {
+                            let gb = act_settings.agent_memory_gb
+                            let choices = agent_memory_choices(gb)
+                            let labels: Vec<str> = []
+                            for c in choices { labels.push(agent_memory_label(c)) }
+                            flesh_sliding_pill(
+                                mut v,
+                                th,
+                                "mem_pill",
+                                labels,
+                                agent_memory_index(gb),
+                                s.seg_memory_pos,
+                                if is_mobile { if labels.len() > 4 { 60.0f32 } else { 74.0f32 } } else { 90.0f32 },
+                                25.0f32,
+                                false,
+                                { idx => Msg.SetAgentMemory(if idx < choices.len() { choices[idx] } else { 0u64 }) },
+                            )
+                            flesh_wrapped_text(mut v, "mem_hint", "Shared by all agents and the commands they run. What does not fit is moved to disk, which is slower. If that fills up too, the biggest command is stopped. Works on Linux.", hint_w, ui.Font.sized(12.0, FACE_BODY_REG), th.fg_muted, .Start)
+                        }
                     }
                 } else if stab == TEMPLATES_TAB {
                     draw_templates_tab(s, mut v, th, is_mobile)
@@ -7357,6 +7409,12 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             } else {
                 "Agent turn timeout -> ${secs / 60u64}m"
             }
+        }
+        Msg.SetAgentMemory(gb) => {
+            let next = settings_read_active(s)
+            next.agent_memory_gb = gb
+            settings_write_active(mut s, move next)
+            s.status_banner = "Agent memory limit -> ${agent_memory_label(gb)}"
         }
         Msg.ActivityPillHover(hovered) => {
             s.activity_pill_hover = hovered
