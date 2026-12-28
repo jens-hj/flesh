@@ -195,8 +195,9 @@ function drawRadialIcon(ctx, icon, cx, cy, size, color) {
       ctx.stroke()
       break
     case 'send':
+      // Same proportions as "send" in `flesh_draw_icon`
       ctx.moveTo(0, r * 0.68); ctx.lineTo(0, -r * 0.66)
-      ctx.moveTo(-r * 0.48, -r * 0.18); ctx.lineTo(0, -r * 0.66); ctx.lineTo(r * 0.48, -r * 0.18)
+      ctx.moveTo(-r * 0.59, -r * 0.05); ctx.lineTo(0, -r * 0.66); ctx.lineTo(r * 0.59, -r * 0.05)
       ctx.stroke()
       break
     case 'select':

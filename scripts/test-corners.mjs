@@ -95,10 +95,10 @@ const openTemplate = (p, w, h) => { p.tap(...(w < 780 ? [w - 25, 24] : [230, h -
 const screens = [
   ['workspace, 1300 px', 1300, 860, () => {}],
   ['open schedule, 1300 px', 1300, 860, p => p.press('Cancel', 300)],
-  ['editing a queued message, 1300 px', 1300, 860, p => p.press('Force Send', 62)],
+  ['editing a queued message, 1300 px', 1300, 860, p => p.press('Edit queued message')],
   ['open template, 1300 px', 1300, 860, openTemplate],
   ['workspace, phone', 400, 820, () => {}],
-  ['editing a queued message, phone', 400, 820, p => p.press('Force Send', 62)],
+  ['editing a queued message, phone', 400, 820, p => p.press('Edit queued message')],
   ['open template, phone', 400, 820, openTemplate],
 ]
 let bad = 0, checked = 0
