@@ -1,0 +1,110 @@
+#!/usr/bin/env node
+// Draws FLESH without a browser and checks that nested rounded boxes share one centre at every corner:
+// outer radius = inner radius + the distance between their edges. Run it on a built page:
+//   node scripts/test-corners.mjs [surface.wasm] [--list]
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { EV, QUAD, STRIDE } from '../apps/web/ui-web/abi.js'
+
+const here = file => fileURLToPath(new URL(file, import.meta.url))
+const args = process.argv.slice(2), list = args.includes('--list')
+const wasm = readFileSync(args.find(a => !a.startsWith('--')) ?? here('../apps/web/surface.wasm'))
+const SMALLEST = 4
+const SLACK = 1.01 // the 1 px border may count on either side
+
+const half = v => {
+  const e = (v >> 10) & 31, m = v & 1023
+  return (v >> 15 ? -1 : 1) * (e === 0 ? m * 2 ** -24 : e === 31 ? Infinity : (1 + m / 1024) * 2 ** (e - 15))
+}
+
+/** Rounded boxes with a visible fill or border. Radii are cut to half the box, as they are when drawn. */
+export function boxes(quads, count) {
+  const d = new DataView(quads.buffer, quads.byteOffset, quads.byteLength), out = []
+  for (let i = 0; i < count; i++) {
+    const p = i * STRIDE.quad, f = o => d.getFloat32(p + o, true), h = o => half(d.getUint16(p + o, true))
+    if (d.getUint32(p + QUAD.kind, true) !== 0) continue
+    const [x, y, w, hgt] = [0, 4, 8, 12].map(o => f(QUAD.rect + o)), top = Math.min(w, hgt) / 2
+    const seen = h(QUAD.fill + 6) > 0.02 || h(QUAD.border) > 0
+    if (w >= 8 && hgt >= 8 && seen) out.push({ i, x, y, w, h: hgt, r: [0, 2, 4, 6].map(o => Math.min(h(QUAD.radii + o), top)) })
+  }
+  return out
+}
+
+/** Pairs whose corners sit inside each other's curve but do not share a centre. */
+export function mismatches(all) {
+  const found = []
+  for (const a of all) {
+    // The closest box around it, drawn before it
+    const around = all.filter(o => o.i < a.i && o.x <= a.x + .1 && o.y <= a.y + .1 && o.x + o.w >= a.x + a.w - .1 && o.y + o.h >= a.y + a.h - .1 && o.w * o.h > a.w * a.h + 1)
+      .sort((p, q) => p.w * p.h - q.w * q.h || q.i - p.i)[0]
+    if (!around) continue
+    const gap = [a.x - around.x, a.y - around.y, around.x + around.w - a.x - a.w, around.y + around.h - a.y - a.h]
+    for (const [k, [gx, gy]] of [[gap[0], gap[1]], [gap[2], gap[1]], [gap[2], gap[3]], [gap[0], gap[3]]].entries()) {
+      const R = around.r[k], r = a.r[k]
+      if (R < 2 || Math.max(gx, gy) >= R || Math.max(gx, gy) < .1) continue // not inside the curve
+      // So far in that the shared centre asks for less than the smallest radius in use: then only "not rounder" counts
+      if (R - (gx + gy) / 2 < SMALLEST - SLACK && r <= R) continue
+      if (Math.abs(gx - gy) > SLACK || Math.abs(R - r - (gx + gy) / 2) > SLACK) {
+        const n = v => Math.round(v * 10) / 10
+        found.push({ corner: ['top left', 'top right', 'bottom right', 'bottom left'][k], outer: around, inner: a, text: `outer radius ${n(R)}, inner ${n(r)}, distance ${n(gx)} across and ${n(gy)} down` })
+      }
+    }
+  }
+  return found
+}
+
+export async function openPage(width, height) {
+  globalThis.window = globalThis.window ?? {}
+  const { openWindow } = await import('../apps/web/ui-web/window.js')
+  const ui = await openWindow(wasm, width, height, true)
+  const { exports: e, handle } = window.__fleshWasm
+  let now = 0
+  const text = v => new TextEncoder().encode(typeof v === 'string' ? v : JSON.stringify(v))
+  const page = {
+    send(name, value) {
+      const bytes = text(value), ptr = e.blood_alloc(Math.max(bytes.length, 1), 16) >>> 0
+      new Uint8Array(e.memory.buffer, ptr, bytes.length).set(bytes)
+      const got = e[name](handle, ptr, bytes.length)
+      e.blood_free(ptr, Math.max(bytes.length, 1))
+      return got
+    },
+    draw() {
+      for (let k = 0; k < 40; k++) { e.flesh_tick_fx(handle, 40); now += 40 }
+      return ui.step(now += 16, EV.resize, 0, width * 16, height * 16)
+    },
+    /** Presses `left` px to the left of the first control with this text; icons and rows carry no text themselves. */
+    press(name, left = 0) {
+      const c = page.draw().controls.find(x => x.name === name)
+      if (!c) throw Error(`No button "${name}"`)
+      const [x, y] = [c.rect[0] + c.rect[2] / 2 - left, c.rect[1] + c.rect[3] / 2].map(v => Math.round(v * 16))
+      ui.step(now += 16, EV.move, 0, x, y); ui.step(now += 16, EV.down, 0, x, y); ui.step(now += 16, EV.up, 0, x, y)
+    },
+    close: () => ui.close(),
+  }
+  ui.step(0, EV.resize, 0, width * 16, height * 16)
+  return page
+}
+
+const snapshot = JSON.parse(readFileSync(here('fixtures/corners.json'), 'utf8'))
+const screens = [
+  ['workspace, 1300 px', 1300, 860, () => {}],
+  ['open schedule, 1300 px', 1300, 860, p => p.press('Cancel', 300)],
+  ['editing a queued message, 1300 px', 1300, 860, p => p.press('Force Send', 62)],
+  ['workspace, phone', 400, 820, () => {}],
+  ['editing a queued message, phone', 400, 820, p => p.press('Force Send', 62)],
+]
+let bad = 0, checked = 0
+for (const [name, w, h, act] of screens) {
+  const page = await openPage(w, h)
+  if (page.send('flesh_apply_snapshot', snapshot) === 0) throw Error('The page refused the test data')
+  page.send('flesh_set_clock', { now: 1800000000, offset_min: 60 })
+  act(page)
+  const frame = page.draw(), all = boxes(frame.quads, frame.count), wrong = mismatches(all)
+  if (list) for (const b of all) console.log(name, b.i, [b.x, b.y, b.w, b.h].map(Math.round).join(), 'r', b.r.join())
+  checked += all.length; bad += wrong.length
+  for (const m of wrong) console.log(`✖ ${name}, ${m.corner}: box at ${Math.round(m.inner.x)},${Math.round(m.inner.y)} (${Math.round(m.inner.w)}×${Math.round(m.inner.h)}) in ${Math.round(m.outer.w)}×${Math.round(m.outer.h)}: ${m.text}`)
+  page.close()
+}
+if (checked < 40) { console.log(`✖ only ${checked} boxes were drawn, the test data does not work`); bad++ }
+console.log(bad ? `${bad} corners do not share a centre` : `ok: ${checked} rounded boxes, all nested corners share a centre`)
+process.exit(bad ? 1 : 0)
