@@ -703,7 +703,7 @@
   <pre id="error" hidden></pre>
 
   <script type="module">
-    import { createEventStream } from './ui-web/events.js';
+    import { createEventStream, createRefresher } from './ui-web/events.js';
     import { createAttention, createAlertTracker } from './ui-web/attention.js';
 
     const attention = createAttention({ preferServiceWorker: !window.__fleshIpcNonce });
@@ -1306,6 +1306,22 @@
       }
     }
 
+    const refreshThreadState = createRefresher({
+      version: () => rpcSeq,
+      load: async () => {
+        const tid = readActiveThreadIdFromWasm();
+        const res = await apiFetch(`/api/bootstrap${tid ? `?thread=${encodeURIComponent(tid)}` : ''}`);
+        return res.ok ? (await res.json()).snapshot : null;
+      },
+      apply: (snap, { full }) => {
+        if (remotePeerActive) return;
+        lastWorkspaceSnapText = '';
+        // Mid-turn, a full snapshot could wipe newer streamed text
+        if (full) applyWorkspaceSnapshotText(JSON.stringify(snap));
+        else pushJsonToWasm('flesh_apply_queue', JSON.stringify({ queue: snap.queue, queue_paused: snap.queue_paused, is_running: snap.is_running }));
+      },
+    });
+
     function startLiveTransport() {
       if (sseFallback || remotePeerActive) {
         resumePolling();
@@ -1347,18 +1363,8 @@
               if (!evTid || evTid === curTid) {
                 refreshThreadPrs(curTid);
               }
-              if (st && st !== 'running' && (!evTid || evTid === curTid)) {
-                const q = curTid ? `?thread=${encodeURIComponent(curTid)}` : '';
-                apiFetch(`/api/bootstrap${q}`)
-                  .then(r => r.ok ? r.json() : null)
-                  .then(boot => {
-                    if (boot && boot.snapshot && !remotePeerActive) {
-                      lastWorkspaceSnapText = '';
-                      applyWorkspaceSnapshotText(JSON.stringify(boot.snapshot));
-                    }
-                  })
-                  .catch(() => {});
-              }
+              // The event does not carry the queue, so a message that just started would still look queued
+              if (st && (!evTid || evTid === curTid)) refreshThreadState({ full: st !== 'running' });
             }
           },
           onResync: info => {
@@ -1747,6 +1753,7 @@
       rpcSeq++;
       let guard = 0;
       let saved = false;
+      let queueMayBeStale = false;
       // Lets WASM accept the daemon's settings again, unless a newer edit is already queued
       const rpcDone = () => bridge.exports.flesh_rpc_done?.(bridge.handle);
       let providerEdit = false;
@@ -1949,6 +1956,8 @@
             }
           } else {
             applyWorkspaceSnapshotText(text);
+            // This reply was made before the worker took the message, and may land after the event saying so
+            try { queueMayBeStale = JSON.parse(text).queue?.length > 0; } catch (_) {}
             if (rpc.endpoint === '/api/projects/open') refreshThreadPrs();
             if (providerEdit) pushJsonToWasm('flesh_provider_done', JSON.stringify(''));
           }
@@ -2001,6 +2010,7 @@
         }
         rpcSeq++;
         syncInFlight = false;
+        if (queueMayBeStale && !sseFallback && !remotePeerActive) refreshThreadState();
         setTimeout(drainOutbound, 0);
       }
     }

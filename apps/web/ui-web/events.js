@@ -4,6 +4,7 @@
 //   createSseParser      incremental text/event-stream parser
 //   createSseConnection  one resilient stream: backoff, visibility, watchdog (also used by terminal.js)
 //   createEventStream    gap-free workspace events: bootstrap -> hello -> replay -> live
+//   createRefresher      refetches state that events announce but do not carry, such as the queue
 //
 // Wire format is `frame_data` in apps/daemon/events.blood. Two properties shape this client:
 //   * `prev_seq` is global (`seq - 1`), not per topic. A stream filtered by thread or topic therefore
@@ -391,5 +392,38 @@ export function createEventStream({ apiFetch, onEvent, onSnapshot, onResync, onS
     get cursor() { return cursor },
     get epoch() { return epoch },
     get mode() { return mode },
+  }
+}
+
+/**
+ * Runs one refetch at a time. `request()` during a fetch causes one more afterwards.
+ *
+ * @param load    () => snapshot, or null when there is nothing to apply
+ * @param apply   (snapshot, { full }); `full` is true once any caller asked for a full refresh
+ * @param version () => a value that changes when a command starts or ends. A snapshot fetched across
+ *                such a change may predate it, so it is fetched again instead of applied.
+ */
+export function createRefresher({ load, apply, version }) {
+  let wanted = false, full = false, busy = false
+  return async function request({ full: wantFull = false } = {}) {
+    wanted = true
+    full ||= wantFull
+    if (busy) return
+    busy = true
+    try {
+      while (wanted) {
+        wanted = false
+        const before = version()
+        const snapshot = await load()
+        if (version() !== before) { wanted = true; continue }
+        const mode = { full }
+        full = false
+        if (snapshot) apply(snapshot, mode)
+      }
+    } catch {
+      wanted = full = false
+    } finally {
+      busy = false
+    }
   }
 }

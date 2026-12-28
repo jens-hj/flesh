@@ -282,6 +282,52 @@ const boot = head => () => [200, { epoch: 'E1', head_seq: head, snapshot: {} }]
 const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i)
 const durable = seq => ({ epoch: 'E1', seq, prev_seq: seq - 1, type: 'message_final', d: {} })
 
+/** A daemon whose worker takes the only queued message, seen through a client that shows `shown.queue`. */
+function queueClient() {
+  const server = { queue: ['msg'], is_running: false }, shown = { queue: [] }
+  let rpcs = 0, release = () => {}
+  const applied = [], loads = []
+  const request = ev.createRefresher({
+    version: () => rpcs,
+    load: () => { const snap = structuredClone(server); return new Promise(ok => { loads.push(() => ok(snap)); release = loads.at(-1) }) },
+    apply: (snap, mode) => { applied.push(mode.full); Object.assign(shown, snap) },
+  })
+  return {
+    shown, applied, loads, request, land: async () => { release(); await settle() },
+    claim() { Object.assign(server, { queue: [], is_running: true }) },
+    startRpc() { rpcs++; const reply = structuredClone(server); return () => { Object.assign(shown, reply); rpcs++; request() } },
+  }
+}
+
+test('a started message leaves the queue whether the event or the send reply lands first', async () => {
+  for (const eventFirst of [true, false]) {
+    const c = queueClient()
+    const reply = c.startRpc()
+    if (eventFirst) { c.claim(); c.request(); reply() } else { reply(); c.claim(); c.request() }
+    assert.deepEqual(c.shown.queue, ['msg'], 'the reply still lists the message')
+    for (let i = 0; i < 4; i++) await c.land()
+    assert.deepEqual(c.shown, { queue: [], is_running: true }, `eventFirst ${eventFirst}`)
+  }
+})
+
+test('refresher runs one fetch at a time, keeps a full request and recovers from errors', async () => {
+  const c = queueClient()
+  c.request(); c.request({ full: true }); c.request()
+  assert.equal(c.loads.length, 1)
+  await c.land()
+  await c.land()
+  await c.land()
+  assert.equal(c.loads.length, 2, 'requests during a fetch cause one more')
+  assert.ok(c.applied.includes(true), 'the full request is not downgraded')
+  let fail = true
+  const seen = []
+  const request = ev.createRefresher({ version: () => 0, load: async () => { if (fail) throw new Error('offline'); return 1 }, apply: s => seen.push(s) })
+  await request()
+  fail = false
+  await request()
+  assert.deepEqual(seen, [1])
+})
+
 test('hello ahead of the cursor: replay pages, then drain live frames once each', async () => {
   let release
   const gate = new Promise(r => { release = r })
