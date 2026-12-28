@@ -1,0 +1,164 @@
+namespace flesh.daemon
+
+const BURN: str = r#"{"name":"burn","description":"Work left","script":"flesh.render(({ inputs }) => html`<b>${inputs.title}</b>`)","inputs":[{"name":"title","default":"Hi"}]}"#
+
+test "agents make, change, share and remove components in their own project" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a","box",1700000000u64),
+    } {
+        std.sys.Fs.make_dir_all("/first")?
+        std.sys.Fs.make_dir_all("/second")?
+        let o = flesh.agents.orchestrator_new_with_home(["/first","/second"],"/h")
+        o.settings.runtime_mode = "supervised"
+        o.settings.interaction_mode = "default"
+        let first = o.projects[0].id.clone()
+        let second = o.projects[1].id.clone()
+        for (mode,token) in [("plan","a".repeat(64)),("auto","b".repeat(64)),("full-access","c".repeat(64))] {
+            let r = flesh.agents.AgentRequest {
+                kind: .Claude, provider_id: "claude", agent_id: "workspace", project_id: first.clone(), prompt: "x", cwd: "/first", permission_mode: mode.clone()
+            }
+            assert register_run(mut o,mut r,token,1700000000)
+        }
+        let (plan,auto,full) = ("a".repeat(64),"b".repeat(64),"c".repeat(64))
+        // The user is looking at the other project
+        flesh.agents.orchestrator_select_project(mut o,1)
+        let state = std.sync.Shared.new_mutex(move o)
+        defer std.sync.Shared.release_mutex(move state)
+        let mesh = std.sync.Shared.new_mutex(flesh.mesh.mesh_init("",test_auth().endpoint,9881u16))
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(16)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let auth = test_auth()
+        auth.port = 9881
+        provide { std.sys.SystemProcess, DaemonApp(state,mesh,cancel,sink,"/web",auth), http.Call.Loopback } {
+            assert http.Call.execute(control(plan,"components.save",BURN)?)?.text()?.contains("Plan mode")
+            assert http.Call.execute(control(auto,"components.save",BURN)?)?.text()?.contains("Saved burn version 1")
+            assert http.Call.execute(control(auto,"components.save",r#"{"name":"../burn","description":"x","script":"flesh.render"}"#)?)?.text()?.contains("\"isError\":true")
+            std.sync.Shared.with_mutex(state,{ s => assert s.components.len()==1 && s.components[0].project_id==first })
+
+            // An agent finds out how to write one, and gets the code only when it asks
+            let list = http.Call.execute(control(plan,"components.list","{}")?)?.text()?
+            assert list.contains("burn") && list.contains("data-press") && !list.contains("<b>")
+            assert http.Call.execute(control(plan,"components.read",r#"{"name":"burn"}"#)?)?.text()?.contains("inputs.title")
+            assert http.Call.execute(control(plan,"components.read",r#"{"name":"nope"}"#)?)?.text()?.contains("components.list")
+
+            // Inputs may come as JSON or as text that holds JSON
+            assert http.Call.execute(control(auto,"components.save",r#"{"name":"burn","inputs":"[{\"name\":\"n\",\"type\":\"number\",\"default\":3}]","height":300}"#)?)?.text()?.contains("version 2")
+            std.sync.Shared.with_mutex(state,{ s => assert s.components[0].inputs[0].name=="n" && s.components[0].height==300 && s.components[0].script.contains("html`") })
+
+            // Everything that reaches other projects or machines, or throws something away, needs full access
+            for action in ["components.promote","components.demote","components.delete"] {
+                assert http.Call.execute(control(auto,action,r#"{"name":"burn"}"#)?)?.text()?.contains("needs full access")
+            }
+            assert http.Call.execute(control(full,"components.promote",r#"{"name":"burn"}"#)?)?.text()?.contains("all projects")
+            std.sync.Shared.with_mutex(state,{ s => assert flesh.agents.find_component(s.components,second,"burn").is_some() })
+            assert http.Call.execute(control(full,"components.delete",r#"{"name":"burn"}"#)?)?.text()?.contains("components.restore")
+            assert http.Call.execute(control(auto,"components.restore",r#"{"name":"burn"}"#)?)?.text()?.contains("is back")
+            let saved = flesh.agents.load_agent_changes("/h")
+            assert saved.len()==5 && saved[0].action=="components.save" && saved[0].detail.contains("name: burn") && !std.json.encode(saved).contains("html`")
+
+            // The page: the list without code, and the code by its owner and name
+            let get = "http://127.0.0.1:9881/api/components"
+            let page = http.Call.execute(http.ClientRequest.get(get).with_header("Authorization","Bearer ${auth.token}")?)?.text()?
+            assert page.contains("\"name\":\"burn\"") && !page.contains("html`")
+            let code = http.Call.execute(http.ClientRequest.get("$get/code?owner=&name=burn").with_header("Authorization","Bearer ${auth.token}")?)?
+            assert code.status==200 && code.text()?.contains("html`")
+            for bad in ["owner=&name=..%2Fburn","owner=nope&name=burn","owner=template%3Atpl-1&name=burn",""] {
+                assert http.Call.execute(http.ClientRequest.get("$get/code?$bad").with_header("Authorization","Bearer ${auth.token}")?)?.status==404
+            }
+            // An agent's own key opens nothing here, and no key opens nothing at all
+            for key in [auto,full,"","${"0".repeat(64)}"] {
+                assert http.Call.execute(http.ClientRequest.get("$get/code?owner=&name=burn").with_header("Authorization","Bearer $key")?)?.status==401
+                assert http.Call.execute(http.ClientRequest.post(get).with_header("Authorization","Bearer $key")?.with_text_body(r#"{"action":"delete","name":"burn"}"#))?.status==401
+            }
+            assert http.Call.execute(http.ClientRequest.post(get).with_header("Authorization","Bearer ${auth.token}")?.with_text_body(r#"{"action":"explode","name":"burn"}"#))?.status==400
+        }
+    }
+}
+
+test "only a paired machine with full access can send components, and what it sends is checked" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a","box",1700000000u64),
+    } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let state = std.sync.Shared.new_mutex(flesh.agents.orchestrator_new_with_home(["/proj"],"/h"))
+        defer std.sync.Shared.release_mutex(move state)
+        let st = flesh.mesh.mesh_init("",test_auth().endpoint,8787u16)
+        let local = st.local.machine_id.clone()
+        let id = flesh.mesh.Crypto.sha256_hex("key-b")[0..16u64].clone()
+        let .Some(inv) = flesh.mesh.mesh_create_invite(mut st) else { assert false }
+        assert flesh.mesh.mesh_accept_pair(mut st,flesh.mesh.PairHandshakeReq {
+            token: inv.token, machine_id: id.clone(), hostname: "laptop", endpoint: "https://b.ts.net:8787", fingerprint: id.clone(), pubkey_b64: "key-b"
+        }).ok
+        let peer = st.stored_peers[0].clone()
+        let mesh = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(4u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let path = "/api/mesh/components/sync"
+        let good = std.json.encode(ComponentSync { component: BURN })
+        provide { std.sys.SystemProcess, DaemonApp(state,mesh,cancel,sink,"/web",test_auth()), http.Call.Loopback } {
+            for level in ["Blocked","Read-only","Supervised","Auto-accept edits","Auto","Full access"] {
+                let full = level=="Full access"
+                std.sync.Shared.with_mutex(mesh,{ mut m =>
+                    flesh.mesh.mesh_set_link(mut m,flesh.mesh.Link { from_id: id.clone(), to_id: local.clone(), access: level.clone(), transport: "Direct Peer" })
+                })
+                assert http.Call.execute(signed_call(peer,path,good)?)?.status==(if full { 200u16 } else { 403u16 })
+                assert http.Call.execute(signed_call(peer,"/api/components","")?)?.status==(if full { 200u16 } else { 403u16 })
+                assert http.Call.execute(signed_call(peer,"/api/components",r#"{"action":"restore","name":"x"}"#)?)?.status==(if full { 400u16 } else { 403u16 })
+                std.sync.Shared.with_mutex(state,{ s => assert s.components.len()==(if full { 1 } else { 0 }) })
+            }
+            // Neither the owner's key nor a wrong signature gets in here
+            let url = "http://127.0.0.1:8787$path"
+            assert http.Call.execute(http.ClientRequest.post(url).with_header("Authorization","Bearer ${test_auth().token}")?.with_text_body(good))?.status==401
+            let forged = peer.clone()
+            forged.shared_secret = "0".repeat(64)
+            assert http.Call.execute(signed_call(forged,path,good)?)?.status==401
+            let swapped = signed_call(peer,path,good)?.with_text_body(good.replace("Work left","Other"))
+            assert http.Call.execute(swapped)?.status==401
+            for bad in ["{}","[]",good.replace("burn","../../burn"),good.replace("flesh.render","nothing"),std.json.encode(ComponentSync { component: BURN.replace("html`","html`${"x".repeat(70000)}") })] {
+                assert http.Call.execute(signed_call(peer,path,bad)?)?.status==400
+            }
+            std.sync.Shared.with_mutex(state,{ s => assert s.components.len()==1 && s.components[0].project_id.is_empty() && s.components[0].description=="Work left" })
+        }
+    }
+}
+
+test "sharing a component names every paired machine that did not take it" {
+    for (status,body,says) in [(200u16,"{}","Also told laptop"),(404u16,"","needs a newer FLESH"),(403u16,"","full access"),(500u16,"","refused it, 500"),(0u16,"","not reachable")] {
+        provide {
+            std.sys.MemFs, http.Client.Stub(.empty()), NoStore,
+            flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a","box",1700000000u64),
+        } {
+            std.sys.Fs.make_dir_all("/proj")?
+            let state = std.sync.Shared.new_mutex(flesh.agents.orchestrator_new_with_home(["/proj"],"/h"))
+            defer std.sync.Shared.release_mutex(move state)
+            let peer = flesh.mesh.Peer { machine_id: "peer",hostname: "laptop",endpoint: "http://127.0.0.1:8787",transport: "lan",status: "standby",fingerprint: "",pubkey_b64: "" }
+            let st = flesh.mesh.mesh_init("",test_auth().endpoint,8787u16)
+            st.stored_peers = [flesh.mesh.StoredPeer { peer,shared_secret: flesh.mesh.Crypto.random_hex(32) }]
+            let mesh = std.sync.Shared.new_mutex(move st)
+            defer std.sync.Shared.release_mutex(move mesh)
+            if status!=0 { http.ClientStubCtrl.on_post("/api/mesh/components/sync",status,body) }
+            let save = std.json.decode<flesh.agents.ComponentReq>(BURN.replace("\"inputs\"","\"declared\""))?
+            save.action = "save"
+            // A component of one project stays here
+            assert component_change(state,mesh,save) is .Ok(own) && own.missed.is_empty() && !own.text.contains("laptop")
+            let .Ok(shared) = component_change(state,mesh,flesh.agents.ComponentReq { action: "promote",name: "burn" }) else { assert false }
+            assert shared.text.contains(says) && shared.missed.is_empty()==(status==200)
+            // It works here either way
+            std.sync.Shared.with_mutex(state,{ s => assert s.components[0].project_id.is_empty() })
+            let .Ok(gone) = component_change(state,mesh,flesh.agents.ComponentReq { action: "demote",name: "burn" }) else { assert false }
+            assert gone.text.contains(says)
+        }
+    }
+}
