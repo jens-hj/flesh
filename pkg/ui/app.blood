@@ -554,6 +554,8 @@ pub struct FleshState {
     pub mobile_drawer_t: f32 = 0.0
     // Bottom-anchored chat viewport state (Raw Chat & Subagent transcript)
     pub chat_scroll_y: f32 = 0.0
+    /// Measured height of the composer and what is stacked on it, without popups. 0 before the first measurement.
+    pub footer_h: f32 = 0.0
     pub chat_target_scroll_y: f32 = 0.0
     pub chat_scroll_anim: bool = false
     pub chat_pinned_bottom: bool = true
@@ -3170,6 +3172,44 @@ pub fn zoom_progress(s: FleshState) -> u32 {
     (anim_ease_panel(s.zoom_t, s.zoom_open) * 1000.0f32).to_u32()
 }
 
+/// Rows of one height with a gap between them, in at most `room`. A longer list scrolls, and half a row shows that it does.
+fn rows_height(count: u64, row_h: f32, gap: f32, room: f32) -> f32 {
+    let step = row_h + gap
+    let full = count.to_f32() * step - gap
+    if count == 0u64 { return 0.0f32 }
+    if full <= room { return full }
+    let shown = std.f32.floor(room / step - 0.5f32)
+    (if shown < 1.0f32 { 1.5f32 } else { shown + 0.5f32 }) * step
+}
+
+fn quote_rows_height(s: FleshState, window_h: f32) -> f32 {
+    rows_height(s.pending_citations.len(), composer_chip_height(false), QUOTE_GAP, window_h * 0.17f32)
+}
+
+/// The queue gets less room when there are quotes too, and least when scheduled messages or questions wait above it.
+fn queue_rows_height(s: FleshState, window_h: f32) -> f32 {
+    let waiting = !flesh.agents.orchestrator_pending_prompts(s.orch).is_empty() || !flesh.agents.orchestrator_list_schedules(s.orch, false).is_empty()
+    let shared = if waiting { 0.22f32 } else { 0.3f32 }
+    let room = std.f32.min(window_h * 0.2f32, window_h * shared - quote_rows_height(s, window_h))
+    rows_height(s.orch.message_queue.len(), 28.0f32, 6.0f32, room)
+}
+
+/// Layout probes in the footer, read by `sync_footer_height` in `apps/web`: its top, and the size of the two popups, which
+/// lie over the chat instead of pushing it up.
+pub const FOOTER_TOP_SLOT: u32 = 9004
+pub const PICKER_SLOT: u32 = 9005
+pub const SUGGEST_SLOT: u32 = 9006
+pub const FOOTER_GAP: f32 = 8.0
+const QUOTE_GAP: f32 = 4.0
+
+/// `flesh_anim_reveal` for a popup in the footer, with a probe as large as the popup behind it.
+fn popup_reveal(mut v: ui.View<Msg>, key: str, slot: u32, t: f32, open: bool, full_h: f32, body: |mut ui.View<Msg>, f32| -> ()) {
+    v.stack("${key}_size", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.surface("size", slot, .Fill, .Fill)
+        flesh_anim_reveal(mut v, key, t, open, full_h, true, body)
+    }
+}
+
 fn attachment_strip_height(s: FleshState) -> f32 {
     let row = if s.pending_attachments.is_empty() { 0.0f32 } else { composer_chip_height(has_thumbs(s)) + 6.0f32 }
     row + zoom_height(s)
@@ -4778,16 +4818,18 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 let pad_has_live_act = !is_chat_viewport && (s.orch.is_running || !s.orch.live_activities.is_empty() || !s.orch.live_stream_text.trim().is_empty())
                 let pad_has_tray = s.orch.is_running || pad_is_dying || pad_has_live_act || !s.orch.message_queue.is_empty()
                 let pad_has_goal = flesh.agents.orchestrator_active_goal(s.orch).is_some()
+                let vp_h = if v.height() > 1.0f32 { v.height() } else { 820.0f32 }
+                let quotes_h = quote_rows_height(s, vp_h)
+                let queue_h = queue_rows_height(s, vp_h)
                 let dyn_bottom: f32 = (if s.prompt_height > 38.0f32 { s.prompt_height } else { 38.0f32 }) + 146.0f32
                 dyn_bottom += attachment_strip_height(s)
                 if !s.pending_citations.is_empty() {
-                    dyn_bottom += 34.0f32
+                    dyn_bottom += quotes_h + 6.0f32
                 }
                 if pad_has_tray {
                     dyn_bottom += 62.0f32
                     if !s.orch.message_queue.is_empty() {
-                        let q_vis = if s.orch.message_queue.len() > 4u64 { 4u64 } else { s.orch.message_queue.len() }
-                        dyn_bottom += 38.0f32 + q_vis.to_f32() * 34.0f32
+                        dyn_bottom += 44.0f32 + queue_h
                     }
                 }
                 if pad_has_goal {
@@ -4799,9 +4841,14 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 if !s.orch.user_prompts.is_empty() {
                     dyn_bottom += 136.0f32
                 }
+                // The height above is only a first guess: the page measures the real one. The end of the chat stays clear of the
+                // fade behind the composer too.
+                let scrim_h = if pad_has_tray { 210.0f32 } else { 155.0f32 }
+                if s.footer_h > 0.0f32 {
+                    dyn_bottom = std.f32.max(s.footer_h + 16.0f32, scrim_h + 29.0f32)
+                }
                 // Height left for popups stacked above the composer. They sit in a bottom-aligned column, so
                 // anything taller would run off the top of the screen (open keyboard, landscape phone).
-                let vp_h = if v.height() > 1.0f32 { v.height() } else { 820.0f32 }
                 let has_pending_prompt = !flesh.agents.orchestrator_pending_prompts(s.orch).is_empty()
                 let hide_trays = vp_h < 560.0f32 && (s.show_model_picker || has_pending_prompt)
                 let popup_h = vp_h - 8.0f32
@@ -4810,13 +4857,12 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     - (if is_mobile { 16.0f32 } else { 28.0f32 })
                     - (if s.prompt_height > 38.0f32 { s.prompt_height } else { 38.0f32 }) - 56.0f32
                     - attachment_strip_height(s) - 4.0f32
-                    - s.pending_citations.len().to_f32() * 34.0f32
+                    - (if quotes_h > 0.0f32 { quotes_h + 6.0f32 } else { 0.0f32 })
                     - (if s.show_goal_editor { 94.0f32 } else { 0.0f32 })
                 if !hide_trays {
                     if pad_has_tray { popup_h -= 50.0f32 }
                     if !s.orch.message_queue.is_empty() {
-                        let q_rows = if s.orch.message_queue.len() > 4u64 { 4u64 } else { s.orch.message_queue.len() }
-                        popup_h -= 38.0f32 + q_rows.to_f32() * 34.0f32
+                        popup_h -= 44.0f32 + queue_h
                     }
                     if pad_has_goal { popup_h -= 42.0f32 }
                 }
@@ -5129,7 +5175,6 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 }
 
                 // Subtle vertical obsidian fade scrim behind the floating trays & composer so scrolled text dissolves smoothly
-                let scrim_h = if pad_has_tray { 210.0f32 } else { 155.0f32 }
                 let scrim_wrap_st = v.style(ui.Style { overlay: true, blocks_input: false })
                 let scrim_st = v.style(ui.Style {
                     gradient: .Some(ui.Gradient {
@@ -5146,7 +5191,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 // Floating bottom composer & popups layered ON TOP of full-height canvas & DOM embeds (`overlay: true`)
                 let footer_pad = if is_mobile { ui.Insets.xy(10.0, 8.0) } else { ui.Insets.xy(20.0, 14.0) }
                 let footer_ov_st = v.style(ui.Style { overlay: true, blocks_input: false })
-                v.col("footer", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: footer_pad, gap: 8.0, style: footer_ov_st }) { mut v =>
+                v.col("footer", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: footer_pad, gap: FOOTER_GAP, style: footer_ov_st }) { mut v =>
                     // Floating "Scroll to bottom" button when scrolled up past threshold in chat views
                     let chat_max_s = if s.chat_content_h > s.chat_viewport_h { s.chat_content_h - s.chat_viewport_h } else { 0.0f32 }
                     let chat_dist_bot = if chat_max_s > s.chat_scroll_y { chat_max_s - s.chat_scroll_y } else { 0.0f32 }
@@ -5165,6 +5210,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             }
                         }
                     }
+                    v.surface("footer_top", FOOTER_TOP_SLOT, .Fixed(1.0), .Fixed(1.0))
                     // Pending Human-in-the-Loop prompts (Secret Vault, Plan Mode Questionnaires, Async Questions)
                     if show_prompts {
                         draw_user_prompts_tray(s, mut v, th, is_mobile, prompts_h)
@@ -5304,6 +5350,8 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                     }
                                 }
                                 let qclip_st = v.style(ui.Style { clip_children: true })
+                                // Opened by hand: the rows below keep their indentation, and `v.scroll` would add a level
+                                let q_rows = v.open_scroll("q_rows", ui.Box { w: .Fill, h: .Hug, gap: 6.0, max_h: queue_h })
                                 for qi in 0..s.orch.message_queue.len() {
                                     let qm = s.orch.message_queue[qi].clone()
                                     let qid = qm.id
@@ -5385,6 +5433,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                         }
                                     }
                                 }
+                                v.end(move q_rows)
                             }
                         }
                         // Block pointer hover/click pass-through to scrolled canvas behind queue_tray while keeping hover expansion
@@ -5415,7 +5464,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     // Singular unified atomic dialog (Harness + Model + Effort + Permission) — smooth animated rise/collapse
                     if s.show_model_picker || s.model_picker_t > 0.006f32 {
                         let mp_t = if s.show_model_picker && s.model_picker_t < 0.04f32 { 0.04f32 } else { s.model_picker_t }
-                        flesh_anim_reveal(mut v, "model_picker_rev", mp_t, s.show_model_picker, picker_h, true) { mut v, alpha =>
+                        popup_reveal(mut v, "model_picker_rev", PICKER_SLOT, mp_t, s.show_model_picker, picker_h) { mut v, alpha =>
                             draw_unified_model_dialog(s, mut v, th, is_mobile, active_model_id.clone(), active_model_lbl.clone(), alpha, picker_h)
                         }
                     }
@@ -5449,7 +5498,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     if !ac_items.is_empty() || (s.ac_anim_t > 0.006f32 && !ac_render_items.is_empty()) {
                         let ac_t = if !ac_items.is_empty() && s.ac_anim_t < 0.04f32 { 0.04f32 } else { s.ac_anim_t }
                         let ac_h = 38.0f32 + ac_render_items.len().to_f32() * 31.0f32
-                        flesh_anim_reveal(mut v, "ac_rev", ac_t, !ac_items.is_empty(), ac_h, true) { mut v, alpha =>
+                        popup_reveal(mut v, "ac_rev", SUGGEST_SLOT, ac_t, !ac_items.is_empty(), ac_h) { mut v, alpha =>
                             let ac_box_st = v.style(ui.Style {
                                 bg: .Some(ui.Color.with_alpha(th.bg_elevated, alpha))
                                 border: .Some(ui.Color.with_alpha(th.border_strong, alpha))
@@ -5590,8 +5639,12 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     v.col("composer_box", ui.Box { gap: 6.0, style: minimal_comp_st }) { mut v =>
                         draw_queue_edit_strip(s, mut v, th, is_mobile)
                         if !s.pending_citations.is_empty() {
-                            v.col("cit_strip", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                                for ci in 0..s.pending_citations.len() {
+                            let n_cit = s.pending_citations.len()
+                            // When they do not all fit, the newest is on top: a list opens at its start
+                            let newest_first = quotes_h + 1.0f32 < rows_height(n_cit, composer_chip_height(false), QUOTE_GAP, 1.0e9f32)
+                            v.scroll("cit_strip", ui.Box { w: .Fill, h: .Hug, gap: QUOTE_GAP, max_h: quotes_h }) { mut v =>
+                                for i in 0..n_cit {
+                                    let ci = if newest_first { n_cit - 1u64 - i } else { i }
                                     let cit = s.pending_citations[ci].clone()
                                     let cid = cit.id.clone()
                                     let ref_tok = "[${cit.id}] "

@@ -1514,11 +1514,24 @@ pub fn close_surface(handle: u64) {
     let _ = std.hot.try_box_drop<WebSession>(handle)
 }
 
-fn sync_chat_scroll_after_step(mut sess: WebSession, now_ns: u64, surface_count: u32) -> Option<ui.web.FrameHeader> {
-    let is_chat = !sess.app.state.active_subagent_id.is_empty() || sess.app.state.raw_chat_mode || sess.app.state.pane_layout.left == flesh.ui.PaneKind.Chat
-    if !is_chat {
-        return .None
-    }
+/// Rebuilds the frame. Uses invalidate + EV_TICK, not a synthetic key: any EV_KEY clears `pointer_focus`,
+/// which paints the last-clicked row as keyboard-focused (a stuck hover highlight).
+fn redraw_after_step(mut sess: WebSession, now_ns: u64) -> ui.web.FrameHeader {
+    sess.surface.win.invalidate()
+    sess.surface.step_with(
+        mut sess.app,
+        now_ns,
+        ui.engine.EV_TICK,
+        0u32,
+        0i32,
+        0i32,
+        draw_web_app,
+        handle_web_msg,
+    )
+}
+
+/// The slots of the last frame, layout probes included.
+fn read_surfaces(mut sess: WebSession, surface_count: u32) -> Vec<ui.web.SurfaceWire> {
     let zero_sw = ui.web.SurfaceWire {
         slot_id: 0u32
         flags: 0u32
@@ -1539,16 +1552,44 @@ fn sync_chat_scroll_after_step(mut sess: WebSession, now_ns: u64, surface_count:
     }
     let cap = if surface_count.to_u64() > 16u64 { surface_count.to_u64() } else { 16u64 }
     let buf: Vec<ui.web.SurfaceWire> = Vec.filled(cap, zero_sw)
-    let n = sess.surface.copy_surfaces(mut buf.items.slice_mut(0u64, cap)).to_u64()
+    let _ = sess.surface.copy_surfaces(mut buf.items.slice_mut(0u64, cap))
+    buf
+}
+
+/// Measures what floats at the bottom of the window, so that the chat above it can end in view. Popups do not count.
+fn sync_footer_height(mut sess: WebSession, now_ns: u64, surface_count: u32) -> Option<ui.web.FrameHeader> {
+    let top = -1.0f32
+    let popups = 0.0f32
+    for sw in read_surfaces(mut sess, surface_count) {
+        if sw.slot_id == flesh.ui.FOOTER_TOP_SLOT {
+            top = sw.y + sw.h + flesh.ui.FOOTER_GAP
+        } else if sw.slot_id == flesh.ui.PICKER_SLOT || sw.slot_id == flesh.ui.SUGGEST_SLOT {
+            popups += sw.h + flesh.ui.FOOTER_GAP
+        }
+    }
+    // Not on this page
+    if top < 0.0f32 { return .None }
+    let height = sess.last_h_16.to_f32() / 16.0f32 - top - popups
+    let diff = height - sess.app.state.footer_h
+    if diff < 0.5f32 && diff > -0.5f32 { return .None }
+    sess.app.state.footer_h = height
+    // The chat grows by the same amount; that is no new message
+    sess.app.state.chat_content_h = 0.0f32
+    .Some(redraw_after_step(mut sess, now_ns))
+}
+
+fn sync_chat_scroll_after_step(mut sess: WebSession, now_ns: u64, surface_count: u32) -> Option<ui.web.FrameHeader> {
+    let is_chat = !sess.app.state.active_subagent_id.is_empty() || sess.app.state.raw_chat_mode || sess.app.state.pane_layout.left == flesh.ui.PaneKind.Chat
+    if !is_chat {
+        return .None
+    }
     let got_vp = false
     let got_top = false
     let got_bot = false
     let vp_h = 0.0f32
     let top_y = 0.0f32
     let bot_y = 0.0f32
-    let lim = if n < cap { n } else { cap }
-    for i in 0..lim {
-        let sw = buf[i]
+    for sw in read_surfaces(mut sess, surface_count) {
         if sw.slot_id == 9001u32 {
             got_vp = true
             vp_h = sw.h
@@ -1598,22 +1639,7 @@ fn sync_chat_scroll_after_step(mut sess: WebSession, now_ns: u64, surface_count:
             need_restep = true
         }
     }
-    if need_restep {
-        // Rebuild via invalidate + EV_TICK, not a synthetic key: any EV_KEY clears `pointer_focus`,
-        // which paints the last-clicked row as keyboard-focused (a stuck hover highlight).
-        sess.surface.win.invalidate()
-        let h2 = sess.surface.step_with(
-            mut sess.app,
-            now_ns,
-            ui.engine.EV_TICK,
-            0u32,
-            0i32,
-            0i32,
-            draw_web_app,
-            handle_web_msg,
-        )
-        return .Some(h2)
-    }
+    if need_restep { return .Some(redraw_after_step(mut sess, now_ns)) }
     .None
 }
 
@@ -1635,19 +1661,7 @@ pub fn step_surface(
     }
     if sess.app.dirty {
         sess.app.dirty = false
-        // Rebuild via invalidate + EV_TICK, not a synthetic key: any EV_KEY clears `pointer_focus`,
-        // which paints the last-clicked row as keyboard-focused (a stuck hover highlight).
-        sess.surface.win.invalidate()
-        let _ = sess.surface.step_with(
-            mut sess.app,
-            now_ns,
-            ui.engine.EV_TICK,
-            0u32,
-            0i32,
-            0i32,
-            draw_web_app,
-            handle_web_msg,
-        )
+        let _ = redraw_after_step(mut sess, now_ns)
     }
     let h = sess.surface.step_with(
         mut sess.app,
@@ -1659,10 +1673,8 @@ pub fn step_surface(
         draw_web_app,
         handle_web_msg,
     )
-    let final_h = match sync_chat_scroll_after_step(mut sess, now_ns, h.surfaces) {
-        .Some(h2) => h2
-        .None => h
-    }
+    let measured = sync_footer_height(mut sess, now_ns, h.surfaces) ?? h
+    let final_h = sync_chat_scroll_after_step(mut sess, now_ns, measured.surfaces) ?? measured
     let out = ui.web.write_header(final_h, mut header)
     std.hot.box_put(handle, move sess)
     out
