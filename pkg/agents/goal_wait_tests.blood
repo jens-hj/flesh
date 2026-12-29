@@ -1,0 +1,120 @@
+namespace flesh.agents
+
+fn goal_child(name: str) -> AgentNode {
+    AgentNode { id: name.clone(), handle: name.clone(), title: name.clone(), project_id: "alpha",
+        project_path: "/alpha", workspace_thread_id: "main/alpha", status: "running", started_unix: 940 }
+}
+
+fn goal_reply() -> AgentRunResult {
+    AgentRunResult { ok: true, exit_code: 0, stdout: "More to do", stderr: "", extracted_a2ui: [], summary: "ok" }
+}
+
+fn goal_with(agents: Vec<AgentNode>, round: u64 = 1) -> Orchestrator needs { std.sys.Fs, AgentRunner } {
+    let o = orchestrator_new(["/alpha"])
+    let _ = orchestrator_set_goal(mut o,"Prepare a demo")
+    o.project_goals[0].iteration = round
+    let .Some(p) = orchestrator_begin_next_job(mut o) else { assert false }
+    assert p.req.system_prompt.contains(AGENT_WAIT_HINT)
+    o.subagents = agents.clone()
+    orchestrator_finish_job(mut o,p.job,goal_reply(),1000)
+    move o
+}
+
+test "goal waits for direct agents only, even before a worker takes the job" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let a = goal_child("fern")
+        let b = goal_child("maple")
+        b.status = "idle"
+        b.pending_prompt = "Next"
+        let c = goal_child("birch")
+        c.workspace_thread_id = "extra"
+        let d = goal_child("oak")
+        d.parent_id = a.id.clone()
+        let e = goal_child("pine")
+        e.project_id = "other"
+        let f = goal_child("ash")
+        f.remote_origin = "other"
+        let o = goal_with([a,b,c,d,e,f])
+        assert !o.is_running && !o.queue_paused && o.message_queue.is_empty()
+        let .Some(w) = o.project_goals[0].waiting else { assert false }
+        assert w.label=="Waiting for @fern and @maple"
+        assert tick_goal_waits(mut o,1899)==0 && o.project_goals[0].iteration==1
+        let _ = orchestrator_archive_agent(mut o,"fern")
+        assert tick_goal_waits(mut o,1899)==1 && o.message_queue.is_empty()
+        let .Some(one) = o.project_goals[0].waiting else { assert false }
+        assert one.label=="Waiting for @maple"
+        let _ = orchestrator_cancel_subagent(mut o,"maple")
+        assert tick_goal_waits(mut o,1899)==1 && o.message_queue.len()==1
+        assert o.project_goals[0].iteration==2 && o.project_goals[0].waiting.is_none()
+        assert tick_goal_waits(mut o,1900)==0
+    }
+}
+
+test "goal waits again after each report and gives the report priority on the deadline" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = goal_with([goal_child("fern"),goal_child("birch")])
+        for name in ["fern","birch"] {
+            let _ = orchestrator_return_result(mut o,ReturnResultReq { agent_id: name.clone(), summary: "Ready", details: "" })
+            assert tick_goal_waits(mut o,3000)==0 && o.message_queue.len()==1
+            let .Some(p) = orchestrator_begin_next_job(mut o) else { assert false }
+            assert p.job.prompt.contains("Result from subagent") && o.project_goals[0].waiting.is_none()
+            assert tick_goal_waits(mut o,3000)==0 && o.message_queue.is_empty()
+            orchestrator_finish_job(mut o,p.job,goal_reply(),3000)
+            if name=="fern" { assert o.project_goals[0].waiting.is_some() && o.message_queue.is_empty() }
+        }
+        assert o.message_queue.len()==1 && o.message_queue[0].prompt.contains("Round #2")
+    }
+}
+
+test "goal waits expire once with names, elapsed minutes and original permissions" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = goal_with([goal_child("elm"),goal_child("ash"),goal_child("pine")])
+        let .Some(w) = o.project_goals[0].waiting.clone() else { assert false }
+        assert w.label=="Waiting for 3 agents"
+        w.ceiling = "plan"
+        w.model = "demo-model"
+        o.project_goals[0].waiting = .Some(w)
+        let saved = std.json.encode(o.project_goals)
+        o.project_goals = std.json.decode<Vec<ProjectGoal>>(saved)?
+        o.queue_paused = true
+        assert tick_goal_waits(mut o,1900)==0 && o.message_queue.is_empty()
+        let _ = orchestrator_resume_queue(mut o)
+        assert tick_goal_waits(mut o,1900)==1 && tick_goal_waits(mut o,1901)==0
+        let job = o.message_queue[0]
+        assert job.prompt.contains("@elm (working for 16 min)") && job.prompt.contains("@pine")
+        assert job.permission_ceiling=="plan" && job.model=="demo-model"
+    }
+}
+
+test "goal waits end on a message, failure, unpair, stop, clear or completion" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        for status in ["failed","idle","archived"] {
+            let o = goal_with([goal_child("elm")])
+            o.subagents[0].status = status.clone()
+            assert tick_goal_waits(mut o,1001)==1 && o.project_goals[0].iteration==2
+        }
+        let o = goal_with([goal_child("elm")])
+        o.subagents = []
+        assert tick_goal_waits(mut o,1001)==1
+        let m = goal_with([goal_child("elm")])
+        let _ = orchestrator_submit_message(mut m,PromptReq { prompt: "Change course" })
+        let .Some(p) = orchestrator_begin_next_job(mut m) else { assert false }
+        assert m.project_goals[0].waiting.is_none() && p.job.prompt=="Change course"
+        let failure = goal_reply()
+        failure.ok = false
+        orchestrator_finish_job(mut m,p.job,failure,1010)
+        assert m.project_goals[0].status=="failed" && tick_goal_waits(mut m,3000)==0
+        let g = goal_with([goal_child("elm")])
+        let _ = orchestrator_cancel_active(mut g)
+        assert g.project_goals[0].status=="stopped" && tick_goal_waits(mut g,3000)==0
+        let _ = orchestrator_set_goal(mut g,"Continue")
+        assert g.project_goals[0].waiting.is_none() && g.message_queue.len()==1
+        let done = goal_with([goal_child("elm")])
+        assert orchestrator_complete_goal(mut done,"Done") && tick_goal_waits(mut done,3000)==0
+        let cleared = goal_with([goal_child("elm")])
+        orchestrator_clear_goal(mut cleared)
+        assert tick_goal_waits(mut cleared,3000)==0
+        let capped = goal_with([goal_child("elm")],50)
+        assert !capped.project_goals[0].active && capped.project_goals[0].status=="paused" && capped.message_queue.is_empty()
+    }
+}
