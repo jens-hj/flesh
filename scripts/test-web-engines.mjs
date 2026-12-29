@@ -847,6 +847,9 @@ test('alert tracker: reports only what is new, and only the end of a main run', 
   assert.equal(t.next(run('idle', { agents_working: 1 }))[0].body, 'New reply, 1 agent is not done yet')
   assert.equal(t.next(run('failed', { agents_working: 1 }))[0].body, 'Run failed, 1 agent is not done yet')
   assert.deepEqual(kinds(run('failed')), ['failed'])
+  // An agent below that its provider refused: its thread stays quiet, the chat that gets the reason speaks
+  assert.deepEqual(kinds(run('failed', { kind: 'subagent' })), [])
+  assert.equal(t.next(run('idle', { agents_working: 0, agents_queued: 0 }))[0].body, 'Run finished')
   assert.deepEqual(kinds({ type: 'thread_update', run_id: 'r', d: { revision: 3 } }), [])
 })
 

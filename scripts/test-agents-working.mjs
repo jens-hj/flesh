@@ -4,7 +4,7 @@
 //   node scripts/test-agents-working.mjs [surface.wasm]
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { control, openPage } from './page.mjs'
+import { control, MESH, openPage } from './page.mjs'
 import { STATUS_MARK_SLOT } from '../apps/web/ui-web/embeds.js'
 
 const here = file => fileURLToPath(new URL(file, import.meta.url))
@@ -119,6 +119,96 @@ for (const [w, h] of [[1300, 860], [400, 820]]) {
   // A message on its way gets no word at first
   for (let k = 0; k < 20; k++) page.frame(40)
   say(page.draw().runs.some(r => r.text === 'Starts when an agent is done'), 'its page does not say what it waits for')
+  page.close()
+}
+// An agent in the queue whose message has files
+const DOT = { id: 'att-1', name: 'dot.png', mime: 'image/png', size: 70, path: '/f/att-1-dot.png', is_image: true, text_preview: '' }
+const NOTE = { ...DOT, id: 'att-2', name: 'note.txt', mime: 'text/plain', path: '/f/att-2-note.txt', is_image: false }
+const names = p => p.draw().controls.map(c => c.value || c.name)
+for (const [w, h] of [[1300, 860], [400, 820]]) for (const mode of ['steer', 'queue']) {
+  const page = await openPage(wasm, w, h), what = `files in the queue, ${mode}, ${w} px`
+  const late = agent('late', 'idle', { message_queue: [{ id: 9, from_handle: 'user', body: 'look [IMG #1] [FILE #2]', mode, attachments: [DOT, NOTE] }, { id: 10, from_handle: 'user', body: 'and then this', mode: 'queue', attachments: [NOTE] }] })
+  page.send('flesh_apply_snapshot', snap({ subagents: [...['a', 'b', 'c', 'd'].map(x => agent(x, 'running')), late] }))
+  if (w < 780) page.press('Open menu')
+  page.press('Expand subagents')
+  say(names(page).includes('@late, Queued'), `${what}: the row says ${names(page).filter(x => /late/.test(x))}`)
+  page.press('@late, Queued')
+  for (let k = 0; k < 20; k++) page.frame(40)
+  const said = page.draw().runs.map(r => r.text)
+  say(said.includes('Starts when an agent is done'), `${what}: its page does not say what it waits for`)
+  say(said.includes('+2 attached') || said.some(t => /\+2 att/.test(t)), `${what}: its page does not name the files`)
+  say(said.includes('+1 att'), `${what}: the second message does not name its file`)
+  page.close()
+}
+
+// A message with a file that is refused: by an agent in the queue, by one on another machine that is done, and by one there
+// whose own agents still work. Text and file come back once, and nothing looks busy that was not before.
+for (const [name, more, before] of [
+  ['in the queue', { status: 'idle', ...waits }, 'Queued'],
+  ['on another machine, done', { status: 'archived', environment_id: 'm2', remote_id: 't1' }, 'Settled'],
+  ['on another machine with agents', { status: 'idle', environment_id: 'm2', remote_id: 't1', below: { working: 2, queued: 0, asking: 0 } }, '2 agents working'],
+]) {
+  const page = await openPage(wasm, 1300, 860), what = `refused ${name}`
+  const state = () => page.send('flesh_apply_snapshot', snap({ subagents: [...['a', 'b', 'c', 'd'].map(x => agent(x, 'running')), agent('far', more.status, more)] }))
+  state(); page.send('flesh_apply_mesh_snapshot', MESH)
+  if (more.status === 'archived') page.press(/^Show archived/)
+  if (!names(page).some(x => /^@far/.test(x))) page.press('Expand subagents')
+  const row = () => names(page).find(x => /^@far/.test(x)), first = row()
+  say(first?.startsWith(`@far, ${before}`), `${what}: the row says "${first}" at first`)
+  page.press(/^@far/)
+  page.exports.flesh_get_prompt_rev(page.handle)
+  while (page.read('flesh_pop_outbound')) { /* from opening it */ }
+  page.send('flesh_draft_arrived', { key: '|far', draft: { text: 'more [IMG #1]', attachments: [DOT], citations: [] } })
+  say(page.read('flesh_get_prompt') === 'more [IMG #1]', `${what}: the composer has "${page.read('flesh_get_prompt')}"`)
+  page.press(/^(Send|Steer now|Queue).*\(/)
+  const rpc = JSON.parse(page.read('flesh_pop_outbound') || 'null')
+  say(rpc?.endpoint === '/api/agents/message' && page.read('flesh_get_prompt') === '', `${what}: sent ${rpc?.endpoint}`)
+  page.send('flesh_sent_answered', { body: rpc.body_json, error: 'box cannot take attachments yet' })
+  page.exports.flesh_draft_settled(page.handle, rpc.sent, 0)
+  state(); page.draw()
+  const all = names(page), files = page.draw().controls.filter(c => [c.name, c.value, c.description].includes('Remove attachment')).length
+  say(page.read('flesh_get_prompt').trim() === 'more [IMG #1]' && files === 1, `${what}: back came "${page.read('flesh_get_prompt')}" with ${files} files`)
+  say(!all.some(x => /^Other draft/.test(x)), `${what}: it came back twice`)
+  say(row() === first, `${what}: the row now says "${row()}"`)
+  say(page.draw().runs.some(r => /Not sent: box cannot take/.test(r.text)), `${what}: no reason in the chat`)
+  page.close()
+}
+
+// The user stopped the chat: a message waits, and there is unsent text in the same chat
+for (const [w, h] of [[1300, 860], [400, 820]]) {
+  const page = await openPage(wasm, w, h), what = `paused with a draft, ${w} px`
+  const held = { id: 5, prompt: 'the next step', mode: 'queue', project_id: fixture.project_id, agent: 'claude', attachments: [], citations: [] }
+  page.send('flesh_apply_snapshot', snap({ queue: [held], queue_paused: true, subagents: [agent('a', 'idle')] })); page.send('flesh_apply_mesh_snapshot', MESH)
+  page.send('flesh_apply_threads', { threads: [thread('main/alpha', { queue_state: 'paused' })] })
+  page.send('flesh_radial_commit', 'glob_raw'); page.exports.flesh_get_prompt_rev(page.handle)
+  page.send('flesh_draft_arrived', { key: '|main/alpha', draft: { text: 'half a thought', attachments: [DOT], citations: [] } })
+  say(page.draw().runs.some(r => r.text === 'QUEUED (1) · PAUSED') && page.read('flesh_get_prompt') === 'half a thought', `${what}: the open chat lost one of them`)
+  if (w < 780) page.press('Open menu')
+  say(names(page).includes('Main, Queue paused'), `${what}: the open chat is ${names(page).filter(x => /^Main,/.test(x))}`)
+  page.press('Expand subagents'); page.press('@a, Idle')
+  page.send('flesh_draft_marks', ['main/alpha'])
+  if (w < 780) page.press('Open menu')
+  say(names(page).includes('Main, Queue paused, unsent text'), `${what}: from elsewhere it is ${names(page).filter(x => /^Main,/.test(x))}`)
+  page.press('Main, Queue paused, unsent text')
+  page.exports.flesh_get_prompt_rev(page.handle)
+  say(page.draw().runs.some(r => r.text === 'QUEUED (1) · PAUSED') && page.read('flesh_get_prompt') === 'half a thought', `${what}: after coming back one of them is gone`)
+  page.close()
+}
+
+// An agent that its provider refused, with and without others that go on
+for (const [w, h] of [[1300, 860], [400, 820]]) for (const goes of [true, false]) {
+  const page = await openPage(wasm, w, h), what = `a provider error below, ${goes ? 'others work' : 'nothing else'}, ${w} px`
+  const reason = 'OpenAI refused this task: flagged for possible cybersecurity risk'
+  const team = [agent('a', 'failed', { harness: 'codex', result_summary: reason, logs: [reason] }), agent('b', goes ? 'running' : 'idle')]
+  page.send('flesh_apply_snapshot', snap({ subagents: team })); page.send('flesh_apply_threads', { threads: [thread('main/alpha')] })
+  page.send('flesh_radial_commit', 'glob_raw')
+  const line = names(page).find(x => /, (show|hide) who$/.test(x)) ?? ''
+  say(line === (goes ? '1 agent working, show who' : ''), `${what}: the chat says "${line}"`)
+  if (w < 780) page.press('Open menu')
+  page.press('Expand subagents')
+  for (const row of [goes ? 'Main, 1 agent working' : 'Main, Idle', '@a, Failed']) say(names(page).includes(row), `${what}: no row "${row}" in ${names(page).filter(x => /^(Main|@)/.test(x))}`)
+  page.press('@a, Failed')
+  say(page.draw().runs.filter(r => r.text.includes('OpenAI refused this task')).length >= 1, `${what}: its page does not say why`)
   page.close()
 }
 console.log(`${checked - bad}/${checked} right`)
