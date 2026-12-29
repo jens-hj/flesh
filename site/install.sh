@@ -1443,9 +1443,22 @@ EOF
   if [ "$MANAGER" = systemd ]; then
     UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     mkdir -p "$UNIT_DIR"
+    # flesh-ctl.sh starts a checkout with an advertised address and project.
+    # Keep those arguments (also on later updates), but switch both executable
+    # and web root to the installed release. Never evaluate unit text as shell.
+    UNIT="$UNIT_DIR/flesh-daemon.service"
+    EXTRA_ARGS=""
+    if [ -f "$UNIT" ]; then
+      EXTRA_ARGS="$(awk -v port="$PORT" '
+        /^ExecStart=\/.*\/flesh-daemon --port [0-9]+ --web-root \/[^ ]+ / && $3 == port {
+          sub(/^ExecStart=[^ ]+ --port [0-9]+ --web-root [^ ]+/, "")
+          if (/^ --endpoint https?:\/\/[^ ]+( \/.*)?$/ || /^ \//) print
+          exit
+        }' "$UNIT")"
+    fi
     USER_NAME="$(id -un 2>/dev/null || basename "$HOME")"
     SVC_PATH="${HOME}/.local/bin:${HOME}/.opencode/bin:${HOME}/.cargo/bin:${HOME}/.bun/bin:${HOME}/.nix-profile/bin:/etc/profiles/per-user/${USER_NAME}/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin"
-    cat >"$UNIT_DIR/flesh-daemon.service" <<EOF
+    cat >"$UNIT" <<EOF
 [Unit]
 Description=FLESH Dynamic Agent Orchestrator Daemon
 After=network-online.target
@@ -1454,7 +1467,7 @@ After=network-online.target
 Type=simple
 Environment=HOME=${HOME}
 Environment=PATH=${SVC_PATH}
-ExecStart=${FLESH_HOME}/bin/flesh-daemon --port ${PORT} --web-root ${FLESH_HOME}/web
+ExecStart=${FLESH_HOME}/bin/flesh-daemon --port ${PORT} --web-root ${FLESH_HOME}/web${EXTRA_ARGS}
 Restart=on-failure
 RestartSec=1
 
@@ -1538,6 +1551,9 @@ if [ "$OS" = "Darwin" ]; then
   summary_line "App:" "${APP_DST}  (open from Spotlight, Dock, or run 'flesh')"
 else
   summary_line "Launch:" "flesh  (or open FLESH from your app launcher)"
+  if [ "$ACTION" != install ] && [ -x "$FLESH_HOME/bin/flesh-desktop" ]; then
+    summary_line "Window:" "If FLESH is open, close and reopen the window."
+  fi
 fi
 summary_line "Daemon:" "http://127.0.0.1:${PORT}"
 summary_line "Status:" "flesh status"

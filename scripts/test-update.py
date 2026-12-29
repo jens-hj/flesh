@@ -188,6 +188,23 @@ class Update(unittest.TestCase):
         self.assertEqual(self.marker.read_text().strip(), "2.0.0")
         self.assertIn("already up to date", self.invoke("update"))
 
+    def source_unit(self):
+        unit = self.home / ".config/systemd/user/flesh-daemon.service"
+        unit.parent.mkdir(parents=True)
+        args = f"--endpoint https://example.invalid:{self.port} /checkout"
+        unit.write_text(f"[Service]\nExecStart=/checkout/flesh-daemon --port {self.port} "
+                        f"--web-root /checkout/apps/web {args}\n")
+        return unit, args
+
+    def test_source_service(self):
+        unit, args = self.source_unit()
+        self.invoke("update")
+        expected = (f"ExecStart={self.home}/.flesh/bin/flesh-daemon --port {self.port} "
+                    f"--web-root {self.home}/.flesh/web {args}")
+        self.assertIn(expected, unit.read_text().splitlines())
+        self.invoke("update", "--force")
+        self.assertIn(expected, unit.read_text().splitlines())
+
     def test_first_direct(self):
         self.cli.unlink()
         self.marker.unlink()
