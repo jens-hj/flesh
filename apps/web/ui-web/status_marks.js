@@ -44,7 +44,7 @@ export function createStatusMarks({ under, over, read, still = () => false, win 
   const isLive = v => v.state === 'running' && v.el.isConnected && v.el.offsetParent !== null
   const step = () => {
     raf = 0
-    if (destroyed) return
+    if (destroyed || doc.hidden) return
     const moving = [...views].filter(isLive)
     if (!used && !moving.length) return
     const data = read(MARKS.running, phase())
@@ -52,7 +52,9 @@ export function createStatusMarks({ under, over, read, still = () => false, win 
     for (const v of moving) paint(v, data)
     if (!still()) timer = win.setTimeout(() => { timer = 0; raf = win.requestAnimationFrame(step) }, FRAME_MS)
   }
-  const wake = () => { if (!timer && !raf && !destroyed) raf = win.requestAnimationFrame(step) }
+  const wake = () => { if (!timer && !raf && !destroyed && !doc.hidden) raf = win.requestAnimationFrame(step) }
+
+  doc.addEventListener('visibilitychange', wake)
 
   const slot = i => {
     if (!slots[i]) {
@@ -121,6 +123,7 @@ export function createStatusMarks({ under, over, read, still = () => false, win 
     },
     destroy() {
       destroyed = true
+      doc.removeEventListener('visibilitychange', wake)
       win.clearTimeout(timer)
       win.cancelAnimationFrame(raf)
       for (const s of slots) s.el.remove()

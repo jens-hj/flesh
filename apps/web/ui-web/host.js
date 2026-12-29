@@ -1287,7 +1287,7 @@ export async function start(opts = {}) {
   }
 
   function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now()) {
-    if (tornDown || ui.dead) return null
+    if (tornDown || ui.dead || document.hidden) return null
     const mySeq = ++sendSeq
     let frame
     lastFrame = null
@@ -2312,15 +2312,15 @@ export async function start(opts = {}) {
     teardown.announce = announcer.announce
     const tickFx = now => {
       fxRaf = 0
-      if (tornDown || ui.dead) return
+      if (tornDown || ui.dead || document.hidden) return
       const br = typeof window !== 'undefined' ? window.__fleshWasm : null
       if (!br || typeof br.exports?.flesh_tick_fx !== 'function') return
       const dt = fxLastMs ? Math.min(48, Math.max(4, Math.round(now - fxLastMs))) : 16
       fxLastMs = now
-      const still = (br.exports.flesh_tick_fx(br.handle, dt) >>> 0) === 1
+      const still = br.exports.flesh_tick_fx(br.handle, dt) >>> 0
       inFxTick = true
       try {
-        send(EV.tick, 0, 0, 0)
+        if (still !== 2) send(EV.tick, 0, 0, 0)
       } finally {
         inFxTick = false
       }
@@ -2331,7 +2331,7 @@ export async function start(opts = {}) {
       }
     }
     ensureFxLoop = () => {
-      if (fxRaf || tornDown || ui.dead) return
+      if (fxRaf || tornDown || ui.dead || document.hidden) return
       const br = typeof window !== 'undefined' ? window.__fleshWasm : null
       if (!br || typeof br.exports?.flesh_tick_fx !== 'function') return
       if ((br.exports.flesh_tick_fx(br.handle, 0) >>> 0) === 1) {
@@ -2388,12 +2388,19 @@ export async function start(opts = {}) {
       })
     }
     window.__fleshCheckFx = ensureFxLoop
+    // External changes are already in WASM. The next input, animation or
+    // scheduled frame consumes all of them. send() cancels the redundant RAF.
     window.__fleshRedraw = () => {
-      if (!tornDown && !ui.dead) {
-        send(EV.tick, 0, 0, 0)
-        ensureFxLoop()
-      }
+      if (tornDown || ui.dead || document.hidden || raf || fxRaf) return
+      raf = requestAnimationFrame(() => { raf = 0; send(EV.tick) })
     }
+    listen(document, 'visibilitychange', () => {
+      if (document.hidden) {
+        clearSchedule()
+        cancelAnimationFrame(fxRaf)
+        fxRaf = fxLastMs = 0
+      } else window.__fleshRedraw()
+    })
     if (!showShapes) applyShapesVis()
     if (!showLabels) applyLabelsVis()
     resize()
