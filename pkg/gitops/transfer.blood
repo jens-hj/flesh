@@ -20,37 +20,37 @@ pub fn export_transfer(repo: Repo,known: Option<str> = .None,changes: bool = tru
 }
 
 fn tracked_transfer(repo: Repo,known: Option<str>,changes: bool) -> Result<Transfer,str> needs { std.sys.Fs,std.sys.Process } {
-    let error = "Cannot share this checkout. Check Git or reduce the transfer to 8 MiB"
-    if (git(repo,["rev-parse","--is-shallow-repository"]) ?? "").trim()!="false" { return .Err("Cannot send a shallow repository") }
-    if !is_checkout(repo) { return .Err(error) }
-    let dir = provide { std.sys.Env.Empty } { std.r#test.TempDir.with_prefix("transfer") ?? return .Err(error) }
+    let shallow = git(repo,["rev-parse","--is-shallow-repository"]) ?? return .Err("Cannot check for shallow history")
+    if shallow.trim()!="false" { return .Err("Cannot send a shallow repository") }
+    if !is_checkout(repo) { return .Err("Cannot verify the Git checkout root") }
+    let dir = git_scratch(repo,"transfer") ?? return .Err("Cannot create the temporary transfer folder")
     defer std.r#test.TempDir.close_quiet(move dir)
     let top = head(repo)
-    if top.is_empty() { return .Err(error) }
+    if top.is_empty() { return .Err("Cannot read the Git checkout head") }
     let base = known.clone() ?? (git(repo,["merge-base","HEAD","@{upstream}"]) ?? "").trim()
     let x = Transfer { head_oid: top.clone(),base,branch: (git(repo,["branch","--show-current"]) ?? "").trim() }
     let bundle = "${dir.path()}/commits"
     if top!=x.base {
         let args: Vec<str> = ["bundle","create",bundle.clone(),"HEAD"]
         if !x.base.is_empty() { args.push("^${x.base}") }
-        if git(repo,args).is_none() { return .Err(error) }
-        x.bundle = transfer_file(bundle) ?? return .Err(error)
+        if git(repo,args).is_none() { return .Err("Cannot create the Git bundle") }
+        x.bundle = transfer_file(bundle) ?? return .Err("Cannot read the Git bundle. Check its size (8 MiB limit)")
     }
     if !changes { return .Ok(x) }
     // Start from the tracked index, including staged additions. Never add untracked files.
     let scratch = repo.clone()
     scratch.index = "${dir.path()}/index"
     let patch = "${dir.path()}/changes"
-    let index = (git(repo,["rev-parse","--path-format=absolute","--git-path","index"]) ?? return .Err(error)).trim()
-    let data = std.sys.Fs.read_regular_bounded_nofollow(index,67108864) ?? return .Err(error)
-    if (try std.sys.Fs.write(scratch.index,std.bytes.Bytes.into_vec(move data))).is_err() || git(scratch,["add","-u","--","."]).is_none() { return .Err(error) }
+    let index = (git(repo,["rev-parse","--path-format=absolute","--git-path","index"]) ?? return .Err("Cannot locate the Git index")).trim()
+    if copy_index(index,scratch.index,67108864) is .Err(reason) { return .Err(reason) }
+    if git(scratch,["add","-u","--","."]).is_none() { return .Err("Cannot stage tracked files for transfer") }
     if known.is_some() {
         let reason = screen_index(scratch,top)
         if !reason.is_empty() { return .Err(reason) }
     }
-    if git(scratch,["diff","--src-prefix=a/","--dst-prefix=b/","--cached","--binary","--full-index","--no-ext-diff","--no-textconv","--output=$patch",top.clone(),"--"]).is_none() ||
-        head(repo)!=top { return .Err(error) }
-    x.patch = transfer_file(patch) ?? return .Err(error)
+    if git(scratch,["diff","--src-prefix=a/","--dst-prefix=b/","--cached","--binary","--full-index","--no-ext-diff","--no-textconv","--output=$patch",top.clone(),"--"]).is_none() { return .Err("Cannot create the Git patch") }
+    if head(repo)!=top { return .Err("The checkout changed during transfer") }
+    x.patch = transfer_file(patch) ?? return .Err("Cannot read the Git patch. Check its size (8 MiB limit)")
     .Ok(x)
 }
 
@@ -62,7 +62,7 @@ pub fn remove_transfer(repo: Repo,path: str,id: str) needs { std.sys.Process } {
 pub fn import_transfer(repo: Repo,path: str,id: str,x: Transfer,seed: bool = false) -> bool needs { std.sys.Fs,std.sys.Process } {
     if !is_checkout(repo) || !std.enc.is_lower_hex(id) || id.len()!=32 || (std.sys.Fs.exists(path) ?? true) { return false }
     if !std.enc.is_lower_hex(x.head_oid) || (x.head_oid.len()!=40 && x.head_oid.len()!=64) { return false }
-    let dir = provide { std.sys.Env.Empty } { std.r#test.TempDir.with_prefix("import") ?? return false }
+    let dir = git_scratch(repo,"import") ?? return false
     defer std.r#test.TempDir.close_quiet(move dir)
     if !x.bundle.is_empty() {
         let bundle = "${dir.path()}/bundle"
