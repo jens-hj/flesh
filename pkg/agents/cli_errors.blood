@@ -1,0 +1,54 @@
+namespace flesh.agents
+
+// Codex exec --json puts the explanation on stdout, first as error.message
+// (a top-level message on "error"), then inside "turn.failed". Stderr shares
+// the streaming pipe and often contains unrelated MCP diagnostics.
+fn codex_failure(message: str) -> str {
+    let reason = message.trim()
+    let s = reason.lower()
+    if s.is_empty() || s == "turn failed" { return "Codex stopped without giving a reason" }
+    let cause = if s.contains("cyber_policy") || s.contains("flagged for possible cybersecurity risk")
+        || s.contains("content_policy_violation") || s.contains("safety policy") {
+        "OpenAI refused this task"
+    } else if s.contains("usage limit") || s.contains("usage_limit_reached") || s.contains("quota exceeded") {
+        "Usage limit reached"
+    } else if s.contains("not logged in") || s.contains("not signed in") || s.contains("codex login")
+        || s.contains("401 unauthorized") || s.contains("sign in again") || s.contains("authentication required") {
+        "Not signed in to Codex"
+    } else if s.contains("connection refused") || s.contains("failed to connect") || s.contains("network is unreachable")
+        || s.contains("error sending request") || s.contains("dns error") || s.contains("stream disconnected") {
+        "No connection"
+    } else { "Codex stopped" }
+    if s.starts_with(cause.lower()) { reason } else { "$cause: $reason" }
+}
+
+fn codex_diagnostic(mut p: StreamParserState, line: str) {
+    // Before the JSON stream starts (for example a missing login) the CLI
+    // can exit with just an Error line. Never promote startup warnings.
+    let s = line.lower()
+    if p.codex_diagnostic.is_empty() && !s.contains("mcp") && (s.starts_with("error:") || s.starts_with("error ") || s.contains("codex login")) {
+        p.codex_diagnostic = line.clone()
+    }
+}
+
+fn cli_failure(req: AgentRequest, parser: StreamParserState, code: i32) -> str {
+    if parser.driver == .CodexCli {
+        let reason = if parser.run_error.is_empty() { parser.codex_diagnostic.clone() } else { parser.run_error.clone() }
+        return codex_failure(redact_run(req,reason))
+    }
+    if !parser.run_error.is_empty() { return "${request_label(req)} failed: ${redact_run(req,parser.run_error)}" }
+    "${request_label(req)} (${request_model_label(req)}) exited with code $code"
+}
+
+// A JSON event log is never a Codex reply, even for an empty answer or a crash.
+fn cli_raw_fallback(parser: StreamParserState) -> bool {
+    parser.driver != .CodexCli && parser.run_error.is_empty()
+}
+
+// Keep partial work after the failure when saving chat history and run records.
+pub fn run_reply(res: AgentRunResult) -> str {
+    let text = res.stdout.trim()
+    if text.is_empty() { return res.summary.clone() }
+    if res.ok || res.interrupted || res.summary.contains(text) { return res.stdout.clone() }
+    "${res.summary}\n\n${res.stdout}"
+}
