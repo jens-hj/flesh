@@ -8,15 +8,23 @@
 # FLESH_TEST_GB=6      memory for a part; what does not fit is swapped to disk
 # FLESH_TEST_GROUP=6   daemon tests per group; a group that needs more memory is split in two
 set -euo pipefail
+GB="${FLESH_TEST_GB:-6}"
+# One turn covers all groups. The agent launcher recognises an enclosing turn,
+# including one whose environment was filtered. A terminal needs no daemon.
+if [[ ${1:-} == --in-build ]]; then
+  shift
+elif [[ -n ${FLESH_RUN_TOKEN:-} && -x ${FLESH_HEAVY:-} ]]; then
+  exec "$FLESH_HEAVY" heavy --gb "$GB" -- bash "${BASH_SOURCE[0]}" --in-build "$@"
+fi
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-GB="${FLESH_TEST_GB:-6}"
 GROUP="${FLESH_TEST_GROUP:-6}"
 LOG="$(mktemp)"
 trap 'rm -f "$LOG"' EXIT
 limit=()
 if systemd-run --user --scope --quiet --collect true 2>/dev/null; then
   limit=(systemd-run --user --scope --quiet --collect -p "MemoryMax=${GB}G" -p "MemorySwapMax=${GB}G")
+  if [[ -n ${FLESH_AGENT_SLICE:-} ]]; then limit+=("--slice=$FLESH_AGENT_SLICE"); fi
 fi
 failed=0 passed=0
 

@@ -13,6 +13,18 @@ function Get-EnvOr([string]$Name, [string]$Default) {
     return $value.Trim()
 }
 
+# Windows runs the command directly. Keep its own switches and exit code.
+if ($args.Count -gt 0 -and $args[0] -eq 'heavy') {
+    $i = 1
+    if ($args[$i] -eq '--gb') { $i += 2 }
+    if ($args[$i] -eq '--') { $i++ }
+    if ($i -ge $args.Count) { throw 'usage: flesh heavy [--gb N] -- command' }
+    $program = $args[$i]
+    $rest = @($args | Select-Object -Skip ($i + 1))
+    & $program @rest
+    exit $LASTEXITCODE
+}
+
 $FleshHome = Get-EnvOr 'FLESH_HOME' (Join-Path $HOME '.flesh')
 $FleshPort = Get-EnvOr 'FLESH_PORT' '8787'
 $LocalUrl = "http://127.0.0.1:$FleshPort"

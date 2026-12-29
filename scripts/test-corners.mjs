@@ -135,6 +135,28 @@ const status = (settings = {}) => (p, w) => {
   p.press('New thread in alpha')
 }
 screens.push(['every status, 1300 px', 1300, 860, status()], ['every status, Business', 1300, 860, status({ no_gore: true })], ['every status, phone', 400, 820, status()])
+const building = (p, w) => {
+  const job = (thread, since) => ({ thread, project: 'alpha', owner: '@' + thread, gb: 6, since, ahead: since ? 0 : 1, blocker: since ? '' : '@typesetter' })
+  const a2ui_jsonl = snapshot.a2ui_jsonl.split('\n').map(line => {
+    const m = JSON.parse(line)
+    if (m.updateComponents?.surfaceId === 'workspace') m.updateComponents.components = [{ ...live[0], id: 'root' }]
+    return JSON.stringify(m)
+  }).join('\n')
+  p.send('flesh_apply_snapshot', { ...snapshot, a2ui_jsonl, subagents, builds: [job('typesetter', 100), job('helper', 0)] })
+  p.send('flesh_apply_threads', { threads })
+  p.send('flesh_set_clock', { now: 220, offset_min: 0 })
+  if (w >= 780 && !p.draw().runs.some(r => r.text === 'Waiting for @typesetter to finish building')) throw Error('Missing build in the Agents live card')
+  if (p.send('flesh_set_clock', { now: 240, offset_min: 0 })) throw Error('A build redrew the same minute')
+  if (w < 780) p.press('Open menu')
+  p.press('Expand subagents')
+  p.press('Expand subagents')
+  const rows = p.draw().controls.map(c => c.value)
+  if (!rows.includes('@typesetter, Building · 2 min') || !rows.includes('@helper, Waiting for @typesetter to finish building')) throw Error('Missing build status')
+  p.press(/@helper/)
+  const f = p.draw()
+  if (!f.runs.some(r => r.text.startsWith('Waiting for @typesetter')) || !f.controls.some(c => c.value === 'Stop @helper')) throw Error('No build line with Stop')
+}
+screens.push(['build queue', 1300, 860, building], ['build queue, phone', 400, 820, building])
 // A text from another device behind its button, and unsent text in other chats. The mark may not move a name.
 const drafts = (p, w) => {
   const row = () => p.draw().runs.find(r => r.text === 'Notes')

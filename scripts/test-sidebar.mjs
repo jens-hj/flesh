@@ -3,7 +3,8 @@
 //   node scripts/test-sidebar.mjs [surface.wasm]
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { control, openPage } from './page.mjs'
+import { STATUS_MARK_SLOT } from '../apps/web/ui-web/embeds.js'
+import { boxes, control, openPage } from './page.mjs'
 
 const here = file => fileURLToPath(new URL(file, import.meta.url))
 const wasm = readFileSync(process.argv[2] ?? here('../apps/web/surface.wasm'))
@@ -84,6 +85,51 @@ for (const [w, h] of [[1300, 860], [400, 820]]) for (const name of ['alpha', LON
   const below2 = control(page.draw(), 'Create')
   say(below2 && below2.rect[1] > control(page.draw(), /^beta, /i).rect[1], `${what}: no form under the closed project`)
   if (below2) { sent(); page.press('Create'); say(sent().some(m => m.includes('/api/threads/create') && m.includes('beta')), `${what}: no thread made in the closed project`) }
+  page.close()
+}
+
+// A second line adds room for itself. Compare the drawn text bounds with the same
+// agents before the build, including the selected frame and a clipped long name.
+for (const [w, h] of [[1300, 860], [1067, 720], [390, 844]]) for (const settings of [{}, { theme_mode: 'light' }, { no_gore: true }]) {
+  const page = await openPage(wasm, w, h), phone = w < 780
+  const what = `${w}×${h} ${settings.no_gore ? 'Business' : settings.theme_mode || 'dark'}`
+  const subagents = ['chat-fixes', 'builder', 'agent-with-a-name-that-overflows-the-sidebar', 'reader'].map(id => ({
+    id, handle: id, title: id, project_id: 'alpha', project_path: '/home/me/alpha', parent_id: '', workspace_thread_id: 'main/alpha', status: 'running', task: 'x',
+  }))
+  const show = builds => {
+    page.send('flesh_apply_snapshot', { ...snapshot, settings: { ...snapshot.settings, ...settings }, subagents, builds })
+    page.send('flesh_apply_threads', { threads: [threads[1]] })
+  }
+  show([])
+  page.motion(1)
+  if (phone) page.press('Open menu')
+  page.press('Expand subagents')
+  page.press(/^@builder,/)
+  if (phone) page.press('Open menu')
+  const measure = f => subagents.map(({ id }) => {
+    const [x, y, width, height] = control(f, new RegExp(`^@${id},`)).rect
+    const lines = f.runs.filter(r => r.x >= x && r.x < x + width && r.y + r.h / 2 >= y && r.y + r.h / 2 < y + height)
+    const top = Math.min(...lines.map(r => r.y)) - y, bottom = y + height - Math.max(...lines.map(r => r.y + r.h))
+    return { x, y, height, top, bottom, count: lines.length }
+  })
+  const before = measure(page.draw())
+  show(subagents.slice(0, 3).map(({ id }, i) => ({
+    thread: id, project: 'alpha', owner: '@' + id, gb: 6, since: i ? 0 : 100, ahead: i, blocker: '@chat-fixes',
+  })))
+  const frame = page.draw(), after = measure(frame)
+  const marks = frame.surfaces.filter(s => s.visible && s.slotId === STATUS_MARK_SLOT)
+  let growth = 0
+  for (const [i, row] of after.entries()) {
+    const base = before[i], name = `${what} @${subagents[i].id}`
+    say(base.count === 1 && row.count === (i < 3 ? 2 : 1), `${name} has ${row.count} lines`)
+    say(row.top >= base.top - .01 && row.bottom >= base.bottom - .01 && Math.abs(row.top - row.bottom) < 1,
+      `${name} margins ${row.top}, ${row.bottom} px, one line ${base.top}, ${base.bottom} px`)
+    say(row.y === base.y + growth && row.height === base.height + (i < 3 ? 16 : 0), `${name} moved or resized beyond the detail line`)
+    say(marks.some(({ rect: [x, y, , h] }) => x >= row.x && x < row.x + 20 && y + h / 2 === row.y + row.height / 2), `${name} mark off centre`)
+    growth += row.height - base.height
+  }
+  const selected = after[1]
+  say(boxes(frame).some(b => b.x === selected.x && b.y === selected.y && b.h === selected.height), `${what} selection does not fit the row`)
   page.close()
 }
 console.log(bad ? `${bad} of ${checked} checks failed` : `ok: ${checked} checks, threads follow their project's card`)
