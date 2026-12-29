@@ -104,16 +104,64 @@ fn render_shimmer_label(mut v: ui.View<Msg>, th: Theme, key: str, label: str, s:
     flesh_cut_line(mut v, key, label, 18.0f32, cst)
 }
 
+/// Seconds since 1970 in base 36, for the page to count from in a small canvas of its own (`step_time.js`). The window is
+/// not drawn again for it.
+pub const FACE_STEP_TIME: u8 = 28u8
+const STEP_TIME_W: f32 = 54.0
+/// Narrower lines have room for either "Running command" or what the command is for
+const PHASE_NARROW_W: f32 = 330.0
+
+priv fn base36(n: u64) -> str {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out = ""
+    let left = n + 0u64
+    while left > 0u64 {
+        out = "${digits[left % 36u64..left % 36u64 + 1u64]}$out"
+        left = left / 36u64
+    }
+    out
+}
+
+/// Whether the page can write into the chat. Not while the phone's menu covers it.
+pub fn chat_uncovered(s: FleshState) -> bool { !s.native_mode && !s.show_mobile_drawer && s.mobile_drawer_t < 0.006f32 }
+
+/// How long a step has been going, at the right end of its line: "42 s", then "3 min", nothing for the first ten seconds.
+/// Its room is there from the start, so that the text beside it stays. Without `shown` only the room is.
+pub fn draw_step_time(mut v: ui.View<Msg>, th: Theme, since: u64, shown: bool) {
+    if since == 0u64 { return }
+    let st = v.style(ui.Style { color: .Some(th.fg_muted), font: ui.Font.sized(12.5, FACE_STEP_TIME) })
+    v.row("step_time", ui.Box { w: .Fixed(STEP_TIME_W), h: .Fixed(18.0), align: .Center, justify: .End }) { mut v =>
+        if shown { v.text("t", base36(since), st) }
+    }
+}
+
+/// A status line that fits: without "Running command" where only one of the two has room.
+fn phase_fit(phase: str, max_w: f32) -> str {
+    let lead = "Running command · "
+    if max_w < PHASE_NARROW_W && phase.starts_with(lead) { phase[lead.len()..phase.len()].clone() } else { phase.clone() }
+}
+
 /// What the running turn is doing, in one or two words.
-fn live_phase(s: FleshState) -> str {
+fn live_phase(s: FleshState) -> str { live_line(s).0 }
+
+/// The status line of the open chat: `(words, icon, start)`, all three of the same step. The start is 0 without one.
+fn live_line(s: FleshState) -> (str, str, u64) {
+    let general = live_general(s)
+    if !general.is_empty() { return (general, "thinking", 0u64) }
+    let line = flesh.agents.chat_step(s.orch.live_activities, s.orch.active_phase, s.orch.is_thinking, agent_handles(s))
+    if !line.0.is_empty() { return line }
+    (if s.orch.is_thinking { "Thinking" } else if s.orch.is_running { "Working" } else { "" }, "thinking", 0u64)
+}
+
+pub fn live_since(s: FleshState) -> u64 { live_line(s).2 }
+
+/// What goes before the step: a turn that begins or ends, or a wait for the build queue. "" when there is no such thing.
+priv fn live_general(s: FleshState) -> str {
     // The next turn begins with a thought, so its line has that word before it begins as well
     if arriving_any(s) { return if starting_shows(s) { starting_text(s) } else { "Thinking" } }
     if s.orch.finishing { return if finishing_shows(s) { "Finishing up" } else { "Responding" } }
     let build = build_phase(s,active_thread_id(s))
-    if !build.is_empty() { return build }
-    if !s.orch.active_phase.is_empty() { return s.orch.active_phase.clone() }
-    if s.orch.is_thinking { return "Thinking" }
-    if s.orch.is_running { "Working" } else { "" }
+    build
 }
 
 /// Moves a complete reply from the live card into the chat, before the daemon has saved it. The saved chat replaces
@@ -167,6 +215,8 @@ pub fn flesh_activity_pill_summary(s: FleshState) -> (str, str) {
         if k != "thinking" && k != "task" {
             if acts[i].status == "running" {
                 running_title = flesh.agents.step_title(flesh.agents.name_agent(acts[i].title, agent_handles(s)))
+                // The raw name of another server's tool
+                if !running_title.contains(" ") && !acts[i].tool.is_empty() { running_title = flesh.agents.step_words(acts[i], []) }
                 running_kind = k.clone()
             }
             tools.push(acts[i].clone())
@@ -310,16 +360,24 @@ fn render_single_activity_row(
                         flesh_render_markdown(mut v, th, "adm", item.detail.clone(), max_w - 46.0f32)
                     } else {
                         let dlines = item.detail.lines()
-                        let lim = if dlines.len() > 28u64 { 28u64 } else { dlines.len() }
+                        // The end of the output counts more than the end of a long command
+                        let most = if item.output.is_empty() { 28u64 } else { 8u64 }
+                        let lim = if dlines.len() > most { most } else { dlines.len() }
                         for di in 0..lim {
                             let wrapped = md_wrap_mono_line(mut v, dlines[di].clone(), max_w - 50.0f32)
                             for wi in 0..wrapped.len() {
                                 v.text("dl_${di}_${wi}", wrapped[wi].clone(), det_txt_st)
                             }
                         }
-                        if dlines.len() > 28u64 {
-                            v.text("dmore", "... (${dlines.len() - 28u64} more lines)", style_muted(mut v, th))
+                        if dlines.len() > most {
+                            v.text("dmore", "... (${dlines.len() - most} more lines)", style_muted(mut v, th))
                         }
+                        let olines = item.output.lines()
+                        for oi in 0..olines.len() {
+                            let wrapped = md_wrap_mono_line(mut v, olines[oi].clone(), max_w - 50.0f32)
+                            for wi in 0..wrapped.len() { v.text("ol_${oi}_${wi}", wrapped[wi].clone(), det_txt_st) }
+                        }
+                        if is_run && item.no_output { v.text("dnone", "No output yet", style_muted(mut v, th)) }
                     }
                 }
             }
@@ -557,24 +615,12 @@ pub fn flesh_render_live_activity(mut v: ui.View<Msg>, th: Theme, s: FleshState,
 
         // 4. Live shimmering active phase / "Thinking" row with the Stop button. The preview has the bar for that.
         if is_run && (!embedded || !step_is_running(steps)) {
-            let phase_lbl = live_phase(s)
-            let phase_icon = if phase_lbl == "Thinking" {
-                "thinking"
-            } else if phase_lbl == "Running command" {
-                "command"
-            } else if phase_lbl == "Reading files" {
-                "read"
-            } else if phase_lbl == "Editing files" {
-                "edit"
-            } else if phase_lbl == "Searching" {
-                "search"
-            } else {
-                "thinking"
-            }
+            let (phase_lbl, phase_icon, since) = live_line(s)
             let line_pad = if embedded { ui.Insets.xy(ACT_ROW_PAD_X, 2.0) } else { ui.Insets { top: 0.0, bottom: 0.0, left: ACT_ROW_PAD_X, right: 0.0 } }
             v.row("live_shimmer", ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: line_pad }) { mut v =>
                 flesh_activity_icon(mut v, th, "sh_ic", phase_icon, true, false)
-                render_shimmer_label(mut v, th, "sh_lbl", phase_lbl, s)
+                render_shimmer_label(mut v, th, "sh_lbl", phase_fit(phase_lbl, max_w), s)
+                draw_step_time(mut v, th, since, chat_uncovered(s))
                 if !embedded && can_stop { live_stop_button(mut v, th, "Stop active run", Msg.CancelActiveRun) }
             }
         }

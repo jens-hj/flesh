@@ -13,6 +13,7 @@ import { createFleetView } from './fleet.js'
 import { createFeedbackView } from './feedback.js'
 import { createAttachmentImages } from './attachments.js'
 import { createActivityPulse } from './activity_pulse.js'
+import { createStepTime } from './step_time.js'
 import { createStatusMarks } from './status_marks.js'
 import { createUsageBleed } from './usage_bleed.js'
 
@@ -957,7 +958,7 @@ export async function start(opts = {}) {
   let fleetView = null
   let feedbackView = null
   let attachedImages = null
-  let statusMarks = null, usageBleed = null, activityPulse = null
+  let statusMarks = null, usageBleed = null, activityPulse = null, stepTime = null
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
   const MARK_CAP = 128
   let markPtr = 0
@@ -1147,6 +1148,7 @@ export async function start(opts = {}) {
     }
     statusMarks?.sync(frame, uiScale)
     activityPulse?.sync(frame.runs, scale, uiScale, width, height)
+    stepTime?.sync(frame.runs, scale, uiScale)
   }
   let lastClickClient = {
     x: typeof window !== 'undefined' ? window.innerWidth * 0.72 : 900,
@@ -1245,6 +1247,7 @@ export async function start(opts = {}) {
     attachedImages?.destroy()
     attachedImages = null
     activityPulse?.destroy()
+    stepTime?.destroy()
     statusMarks?.destroy()
     statusMarks = null
     usageBleed = null
@@ -1526,6 +1529,7 @@ export async function start(opts = {}) {
       embedsLayer.after(marksUnder)
       accessOverlay.before(marksOver)
       activityPulse = createActivityPulse(marksUnder, marksOver)
+      stepTime = createStepTime(marksUnder, marksOver)
       statusMarks = createStatusMarks({
         under: marksUnder, over: marksOver, still: () => reducedMotion.matches, read: readStatusMark,
       })
