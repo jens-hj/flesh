@@ -83,6 +83,7 @@ const parts = {
     const m = await machine('desk', port), [a, b] = await Promise.all([device(m), device(m)])
     await a.type('half a sen'); await a.open()
     say(await a.shows('half a sen'), `reloaded while typing: "${await a.text()}"`)
+    say(await until(async () => await a.copies() === 0, 3500), 'after a reload the machine has to wait for the text')
     await a.type('tence'); await a.blur(); await b.shows('half a sentence')
     // The machine cannot be reached
     await a.block('/api/drafts'); await a.type(' offline'); await sleep(1500)
@@ -104,11 +105,14 @@ const parts = {
     await m.stop(); await m.start()
     const c = await device(m)
     say(await c.shows('from b only here') && await until(() => c.find(OTHER)), `after a restart: "${await c.text()}"`)
-    await c.clear(); await sleep(1500); await c.clear(); await c.blur(); await sleep(1300)
-    say(!(await saved(m)).shown.draft.text, 'cleared by hand, still there')
+    await c.clear(); await c.blur()
+    say(await c.shows('half a sentence offline'), `cleared by hand, the other one does not follow: "${await c.text()}"`)
+    await c.clear(); await c.blur()
+    say(await until(async () => !(await saved(m)).shown.draft.text), 'cleared by hand, still there')
 
     // Extra threads
     const made = await m.api('/api/threads/create', { project_id: 'alpha', title: 'Second chat' }), id = made.thread?.id ?? made.id
+    say(await a.shows(''), `cleared on one device, the other shows "${await a.text()}"`)
     await a.type('for the main chat'); await sleep(1500)
     await a.open(); await a.press('Second chat')
     say(await a.shows(''), `a new chat starts with "${await a.text()}"`)

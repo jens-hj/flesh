@@ -35,15 +35,17 @@ require('readline').createInterface({ input: process.stdin }).on('line', l => {
 })
 `
 
-export async function openRig({ daemon, web, browser = process.env.BROWSER_BIN ?? 'brave', port = 18940 }) {
+export async function openRig({ daemon, web, browser = process.env.BROWSER_BIN ?? 'brave', port = 18940, agent = AGENT }) {
   const root = mkdtempSync(join(tmpdir(), 'flesh-drafts-')), procs = [], env = { ...process.env }
   delete env.FLESH_RUN_TOKEN
   let ws
   const stop = async () => {
     ws?.close()
-    for (const p of procs.reverse()) p.kill()
-    await sleep(300)
-    for (const p of procs) p.kill('SIGKILL')
+    // The browser is often started by a script, so the whole group has to go
+    const end = signal => { for (const p of procs) try { process.kill(-p.pid, signal) } catch { /* gone already */ } }
+    end('SIGTERM')
+    await sleep(500)
+    end('SIGKILL')
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
   process.once('SIGINT', () => stop().then(() => process.exit(1)))
@@ -53,19 +55,23 @@ export async function openRig({ daemon, web, browser = process.env.BROWSER_BIN ?
     const home = join(root, name), url = `http://127.0.0.1:${at}`
     mkdirSync(join(home, 'alpha'), { recursive: true }); mkdirSync(join(home, 'bin'))
     writeFileSync(join(home, 'alpha/README.md'), 'x')
-    writeFileSync(join(home, 'bin/claude'), AGENT); chmodSync(join(home, 'bin/claude'), 0o755)
+    writeFileSync(join(home, 'bin/claude'), agent); chmodSync(join(home, 'bin/claude'), 0o755)
     const m = {
       home, url,
       async start() {
-        const log = openSync(join(home, 'log'), 'a')
-        m.proc = spawn(daemon, ['--port', String(at), '--web-root', web, '--endpoint', url, join(home, 'alpha')], {
-          cwd: home, stdio: ['ignore', log, log], env: { HOME: home, PATH: `${join(home, 'bin')}:${process.env.PATH}`, XDG_RUNTIME_DIR: home },
+        const log = openSync(join(home, 'log'), 'a'), run = () => spawn(daemon, ['--port', String(at), '--web-root', web, '--endpoint', url, join(home, 'alpha')], {
+          cwd: home, detached: true, stdio: ['ignore', log, log], env: { HOME: home, PATH: `${join(home, 'bin')}:${process.env.PATH}`, XDG_RUNTIME_DIR: home },
         })
-        procs.push(m.proc)
+        // The system can hold on to the port for a moment after a restart
+        for (let i = 0; i < 40; i++) {
+          procs.push(m.proc = run())
+          await sleep(400)
+          if (m.proc.exitCode === null) break
+        }
         if (!await until(() => fetch(`${url}/api/health`).then(r => r.status > 0, () => false), 15000)) throw Error(`${name} did not start: ${readFileSync(join(home, 'log'), 'utf8').slice(-400)}`)
         m.owner = readFileSync(join(home, '.config/flesh/mesh/owner.header'), 'utf8').trim().split(': ')[1].replace(/^Bearer\s+/i, '')
       },
-      async stop() { const gone = new Promise(r => m.proc.once('exit', r)); m.proc.kill(); await Promise.race([gone, sleep(5000)]); m.proc.kill('SIGKILL') },
+      async stop() { const gone = new Promise(r => m.proc.once('exit', r)); m.proc.kill(); await Promise.race([gone, sleep(5000)]); m.proc.kill('SIGKILL'); await gone },
       /** Asks the daemon as its owner. */
       async api(path, body) {
         const r = await fetch(url + path, { method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${m.owner}`, 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) })
@@ -79,7 +85,7 @@ export async function openRig({ daemon, web, browser = process.env.BROWSER_BIN ?
   }
 
   // One browser for all devices
-  const b = spawn(browser, ['--headless=new', `--user-data-dir=${join(root, 'browser')}`, `--remote-debugging-port=${port + 50}`, '--no-first-run', '--hide-scrollbars', '--disable-gpu', 'about:blank'], { stdio: 'ignore', env })
+  const b = spawn(browser, ['--headless=new', `--user-data-dir=${join(root, 'browser')}`, `--remote-debugging-port=${port + 50}`, '--no-first-run', '--hide-scrollbars', '--disable-gpu', 'about:blank'], { detached: true, stdio: 'ignore', env })
   procs.push(b)
   const address = await until(() => fetch(`http://127.0.0.1:${port + 50}/json/version`).then(r => r.json()).then(j => j.webSocketDebuggerUrl, () => ''), 20000)
   if (!address) { await stop(); throw Error(`${browser} did not start; set BROWSER_BIN to a Chromium`) }
@@ -99,8 +105,10 @@ export async function openRig({ daemon, web, browser = process.env.BROWSER_BIN ?
     await c('Page.enable')
     await c('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: scale, mobile: false })
     await c('Emulation.setFocusEmulationEnabled', { enabled: true })
+    // Without WebGPU: in software it sometimes never answers, and the page waits for it before it starts
     // Counts saves, and `sessionStorage.block` makes requests fail as "off" (no answer) or with a status
     await c('Page.addScriptToEvaluateOnNewDocument', { source: `if (location.origin !== 'null') {
+      delete Navigator.prototype.gpu
       localStorage.setItem('flesh.owner', ${JSON.stringify(m.owner)}); window.saves = []; window.early = 0; let typed = 0; const f = window.fetch
       addEventListener('input', () => { typed = performance.now() }, true)
       window.fetch = async (u, o) => {
@@ -115,7 +123,7 @@ export async function openRig({ daemon, web, browser = process.env.BROWSER_BIN ?
       async js(expression) { const r = await c('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text); return r.result?.value },
       async open() {
         await c('Page.navigate', { url: m.url + '/' })
-        if (!await until(() => d.js(`!!document.querySelector('.flesh-md-area')?.offsetParent && !!window.__fleshWasm`).catch(() => false), 40000)) throw Error('The page did not open')
+        if (!await until(() => d.js(`!!document.querySelector('.flesh-md-area')?.offsetParent && !!window.__fleshWasm`).catch(() => false), 40000)) throw Error(`The page did not open: ${await d.js(`JSON.stringify([location.href, document.readyState, !!window.__fleshWasm, document.getElementById('status')?.textContent, document.getElementById('error')?.textContent, document.querySelector('.flesh-md-area')?.parentElement.style.display])`).catch(e => e.message)}`)
         // Until its machine has answered, the page does not know whose chats it shows
         await until(() => d.js(`window.__fleshDrafts?.openKey() !== '' `))
         await sleep(300)

@@ -188,3 +188,13 @@ test('a machine that knows no drafts leaves the text on this device', async () =
   const again = await page(m, a.store); await pass(3000)
   assert.deepEqual([again.text(), again.copies()], ['mine', 1])
 })
+
+test('the other text is still offered after a reload', async () => {
+  for (const wait of [0, 50, 1500]) {
+    const [m, a, b] = await two()
+    b.type('from b'); a.type('from a'); await pass(1500); b.leave(); a.leave(); await pass(1500)
+    a.type(`${a.text()} and more`); await pass(wait); a.hide(); a.close(); await settleDown()
+    const again = await page(m, a.store); await pass(8000)
+    assert.deepEqual([again.text(), again.other().length, m.others.length], [m.shown.draft.text, 1, 1], `reloaded after ${wait} ms`)
+  }
+})
