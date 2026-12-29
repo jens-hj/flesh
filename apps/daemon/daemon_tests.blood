@@ -1661,3 +1661,27 @@ test "MCP server tools respect plan, await approval, apply once and keep credent
         assert flesh.agents.effective_mcp_servers("/h","other","claude",[]).is_empty()
     }
 }
+
+@timeout(ms: 20000)
+test "a nudge follows every burst of events on the open streams" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.Memory(.{}) } {
+        let cursor = std.sync.Shared.new_mutex(CursorState {})
+        defer std.sync.Shared.release_mutex(move cursor)
+        let bell = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move bell)
+        let conn = http.ConnId { slot: 1, gen: 1 }
+        std.sync.Shared.with_mutex(cursor,{ mut h => h.clients.push(Subscription { conn, peer: "", thread: "", topics: "" }) })
+        provide { Nudged(bell) } { scope {
+            let nudging = fork { nudge_loop(cursor,bell) }
+            assert http.SseHub.subscribe(conn,"all")
+            for i in 0..3 { assert http.SseHub.publish("all",http.SseFrame { event: "stream_delta", data: "$i" })==1 }
+            std.sys.Clock.sleep(std.time.millis(300))
+            let sent = http.SseHub.drain_pending()
+            assert sent.len()==4 && sent[2].frame.data=="2" && sent[3].frame.event=="nudge" && sent[3].frame.data.is_empty()
+            std.sys.Clock.sleep(std.time.millis(100))
+            assert http.SseHub.drain_pending().is_empty()
+            std.sync.Channel.close(bell)
+            nudging.join_ok()
+        } }
+    }
+}

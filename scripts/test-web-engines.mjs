@@ -384,6 +384,20 @@ test('refresher retries a failed or hung fetch without a new request', async () 
   assert.equal(seen.at(-1), 2)
 })
 
+test('a nudge from the daemon is no event, and a reply passes in order', async () => {
+  const dm = daemon({ '/api/bootstrap': boot(10) })
+  dm.make().start()
+  await settle()
+  const [st] = dm.streams
+  st.send('hello', 10, { head_seq: 10 })
+  st.send('reply', 10, { logs: ['All done.'] }, { eph: true, run_id: 'r1' })
+  st.raw(new TextEncoder().encode('event: nudge\ndata: \n\n'))
+  st.send('a2ui_delta', 11)
+  await settle()
+  assert.deepEqual(dm.log.events.map(e => e.type), ['hello', 'reply', 'a2ui_delta'])
+  assert.equal(dm.log.resyncs.length, 0)
+})
+
 test('late text of a finished run is dropped, text of the next run is not', async () => {
   const dm = daemon({ '/api/bootstrap': boot(10) })
   dm.make().start()

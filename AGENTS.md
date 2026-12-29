@@ -136,6 +136,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
 - **Composer placeholder:** The page finds the composer by its placeholder. A new one must match `isPromptLabel` in `md_editor.js`, or the input box disappears.
 - **Open pages after an update:** `ui-web/fresh.js` reloads an open page once after the daemon restarts with new files, but only when nothing is typed or half finished. State that a reload would lose belongs in `resume_point`.
 - **Text clipping:** `v.text(...)` hugs `OutlineText` width. Inside cards, columns, metrics, and rails, prefer `v.text_box(key, text, .Fill, .Hug, style)`. `apps/web/ui-web/render.js` also fits browser font metrics to `r.w`.
+- **Last event of a burst:** WebKit (the desktop app) keeps the last bytes of an event stream until more arrive, so `Nudged` (`apps/daemon/nudge.blood`) sends an empty `nudge` frame after each burst. Send every event through `http.SseHub`, which has that built in.
 - **Inline Markdown widths:** The toolkit cannot measure browser fonts, so the page sends its real glyph widths (`textAdvances` in `render.js`, `md_text_width` in `markdown.blood`). Keep both character lists the same.
 - **Icon-only buttons:** Never call `v.label(...)` inside `flesh_icon_button` — `v.label` paints visible body text! Use `v.describe(0u8, a11y_label)` for accessibility metadata instead.
 - **`on_input` vs. `on_click`:** `v.on_click` goes *inside* the container block; `v.on_input` attaches to the **just-closed** node and must be called *immediately after* the container's closing `}`.
