@@ -140,6 +140,10 @@ screens.push(["a running subagent's page, 1300 px", 1300, 860, p => {
   p.send('flesh_apply_snapshot', { ...busy, queue: [], is_running: false, subagents: [{ ...agent('helper', 'running'), logs: ['< text'] }] })
   p.press('Expand subagents'); p.press(/helper/)
 }])
+for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`agents that work below the chat, ${w} px`, w, h, p => {
+  p.send('flesh_apply_snapshot', { ...busy, queue: [], is_running: false, live_activities: [], subagents: [agent('typesetter', 'running'), agent('helper', 'running', 'typesetter'), { ...agent('next', 'idle'), message_queue: [{ id: 1, body: 'go' }] }] })
+  p.send('flesh_radial_commit', 'glob_raw'); p.press(/show who$/); p.hover(/^@helper, .*open its chat$/)
+}])
 for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`a message on its way, ${w} px`, w, h, p => {
   p.send('flesh_apply_snapshot', { ...busy, queue: [{ ...snapshot.queue[0], mode: 'steer', project_id: snapshot.project_id }, ...snapshot.queue.slice(1)] }); p.send('flesh_radial_commit', 'glob_raw')
 }])
