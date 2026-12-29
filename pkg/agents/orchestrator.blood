@@ -1258,6 +1258,10 @@ fn has_queued_work(o: Orchestrator, pid: str) -> bool {
 }
 
 pub fn orchestrator_set_goal(mut o: Orchestrator, raw_text: str) -> SubmitOutcome needs { std.sys.Fs } {
+    set_goal_with_refs(mut o, raw_text, "", [], [])
+}
+
+fn set_goal_with_refs(mut o: Orchestrator, raw_text: str, prefix: str, attachments: Vec<AttachmentRef>, citations: Vec<CitationRef>) -> SubmitOutcome needs { std.sys.Fs } {
     let txt = raw_text.trim()
     if txt.is_empty() {
         return SubmitOutcome { handled_sync: true }
@@ -1296,7 +1300,7 @@ pub fn orchestrator_set_goal(mut o: Orchestrator, raw_text: str) -> SubmitOutcom
     o.logs.push("◎ Pursuing persistent goal: $txt")
 
     // Work for another project must not suppress this project's first round.
-    if (!o.is_running || o.active_job_project_id != prof.id) && !has_queued_work(o, prof.id) {
+    if !attachments.is_empty() || !citations.is_empty() || ((!o.is_running || o.active_job_project_id != prof.id) && !has_queued_work(o, prof.id)) {
         let active_id = orchestrator_active_provider_id(o)
         let provider_id = if active_id == "shell" { "claude" } else { active_id }
         let model = orchestrator_provider_model(o, orchestrator_effective_settings(o, prof.id), provider_id)
@@ -1305,7 +1309,9 @@ pub fn orchestrator_set_goal(mut o: Orchestrator, raw_text: str) -> SubmitOutcom
         o.message_queue.push(QueuedMessage {
             project_id: prof.id.clone()
             id: qid
-            prompt: "Pursue this persistent goal end-to-end and do not stop until it is 100% achieved and verified:\n$txt"
+            prompt: "Pursue this persistent goal end-to-end and do not stop until it is 100% achieved and verified:\n${prefix}$txt"
+            attachments: attachments.clone()
+            citations: citations.clone()
             agent: provider_id
             model
             mode: "queue"
@@ -2944,7 +2950,7 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
         return SubmitOutcome { handled_sync: true }
     }
     let effective_text = text_or_default(trimmed, req.citations)
-    let is_agent_switch = req.attachments.is_empty() && parse_prompt_directive(effective_text) is PromptDirective.Agent { .. }
+    let is_agent_switch = parse_prompt_directive(effective_text) is PromptDirective.Agent { .. }
     let def = if is_agent_switch {
         provider_or_placeholder(o, "")
     } else {
@@ -2994,11 +3000,12 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
 
     // Fast local directives (/model, /agent, /skills, /clear, /settings) execute immediately
     // without disturbing an active turn or waiting behind queued turns.
-    if req.attachments.is_empty() {
+    let start = command_start(effective_text)
+    if effective_text[start..effective_text.len()].starts_with("/") {
         let directive = parse_prompt_directive(effective_text)
         match directive {
             PromptDirective.Goal { arg } => {
-                return orchestrator_set_goal(mut o, arg)
+                return set_goal_with_refs(mut o, arg, effective_text[0..start], req.attachments, req.citations)
             }
             PromptDirective.Model { .. }
             | PromptDirective.Agent { .. }
