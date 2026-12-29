@@ -88,7 +88,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   - What a mark stands for comes from `pkg/agents/work.blood` (`agent_state`, `thread_state`, `work_below`), in lists, headers, notifications, the fleet, `flesh_thread_list` and on other machines. It follows from the agents, their queues and the open questions; never save a second status. New kinds of waiting (for a build, for example) are a phase of a running agent.
   - Order (`status_mark_for`): its own turn (waits for the user, running, queued), an agent below that waits for the user, unread, failed, agents working below, queue paused, settled, idle. "Below" is every depth, also on other machines and under agents that are done.
   - Done means done: a thread is not settled and its turn is not announced as finished while an agent below it is not done. The reply itself is still announced. None of this decides whether a message starts, waits or steers.
-  - The number in front of a row's chevron is how many agents work below it, always behind the "agents working" mark. Without any there is no number.
+  - The number in front of a row's chevron is how many agents work below it. When the row itself has another mark, a small "agents working" mark stands before the number. Without any there is no number.
   - A question of an agent shows in the chat of the thread above it (`page_prompts`), where the question mark leads.
   - A waiting thread or agent outranks a running one on the project card, also in the open project (`project_status_mark`).
   - The page animates running marks in their own small canvases; never redraw the window for them. Less motion gives the still pose.

@@ -69,6 +69,7 @@ for (const [w, h] of [[1300, 860], [400, 820]]) {
   const rows = under()
   say(rows.length === 2 && /^@a, .* · Editing files, 16 min, open its chat$/.test(rows[0].value || rows[0].name) && /^@b, .* · About to start, open its chat$/.test(rows[1].value || rows[1].name), `${what}: ${JSON.stringify(rows.map(r => r.value || r.name))}`)
   say(half && line, `${what}: the line went while it opened`)
+  say(page.draw().runs.filter(r => r.text === '1 agent working, 1 queued').length === 2, `${what}: the header of the chat says something else`)
   say(rows.every(r => r.rect[3] >= (w < 780 ? 40 : 28)), `${what}: rows of ${rows.map(r => r.rect[3])} px`)
   say(page.send('flesh_set_clock', { now: 1800000005, offset_min: 0 }) === 0 && page.send('flesh_set_clock', { now: 1800000021, offset_min: 0 }) === 1, `${what}: drawn again although no time changed, or not when one did`)
   page.press(/^@a, .*open its chat$/)
