@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { THUMB_RADIUS } from '../apps/web/ui-web/attachments.js'
 import { boxes, openPage } from './page.mjs'
+import { STATUS_MARK_SLOT } from '../apps/web/ui-web/embeds.js'
 
 const here = file => fileURLToPath(new URL(file, import.meta.url))
 const args = process.argv.slice(2), list = args.includes('--list')
@@ -88,6 +89,33 @@ screens.push(['a quote while editing a queued message, 1300 px', 1300, 860, p =>
 for (const [what, button] of [['a quote', 'Remove citation'], ['a file', 'Remove attachment'], ['an image', 'Remove attachment'], ['two files', 'Clear (2)'], ['an image and a file', 'Clear (2)']]) {
   screens.push([`${what} in the composer, pointer on "${button}"`, 1300, 860, p => { for (const item of waiting[what]) p.send(...item); p.hover(button) }])
 }
+// Every state of a thread and an agent. No word is drawn, so the rows have to say it.
+const at = { created_at: 1, last_activity_at: 1 }
+const thread = (id, title, status, more) => ({ id, project_id: 'alpha', title, status, ...at, ...more })
+const threads = [
+  thread('main/alpha', 'Main', 'running'), thread('t1', 'Deploy', 'waiting'), thread('t2', 'Build', 'failed'),
+  thread('t3', 'Search', 'idle', { unread_count: 1 }), thread('t4', 'Keys', 'idle', { settled_at: 5 }), thread('t5', 'Notes', 'idle'),
+]
+const agent = (id, status, parent_id = '') => ({ id, handle: id, title: id, project_id: 'alpha', project_path: '/home/me/alpha', parent_id, workspace_thread_id: 'main/alpha', status, task: 'x' })
+const subagents = [agent('typesetter', 'running'), agent('helper', 'running', 'typesetter'), agent('reviewer', 'idle'), agent('builder', 'failed')]
+const status = (settings = {}) => (p, w) => {
+  p.send('flesh_apply_snapshot', { ...snapshot, subagents, settings: { ...snapshot.settings, ...settings } })
+  p.send('flesh_apply_threads', { threads })
+  if (w < 780) p.press('Open menu')
+  p.press('Expand subagents')
+  p.press('Expand subagents')
+  const said = p.draw().controls.map(c => c.value)
+  for (const name of ['Alpha, Waiting for you', 'Main, Running', 'Deploy, Waiting for you', 'Build, Failed', 'Search, Unread', 'Keys, Settled', 'Notes, Idle', '@typesetter, Running', '@helper, Running', '@reviewer, Idle', '@builder, Failed']) {
+    if (!said.some(x => x.toLowerCase().startsWith(name.toLowerCase()))) throw Error(`No row says "${name}"`)
+  }
+  // The page draws running marks itself, but only when it may move them
+  const slots = () => p.draw().surfaces.filter(s => s.slotId === STATUS_MARK_SLOT && s.visible).length
+  if (slots() !== 0) throw Error('A running mark moves although the user wants less motion')
+  p.motion(1)
+  if (slots() < 3) throw Error('Running marks have no slot to move in')
+  p.motion(0)
+}
+screens.push(['every status, 1300 px', 1300, 860, status()], ['every status, Business', 1300, 860, status({ no_gore: true })], ['every status, phone', 400, 820, status()])
 let bad = 0, checked = 0
 for (const [name, w, h, act] of screens) {
   const page = await openPage(wasm, w, h)

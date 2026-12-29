@@ -12,7 +12,6 @@ import { FLEET_SLOT, surfaceStyle, applySurfaceStyle } from './embeds.js'
 
 const ACTIVE = new Set(['running', 'waiting', 'queued'])
 const RANK = { running: 0, waiting: 1, queued: 2, failed: 3, idle: 4 }
-const BADGE = { running: 'RUN', waiting: 'WAIT', queued: 'QUEUE', failed: 'FAILED', idle: 'IDLE' }
 const STATE = { online: 'ONLINE', warming: 'WARMING', stale: 'STALE', offline: 'OFFLINE', no_access: 'NO ACCESS', legacy: 'LEGACY' }
 const HEADER_ONLY = new Set(['offline', 'no_access'])
 const LANES = ['claude', 'antigravity', 'codex', 'opencode', 'acp']
@@ -233,7 +232,7 @@ function logo(lane) {
  * @param onEvent ({ type: 'jump', machine_id, project_id, agent_id, thread_id })
  *                ({ type: 'pin', key }) with '' when cleared; ({ type: 'expand', machine_id, expanded })
  */
-export function createFleetView({ container, onEvent, pinned = '', expanded = [] }) {
+export function createFleetView({ container, onEvent, marks, pinned = '', expanded = [] }) {
   const wireLayer = s('svg', { class: 'ff-wires', 'aria-hidden': 'true' })
   const lanes = { h: h('div', { class: 'ff-col', role: 'group', 'aria-label': 'Harnesses' }), m: h('div', { class: 'ff-col', role: 'group', 'aria-label': 'Models' }), x: h('div', { class: 'ff-col', role: 'group', 'aria-label': 'Machines and workloads' }) }
   const empty = h('div', { class: 'ff-empty' }, 'No machines reporting yet.')
@@ -311,19 +310,20 @@ export function createFleetView({ container, onEvent, pinned = '', expanded = []
     }
   }
   function workloadRow() {
-    const badge = span('ff-badge'), title = span('ff-title'), model = span('ff-model'), use = span('ff-use'), project = span('ff-project')
+    const mark = marks?.mark(), count = span('ff-count'), title = span('ff-title'), model = span('ff-model'), use = span('ff-use'), project = span('ff-project')
     const branch = span('ff-branch'), branchText = h('span'), phase = span('ff-phase'), lane = span('ff-lane'), laneText = h('span')
     branch.append(icon('branch', 12), branchText)
     lane.append(h('i', { class: 'ff-dot' }), laneText)
     const el = h('button', { type: 'button', class: 'ff-row' }, port('in'),
-      h('span', { class: 'ff-r1' }, badge, title, model), h('span', { class: 'ff-r2' }, use, project, branch, phase), lane)
+      h('span', { class: 'ff-r1' }, mark?.el, title, count, model), h('span', { class: 'ff-r2' }, use, project, branch, phase), lane)
     return {
       el,
       paint(r) {
         const { w } = r
         setAttr(el, 'data-lane', r.lane)
         setAttr(el, 'data-status', r.status)
-        setText(badge, BADGE[r.status] + (w.count > 1 ? ` ×${w.count}` : ''))
+        mark?.set(r.status)
+        setText(count, w.count > 1 ? `×${w.count}` : '')
         setText(title, w.title || w.agent_id || 'Untitled')
         setAttr(title, 'title', w.title || '')
         const name = graph.models.find(m => m.key === r.model).name
@@ -335,7 +335,7 @@ export function createFleetView({ container, onEvent, pinned = '', expanded = []
         setText(branchText, w.branch || (w.worktree ? 'worktree' : ''))
         branch.classList.toggle('is-on', !!(w.branch || w.worktree))
         setAttr(branch, 'title', w.worktree ? 'Separate worktree' : 'Shared checkout')
-        setText(phase, [w.phase, fmtTime(w.elapsed_s), w.approximate && 'approx.'].filter(Boolean).join(' · '))
+        setText(phase, [w.phase || (r.status === 'queued' && 'Queued'), fmtTime(w.elapsed_s), w.approximate && 'approx.'].filter(Boolean).join(' · '))
       },
     }
   }
