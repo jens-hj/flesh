@@ -34,6 +34,7 @@ pub struct StreamParserState {
     pub driver: ProviderDriver = ProviderDriver.ClaudeCli
     /// Failure the harness reported in its stream; some (`pi --mode json`) still exit 0
     pub run_error: str = ""
+    pub startup_error: str = ""
     /// Message being streamed, and where its text starts in `stream_text`
     pub block_id: str = ""
     pub block_start: u64 = 0
@@ -53,6 +54,7 @@ pub fn stream_parser_for(req: AgentRequest) -> StreamParserState {
 pub fn stream_parser_new(kind: AgentKind) -> StreamParserState {
     StreamParserState {
         kind
+        driver: core_driver(kind)
         is_thinking: kind != AgentKind.Shell
         active_phase: if kind == AgentKind.Shell { "Running command" } else { "Thinking" }
         usage_delta: RunUsageDelta { provider: agent_slug(kind) }
@@ -796,7 +798,7 @@ fn handle_agy_event(mut p: StreamParserState, ev_name: str, obj: flesh.a2ui.Json
             }
             let err_s = jv_obj_str(res_obj, "error")
             if !err_s.is_empty() {
-                let _ = upsert_activity(mut p, ActivityItem { id: "err-final", kind: "error", title: truncate_str_safe(err_s, 96u64), detail: err_s, status: "error" })
+                record_run_error(mut p, err_s)
             } else {
                 mark_reply_done(mut p)
             }
@@ -1065,6 +1067,10 @@ pub fn stream_parser_feed_line(mut p: StreamParserState, raw_line: str) {
 
     // Non-JSON line fallback (plain text / status notices / stderr merged to stdout)
     if !trimmed.starts_with("{") {
+        if p.driver == .CodexCli {
+            codex_diagnostic(mut p, trimmed)
+            return
+        }
         // Ignore Codex's harmless stdin notice
         if trimmed.starts_with("Reading additional input from stdin.") {
             return
@@ -1078,6 +1084,7 @@ pub fn stream_parser_feed_line(mut p: StreamParserState, raw_line: str) {
 
     let parsed = try { flesh.a2ui.parse_json_val(trimmed)? } catch {
         flesh.a2ui.ParseError { .. } => {
+            if p.driver == .CodexCli { return }
             if !p.stream_text.is_empty() {
                 append_stream_text(mut p, "\n")
             }
@@ -1225,7 +1232,27 @@ pub fn stream_parser_feed_line(mut p: StreamParserState, raw_line: str) {
         return
     }
 
+    if p.driver == .OpenCodeCli && ev_type == "error" {
+        let err = acp_sub(parsed, "error")
+        let reason = jv_obj_str(acp_sub(err, "data"), "message")
+        if reason.is_empty() { reason = jv_obj_str(err, "message") }
+        if reason.is_empty() { reason = jv_obj_str(parsed, "message") }
+        if reason.is_empty() { reason = jv_obj_str(err, "name") }
+        record_run_error(mut p, reason)
+        return
+    }
+
     // Codex JSONL events
+    if p.driver == .CodexCli && (ev_type == "turn.failed" || ev_type == "error") {
+        let reason = jv_obj_str(acp_sub(parsed, "error"), "message")
+        if reason.is_empty() { reason = jv_obj_str(parsed, "message") }
+        if reason.is_empty() || reason == "turn failed" { reason = p.run_error.clone() }
+        if reason.is_empty() { reason = p.startup_error.clone() }
+        if reason.is_empty() { reason = "turn failed" }
+        finish_all_activities(mut p)
+        record_run_error(mut p, reason)
+        return
+    }
     if ev_type == "turn.started" || ev_type == "thread.started" {
         p.is_thinking = true
         p.active_phase = "Thinking"

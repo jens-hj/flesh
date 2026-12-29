@@ -1,0 +1,66 @@
+namespace flesh.agents
+
+const MCP_WARNING: str = "ERROR mcp: server example needs authentication. Sign in again."
+
+fn codex_example(lines: Vec<str>) -> AgentRunResult {
+    let req = AgentRequest { kind: .Codex, cwd: "/", prompt: "", run_token: "secret-example" }
+    let p = stream_parser_for(req)
+    for line in lines { stream_parser_feed_line(mut p, line) }
+    assert !cli_raw_fallback(p)
+    AgentRunResult {
+        ok: false, exit_code: 1, stdout: stream_parser_final_text(p), stderr: "", extracted_a2ui: []
+        summary: cli_failure(req, p, 1)
+    }
+}
+
+test "Codex refusal beats MCP warnings and reaches the waiting parent without another goal round" {
+    let failed = codex_example([
+        MCP_WARNING,
+        r#"{"type":"error","message":"turn failed"}"#,
+        r#"{"type":"turn.failed","error":{"message":"This request was flagged for possible cybersecurity risk."}}"#,
+        MCP_WARNING
+    ])
+    assert failed.summary == "OpenAI refused this task: This request was flagged for possible cybersecurity risk."
+    assert run_reply(failed) == failed.summary && failed.stdout.is_empty()
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new(["/first"])
+        let _ = orchestrator_set_goal(mut o, "Goal A")
+        let .Some(job) = orchestrator_begin_next_job(mut o) else { assert false }
+        orchestrator_finish_job(mut o, job.job, failed)
+        assert o.message_queue.is_empty()
+        let .Ok(child) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "check" }) else { assert false }
+        let .Some(_) = orchestrator_begin_next_subagent_job(mut o, "") else { assert false }
+        orchestrator_finish_subagent_job(mut o, child.id, failed)
+        assert o.message_queue.len() == 1 && o.message_queue[0].prompt.contains(failed.summary)
+    }
+}
+
+test "Codex explains usage, sign in and network errors without inventing a reset time" {
+    let limit = codex_example([r#"{"type":"error","message":"You hit your usage limit. Back at 14:00."}"#,
+        r#"{"type":"turn.failed","error":{"message":"turn failed"}}"#])
+    assert limit.summary == "Usage limit reached: You hit your usage limit. Back at 14:00."
+    assert codex_example([MCP_WARNING, "Error: Not logged in. Run codex login."]).summary.starts_with("Not signed in to Codex")
+    let offline = codex_example([r#"{"type":"error","message":"Failed to connect to secret-example"}"#])
+    assert offline.summary.starts_with("No connection") && !offline.summary.contains("secret-example")
+    let partial = codex_example([r#"{"type":"item.completed","item":{"type":"agent_message","text":"Starting"}}"#,
+        r#"{"type":"turn.failed","error":{"message":"Connection refused"}}"#])
+    assert run_reply(partial) == "No connection: Connection refused\n\nStarting"
+}
+
+test "Codex never passes startup warnings or JSON off as an answer" {
+    assert codex_example([]).summary == "Codex stopped without giving a reason"
+    let crash = codex_example([MCP_WARNING, r#"{"type":"thread.started","thread_id":"a"}"#])
+    assert crash.summary == "Codex stopped without giving a reason" && crash.stdout.is_empty()
+    let p = feed_all("codex", [MCP_WARNING, MCP_WARNING,
+        r#"{"type":"item.completed","item":{"id":"m","type":"agent_message","text":"Done."}}"#,
+        MCP_WARNING, r#"{"type":"turn.completed"}"#])
+    assert p.run_error.is_empty() && p.reply_done && stream_parser_final_text(p) == "Done."
+}
+
+test "nonzero CLI exits preserve the error from the event stream" {
+    let req = AgentRequest { kind: .OpenCode, cwd: "/", prompt: "" }
+    let p = feed_all("opencode", [r#"{"type":"error","error":{"name":"APIError","data":{"message":"Bad request"}}}"#])
+    assert cli_failure(req,p,1) == "OpenCode failed: Bad request"
+    let agy = feed_all("antigravity", [r#"{"event":"result","result":{"error":"No access"}}"#])
+    assert agy.run_error == "No access" && !agy.reply_done
+}
