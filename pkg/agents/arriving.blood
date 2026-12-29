@@ -1,0 +1,202 @@
+namespace flesh.agents
+
+// A message that steers does not wait: it stands in the chat from the moment it is sent. It only passes through the queue on
+// its way to the agent. What is on its way are the steering messages at the front of a queue that is not paused.
+
+pub fn main_arriving(o: Orchestrator) -> u64 {
+    if o.queue_paused { return 0u64 }
+    let n: u64 = 0
+    while n < o.message_queue.len() && o.message_queue[n].mode == "steer" { n += 1u64 }
+    n
+}
+
+pub fn agent_arriving(ag: AgentNode) -> u64 {
+    let n: u64 = 0
+    while n < ag.message_queue.len() && ag.message_queue[n].mode == "steer" { n += 1u64 }
+    n
+}
+
+/// How many messages wait in the queue of the chat.
+pub fn main_waiting(o: Orchestrator) -> u64 { o.message_queue.len() - main_arriving(o) }
+
+pub fn attachment_note(files: Vec<AttachmentRef>) -> str {
+    if files.is_empty() { "" } else { " [+${files.len()} attached: ${std.text.join(files.map { f => f.name.clone() }, ", ")}]" }
+}
+
+/// The line that a message has in the chat log once its turn starts. A page shows the same line before that.
+pub fn turn_start_line(o: Orchestrator, m: QueuedMessage, tag: str = "") -> str {
+    let how = if m.mode == "steer" && !m.prev_prompt.is_empty() { "[STEER] " } else if m.mode == "queue" { "[QUEUED] " } else { "" }
+    let text = if m.private_delivery { "[Private reply]" } else { "${m.prompt}${attachment_note(m.attachments)}" }
+    "> $how[${turn_label(o, m.agent, m.model)}${if tag.is_empty() { "" } else { " · $tag" }}] ${format_citations_log_prefix(m.citations)}$text"
+}
+
+/// What a message to an agent looks like in the agent's own chat.
+pub fn agent_message_line(body: str) -> str {
+    let text = strip_msg_sender_prefix(body)
+    if text == body.trim() || body.trim().starts_with("[Message from @user]: ") { "> [STEER] $text" } else { ">> [STEER] ${body.trim()}" }
+}
+
+/// Puts a message behind the steering ones at the front, so that several quick ones keep their order.
+fn insert_steer(mut o: Orchestrator, move item: QueuedMessage) {
+    let at: u64 = 0
+    while at < o.message_queue.len() && o.message_queue[at].mode == "steer" { at += 1u64 }
+    let next = o.message_queue.slice(0u64, at)
+    next.push(move item)
+    for i in at..o.message_queue.len() { next.push(o.message_queue[i].clone()) }
+    o.message_queue = move next
+}
+
+fn insert_agent_steer(mut ag: AgentNode, move item: AgentMessage) {
+    let at = agent_arriving(ag)
+    let next = ag.message_queue.slice(0u64, at)
+    next.push(move item)
+    for i in at..ag.message_queue.len() { next.push(ag.message_queue[i].clone()) }
+    ag.message_queue = move next
+}
+
+/// Whether two steering messages can start the same turn.
+pub fn steers_join(a: QueuedMessage, b: QueuedMessage) -> bool {
+    a.mode == "steer" && b.mode == "steer" && a.project_id == b.project_id && a.agent == b.agent && a.model == b.model
+        && a.from_handle == b.from_handle && a.permission_ceiling == b.permission_ceiling && !a.private_delivery && !b.private_delivery
+        && (a.citations.is_empty() || b.citations.is_empty()) && reads_as_text(a.prompt) && reads_as_text(b.prompt)
+}
+
+fn reads_as_text(prompt: str) -> bool {
+    match parse_prompt_directive(prompt) { PromptDirective.Plain { .. } => true, _ => false }
+}
+
+pub fn join_steers(a: QueuedMessage, b: QueuedMessage) -> QueuedMessage {
+    let out = a.clone()
+    out.prompt = "${a.prompt}\n\n${b.prompt}"
+    for f in b.attachments { out.attachments.push(f.clone()) }
+    for c in b.citations { out.citations.push(c.clone()) }
+    out
+}
+
+/// Takes the steering messages that came right after `job` into its turn, since the first of several quick ones would only
+/// start to be interrupted. Returns each of them. One that cannot join waits in the queue.
+fn take_quick_steers(mut o: Orchestrator, mut job: QueuedMessage) -> Vec<QueuedMessage> {
+    let parts: Vec<QueuedMessage> = [job.clone()]
+    while !o.message_queue.is_empty() && steers_join(job, o.message_queue[0]) {
+        parts.push(o.message_queue[0].clone())
+        job = join_steers(job, o.message_queue[0])
+        o.message_queue = o.message_queue.slice(1u64, o.message_queue.len())
+    }
+    if job.mode == "steer" {
+        for i in 0..o.message_queue.len() {
+            if o.message_queue[i].mode != "steer" { break }
+            o.message_queue[i].mode = "queue"
+            o.message_queue[i].prev_prompt = ""
+        }
+    }
+    parts
+}
+
+/// The same for an agent. Its log has each message already; they move to where their turn starts.
+fn take_agent_steers(mut ag: AgentNode, mut first: AgentMessage) {
+    let parts: Vec<AgentMessage> = [first.clone()]
+    while first.mode == "steer" && !first.private_delivery && !ag.message_queue.is_empty() {
+        let next = ag.message_queue[0].clone()
+        if next.mode != "steer" || next.private_delivery || next.from_handle != first.from_handle { break }
+        first.body = "${first.body}\n\n${strip_msg_sender_prefix(next.body)}"
+        parts.push(move next)
+        ag.message_queue = ag.message_queue.slice(1u64, ag.message_queue.len())
+    }
+    if first.mode == "steer" {
+        for i in 0..ag.message_queue.len() {
+            if ag.message_queue[i].mode != "steer" { break }
+            ag.message_queue[i].mode = "queue"
+            ag.message_queue[i].prev_prompt = ""
+        }
+    }
+    for m in parts {
+        for seen in mut ag.inbox { if seen.id == m.id { seen.delivered = true } }
+        if !m.private_delivery { ag.logs.push(take_message_line(mut ag.logs, m.body) ?? "${if m.mode == "queue" { "+ [QUEUED]" } else { ">> [STEER]" }} ${m.body}") }
+    }
+}
+
+/// Removes the latest line of this message from an agent's log and returns it.
+fn take_message_line(mut logs: Vec<str>, body: str) -> Option<str> {
+    let i = message_line_at(logs, body)?
+    let line = logs[i].clone()
+    let rest = logs.slice(0u64, i)
+    for k in i + 1u64..logs.len() { rest.push(logs[k].clone()) }
+    logs = move rest
+    .Some(line)
+}
+
+fn message_line_at(logs: Vec<str>, body: str) -> Option<u64> {
+    let want = strip_msg_sender_prefix(body)
+    let i = logs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if agent_message(logs[i].trim()) is .Some(text) && strip_msg_sender_prefix(text) == want { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the log already has the turn of a message that a slightly older queue still holds.
+pub fn turn_has_started(log: Vec<str>, prompt: str) -> bool {
+    let text = without_note(strip_msg_sender_prefix(prompt))
+    let i = log.len()
+    let turn = false
+    while i > 0u64 {
+        i -= 1u64
+        let t = log[i].trim()
+        if t.starts_with("> [") && message_text(t).ends_with(text) { turn = true }
+        if read_marker(t) is .Some(msg) && message_text(msg) == text { return turn }
+    }
+    false
+}
+
+/// How often a chat has this message, in its log and in its queue.
+pub fn times_said(log: Vec<str>, waiting: Vec<str>, line: str) -> u64 {
+    let text = message_text(line)
+    let n: u64 = 0
+    for l in log { if (l.starts_with("> [") || agent_message(l.trim()).is_some()) && message_text(l) == text { n += 1u64 } }
+    for l in waiting { if message_text(l) == text { n += 1u64 } }
+    n
+}
+
+/// Takes the log that comes with a new state over the one on the page. `true` when a turn ended or started in between: its
+/// steps and its text are in the log now, or belong to the turn before.
+pub fn turn_changed(old: Vec<str>, new: Vec<str>) -> bool {
+    let (a, b) = (turn_mark(old), turn_mark(new))
+    a.0 != b.0 || a.1 < b.1
+}
+
+fn turn_mark(log: Vec<str>) -> (str, u64) {
+    let works: u64 = 0
+    let i = log.len()
+    while i > 0u64 {
+        i -= 1u64
+        if log[i].starts_with("> [") { return (log[i].clone(), works) }
+        if log[i].starts_with(WORK_TAG) || log[i].trim().ends_with("] Interrupted (steered)") { works += 1u64 }
+    }
+    ("", works)
+}
+
+/// The part of a turn that is still on its way out, as the log will have it. The time is not known yet.
+pub fn unfinished_lines(acts: Vec<ActivityItem>, text: str) -> Vec<str> {
+    let work = work_line(acts, 0u64)
+    let out: Vec<str> = []
+    if !work.is_empty() { out.push(work.replace("${WORK_TAG}Worked for 0s · ", WORK_TAG)) }
+    for l in reply_lines(text) { out.push(l) }
+    out
+}
+
+/// A message that was changed or taken back must not come up in the chat as the one it was.
+fn forget_handover(mut o: Orchestrator, prompt: str) {
+    let text = message_text(prompt)
+    let i = o.logs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if o.logs[i].starts_with("> [") { return }
+        if read_marker(o.logs[i].trim()) is .Some(msg) && message_text(msg) == text {
+            let rest = o.logs.slice(0u64, i)
+            for k in i + 1u64..o.logs.len() { rest.push(o.logs[k].clone()) }
+            o.logs = move rest
+            return
+        }
+    }
+}

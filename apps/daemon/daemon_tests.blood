@@ -4,6 +4,9 @@ fn test_auth() -> OwnerAuth {
     OwnerAuth { port: 8787u16, endpoint: "https://box.ts.net:8787", token: "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef" }
 }
 
+@derive(std.Json)
+struct BootView { snapshot: flesh.agents.WorkspaceSnapshot }
+
 test "daemon routes workspace, model switch, settings, skills, and cryptographic mesh pairing via loopback" {
     provide {
         std.sys.MemFs,
@@ -1234,6 +1237,21 @@ test "store actor commits thread CRUD, forks, cursors, idempotency, events and r
                 assert Store.call(DbCommand { op: "complete", thread: cut.thread.clone(), run: cut.run, finish: .Some(flesh.store.RunFinish { status: "interrupted", activities_json: "[work] Worked for 4s", ended_at: 1 }) }).status==200
                 let page_cut = Store.call(DbCommand { route: ROUTE_BOOTSTRAP, args: flesh.a2ui.json_obj_set(.Obj([]),"thread",.Str(cut.thread)) }).json
                 assert page_cut.find("turn cut")? < page_cut.find("Worked for 4s")?
+                // Quick steering messages keep their order, start one turn together and stay messages of their own
+                for (text,mode) in [("waits","queue"),("steer A","steer"),("steer B","steer")] {
+                    assert Store.call(DbCommand { route: ROUTE_PROMPT, args: flesh.a2ui.parse_json_val("{\"thread_id\":${std.json.encode(saved.thread)},\"prompt\":\"$text\",\"mode\":\"$mode\"}")? }).status==200
+                }
+                let here = flesh.a2ui.json_obj_set(.Obj([]),"thread",.Str(saved.thread.clone()))
+                let before = std.json.decode<BootView>(Store.call(DbCommand { route: ROUTE_BOOTSTRAP, args: here.clone() }).json)?.snapshot
+                assert before.queue.map { m => m.prompt.clone() } == ["steer A","steer B","waits"] && !before.queue_paused
+                let joined = Store.call(DbCommand { op: "claim" })
+                let .Some(both) = joined.work else { assert false }
+                assert both.job.prompt=="steer A\n\nsteer B"
+                let after = std.json.decode<BootView>(Store.call(DbCommand { route: ROUTE_BOOTSTRAP, args: here.clone() }).json)?.snapshot
+                assert after.queue.map { m => m.prompt.clone() } == ["waits"] && after.turn_id>before.turn_id
+                for text in ["steer A","steer B"] { assert after.a2ui_jsonl.contains("] $text\"") }
+                assert Store.call(DbCommand { op: "complete", thread: joined.thread.clone(), run: joined.run, finish: .Some(flesh.store.RunFinish { status: "ok", final_text: "both", ended_at: 1 }) }).status==200
+                assert Store.call(DbCommand { route: ROUTE_CANCEL, args: flesh.a2ui.json_obj_set(.Obj([]),"thread_id",.Str(saved.thread.clone())) }).status==200
                 // The queue buttons of an extra thread change its own queue and leave the main chat's alone
                 let tid = saved.thread.clone()
                 let _ = std.sync.Shared.with_mutex(state,{ mut o => o.message_queue.push(flesh.agents.QueuedMessage { id: 1, agent: "claude", prompt: "main canary", typed_by: "owner" }) })

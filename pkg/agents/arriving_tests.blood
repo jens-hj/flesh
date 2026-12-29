@@ -1,0 +1,152 @@
+namespace flesh.agents
+
+fn asked(prompt: str, mode: str) -> PromptReq { PromptReq { prompt: prompt.clone(), agent: "claude", mode: mode.clone() } }
+
+fn cut_short() -> AgentRunResult {
+    AgentRunResult { ok: false, exit_code: -2i32, stdout: "", stderr: "", extracted_a2ui: [], summary: "interrupted", interrupted: true }
+}
+
+fn turn_lines(o: Orchestrator) -> Vec<str> { o.logs.filter { l => l.starts_with("> [") } }
+
+test "messages that steer keep their order and start one turn together" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/proj"], "")
+        let _ = orchestrator_submit_message(mut o, asked("first", "steer"))
+        assert main_arriving(o) == 1 && main_waiting(o) == 0
+        let expected = turn_start_line(o, o.message_queue[0])
+        let .Some(one) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert turn_lines(o) == [expected]
+        let _ = orchestrator_submit_message(mut o, asked("later", "queue"))
+        assert main_arriving(o) == 0 && main_waiting(o) == 1
+        let _ = orchestrator_submit_message(mut o, asked("no, A", "steer"))
+        let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "and B", agent: "claude", attachments: [AttachmentRef { id: "x", name: "b.png", path: "/b.png" }] })
+        assert o.message_queue.map { m => m.prompt.clone() } == ["no, A", "and B", "later"]
+        assert main_arriving(o) == 2 && main_waiting(o) == 1
+        // The page shows the same lines before the turn as the log has after it
+        let shown = [turn_start_line(o, o.message_queue[0]), turn_start_line(o, o.message_queue[1])]
+        assert shown[0].starts_with("> [STEER] [") && shown[1].ends_with("and B [+1 attached: b.png]")
+        // Until then the chat leaves them to the page
+        let quiet = chat_lines(o.logs, false, o.message_queue.map { m => m.prompt.clone() })
+        assert !quiet.any { l => l.contains("no, A") || l.contains("and B") || l.contains("later") }
+        assert !turn_has_started(o.logs, "no, A")
+        orchestrator_finish_job(mut o, one.job, cut_short())
+        let .Some(two) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert two.job.prompt == "no, A\n\nand B" && two.job.attachments.len() == 1
+        assert two.req.prompt.contains("interrupted the previous in-flight request (\"first\")") && two.req.prompt.contains("no, A\n\nand B")
+        let turns = turn_lines(o)
+        assert turns.len() == 3 && turns[1] == shown[0] && turns[2] == shown[1]
+        assert turn_has_started(o.logs, "no, A") && turn_has_started(o.logs, "and B")
+        assert o.message_queue.len() == 1 && o.message_queue[0].mode == "queue"
+        assert o.turn_id == two.run_id
+    }
+}
+
+test "a steering message that needs a turn of its own waits in the queue" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/proj"], "")
+        let _ = orchestrator_submit_message(mut o, asked("A", "steer"))
+        let _ = orchestrator_submit_message(mut o, asked("/compact", "steer"))
+        let .Some(one) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert one.job.prompt == "A" && o.message_queue.len() == 1 && o.message_queue[0].mode == "queue"
+        assert main_arriving(o) == 0
+    }
+}
+
+test "steer now puts a queued message on its way, a pause holds everything" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/proj"], "")
+        let _ = orchestrator_submit_message(mut o, asked("run", "steer"))
+        let .Some(run) = orchestrator_begin_next_job(mut o) else { assert false }
+        let _ = orchestrator_submit_message(mut o, asked("one", "queue"))
+        let _ = orchestrator_submit_message(mut o, asked("two", "queue"))
+        let _ = orchestrator_submit_message(mut o, asked("now", "steer"))
+        assert orchestrator_promote_queued(mut o, o.message_queue[2].id).interrupt_active
+        assert o.message_queue.map { m => m.prompt.clone() } == ["now", "two", "one"] && main_arriving(o) == 2
+        // Rows cannot be moved in front of what is on its way, and a list made before it left does not hold it back
+        assert !orchestrator_move_queued(mut o, o.message_queue[2].id, true)
+        assert orchestrator_reorder_queued(mut o, [o.message_queue[2].id])
+        assert o.message_queue.map { m => m.prompt.clone() } == ["now", "two", "one"]
+        assert orchestrator_cancel_active(mut o)
+        assert main_arriving(o) == 0 && main_waiting(o) == 3
+        orchestrator_finish_job(mut o, run.job, cut_short())
+        // After a pause one of them starts alone
+        assert orchestrator_promote_queued(mut o, o.message_queue[2].id).wake_worker
+        assert main_arriving(o) == 1 && o.message_queue[0].prompt == "one"
+    }
+}
+
+test "a message that was taken back or changed does not come up in the chat" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/proj"], "")
+        let _ = orchestrator_submit_message(mut o, asked("run", "steer"))
+        let .Some(run) = orchestrator_begin_next_job(mut o) else { assert false }
+        for text in ["drop me", "change me", "cancel me"] { let _ = orchestrator_submit_capped(mut o, asked(text, "steer"), "full-access", "owner") }
+        let _ = orchestrator_cancel_active(mut o)
+        orchestrator_finish_job(mut o, run.job, cut_short())
+        let ids = o.message_queue.map { m => m.id }
+        assert orchestrator_remove_queued(mut o, ids[0])
+        assert orchestrator_edit_queued(mut o, QueueEditReq { id: ids[1], prompt: "changed" }, "owner").is_ok()
+        assert orchestrator_cancel_queued_many(mut o, [ids[2]]) == 1
+        let quiet = std.text.join(chat_lines(o.logs, false, ["changed"]), "\n")
+        for text in ["drop me", "change me", "cancel me", "changed"] { assert !quiet.contains(text) }
+    }
+}
+
+test "a message nobody can answer stays in the chat with the reason" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/proj"], "")
+        assert orchestrator_submit_message(mut o, PromptReq { prompt: "hello", agent: "gone" }).handled_sync
+        let n = o.logs.len()
+        assert o.logs[n - 2].starts_with("> [") && o.logs[n - 2].ends_with("] hello") && o.logs[n - 1].starts_with("✕ ")
+        assert chat_lines(o.logs, false, []).len() >= 2
+    }
+}
+
+test "an agent's steering messages join too, and its log has them where their turn starts" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/repo"], "/home/tester")
+        let .Ok(node) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "Long audit", name: "worker" }) else { assert false }
+        let .Some((id, _, _)) = orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787") else { assert false }
+        let _ = orchestrator_message_agent(mut o, MessageAgentReq { target: id.clone(), message: "A" })
+        let _ = orchestrator_message_agent(mut o, MessageAgentReq { target: id.clone(), message: "B" })
+        let ag = o.subagents[0].clone()
+        assert agent_arriving(ag) == 2 && ag.message_queue[0].body.ends_with(": A") && ag.message_queue[1].body.ends_with(": B")
+        assert !chat_lines(ag.logs, false, ag.message_queue.map { m => m.body.clone() }).any { l => l.starts_with("> [STEER]") }
+        orchestrator_finish_subagent_job(mut o, id, AgentRunResult { ok: false, exit_code: -2i32, stdout: "half a word", stderr: "", extracted_a2ui: [], summary: "interrupted", interrupted: true })
+        let .Some((_, req, _)) = orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787") else { assert false }
+        assert req.prompt.contains("interrupted your previous in-flight work") && req.prompt.ends_with("[Message from @user]: A\n\nB")
+        let after = o.subagents[0].clone()
+        assert after.message_queue.is_empty() && !after.inbox.any { m => !m.delivered && m.body.contains("[Message from @user]") }
+        let lines = chat_lines(after.logs, false, [])
+        assert lines.slice(lines.len() - 3, lines.len()) == ["half a word", "> [STEER] A", "> [STEER] B"]
+        assert [agent_message_line(ag.message_queue[0].body), agent_message_line(ag.message_queue[1].body)] == ["> [STEER] A", "> [STEER] B"]
+        assert node.handle == "worker"
+    }
+}
+
+test "the same words twice are two messages" {
+    let log: Vec<str> = ["> [Claude Code · Opus 5.6] yes", "done", ">> STEER [Claude Code · Opus 5.6] interrupting active turn -> yes"]
+    let line = "> [STEER] [Claude Code · Opus 5.6] yes"
+    assert !turn_has_started(log, "yes")
+    assert times_said(log, [], line) == 1 && times_said(log, [line.clone()], line) == 2
+    assert chat_lines(log, false, ["yes"]) == ["> [Claude Code · Opus 5.6] yes", "done"]
+    log.push(line.clone())
+    assert turn_has_started(log, "yes") && times_said(log, [], line) == 2
+    let agent: Vec<str> = [">> [STEER] [Message from @user]: yes", "done", ">> [STEER] [Message from @user]: yes"]
+    assert chat_lines(agent, false, ["[Message from @user]: yes"]) == ["> [STEER] yes", "done"]
+}
+
+test "a newer log tells whether the steps on the page still belong to the turn" {
+    let a: Vec<str> = ["> [Codex · x] one", "[work] Worked for 1s · Ran 1 command\n- command ls", "a reply"]
+    let more = a.clone()
+    more.push(">> STEER [Codex · x] interrupting active turn -> two")
+    assert !turn_changed(a, a) && !turn_changed(a, more)
+    let ended = more.clone()
+    ended.push("[work] Worked for 2s · Ran 1 command\n- command ls")
+    assert turn_changed(more, ended)
+    let next = ended.clone()
+    next.push("> [STEER] [Codex · x] two")
+    assert turn_changed(ended, next)
+    let acts: Vec<ActivityItem> = [ActivityItem { id: "1", kind: "command", title: "ls", status: "running" }]
+    assert unfinished_lines(acts, "text\n{\"updateComponents\":1}") == ["[work] Ran 1 command\n- command ls", "text"]
+}

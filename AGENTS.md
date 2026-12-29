@@ -113,6 +113,9 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   - The user's answers to questions, approvals and secret requests stay theirs.
 - **Steer vs. Queue:**
   - `Enter` steers by default (interrupts active child process group via `cancel_gen` and jumps to front with steering context). `Ctrl+Enter` / `Cmd+Enter` queues FIFO without interrupting.
+  - A message that steers stands in the chat from Enter on and never in the queue (`pkg/agents/arriving.blood`, `pkg/ui/sent.blood`). The steering messages at the front of a queue that is not paused are on their way: the tray and its count leave them out (`main_arriving`, `main_waiting`). `turn_start_line` writes the same line for the page and for the log. After 700 ms the last line says what it waits for.
+  - Several quick steering messages keep their order and start one turn together (`take_quick_steers`). One that cannot join waits in the queue.
+  - The log and the queue reach a page in one step (`flesh_apply_queue`). Updating only one of them shows a message twice or not at all.
   - Whoever typed a queued message can change it until it is sent (`typed_by`, `pkg/ui/queue_edit.blood`); messages from agents and schedules cannot be changed. The text moves into the composer and keeps its place in the queue.
   - Queue routes take `?thread=`. Without it they mean the project's main chat, so an extra thread must always name itself (`remote_thread_endpoint`).
   - The chat holds the conversation. `chat_lines` (`pkg/agents/chat_lines.blood`) leaves out the lines that only report an event: a run finished, an agent started or was sent a message, a message was handed over. **Settings → Show event logs** brings them back. Failures, errors, stops, questions and anything the user has to act on always show. A new kind of log line needs a place on the page before `is_event_line` may hide it.

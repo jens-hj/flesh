@@ -720,6 +720,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                 if !app.state.active_subagent_id.is_empty() && (!prompt.is_empty() || !app.state.pending_citations.is_empty()) {
                     let tgt = app.state.active_subagent_id.clone()
                     let cits = app.state.pending_citations.clone()
+                    let draft = flesh.ui.composer_take(app.state)
                     flesh.ui.prompt_set_programmatic(mut app.state, "")
                     app.state.pending_attachments = []
                     app.state.pending_citations = []
@@ -732,13 +733,15 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                         }
                         "${std.text.join(q_lines, "\n")}\n\n$prompt"
                     }
-                    push_outbound(mut app, "/api/agents/message", std.json.encode(flesh.agents.MessageAgentReq {
+                    let body = std.json.encode(flesh.agents.MessageAgentReq {
                         target: tgt
-                        message: msg_txt
+                        message: msg_txt.clone()
                         from_id: ""
                         from_handle: "user"
                         mode: "steer"
-                    }))
+                    })
+                    flesh.ui.sent_agent_message(mut app.state, msg_txt, body, draft)
+                    push_outbound(mut app, "/api/agents/message", body)
                     app.state.chat_pinned_bottom = true
                     app.state.chat_has_unread = false
                     app.state.chat_scroll_anim = false
@@ -767,14 +770,17 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                         "Running ${flesh.ui.active_provider_name(app.state.orch)} ($m_lbl)..."
                     }
                     let ep = thread_scoped_endpoint("/api/agent/prompt", app.state)
-                    push_outbound(mut app, ep, std.json.encode(flesh.agents.PromptReq {
+                    let ask = flesh.agents.PromptReq {
                         prompt
                         agent: flesh.agents.orchestrator_active_provider_id(app.state.orch)
                         model: m
                         mode: "steer"
                         attachments: move atts
                         citations: move cits
-                    }))
+                    }
+                    let body = std.json.encode(ask)
+                    flesh.ui.sent_prompt(mut app.state, ask, body)
+                    push_outbound(mut app, ep, body)
                 }
             }
         }
@@ -1860,6 +1866,8 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
         sess.app.state.orch.is_running = snap.is_running
         sess.app.state.orch.finishing = snap.finishing
         sess.app.state.orch.active_run_id = snap.active_run_id
+        sess.app.state.orch.turn_id = snap.turn_id
+        sess.app.state.orch.waits_for = snap.waits_for.clone()
         sess.app.state.orch.active_prompt = snap.active_prompt.clone()
         sess.app.state.orch.is_thinking = snap.is_thinking
         sess.app.state.orch.active_phase = snap.active_phase.clone()
@@ -1910,13 +1918,15 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
         sess.app.state.orch.projects = move projs
         sess.app.state.orch.active_idx = active_idx
         let m_lbl = flesh.ui.active_model_name(sess.app.state.orch, if hold { flesh.agents.orchestrator_active_model(sess.app.state.orch) } else { snap.active_model.clone() })
+        let waiting = flesh.agents.main_waiting(sess.app.state.orch)
         let run_note = if snap.is_running {
-            " · RUNNING (${snap.queue.len()} queued)"
-        } else if !snap.queue.is_empty() {
-            " · ${snap.queue.len()} queued"
+            " · RUNNING ($waiting queued)"
+        } else if waiting > 0u64 {
+            " · $waiting queued"
         } else {
             ""
         }
+        flesh.ui.arriving_sync(mut sess.app.state, prev_running || snap.is_running)
         sess.app.state.status_banner = "${snap.project_name} · ${flesh.ui.active_provider_name(sess.app.state.orch)} ($m_lbl)$run_note"
         if !sess.app.state.tip_text.is_empty()
             && (snap.queue.len() != prev_q_len
@@ -2719,6 +2729,11 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
         if flesh.ui.finishing_shows(sess.app.state) { sess.app.dirty = true }
     }
 
+    if flesh.ui.arriving_tick(mut sess.app.state, dt) {
+        active = true
+        if flesh.ui.starting_shows(sess.app.state) { sess.app.dirty = true }
+    }
+
     let (bar_going, bar_changed) = flesh.ui.activity_bar_tick(mut sess.app.state, dt)
     if bar_going { active = true }
     if bar_changed { sess.app.dirty = true }
@@ -3026,7 +3041,9 @@ pub fn flesh_apply_event(handle: u64, data: [u8]) -> u32 {
                     if flesh.a2ui.store_get_surface(st, "agent-console").is_none() {
                         if flesh.a2ui.store_get_surface(sess.app.state.orch.store, "agent-console") is .Some(chat) { st.surfaces.push(chat) }
                     }
+                    let before = flesh.ui.chat_log(sess.app.state)
                     sess.app.state.orch.store = move st
+                    flesh.ui.chat_log_replaced(mut sess.app.state, before)
                     flesh.ui.embeds_sync_descriptors(mut sess.app.state)
                     true
                 } else { false }
@@ -3083,21 +3100,73 @@ struct QueueView {
     queue: Vec<flesh.agents.QueuedMessage> = []
     queue_paused: bool = false
     is_running: bool = false
+    finishing: bool = false
     subagents: Option<Vec<flesh.agents.AgentNode>> = .None
+    /// The chat of the same moment: a message leaves the queue and enters the chat in one step
+    logs: Option<Vec<str>> = .None
+    turn_id: u64 = 0
+    waits_for: str = ""
+    active_prompt: str = ""
+    live_stream_text: str = ""
+    live_activities: Vec<flesh.agents.ActivityItem> = []
+    active_phase: str = ""
+    is_thinking: bool = false
 }
 
-/// Updates only the queue, the run state and the agents, leaving streamed text and activity alone.
+/// Updates the chat, the queue, the run state and the agents. Streamed text and activity stay, unless another turn started:
+/// the page may have newer ones than this.
 @export("flesh_apply_queue")
 pub fn flesh_apply_queue(handle: u64, data: [u8]) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     let ok = try {
         let view = std.json.decode_bytes<QueueView>(data)?
-        if sess.app.state.drag_queue_id == 0u64 { sess.app.state.orch.message_queue = view.queue }
-        flesh.ui.queue_edit_check(mut sess.app.state)
-        sess.app.state.orch.queue_paused = view.queue_paused
-        sess.app.state.orch.is_running = view.is_running
-        if view.subagents is .Some(agents) { sess.app.state.orch.subagents = agents.clone() }
-        true
+        let ran = sess.app.state.orch.is_running
+        // A reply that the page has already and this state has not: a newer state follows
+        if view.logs is .Some(logs) && flesh.ui.reply_is_ahead(sess.app.state, logs, view.is_running && !view.finishing) {
+            false
+        } else {
+            if sess.app.state.drag_queue_id == 0u64 { sess.app.state.orch.message_queue = view.queue.clone() }
+            sess.app.state.orch.queue_paused = view.queue_paused
+            sess.app.state.orch.is_running = view.is_running
+            sess.app.state.orch.waits_for = view.waits_for.clone()
+            sess.app.state.orch.active_prompt = view.active_prompt.clone()
+            if view.subagents is .Some(agents) { sess.app.state.orch.subagents = agents.clone() }
+            let before = flesh.ui.chat_log(sess.app.state)
+            if view.logs is .Some(logs) { flesh.ui.chat_log_set(mut sess.app.state, logs) }
+            if view.turn_id == sess.app.state.orch.turn_id {
+                flesh.ui.chat_log_replaced(mut sess.app.state, before)
+            } else {
+                sess.app.state.orch.turn_id = view.turn_id
+                sess.app.state.orch.finishing = view.finishing
+                sess.app.state.orch.live_stream_text = view.live_stream_text.clone()
+                sess.app.state.orch.live_activities = view.live_activities.clone()
+                sess.app.state.orch.active_phase = view.active_phase.clone()
+                // An extra thread's steps only come as events
+                sess.app.state.orch.is_thinking = view.is_thinking || view.active_phase.is_empty()
+            }
+            flesh.ui.queue_edit_check(mut sess.app.state)
+            flesh.ui.arriving_sync(mut sess.app.state, ran || view.is_running)
+            true
+        }
+    } catch { std.json.Bad { .. } => false }
+    if ok { sess.app.dirty = true }
+    std.hot.box_put(handle, move sess)
+    if ok { 1u32 } else { 0u32 }
+}
+
+@derive(std.Json)
+struct SentAnswer {
+    body: str
+    error: str = ""
+}
+
+/// The daemon answered a request that sent a message. Call before its reply is applied.
+@export("flesh_sent_answered")
+pub fn flesh_sent_answered(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let ok = try {
+        let got = std.json.decode_bytes<SentAnswer>(data)?
+        flesh.ui.sent_answered(mut sess.app.state, got.body, got.error)
     } catch { std.json.Bad { .. } => false }
     if ok { sess.app.dirty = true }
     std.hot.box_put(handle, move sess)

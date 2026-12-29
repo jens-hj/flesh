@@ -28,6 +28,10 @@ pub struct WorkspaceSnapshot {
     pub available_agents: Vec<str>
     pub is_running: bool = false
     pub active_run_id: u64 = 0
+    /// Names the run that the live activity belongs to
+    pub turn_id: u64 = 0
+    /// The project whose run has to end before this chat can start one
+    pub waits_for: str = ""
     pub active_prompt: str = ""
     pub is_thinking: bool = false
     pub active_phase: str = ""
@@ -218,6 +222,10 @@ pub struct Orchestrator {
     pub store: flesh.a2ui.SurfaceStore = flesh.a2ui.store_new()
     pub project_workspaces: Vec<ProjectWorkspaceState> = []
     pub active_job_project_id: str = ""
+    /// The run that `live_activities` belongs to. `active_run_id` also moves when a run is told to stop.
+    pub turn_id: u64 = 0
+    /// Only on a page: see `WorkspaceSnapshot.waits_for`
+    pub waits_for: str = ""
     pub logs: Vec<str> = []
     pub available_agents: Vec<str> = []
     pub is_running: bool = false
@@ -2913,7 +2921,7 @@ fn format_citations_block(citations: Vec<CitationRef>, prompt: str) -> str {
     std.text.join(parts, "\n")
 }
 
-fn format_citations_log_prefix(citations: Vec<CitationRef>) -> str {
+pub fn format_citations_log_prefix(citations: Vec<CitationRef>) -> str {
     if citations.is_empty() {
         return ""
     }
@@ -2950,7 +2958,7 @@ priv fn enqueue_followup(mut o: Orchestrator, project_id: str, provider_id: str,
 }
 
 /// What a message without words asks for.
-fn text_or_default(text: str, citations: Vec<CitationRef>) -> str {
+pub fn text_or_default(text: str, citations: Vec<CitationRef>) -> str {
     if !text.is_empty() { text.clone() } else if !citations.is_empty() { "Address or explain the cited excerpt(s)." } else { "Inspect the attached file(s)." }
 }
 
@@ -2987,6 +2995,8 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
         match orchestrator_resolve_provider(o, req.agent) {
             .Ok(d) => d
             .Err(e) => {
+                // It never starts, so this is where the chat keeps it
+                o.logs.push(turn_start_line(o, QueuedMessage { id: 0u64, prompt: effective_text, agent: req.agent.clone(), model: req.model.clone(), mode: "steer", attachments: req.attachments.clone(), citations: req.citations.clone() }))
                 reject_provider(mut o, e)
                 return SubmitOutcome { handled_sync: true }
             }
@@ -3049,13 +3059,7 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
     let qid = o.next_queue_id
     o.next_queue_id += 1u64
 
-    let att_note = if req.attachments.is_empty() {
-        ""
-    } else {
-        let names: Vec<str> = []
-        for i in 0..req.attachments.len() { names.push(req.attachments[i].name.clone()) }
-        " [+${req.attachments.len()} attached: ${std.text.join(names, ", ")}]"
-    }
+    let att_note = attachment_note(req.attachments)
 
     let project_id = orchestrator_active_profile(o).id
     let item = QueuedMessage {
@@ -3092,11 +3096,7 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
     // Default mode: STEER — interrupt active turn if running and jump straight to the front.
     set_active_provider(mut o, def.id)
     o.queue_paused = false
-    let next_q: Vec<QueuedMessage> = [move item]
-    for i in 0..o.message_queue.len() {
-        next_q.push(o.message_queue[i].clone())
-    }
-    o.message_queue = move next_q
+    insert_steer(mut o, move item)
 
     if o.is_running && o.active_job_project_id == project_id {
         o.active_run_id += 1u64
@@ -3127,13 +3127,20 @@ pub fn orchestrator_promote_queued(mut o: Orchestrator, id: u64) -> SubmitOutcom
     let interrupt = o.is_running && promoted.project_id == o.active_job_project_id
     promoted.prev_prompt = if interrupt { o.active_prompt.clone() } else { "" }
     let display = if promoted.private_delivery { "[Private reply]" } else { promoted.prompt.clone() }
-    let next_q: Vec<QueuedMessage> = [promoted.clone()]
+    let was_paused = o.queue_paused
+    let next_q: Vec<QueuedMessage> = []
     for i in 0..o.message_queue.len() {
         if i != idx {
             next_q.push(o.message_queue[i].clone())
         }
     }
     o.message_queue = move next_q
+    // Only messages that are on their way already stay in front of it
+    if was_paused {
+        // What waited here does not start with it
+        for m in mut o.message_queue { m.mode = "queue"; m.prev_prompt = "" }
+    }
+    insert_steer(mut o, promoted.clone())
     o.queue_paused = false
     if interrupt {
         o.active_run_id += 1u64
@@ -3153,6 +3160,7 @@ pub fn orchestrator_remove_queued(mut o: Orchestrator, id: u64) -> bool {
     for i in 0..o.message_queue.len() {
         if o.message_queue[i].id == id {
             removed = true
+            forget_handover(mut o, o.message_queue[i].prompt)
         } else {
             next_q.push(o.message_queue[i].clone())
         }
@@ -3175,7 +3183,7 @@ pub fn orchestrator_move_queued(mut o: Orchestrator, id: u64, move_up: bool) -> 
     }
     let .Some(idx) = idx_opt else { return false }
     if move_up {
-        if idx == 0u64 { return false }
+        if idx == 0u64 || idx == main_arriving(o) { return false }
         let prev = o.message_queue[idx - 1u64].clone()
         o.message_queue[idx - 1u64] = o.message_queue[idx].clone()
         o.message_queue[idx] = move prev
@@ -3194,6 +3202,8 @@ pub fn orchestrator_reorder_queued(mut o: Orchestrator, ids: Vec<u64>) -> bool {
         return false
     }
     let next_q: Vec<QueuedMessage> = []
+    // A message that set out while the page was moving rows
+    for i in 0..main_arriving(o) { if !ids.contains(o.message_queue[i].id) { next_q.push(o.message_queue[i].clone()) } }
     for i in 0..ids.len() {
         let want = ids[i]
         for j in 0..o.message_queue.len() {
@@ -3230,6 +3240,7 @@ pub fn orchestrator_cancel_queued_many(mut o: Orchestrator, ids: Vec<u64>) -> u6
     for i in 0..o.message_queue.len() {
         if ids.contains(o.message_queue[i].id) {
             removed += 1u64
+            forget_handover(mut o, o.message_queue[i].prompt)
         } else {
             next_q.push(o.message_queue[i].clone())
         }
@@ -3257,6 +3268,7 @@ pub fn orchestrator_edit_queued(mut o: Orchestrator, req: QueueEditReq, who: str
         if old.permission_ceiling != "full-access" && !restricted_prompt_allowed(o, PromptReq { prompt: prompt.clone(), agent: old.agent.clone(), model: old.model.clone() }) {
             return .Err("Full access required for this prompt")
         }
+        forget_handover(mut o, old.prompt)
         o.message_queue[i].prompt = prompt
         o.message_queue[i].attachments = req.attachments.clone()
         o.message_queue[i].citations = req.citations.clone()
@@ -3341,6 +3353,7 @@ pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: 
         next_q.push(merged.clone())
     }
     o.message_queue = move next_q
+    for m in picked { forget_handover(mut o, m.prompt) }
     o.logs.push("Merged ${picked.len()} queued messages into #$merged_id")
     sync_console_logs(mut o, if o.is_running { "Running · ${o.message_queue.len()} queued" } else { "Merged ${picked.len()} messages" })
     .Some(move merged)
@@ -3459,6 +3472,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     }
 
     let .Some(idx) = project_index(o, job.project_id) else { return .None }
+    let parts = take_quick_steers(mut o, mut job)
     let prev = enter_project(mut o, idx)
     let kind = provider_legacy_kind(def.id)
     let vessel = provider_label(def)
@@ -3538,6 +3552,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     o.stop_requested = false
     o.active_run_id += 1u64
     let run_id = o.active_run_id
+    o.turn_id = run_id
     o.active_job_project_id = prof.id.clone()
     o.active_prompt = if job.private_delivery { "[Private reply]" } else { job.prompt.clone() }
     o.live_activities = []
@@ -3546,11 +3561,12 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     o.is_thinking = kind != AgentKind.Shell
     o.active_phase = if kind == AgentKind.Shell { "Running command" } else { "Thinking" }
 
-    let mode_tag = if job.mode == "steer" && !job.prev_prompt.is_empty() { "STEER" } else if job.mode == "queue" { "QUEUED" } else { "" }
-    let meta = if !tag.is_empty() { " · $tag" } else { "" }
-    let prefix = if !mode_tag.is_empty() { "[$mode_tag] " } else { "" }
-    let cit_log = format_citations_log_prefix(job.citations)
-    o.logs.push("> $prefix[$vessel · $model_lbl$meta] $cit_log${o.active_prompt}")
+    for part in parts {
+        let shown = part.clone()
+        shown.agent = def.id.clone()
+        shown.model = model.clone()
+        o.logs.push(turn_start_line(o, shown, tag))
+    }
     flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/status", flesh.a2ui.json_str("Running"))
     flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/badge", flesh.a2ui.json_str("$vessel · Running"))
     flesh.a2ui.store_set_data_path(mut o.store, "agent-console", "/agent/progress", flesh.a2ui.json_float(0.35))
@@ -3847,6 +3863,11 @@ pub fn mesh_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
     snap
 }
 
+fn project_shown_name(o: Orchestrator, p: flesh.project.Profile) -> str {
+    let name = orchestrator_project_config_for(o, p).name
+    if name.is_empty() { p.name.clone() } else { name }
+}
+
 pub fn orchestrator_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
     let prof = orchestrator_active_profile(o)
     let undo = workspace_undo_for(o, prof.id)
@@ -3858,7 +3879,7 @@ pub fn orchestrator_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
         let mroot = orchestrator_managed_root_for(o, p)
         dtos.push(ProjectDto {
             id: p.id
-            name: if pcfg.name.is_empty() { p.name } else { pcfg.name }
+            name: project_shown_name(o, p)
             path: p.path
             stack: flesh.project.project_kind_label(p.kind)
             managed_root: mroot
@@ -3882,6 +3903,8 @@ pub fn orchestrator_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
         available_agents: o.available_agents.clone()
         is_running: o.is_running
         active_run_id: o.active_run_id
+        turn_id: o.turn_id
+        waits_for: if visible { "" } else if project_index(o, o.active_job_project_id) is .Some(i) && o.is_running { project_shown_name(o, o.projects[i]) } else { "" }
         active_prompt: if visible { o.active_prompt.clone() } else { "" }
         is_thinking: o.is_thinking
         active_phase: o.active_phase.clone()

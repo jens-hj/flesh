@@ -1,0 +1,179 @@
+namespace flesh.ui
+
+// A message that steers stands in the chat from the moment it is sent, in the place and with the look it keeps. Until the
+// daemon knows it, the page has the only copy (`sent`); then it is one of the arriving messages in the queue; then the log
+// has it. Every page and every device reads the same queue, so only the first of these is about this page alone.
+
+/// A message this page has sent and not seen in a chat or a queue yet.
+@derive(Eq)
+pub struct SentMessage {
+    /// The thread, or "agent:" and the agent's id
+    pub place: str
+    /// The request, which tells the answer to this message from others
+    pub body: str
+    /// As the chat shows it
+    pub line: str
+    /// How often the chat had the same message before
+    pub before: u64 = 0
+    /// The daemon has it. The next state that arrives does too.
+    pub answered: bool = false
+    /// Why it was not sent
+    pub error: str = ""
+    pub draft: ComposerDraft = ComposerDraft {}
+}
+
+/// Beyond this a message on its way says what it waits for
+const STARTING_AFTER_MS: f32 = 700.0
+
+pub fn chat_log(s: FleshState) -> Vec<str> {
+    let .Some(chat) = flesh.a2ui.store_get_surface(s.orch.store, "agent-console") else { return [] }
+    if flesh.a2ui.json_get_path(chat.data, "/agent/logs") is .Some(flesh.a2ui.JsonVal.Arr(lines)) { return lines.map { l => flesh.a2ui.json_val_display(l) } }
+    []
+}
+
+/// Puts another log into the chat.
+pub fn chat_log_set(mut s: FleshState, logs: Vec<str>) {
+    if flesh.a2ui.store_get_surface(s.orch.store, "agent-console").is_none() { return }
+    flesh.a2ui.store_set_data_path(mut s.orch.store, "agent-console", "/agent/logs", flesh.a2ui.JsonVal.Arr(logs.map { l => flesh.a2ui.json_str(l.clone()) }))
+}
+
+/// Whether the page has the reply of a run that `logs` does not know yet. The page gets a reply before it is saved.
+pub fn reply_is_ahead(s: FleshState, logs: Vec<str>, still_going: bool) -> bool {
+    if !s.orch.finishing || !still_going { return false }
+    let mine = chat_log(s)
+    !mine.is_empty() && !logs.contains(mine[mine.len() - 1u64])
+}
+
+fn sent_place(s: FleshState) -> str { if s.active_subagent_id.is_empty() { active_thread_id(s) } else { "agent:${s.active_subagent_id}" } }
+
+fn place_log(s: FleshState) -> (Vec<str>, Vec<str>) {
+    if page_agent(s) is .Some(ag) { return (ag.logs.clone(), ag.message_queue.map { m => m.body.clone() }) }
+    (chat_log(s), s.orch.message_queue.map { m => flesh.agents.turn_start_line(s.orch, m) })
+}
+
+fn sent_add(mut s: FleshState, body: str, line: str, draft: ComposerDraft) {
+    let place = sent_place(s)
+    // What could not be sent went back into the composer, so this is it or something else instead
+    s.sent = s.sent.filter { m => m.error.is_empty() || m.place != place }
+    let (log, queue) = place_log(s)
+    let before = flesh.agents.times_said(log, queue, line)
+    for m in s.sent { if m.place == place && m.line == line { before += 1u64 } }
+    s.sent.push(SentMessage { place, body: body.clone(), line: line.clone(), before, draft: draft.clone() })
+    if !s.arriving_held { s.arriving_held = page_runs(s) }
+}
+
+/// Call with the request of a steering message. Commands do something else than start a turn, so they are left out.
+pub fn sent_prompt(mut s: FleshState, req: flesh.agents.PromptReq, body: str) {
+    let text = req.prompt.trim()
+    if text.starts_with("/") || text.starts_with("@") && !text.starts_with("@ui[") { return }
+    let msg = flesh.agents.QueuedMessage {
+        id: 0u64
+        prompt: flesh.agents.text_or_default(text, req.citations)
+        agent: req.agent.clone()
+        model: req.model.clone()
+        mode: "steer"
+        prev_prompt: if s.orch.is_running && s.orch.waits_for.is_empty() { s.orch.active_prompt.clone() } else { "" }
+        attachments: req.attachments.clone()
+        citations: req.citations.clone()
+    }
+    sent_add(mut s, body, flesh.agents.turn_start_line(s.orch, msg), ComposerDraft { text: req.prompt.clone(), attachments: req.attachments.clone(), citations: req.citations.clone() })
+}
+
+pub fn sent_agent_message(mut s: FleshState, text: str, body: str, draft: ComposerDraft) { sent_add(mut s, body, "> [STEER] ${text.trim()}", draft) }
+
+/// The daemon answered a request. One that was refused stays in the chat with the reason, and its text goes back into an
+/// empty composer.
+pub fn sent_answered(mut s: FleshState, body: str, error: str) -> bool {
+    for i in 0..s.sent.len() {
+        if s.sent[i].body != body || s.sent[i].answered || !s.sent[i].error.is_empty() { continue }
+        if error.is_empty() { s.sent[i].answered = true; return true }
+        s.sent[i].error = error.clone()
+        if s.sent[i].place == sent_place(s) && draft_is_empty(composer_take(s)) { composer_put(mut s, s.sent[i].draft.clone()) }
+        return true
+    }
+    false
+}
+
+/// Call after a new state of the chat, the queue or the agents.
+pub fn arriving_sync(mut s: FleshState, ran: bool) {
+    s.sent = s.sent.filter { m => !m.answered }
+    if !arriving_any(s) { s.arriving_held = false; s.arriving_ms = 0.0f32 } else if ran { s.arriving_held = true }
+}
+
+/// The messages on their way into the chat on this page, oldest first.
+pub fn arriving_lines(s: FleshState) -> Vec<str> {
+    let out: Vec<str> = []
+    if page_agent(s) is .Some(ag) {
+        for i in 0..flesh.agents.agent_arriving(ag) { if !ag.message_queue[i].body.is_empty() { out.push(flesh.agents.agent_message_line(if ag.message_queue[i].private_delivery { "[Private reply]" } else { ag.message_queue[i].body })) } }
+    } else {
+        let n = flesh.agents.main_arriving(s.orch)
+        let log = if n > 0u64 { chat_log(s) } else { [] }
+        let here = flesh.agents.orchestrator_active_profile(s.orch).id
+        for i in 0..n {
+            let m = s.orch.message_queue[i].clone()
+            if !m.project_id.is_empty() && m.project_id != here || m.prompt.is_empty() || flesh.agents.turn_has_started(log, m.prompt) { continue }
+            out.push(flesh.agents.turn_start_line(s.orch, m))
+        }
+    }
+    if s.sent.is_empty() { return out }
+    let place = sent_place(s)
+    let (log, queue) = place_log(s)
+    for m in s.sent {
+        if m.place != place || !m.error.is_empty() || flesh.agents.times_said(log, queue, m.line) > m.before { continue }
+        out.push(m.line.clone())
+    }
+    out
+}
+
+fn arriving_any(s: FleshState) -> bool { !arriving_lines(s).is_empty() }
+
+/// Messages of this page that could not be sent, each with the reason.
+fn unsent_lines(s: FleshState) -> Vec<str> {
+    let out: Vec<str> = []
+    let place = sent_place(s)
+    for m in s.sent {
+        if m.place != place || m.error.is_empty() { continue }
+        out.push(m.line.clone())
+        out.push("✕ Not sent: ${m.error}")
+    }
+    out
+}
+
+fn page_runs(s: FleshState) -> bool { if s.active_subagent_id.is_empty() { s.orch.is_running } else { working_page_agent(s).is_some() } }
+
+/// Whether a message has been on its way for so long that the page says so.
+pub fn starting_shows(s: FleshState) -> bool { s.arriving_ms > STARTING_AFTER_MS }
+
+/// What a message on its way waits for.
+fn starting_text(s: FleshState) -> str {
+    if s.active_subagent_id.is_empty() && !s.orch.waits_for.is_empty() { "Waiting for ${s.orch.waits_for}" } else { "About to start" }
+}
+
+/// Counts towards `starting_shows`. Returns whether it is still counting.
+pub fn arriving_tick(mut s: FleshState, dt: f32) -> bool {
+    if !arriving_any(s) { s.arriving_ms = 0.0f32; s.arriving_held = false; return false }
+    if starting_shows(s) { return false }
+    s.arriving_ms += dt
+    true
+}
+
+/// What the chat of this page shows: the log, what the last turn leaves behind, and the messages on their way.
+fn with_arriving(s: FleshState, move lines: Vec<str>, acts: Vec<flesh.agents.ActivityItem>, text: str) -> Vec<str> {
+    let coming = arriving_lines(s)
+    if !coming.is_empty() {
+        for l in flesh.agents.unfinished_lines(acts, text) { lines.push(l) }
+        for l in coming { lines.push(l) }
+    }
+    for l in unsent_lines(s) { lines.push(l) }
+    lines
+}
+
+/// A newer log came without the live activity. What belongs to the turn before must not stand under the next message.
+pub fn chat_log_replaced(mut s: FleshState, old: Vec<str>) {
+    if !flesh.agents.turn_changed(old, chat_log(s)) { return }
+    s.orch.live_activities = []
+    s.orch.live_stream_text = ""
+    s.orch.finishing = false
+    s.orch.active_phase = ""
+    s.orch.is_thinking = true
+}

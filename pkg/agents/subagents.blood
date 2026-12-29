@@ -756,11 +756,7 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
             sync_console_logs(mut o, if o.is_running { "Running · ${o.message_queue.len()} queued" } else { "Queued message from @$sender_handle" })
         } else {
             o.queue_paused = false
-            let next_q: Vec<QueuedMessage> = [move ws_item]
-            for qi in 0..o.message_queue.len() {
-                next_q.push(o.message_queue[qi].clone())
-            }
-            o.message_queue = move next_q
+            insert_steer(mut o, move ws_item)
             if o.is_running && prof.id == o.active_job_project_id {
                 o.active_run_id += 1u64
                 ws_interrupt = true
@@ -820,11 +816,7 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
     if mode == "steer" {
         // Steer: jump straight to front of message_queue without dropping queued items behind it
         if !req.private_delivery { o.subagents[idx].logs.push(">> [STEER] $formatted") }
-        let next_q: Vec<AgentMessage> = [move msg_item]
-        for qi in 0..o.subagents[idx].message_queue.len() {
-            next_q.push(o.subagents[idx].message_queue[qi].clone())
-        }
-        o.subagents[idx].message_queue = move next_q
+        insert_agent_steer(mut o.subagents[idx], move msg_item)
         o.subagents[idx].pending_prompt = formatted
         if should_interrupt {
             o.subagents[idx].cancel_gen += 1u64
@@ -896,6 +888,7 @@ pub fn orchestrator_edit_agent_queued(mut o: Orchestrator, req: QueueEditReq, wh
         let head = old.body[0u64..old.body.len() - strip_msg_sender_prefix(old.body).len()].clone()
         let body = "$head$text"
         o.subagents[idx].message_queue[qi].body = body.clone()
+        if take_message_line(mut o.subagents[idx].logs, old.body).is_some() { o.subagents[idx].logs.push("+ [QUEUED] $body") }
         for m in mut o.subagents[idx].inbox { if m.id == req.id { m.body = body.clone() } }
         if o.subagents[idx].pending_prompt == old.body { o.subagents[idx].pending_prompt = body }
         record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
@@ -917,6 +910,7 @@ pub fn orchestrator_cancel_agent_queue(mut o: Orchestrator, target: str, ids: Ve
     for i in 0..o.subagents[idx].message_queue.len() {
         if ids.contains(o.subagents[idx].message_queue[i].id) {
             removed += 1u64
+            let _ = take_message_line(mut o.subagents[idx].logs, o.subagents[idx].message_queue[i].body)
         } else {
             next_q.push(o.subagents[idx].message_queue[i].clone())
         }
@@ -1031,6 +1025,7 @@ pub fn orchestrator_merge_agent_queue(
     }
     o.subagents[idx].message_queue = move next_q
     o.subagents[idx].pending_prompt = o.subagents[idx].message_queue[0].body.clone()
+    for m in picked { let _ = take_message_line(mut o.subagents[idx].logs, m.body) }
     o.subagents[idx].logs.push("[merged ${picked.len()} queued messages into #$merged_id]")
     record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
     .Ok(move merged)
@@ -1095,14 +1090,16 @@ pub fn orchestrator_force_send_agent_queue(
         promoted.prev_prompt = o.subagents[idx].active_prompt.clone()
         o.subagents[idx].cancel_gen += 1u64
     }
-    let next_q: Vec<AgentMessage> = [promoted.clone()]
+    let next_q: Vec<AgentMessage> = []
     for qi in 0..o.subagents[idx].message_queue.len() {
         if qi != pos {
             next_q.push(o.subagents[idx].message_queue[qi].clone())
         }
     }
     o.subagents[idx].message_queue = move next_q
+    insert_agent_steer(mut o.subagents[idx], promoted.clone())
     o.subagents[idx].pending_prompt = promoted.body.clone()
+    let _ = take_message_line(mut o.subagents[idx].logs, promoted.body)
     let display = if promoted.private_delivery { "[Private reply]" } else { promoted.body.clone() }
     o.subagents[idx].logs.push(">> [STEER] $display")
     record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
@@ -1126,6 +1123,7 @@ pub fn orchestrator_reorder_agent_queue(
         return .Ok(o.subagents[idx].message_queue.clone())
     }
     let next_q: Vec<AgentMessage> = []
+    for i in 0..agent_arriving(o.subagents[idx]) { if !ids.contains(o.subagents[idx].message_queue[i].id) { next_q.push(o.subagents[idx].message_queue[i].clone()) } }
     for ii in 0..ids.len() {
         let want = ids[ii]
         for qi in 0..o.subagents[idx].message_queue.len() {
@@ -1274,11 +1272,7 @@ pub fn orchestrator_unarchive_agent(mut o: Orchestrator, req: UnarchiveAgentReq)
             delivered: false
         }
         o.subagents[idx].inbox.push(umsg.clone())
-        let next_q: Vec<AgentMessage> = [move umsg]
-        for qi in 0..o.subagents[idx].message_queue.len() {
-            next_q.push(o.subagents[idx].message_queue[qi].clone())
-        }
-        o.subagents[idx].message_queue = move next_q
+        insert_agent_steer(mut o.subagents[idx], move umsg)
         o.subagents[idx].logs.push(">> [STEER] [Message from @user]: $follow")
         o.subagents[idx].pending_prompt = follow
     }
@@ -1387,20 +1381,12 @@ pub fn orchestrator_begin_next_subagent_job(
             let private_delivery = has_q && o.subagents[i].message_queue[0].private_delivery
             if has_q {
                 let first = o.subagents[i].message_queue[0].clone()
-                let rest: Vec<AgentMessage> = []
-                for qi in 1..o.subagents[i].message_queue.len() {
-                    rest.push(o.subagents[i].message_queue[qi].clone())
-                }
-                o.subagents[i].message_queue = move rest
+                o.subagents[i].message_queue = o.subagents[i].message_queue.slice(1u64, o.subagents[i].message_queue.len())
+                take_agent_steers(mut o.subagents[i], mut first)
                 prompt = if first.mode == "steer" && !first.prev_prompt.is_empty() {
                     "[Steering note: @${first.from_handle} interrupted your previous in-flight work (\"${first.prev_prompt}\") to redirect you now.]\n${first.body}"
                 } else {
                     first.body.clone()
-                }
-                for mi in 0..o.subagents[i].inbox.len() {
-                    if o.subagents[i].inbox[mi].id == first.id {
-                        o.subagents[i].inbox[mi].delivered = true
-                    }
                 }
                 o.subagents[i].pending_prompt = if o.subagents[i].message_queue.is_empty() {
                     ""
