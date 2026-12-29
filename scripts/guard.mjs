@@ -1,5 +1,8 @@
 // Ends what a test started, however the test itself ends: finished, failed, interrupted or killed.
 import { spawn } from 'node:child_process'
+import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 
 // Waits until the test closes its end of the pipe, which the system does for a test that was killed. Everything that has
 // the folder in its environment or its command line belongs to the test, also what a daemon started in a group of its own.
@@ -24,4 +27,20 @@ export function guard(dir) {
   const end = () => { w.stdin.end(); return gone }
   for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(s, () => end().then(() => process.exit(1)))
   return end
+}
+
+/** Call this before the first start of a daemon in `home`. It throws if FLESH data is there already: a test never takes the
+ *  drafts, messages or attachments of the user along. Make data up instead, by sending it to the daemon of the test. */
+export function onlyMadeUp(home) {
+  const no = what => { throw Error(`${what}. A test uses made-up data only, see "Test copies" in AGENTS.md`) }
+  if (lstatSync(home).isSymbolicLink() || realpathSync(home) === realpathSync(homedir())) no(`${home} is not a folder of its own`)
+  const has = dir => { try { return readdirSync(join(home, dir)) } catch { return [] } }
+  for (const dir of ['.config', '.config/flesh', '.cache', '.cache/flesh', '.flesh']) {
+    if (existsSync(join(home, dir)) && lstatSync(join(home, dir)).isSymbolicLink()) no(`${dir} leads out of the test`)
+  }
+  // The key of the test's own daemon is all that may be there
+  for (const [dir, fine] of [['.config/flesh', ['mesh']], ['.config/flesh/mesh', ['owner.header']], ['.cache/flesh', []], ['.flesh', []]]) {
+    const more = has(dir).filter(name => !fine.includes(name))
+    if (more.length) no(`${dir} already holds ${more.join(', ')}`)
+  }
 }

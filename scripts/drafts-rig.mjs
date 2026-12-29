@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { guard } from './guard.mjs'
+import { guard, onlyMadeUp } from './guard.mjs'
 
 export const sleep = ms => new Promise(r => setTimeout(r, ms))
 /** Waits until `f` returns something true, and returns that, or the last value after `ms`. */
@@ -76,6 +76,7 @@ async function start(root, end, { daemon, web, browser = process.env.BROWSER_BIN
       },
       turns() { try { return readFileSync(join(home, 'turns'), 'utf8').trim().split('\n').map(l => JSON.parse(l)) } catch { return [] } },
     }
+    onlyMadeUp(home)
     await m.start()
     return m
   }

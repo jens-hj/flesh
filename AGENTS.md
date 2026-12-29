@@ -49,6 +49,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
 
 - **Unit tests (all packages):**
   `scripts/test.sh [package...]` runs one part at a time under a 6 GB memory limit. Never run plain `blood test apps/daemon`: all its tests at once need up to 12 GB. Building the daemon needs 10.5 GB, so check free memory first.
+- **Test copies:** A daemon or page for a test starts in an empty folder of its own, with made-up projects, messages, drafts and attachments. Never copy the user's: not `~/.config/flesh`, not `~/.cache/flesh`, not a workspace answer of the running daemon, and none of it in pictures or logs. Scripts that start a daemon call `onlyMadeUp(home)` (`scripts/guard.mjs`) first; it stops when FLESH data is already there.
 - **Typecheck (all 8 packages):**
   `nix run --override-input nixpkgs nixpkgs .#fhs -- -c 'blood check'`
 - **UI-only live update (zero downtime — hot swaps `surface.wasm`):**
@@ -96,6 +97,10 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   - A row that is a button says name and state (`status_described`), because its text no longer does.
   - Every running mark drawn with `flesh_status_mark` leaks a little blood into the fluid, in time with its pulse; a new use gets that by itself. Never add a leak at a call site. All marks share one small budget (`leakShare`), and under a solid panel the blood comes out at its nearest edge. Business, less motion, hidden tabs and 0 % seep leak nothing. `node scripts/test-mark-leak.mjs [surface.wasm]` walks through every place after a web build.
 - **Settings switches:** A switch always sits in a visible row with its label, and the whole row switches (`flesh_switch`, `draw_provider_rows`). Wide windows use columns instead of longer rows. Icon, pill and switch share one centre line.
+- **Usage bars bleed (`usage_bleed` in `pkg/ui/usage.blood`, `ui-web/usage_bleed.js`):** Usage is flesh. A bar that has passed the bone bleeds into the fluid from under its lower edge: with "% used" the part past the bone, with "% left" all that is left, until 0 %.
+  - `usage_ahead` is the one rule for the blood, the red rim and the words "above pace".
+  - Bars and running marks share one budget (`leakShare`). The page finds the bleeding part through a slot (`BLEED_SLOT_BASE` plus the strength). A box with only `v.describe` never reaches the page.
+  - Nothing in Business, with less motion, in a hidden tab or at 0 % seep. `node scripts/test-usage-bleed.mjs [surface.wasm]` checks this after a web build.
 - **Icon-forward controls & segmented controls:** Prefer crisp GPU vector icon buttons (`flesh_icon_button`, opaque strokes, `v.describe` a11y labels — no text labels) for universal actions (`remove`/trash, `close`, `refresh`, `pen`, `attach`, `plus`, `settings`, `environments`) instead of text-labelled buttons. Use `flesh_sliding_pill` (horizontal) and `flesh_vertical_sliding_pill` (vertical) **segmented controls** for mutually exclusive mode/access switches rather than standalone toggle buttons.
 - **Icon design language (strict invariant):** Every icon is simple, minimal linework from one glyph set, `flesh_draw_icon` in `pkg/ui/theme.blood`. Add or change glyphs there; never draw a one-off copy at a call site.
   - **Stroke:** `1.35f32`, `caps: 1u32`; `1.25f32` only for 11–12px micro-chevrons/checks. One opaque `ink` per glyph: no faded or second-colour strokes, no mixed widths (transient morph animation excepted).

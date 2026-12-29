@@ -11,6 +11,7 @@ export const ICONS = Object.freeze({
   file: 'M3.4 2.2H7.8L10.6 5V11.8H3.4V2.2M5.6 8.2H8.4', // `read`
   search: `${ring(6.2, 6.2, 4)}M9.03 9.03L11.8 11.8`,
   close: 'M3 3L11 11M11 3L3 11',
+  update: 'M7 2.4V8.6M4.2 5.8L7 8.6L9.8 5.8M2.8 11.4H11.2',
   lock: 'M3 6.4H11V11.8H3V6.4M4.6 6.4C4.6 .8 9.4 .8 9.4 6.4',
   check: 'M3.2 7.4L5.8 10L10.8 4.2',
   warning: 'M7 2.4L12 11.4H2L7 2.4M7 5.5V7.3M7 9.3H7.05', // `error`

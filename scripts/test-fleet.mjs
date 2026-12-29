@@ -3,7 +3,7 @@
 import { readFileSync } from 'node:fs'
 import { ROLE } from '../apps/web/ui-web/abi.js'
 import { boxes, openPage } from './page.mjs'
-import { liveWork, machines, openFleet, switchTab } from './fleet-fixture.mjs'
+import { liveWork, machines, openFleet, switchTab, updateMachines } from './fleet-fixture.mjs'
 
 const wasm = readFileSync(process.argv[2] ?? new URL('../apps/web/surface.wasm', import.meta.url))
 const snapshot = JSON.parse(readFileSync(new URL('fixtures/corners.json', import.meta.url)))
@@ -107,6 +107,27 @@ for (const scale of [0.75, 1, 1.5]) {
       }
     } catch (error) { failures.set(error.message, where) } finally { page.close() }
   }
+}
+for (const width of [240, 390, 780, 1100, 1440, 1920]) {
+  const page = await openPage(wasm, width, 4000)
+  try {
+    openFleet(page, snapshot, updateMachines())
+    for (const tab of ['Map','List']) {
+      const frame = switchTab(page, tab)
+      check(frame, width, `${width} updates ${tab}`)
+      const text = frame.runs.map(r => r.text).join(' ')
+      for (const label of ['own build','7 machines are out of date','(offline)','Updates when its agents are done','Updated to v0.2.1']) {
+        if (!text.includes(label)) failures.set('missing ' + label, width + ' ' + tab)
+      }
+    }
+    while (page.read('flesh_pop_outbound')) {}
+    for (const [label, action, id] of [['Update desk-01 to v0.2.1','one','node-2'], ['Cancel','cancel','node-3'], ['Try again','one','node-4'], ['Update all','all','']]) {
+      page.press(label)
+      const req = JSON.parse(page.read('flesh_pop_outbound') || 'null')
+      if (req?.endpoint !== '/api/mesh/updates/' + action || JSON.parse(req.body_json).environment_id !== id)
+        failures.set('wrong action for ' + label, width)
+    }
+  } catch (error) { failures.set(error.message, width + ' updates') } finally { page.close() }
 }
 for (const [failure,where] of [...failures].slice(0,24)) console.error(where, failure)
 console.log(`${frames} Fleet layouts, ${failures.size} issues`)

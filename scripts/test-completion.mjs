@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { resolve, join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { guard } from './guard.mjs'
+import { guard, onlyMadeUp } from './guard.mjs'
 import assert from 'node:assert/strict'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -16,6 +16,7 @@ try {
     if (dir.includes('skills')) writeFileSync(join(home, dir, 'SKILL.md'), 'Fixture')
   }
   writeFileSync(home + '/.config/flesh/mesh/owner.header', 'Authorization: Bearer ' + owner + '\n', { mode: 0o600 })
+  onlyMadeUp(home)
   const daemon = spawn(resolve(process.argv[2]), ['--port', String(port), '--web-root', resolve(process.argv[3]), '--endpoint', url, home + '/alpha'],
     { cwd: home, env: { HOME: home, PATH: process.env.PATH, XDG_RUNTIME_DIR: home }, stdio: 'ignore' })
   for (let i = 0; i < 150 && daemon.exitCode === null; i++) {
