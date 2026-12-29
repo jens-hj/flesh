@@ -1,0 +1,94 @@
+namespace flesh.daemon
+
+fn draft_ask(op: str, q: flesh.agents.DraftSave) -> DbReply needs { Store } {
+    Store.call(DbCommand { op: op.clone(), thread: q.thread_id.clone(), payload: std.json.encode(q) })
+}
+
+fn draft_seen(thread: str) -> flesh.agents.DraftView needs { Store } {
+    std.json.decode<flesh.agents.DraftView>(Store.call(DbCommand { op: "draft_read", thread: thread.clone() }).json) ?? flesh.agents.DraftView {}
+}
+
+fn draft_checks(epoch: str, after_restart: bool) needs { Store, http.SseHub } {
+    let words = flesh.agents.ComposerDraft { text: "zyzzyva" }
+    let q = flesh.agents.DraftSave { thread_id: "main/demo", line: "a", n: 1, draft: words.clone() }
+    if after_restart {
+        // Both texts, their order and the marks are still there
+        let v = draft_seen("main/demo")
+        assert v.shown.draft.text=="other" && v.others.len()==1 && v.others[0].draft==words && v.marks==["main/demo"]
+        assert draft_ask("draft_sent",flesh.agents.DraftSave { thread_id: "main/demo", line: "b", n: 1, base: v.rev, draft: v.shown.draft.clone() }).event=="draft_update"
+        assert draft_seen("main/demo").shown.draft==words
+        assert draft_ask("draft_sent",flesh.agents.DraftSave { thread_id: "main/demo", line: "a", draft: words.clone() }).status==200
+        let gone = draft_seen("main/demo")
+        assert flesh.agents.draft_is_empty(gone.shown.draft) && gone.marks.is_empty() && gone.rev>v.rev
+        // Nothing that arrives late brings it back, and nothing is announced for it
+        q.n = 9
+        let late = draft_ask("draft_save",q)
+        assert late.status==200 && late.event.is_empty() && late.json.contains("\"late\":true")
+        assert draft_seen("main/demo").rev==gone.rev
+        return
+    }
+    assert draft_seen("main/demo").rev==0
+    let first = draft_ask("draft_save",q)
+    assert first.status==200 && first.event=="draft_update" && first.data=="{\"rev\":1,\"has\":true}"
+    assert draft_ask("draft_save",q).event.is_empty()
+    assert draft_ask("draft_save",flesh.agents.DraftSave { thread_id: "main/demo", line: "b", n: 1, draft: flesh.agents.ComposerDraft { text: "other" } }).status==200
+    assert draft_ask("draft_save",flesh.agents.DraftSave { thread_id: "nobody", line: "b", n: 1, draft: words.clone() }).status==404
+    assert Store.call(DbCommand { op: "draft_save", thread: "main/demo", payload: "[" }).status==400
+    // What other pages and agents read says that a draft changed, never what it says
+    let args = flesh.a2ui.json_obj_set(.Obj([]),"thread_id",.Str("main/demo"))
+    for route in [ROUTE_THREADS,ROUTE_MESSAGES,ROUTE_BOOTSTRAP,ROUTE_REPLAY] {
+        let got = Store.call(DbCommand { route, args: args.clone() })
+        assert got.status==200 && !got.json.contains("zyzzyva") && !got.data.contains("zyzzyva")
+    }
+    assert Store.call(DbCommand { route: ROUTE_REPLAY }).json.contains("draft_update") && !epoch.is_empty()
+}
+
+@timeout(ms: 30000)
+test "drafts are kept over a restart, cleared by sending, and never told to agents" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.Memory(.{}), flesh.agents.AgentRunner.Stub, flesh.gitops.ForgeRunner.Off, flesh.mesh.Crypto.Stub("dev","host",1700000000) } {
+        let tmp = std.r#test.TempDir.with_prefix("flesh-drafts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let root = "$home/demo"
+        std.sys.Fs.make_dir_all(root)?
+        for restarted in [false,true] {
+            let state = std.sync.Shared.new_mutex(flesh.agents.orchestrator_new([root.clone()]))
+            defer std.sync.Shared.release_mutex(move state)
+            let cursor = std.sync.Shared.new_mutex(CursorState {})
+            defer std.sync.Shared.release_mutex(move cursor)
+            let inbox = std.sync.Channel.new<Envelope>(32)
+            defer { std.sync.Channel.close_drain(move inbox) { move item => drop_envelope(move item) } }
+            let ready = std.sync.Channel.new<str>(1)
+            defer std.sync.Channel.release(move ready)
+            scope {
+                let owner = fork { try { serve_store(home,"",state,inbox,ready,cursor)?
+                    true } catch { _ => false } }
+                defer { std.sync.Channel.close(inbox)
+                    assert owner.join_ok() }
+                let epoch = ready.recv()?
+                provide { StoreClient(inbox) } {
+                    assert Store.call(DbCommand { op: "sync" }).status==200
+                    draft_checks(epoch,restarted)
+                }
+            }
+        }
+    }
+}
+
+fn draft_file(id: str, path: str) -> flesh.agents.AttachmentRef { flesh.agents.AttachmentRef { id: id.clone(), name: "a.png", path: path.clone() } }
+
+test "a machine that may only read cannot write drafts, and lost files are named" {
+    assert required_rank(ROUTE_DRAFT_SAVE)==required_rank(ROUTE_PROMPT) && required_rank(ROUTE_DRAFTS)==1 && flesh.mesh.mesh_access_rank("Read-only")==1
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flesh-draft-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let here = "${tmp.path()}/a.png"
+        std.sys.write_text(here,"x")?
+        let view = flesh.agents.DraftView {
+            shown: flesh.agents.DraftEntry { line: "a", draft: flesh.agents.ComposerDraft { text: "x", attachments: [draft_file("att-1",here),draft_file("att-2","${tmp.path()}/gone.png")] } }
+            others: [flesh.agents.DraftEntry { line: "b", draft: flesh.agents.ComposerDraft { text: "y", attachments: [draft_file("att-3","")] } }]
+        }
+        draft_files(mut view)
+        assert view.missing==["att-3","att-2"]
+    }
+}

@@ -1,0 +1,109 @@
+namespace flesh.daemon
+
+// What the user typed but did not send, one draft per chat. The rules are in pkg/agents/drafts.blood; this file keeps the
+// drafts and tells the pages. Agents get none of it: no tool reads these keys, the events say only that a draft
+// changed, and errors never carry the text.
+
+const ROUTE_DRAFTS: u32 = 194
+const ROUTE_DRAFT_SAVE: u32 = 195
+
+// A chat without a draft keeps its revision and its sent lines under the second key, so that listing the chats that
+// have one does not read the others.
+const DRAFT_KEY: str = "draft/"
+const NO_DRAFT_KEY: str = "nodraft/"
+
+fn read_drafts(thread: str) -> flesh.agents.ChatDrafts needs { sql.Db } fails { sql.Error } {
+    let raw = sql"SELECT value FROM kv WHERE key IN (${"$DRAFT_KEY$thread"},${"$NO_DRAFT_KEY$thread"})".scalar_opt<str>()? ?? "{}"
+    // Unreadable data must not lock the user out of the chat
+    std.json.decode<flesh.agents.ChatDrafts>(raw) ?? flesh.agents.ChatDrafts {}
+}
+
+fn write_drafts(thread: str, c: flesh.agents.ChatDrafts) needs { sql.Db } fails { sql.Error } {
+    let (key,old) = if flesh.agents.drafts_none(c) { ("$NO_DRAFT_KEY$thread","$DRAFT_KEY$thread") } else { ("$DRAFT_KEY$thread","$NO_DRAFT_KEY$thread") }
+    let raw = std.json.encode(c)
+    let _ = sql"DELETE FROM kv WHERE key=$old".exec()?
+    let _ = sql"INSERT OR REPLACE INTO kv(key,value) VALUES($key,$raw)".exec()?
+}
+
+fn draft_command(c: DbCommand, now: i64) -> DbReply needs { sql.Db } fails { sql.Error } {
+    let id = c.thread
+    let known = !id.is_empty() && flesh.store.Thread.find(id)?.is_some()
+    if c.op=="draft_read" {
+        let view = flesh.agents.DraftView {}
+        if known {
+            let d = read_drafts(id)?
+            view.rev = d.rev
+            view.shown = d.shown
+            view.others = d.others
+        }
+        view.marks = sql.query_as<DraftMark>("SELECT substr(key,7) AS id FROM kv WHERE key>='draft/' AND key<'draft0'",[])?.map { m => m.id.clone() }
+        return DbReply { json: std.json.encode(view) }
+    }
+    if !known { return db_error(404,"unknown thread") }
+    let q = std.json.decode<flesh.agents.DraftSave>(c.payload) ?? return db_error(400,"expected a draft")
+    let d = read_drafts(id)?
+    let before = d.clone()
+    let changed = if c.op=="draft_sent" { flesh.agents.drafts_sent(mut d,q.line,q.base,q.draft.text) } else { flesh.agents.drafts_save(mut d,q,now) }
+    if d!=before { write_drafts(id,d)? }
+    let late = flesh.agents.drafts_late(d,q)
+    let out = DbReply { thread: id.clone() }
+    if changed {
+        out.event = "draft_update"
+        out.data = "{\"rev\":${d.rev},\"has\":${!flesh.agents.drafts_none(d)}}"
+    }
+    out.json = std.json.encode(flesh.agents.DraftView { rev: d.rev, shown: d.shown, others: d.others, late })
+    out
+}
+
+@derive(sql.Row)
+struct DraftMark { id: str }
+
+/// Attachments of a draft whose file was removed since. The page takes out their tags.
+fn draft_files(mut view: flesh.agents.DraftView) needs { std.sys.Fs } {
+    let all = view.others.clone()
+    all.push(view.shown.clone())
+    for e in all {
+        for a in e.draft.attachments {
+            if !(std.sys.Fs.exists(a.path) ?? false) && !view.missing.contains(a.id) { view.missing.push(a.id.clone()) }
+        }
+    }
+}
+
+fn draft_route(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>, req: http.Request, rid: u32) -> http.Response needs { std.sys.Fs, Store } {
+    let here = std.sync.Shared.with_mutex(mesh,{ m => m.local.machine_id.clone() })
+    let raw = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    let args = query_args(req)
+    let (machine,thread) = if rid==ROUTE_DRAFTS { (arg(args,"machine"),arg(args,"thread")) } else {
+        let q = std.json.decode<flesh.agents.DraftSave>(raw) ?? return db_response(db_error(400,"expected a draft"))
+        (q.machine.clone(),q.thread_id.clone())
+    }
+    // The user went to another machine while this was on its way. Chats of two machines can have the same id
+    if !machine.is_empty() && machine!=here { return db_response(db_error(409,"wrong machine")) }
+    let out = Store.call(DbCommand { op: if rid==ROUTE_DRAFTS { "draft_read" } else { "draft_save" }, thread, payload: raw })
+    if out.status!=200 { return db_response(out) }
+    let view = std.json.decode<flesh.agents.DraftView>(out.json) ?? return db_response(out)
+    draft_files(mut view)
+    out.json = std.json.encode(view)
+    db_response(out)
+}
+
+@derive(std.Json)
+struct SentBody {
+    prompt: str = ""
+    message: str = ""
+    draft: Option<flesh.agents.DraftSave> = .None
+}
+
+/// A message from the composer names the draft it was, so taking the message and clearing the draft are one request.
+fn draft_was_sent(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>, req: http.Request) needs { Store } {
+    let body = std.json.decode<SentBody>(std.text.from_utf8_slice(req.body_bytes()) ?? "") ?? return
+    let .Some(q) = body.draft else { return }
+    let peer = req.header("X-Flesh-Peer") ?? ""
+    let allowed = std.sync.Shared.with_mutex(mesh,{ m =>
+        (q.machine.is_empty() || q.machine==m.local.machine_id)
+            && (peer.is_empty() || flesh.mesh.mesh_access_rank(flesh.mesh.mesh_peer_access_to_local(m,peer)) >= required_rank(ROUTE_DRAFT_SAVE))
+    })
+    if !allowed { return }
+    q.draft.text = if body.message.is_empty() { body.prompt } else { body.message }
+    let _ = Store.call(DbCommand { op: "draft_sent", thread: q.thread_id.clone(), payload: std.json.encode(q) })
+}
