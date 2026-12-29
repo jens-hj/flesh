@@ -1309,6 +1309,7 @@ export async function start(opts = {}) {
       lastFrame = frame
       frame.pointerFocus = lastInputWasPointer
       overlayHitRects = collectOverlayHitRects(frame)
+      statusMarks?.follow(frame)
       paint(frame)
       sync(frame, type === ev.down)
       syncEmbedsAndFleet(frame)
@@ -1561,6 +1562,7 @@ export async function start(opts = {}) {
       })
     }
     bloodFluid = createBloodFluid(el('blood-fluid'))
+    if (statusMarks) bloodFluid?.setLeaks?.(statusMarks.leaks)
     if (typeof window !== 'undefined') window.__fleshBlood = bloodFluid
     radialOverlay = createRadialOverlay(surface, () => uiScale)
     tooltip = createTooltip(surface)
