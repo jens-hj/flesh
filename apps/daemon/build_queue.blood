@@ -10,6 +10,7 @@ struct Heavy {
     pid: u64
     key: u64
     gb: u64
+    born: str = ""
     ancestors: Vec<u64> = []
 }
 
@@ -58,7 +59,7 @@ fn heavy_route(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
     env: Vec<(str,str)>, caller: flesh.agents.RunScope, req: http.Request, port: u16) -> http.Response
     needs { std.sys.Fs, std.sys.Process, flesh.mesh.Crypto, http.SseHub } {
     let r = req.json<Heavy>() ?? return protected_response(http.Response.error_json(400,"bad_json","Invalid build request"))
-    if r.pid<2 || r.gb==0 || r.gb>65536 || r.ancestors.len()>256 || (r.op!="ask" && r.op!="grow" && r.op!="live" && r.op!="done") {
+    if r.pid==0 || r.gb==0 || r.gb>65536 || r.ancestors.len()>256 || (r.op!="ask" && r.op!="grow" && r.op!="live" && r.op!="done") {
         return protected_response(http.Response.error_json(400,"invalid","Invalid build request"))
     }
     let token = req.bearer() ?? ""
@@ -78,7 +79,10 @@ fn heavy_route(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
     let born = ""
     if r.op=="ask" {
         let (start,stopped) = build_process(r.pid)
-        if start.is_empty() { return protected_response(http.Response.text(200,"gone")) }
+        // The same PID may belong to a different process outside a sandbox.
+        // Never reserve or persist a turn for a PID we cannot identify.
+        if start=="?" { return protected_response(http.Response.text(503,"unknown")) }
+        if start.is_empty() || start!=r.born { return protected_response(http.Response.text(200,"different process")) }
         born = move start
         if stopped { let _ = paused.insert(r.pid) }
         let waiters = std.sync.Shared.with_mutex(state,{ o => o.build_queue.filter { q => q.job.since==0 } })
@@ -118,14 +122,33 @@ fn build_process(pid: u64) -> (str,bool) needs { std.sys.Fs,std.sys.Process } {
         if fields.len()<20 || fields[0]=="Z" || fields[0]=="X" { return ("",false) }
         return (fields[19].clone(),fields[0]=="T" || fields[0]=="t")
     }
-    let ps = std.sys.command("ps")
-    ps.args = ["-p","$pid","-o","stat=,lstart="]
+    // Include PID 1 so an absent job is a successful query. A failed or
+    // incomplete ps cannot tell us whether the process has exited.
+    let ps = std.sys.command("/bin/ps")
+    ps.args = ["-p","1,$pid","-o","pid=,stat=,lstart="]
+    ps.env = .Some(["LC_ALL=C"])
     ps.timeout_ns = 1000000000
-    let out = std.sys.run_bytes(ps,1024) ?? return ("",false)
-    let line = (std.text.from_utf8(out.stdout) ?? "").trim()
-    let i = line.find(" ") ?? return ("",false)
-    if line.starts_with("Z") { return ("",false) }
-    (line[i..line.len()].trim(),line.starts_with("T"))
+    let out = std.sys.run_bytes(ps,1024) ?? return ("?",false)
+    if out.status!=(std.sys.Exit.Code { code: 0 }) { return ("?",false) }
+    build_ps(std.text.from_utf8(out.stdout) ?? "",pid)
+}
+
+fn build_ps(raw: str,pid: u64) -> (str,bool) {
+    let complete = false
+    for row in raw.lines() {
+        let line = row.trim()
+        if line.starts_with("1 ") { complete = true }
+        if !line.starts_with("$pid ") { continue }
+        let info = line["$pid".len()..line.len()].trim()
+        if info.starts_with("Z") { return ("",false) }
+        let i = info.find(" ") ?? return ("?",false)
+        return (info[i..info.len()].trim(),info.starts_with("T"))
+    }
+    if complete { ("",false) } else { ("?",false) }
+}
+
+fn build_matches(actual: str,expected: str) -> bool {
+    actual=="?" || (!actual.is_empty() && actual==expected)
 }
 
 fn build_alive(pid: u64) -> bool needs { std.sys.Fs,std.sys.Process } {
@@ -185,8 +208,8 @@ fn build_pulses(home: str, port: u16, now: u64, boot: bool = true) -> Vec<flesh.
         let (born,_) = build_process(pid)
         let guard = if waiting { 0u64 } else { std.num.parse_u64(parts[5]) ?? continue }
         let (watch,_) = build_process(guard)
-        if stamp<boot_sec || lines.len()!=2 || ((born.is_empty() || born!=lines[0]) &&
-            (waiting || watch.is_empty() || watch!=lines[1])) {
+        if stamp<boot_sec || lines.len()!=2 || (!build_matches(born,lines[0]) &&
+            (waiting || !build_matches(watch,lines[1]))) {
             let _ = try std.sys.Fs.remove(path)
             continue
         }
@@ -220,7 +243,7 @@ fn expire_builds(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator
     let gone: Set<u64> = Set.new()
     for r in jobs {
         let (born,_) = build_process(r.pid)
-        if born.is_empty() || born!=r.born { let _ = gone.insert(r.pid) }
+        if !build_matches(born,r.born) { let _ = gone.insert(r.pid) }
     }
     let changed = std.sync.Shared.with_mutex(state,{ mut o =>
         let kept: Vec<flesh.agents.BuildRequest> = []
