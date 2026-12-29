@@ -1,0 +1,164 @@
+namespace flesh.daemon
+
+fn project_post(local: str,sp: flesh.mesh.StoredPeer,h: ProjectPacket) -> DbReply needs { http.Client,flesh.mesh.Crypto } {
+    let resp = send_signed_mesh_post(local,sp,"/api/mesh/handoff/receive",std.json.encode(h)) ?? return db_error(502,"Lost connection to ${sp.peer.hostname} while setting up ${h.name}")
+    DbReply { status: resp.status,json: resp.text() ?? "{}" }
+}
+
+// Model choices travel with a single task. The receiver's policy stays live.
+fn project_defaults(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,pid: str,harness: str) -> (str,str,str) {
+    std.sync.Shared.with_mutex(state,{ o =>
+        for cfg in o.project_configs {
+            if cfg.project_id==pid && cfg.settings_override is .Some(s) {
+                let provider = if harness.is_empty() { flesh.agents.orchestrator_active_provider_id(o) } else { harness.clone() }
+                return (provider.clone(),flesh.agents.orchestrator_provider_model(o,s,provider),s.effort_level.clone())
+            }
+        }
+        (harness.clone(),"","")
+    })
+}
+
+// Only the local caller gets file names. Nothing from this list goes in a task.
+fn local_files(reply: DbReply,repo: flesh.gitops.Repo) -> DbReply needs { std.sys.Process } {
+    if reply.status!=200 { return reply.clone() }
+    let paths = flesh.gitops.mesh_untracked(repo)
+    if paths.is_empty() { return reply.clone() }
+    let body = flesh.a2ui.parse_json_val(reply.json) ?? return reply.clone()
+    let out = reply.clone()
+    let names: Vec<flesh.a2ui.JsonVal> = []
+    for i in 0..std.num.min(paths.len(),50) { names.push(.Str(paths[i].clone())) }
+    body = flesh.a2ui.json_obj_set(move body,"untracked_files_left_here",.Arr(move names))
+    out.json = flesh.a2ui.json_encode_val(flesh.a2ui.json_obj_set(move body,"untracked_files_total",.Int(paths.len().to_i64())))
+    out
+}
+
+// Negotiate a base before reading Git. No network or subprocess under either lock.
+fn prepare_project(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,local: str,sp: flesh.mesh.StoredPeer,
+    env: Vec<(str,str)>,request: ProjectPacket,source: str = "",dry: bool = false) -> DbReply
+    needs { Store,std.sys.Fs,std.sys.Process,http.Client,flesh.mesh.Crypto } {
+    if !sp.caps.contains("projects1") { return db_error(409,"Update FLESH on ${sp.peer.hostname} first") }
+    if !transport_ok(sp.peer.endpoint,false) { return db_error(403,"A secure mesh connection is required") }
+    let h = request.clone()
+    let info = std.sync.Shared.with_mutex(state,{ o =>
+        for p in o.projects {
+            if p.id!=h.project_id || o.archived_paths.contains(p.path) { continue }
+            let cfg = flesh.agents.orchestrator_project_config_for(o,p)
+            let links: Vec<str> = []
+            for link in cfg.links {
+                if link.target!=p.path { links.push(flesh.agents.truncate_str_safe(link.label,80)) }
+            }
+            return Option.Some((p.name.clone(),p.path.clone(),links))
+        }
+        Option.None
+    })
+    let .Some((name,root,links)) = info else { return db_error(404,"Open this project before sending it") }
+    h.name = name.clone()
+    h.action = "project-info"
+    let ready = project_post(local,sp,h)
+    if ready.status!=200 { return ready }
+    let remote = flesh.a2ui.parse_json_val(ready.json) ?? return db_error(502,"Invalid project information")
+    let repo = flesh.gitops.Repo { root: if source.is_empty() { root.clone() } else { source.clone() },env: env.clone() }
+    let known = arg(remote,"head")
+    let base = flesh.gitops.mesh_base(repo,known)
+    if !known.is_empty() && base.is_empty() { base = flesh.gitops.mesh_common(repo,str_list(remote,"recent")) }
+    if !known.is_empty() && base.is_empty() { return db_error(409,"This project id has a different Git history on ${sp.peer.hostname}") }
+    if known.is_empty() && !dry {
+        let now = flesh.mesh.Crypto.now_unix_sec()
+        std.sync.Shared.with_mutex(state,{ mut o =>
+            let _ = flesh.agents.orchestrator_notify_user(mut o,flesh.agents.NotifyUserReq { title: "Setting up $name on ${sp.peer.hostname}" },now)
+        })
+        let _ = Store.call(DbCommand { op: "sync",event: "notify" })
+    }
+    h.git = match flesh.gitops.mesh_export(repo,base,true) { .Ok(x) => x
+        .Err(reason) => return db_error(409,reason) }
+    if dry { return local_files(DbReply { json: "{\"blockers\":[],\"warnings\":[]}" },repo) }
+    if h.thread {
+        let (provider,model,effort) = project_defaults(state,h.project_id,h.harness)
+        h.harness = provider
+        if h.model.is_empty() { h.model = model }
+        if h.effort.is_empty() { h.effort = effort }
+    }
+    let patch = h.git.patch.clone()
+    h.action = if source.is_empty() { "project-copy" } else { "project-seed" }
+    if !source.is_empty() { h.git.patch = "" }
+    let result = project_post(local,sp,h)
+    if result.status==502 { result = project_post(local,sp,h) }
+    if h.thread { return local_files(result,repo) }
+    if !source.is_empty() {
+        h.git.patch = patch
+        h.git.bundle = ""
+        result.data = std.json.encode(h.git)
+        return result
+    }
+    result.root = root.clone()
+    result.run = h.git.head_oid.clone()
+    result.data = if links.is_empty() { "" } else { "\nOnly the main Git checkout is here. These links exist only on the sending machine: ${std.text.join(links,", ")}." }
+    result
+}
+
+fn without_commits(payload: str) -> str {
+    let w = std.json.decode<TaskWire>(payload) ?? return payload.clone()
+    w.commits = .None
+    w.summary.push("\nCommits stayed on this machine because the transfer was too large.")
+    std.json.encode(w)
+}
+
+fn final_report(status: str) -> bool {
+    status=="archived" || status=="completed" || status=="settled" || status=="failed"
+}
+
+// The signed event travels in the normal durable outbox. Attach only committed
+// descendants of the launch commit, never the agent's dirty files or config.
+fn attach_commits(row: Delivery,env: Vec<(str,str)>,share: bool) -> str needs { Store,std.sys.Process,std.sys.Fs } {
+    if row.path!="/api/mesh/task/event" { return row.payload.clone() }
+    let w = std.json.decode<TaskWire>(row.payload) ?? return row.payload.clone()
+    if !final_report(w.status) { return row.payload.clone() }
+    let out = Store.call(DbCommand { op: "copy_result",thread: row.task.clone(),scope_id: row.peer.clone(),run: "in",revision: w.seq })
+    let copy = std.json.decode<ProjectCopy>(out.json) ?? return row.payload.clone()
+    let repo = flesh.gitops.Repo { root: copy.path.clone(),env: env.clone() }
+    let top = flesh.gitops.head(repo)
+    if top==copy.top || copy.returned.contains(top) { return row.payload.clone() }
+    if !share || copy.returned.len()>=20 {
+        w.summary.push(if !share { "\nCommits stayed on this machine. A secure full-access link is required." }
+            else { "\nCommits stayed on this machine. This task already returned 20 branches." })
+        return std.json.encode(w)
+    }
+    let base = copy.top.clone()
+    if !copy.returned.is_empty() {
+        let last = copy.returned[copy.returned.len()-1]
+        if flesh.gitops.mesh_base(repo,last)==last { base = last.clone() }
+    }
+    match flesh.gitops.mesh_export(repo,base,false) {
+        .Ok(x) => w.commits = .Some(x)
+        .Err(reason) => w.summary.push("\nCommits stayed on this machine. $reason")
+    }
+    std.json.encode(w)
+}
+
+// An acknowledgement names only a successfully imported head. Failed
+// deliveries, including a retry without the bundle, do not advance the base.
+fn record_return(peer: str,id: str,direction: str,head: str) needs { Store } {
+    let _ = Store.call(DbCommand { op: "copy_record",thread: id.clone(),scope_id: peer.clone(),run: direction.clone(),session: head.clone() })
+}
+
+fn receive_commits(peer: str,env: Vec<(str,str)>,mut w: TaskWire) -> str needs { Store,std.sys.Process,std.sys.Fs } {
+    let .Some(x) = w.commits.clone() else { return "" }
+    w.commits = .None
+    if !final_report(w.status) { return "" }
+    let out = Store.call(DbCommand { op: "copy_result",thread: w.task_id.clone(),scope_id: peer.clone(),run: "out",revision: w.seq })
+    let copy = std.json.decode<ProjectCopy>(out.json) catch { _ => {
+        w.summary.push("\nCould not match the commits to this report.")
+        return ""
+    } }
+    let repo = flesh.gitops.Repo { root: copy.root.clone(),env: env.clone() }
+    if copy.returned.contains(x.head_oid) || copy.top==x.head_oid {
+        w.summary.push("\nThis commit is already here.")
+    } else if copy.returned.len()>=20 {
+        w.summary.push("\nCommits stayed on the other machine. This task already returned 20 branches.")
+    } else if (x.base==copy.top || copy.returned.contains(x.base)) && flesh.gitops.mesh_return(repo,x,w.task_id) is .Some(branch) {
+        record_return(peer,w.task_id,"out",x.head_oid)
+        w.summary.push("\nCommits returned on $branch")
+        return x.head_oid.clone()
+    } else { w.summary.push("\nCould not import commits. The remote branch is intact.") }
+    ""
+}

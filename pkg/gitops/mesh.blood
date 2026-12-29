@@ -1,0 +1,226 @@
+namespace flesh.gitops
+
+// Peers supply object ids, never revision expressions, ref names or paths.
+fn mesh_oid(s: str) -> bool { (s.len()==40 || s.len()==64) && std.enc.is_lower_hex(s) }
+
+pub fn mesh_base(repo: Repo, known: str) -> str needs { std.sys.Process } {
+    if !mesh_oid(known) { return "" }
+    (git(repo,["merge-base","HEAD",known.clone()]) ?? "").trim()
+}
+
+fn private_path(path: str) -> bool {
+    if !safe_relative(path) || path.contains("\n") || path.contains("\r") { return true }
+    let lower = path.lower()
+    if ("/$lower").ends_with("/.docker/config.json") { return true }
+    for p in lower.split("/") {
+        if p==".env.example" || p==".env.sample" { continue }
+        let names: Vec<str> = [".ssh",".aws",".gnupg",".netrc",".pgpass",".pypirc","id_rsa","id_ed25519","id_ecdsa","id_dsa","auth.json",
+            "credentials.json","credentials",".git-credentials",".codex","kubeconfig","secrets.yaml","secrets.yml","secrets.json"]
+        if names.contains(p) || p.starts_with(".env") || p.contains(".tfstate") { return true }
+        for ext in [".key",".pem",".p12",".pfx",".ppk",".jks",".kdbx",".env",".tfvars",".tfvars.json"] {
+            if p.ends_with(ext) { return true }
+        }
+    }
+    false
+}
+
+// Git narrows the candidate list. Only actual assignments and known
+// credential formats count, never identifiers or calls in ordinary code.
+const PRIVATE_PATTERN: str = r#"-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----|(^|[^[:alnum:].])sk-([a-z0-9_]{16,}|[a-z0-9_-]{30,})|(^|[^[:alnum:]])((sk_live_|github_pat_|xox[baprs]-|AKIA|AIza|glpat-|npm_)[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9]{20,}|eyJ[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}\.[a-z0-9_-]{6,})|Bearer[[:blank:]]+[a-z0-9_./+-]{16,}|Authorization:[[:blank:]]*Basic[[:blank:]]+[a-z0-9+/=]{8,}|[a-z][a-z0-9+.-]*://[^ /:@]+:[^ /@]+@[a-z0-9.-]*|https://hooks.slack.com/services/[a-z0-9_/+-]{12,}|(token|password|passwd|_pass|api[_-]?key|secret|secret[_-]?access[_-]?key|encryption[_-]?key|accountkey|_auth)["']?[[:blank:]]*[:=][[:blank:]]*(process\.env\.[a-z0-9_]+[[:blank:]]*\|\|[[:blank:]]*)?("[a-z0-9_./+!@%#&*?=:-]{12,}"|'[a-z0-9_./+!@%#&*?=:-]{12,}')|<password>[^<]{12,}</password>|^[[:blank:]]*[a-z0-9_]*(token|password|passwd|_pass|api[_-]?key|secret|secret[_-]?access[_-]?key|encryption[_-]?key|accountkey|_auth)[[:blank:]]*=[[:blank:]]*[^[:space:]'"]*[0-9][^[:space:]'"]*[[:blank:]]*$"#
+
+fn private_hit(hit: str) -> bool {
+    let v = hit.lower()
+    if v.contains("://") {
+        if (v.starts_with("https://user:") && v.ends_with("@example.com") && v.len()<=31)
+            || v.ends_with("://user:pass@localhost")
+            || (v.starts_with("http://127.0.0.1:") && v.ends_with("@example.org") && v.len()<=34) { return false }
+        return true
+    }
+    if v.starts_with("bearer ") { return !v.ends_with("your_access_token_here") }
+    if v.starts_with("authorization:") || v.contains("-----begin ") { return true }
+    let quoted = v.ends_with("\"") || v.ends_with("'")
+    if !quoted && (!v.contains("=") || v.starts_with("=")) && !v.starts_with("<password>") { return true }
+    let value = v.clone()
+    if quoted {
+        let parts = v.split(v[v.len()-1..v.len()])
+        value = parts[parts.len()-2].clone()
+        // Recognize repeated counting sequences used as dummy hex values.
+        for unit in ["0123456789abcdef","1234567890abcdef"] {
+            if value=="$unit$unit" || value=="$unit$unit$unit$unit" { return false }
+        }
+    } else if v.starts_with("<password>") { value = v[10..v.len()-11].clone() }
+    else { value = v.split("=")[1].trim() }
+    let digit = false
+    let letter = false
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c>=48 && c<=57 { digit = true }
+        if c>=97 && c<=122 { letter = true }
+    }
+    digit && (!quoted || letter)
+}
+
+// Only additions in zero-context hunks travel in a patch. An old fixture
+// elsewhere in the file or in the index must not block an unrelated edit.
+fn added_line(repo: Repo,id: str,index: bool,name: str,line: u64) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = ["--literal-pathspecs"]
+    if index { args.push("diff")
+        args.push("--cached") }
+    else { args.push("diff-tree")
+        args.push("--root")
+        args.push("-m")
+        args.push("-r") }
+    for a in ["--text","--no-color","--no-ext-diff","--no-textconv","--no-renames","-U0",id.clone(),"--",name.clone()] { args.push(a.clone()) }
+    let patch = git(repo,args) ?? return true
+    for row in patch.lines() {
+        if !row.starts_with("@@ ") { continue }
+        let fields = row.split(" ")
+        if fields.len()<3 || !fields[2].starts_with("+") { return true }
+        let span = fields[2][1..fields[2].len()].clone().split(",")
+        let start = std.num.parse_u64(span[0]) ?? return true
+        let count = if span.len()==1 { 1u64 } else { std.num.parse_u64(span[1]) ?? return true }
+        if line>=start && line-start<count { return true }
+    }
+    false
+}
+
+fn screen_file(repo: Repo,id: str,index: bool,name: str,allow: Vec<str>) -> str needs { std.sys.Process } {
+    let at = if index { "tracked changes at $id" } else { id.clone() }
+    if private_path(name) { return "Private file $name in $at" }
+    if allow.contains(name) { return "" }
+    let args: Vec<str> = ["--literal-pathspecs","grep","--threads=1","--no-color","--no-textconv","-a","-z","-n","-o","-i","-E","-e",PRIVATE_PATTERN]
+    args.push(if index { "--cached" } else { id.clone() })
+    args.push("--")
+    args.push(name.clone())
+    let .Some(hits) = git(repo,args.clone()) else {
+        if git(repo,args,1).is_some() { return "" }
+        return "Cannot check $name in $at"
+    }
+    for hit in hits.lines() {
+        let fields = hit.split("\u{0}")
+        if fields.len()!=3 { return "Cannot check $name in $at" }
+        if !private_hit(fields[2]) { continue }
+        let line = std.num.parse_u64(fields[1]) ?? return "Cannot check $name in $at"
+        if added_line(repo,id,index,name,line) {
+            let quoted = name.replace("'","'\\''")
+            return "Possible credential in $name ($at). For a verified false alarm, run git config --local --add flesh.allowPaths '$quoted' in the sending project."
+        }
+    }
+    ""
+}
+
+// Only exact paths from the local repository config. No globs, inherited
+// settings, or exceptions for private filenames or commit messages.
+fn allowed_files(repo: Repo) -> Vec<str> needs { std.sys.Process } {
+    (git(repo,["config","--local","--no-includes","-z","--get-all","flesh.allowPaths"]) ?? "").split("\u{0}")
+}
+
+fn screen_index(repo: Repo,top: str) -> str needs { std.sys.Process } {
+    let names = git(repo,["diff","--cached","--no-renames","--name-only","--diff-filter=AMT","-z",top.clone(),"--"]) ?? return "Cannot check tracked changes"
+    let allow = allowed_files(repo)
+    for name in names.split("\u{0}") {
+        if name.is_empty() { continue }
+        let reason = screen_file(repo,top,true,name,allow)
+        if !reason.is_empty() { return reason }
+    }
+    ""
+}
+
+fn screen_history(repo: Repo,top: str,base: str) -> str needs { std.sys.Process } {
+    if base==top { return "" }
+    let range = if base.is_empty() { top.clone() } else { "$base..$top" }
+    let error = "Cannot check Git history at $top"
+    let allow = allowed_files(repo)
+    let messages = git(repo,["log","-i","-E","--format=%H","--grep=$PRIVATE_PATTERN",range.clone(),"--"]) ?? return error
+    for commit in messages.lines() { return "Possible credential in commit message $commit" }
+    // NUL separates paths and an extra NUL marks commit boundaries.
+    for contents in [false,true] {
+        let args: Vec<str> = ["log","--full-history","-m","--root","--no-renames","--format=%x00%H%x00","--name-only","-z","--no-ext-diff","--no-textconv"]
+        if contents {
+            args.push("-i")
+            args.push("--text")
+            args.push("-G$PRIVATE_PATTERN")
+        }
+        args.push(range.clone())
+        args.push("--")
+        let names = git(repo,args) ?? return error
+        let id = ""
+        let header = true
+        for field in names.split("\u{0}") {
+            if field.is_empty() { header = true
+                continue }
+            if header && mesh_oid(field) { id = field.clone()
+                header = false
+                continue }
+            let name = if header && field.starts_with("\n") { field[1..field.len()].clone() } else { field.clone() }
+            header = false
+            if !contents {
+                if private_path(name) { return "Private file $name in $id" }
+                continue
+            }
+            let reason = screen_file(repo,id,false,name,allow)
+            if !reason.is_empty() { return reason }
+        }
+    }
+    ""
+}
+
+pub fn mesh_untracked(repo: Repo) -> Vec<str> needs { std.sys.Process } {
+    let paths = git(repo,["ls-files","--others","--exclude-standard","-z"]) ?? return ["Too many untracked files to list"]
+    paths.split("\u{0}").filter { p => !p.is_empty() }
+}
+
+pub fn mesh_export(repo: Repo,base: str,changes: bool) -> Result<Transfer,str> needs { std.sys.Fs,std.sys.Process } {
+    let top = head(repo)
+    if !mesh_oid(top) || !is_checkout(repo) { return .Err("The main source must be a Git checkout with a commit") }
+    if !base.is_empty() && mesh_base(repo,base)!=base { return .Err("The project histories differ") }
+    let reason = screen_history(repo,top,base)
+    if !reason.is_empty() { return .Err(reason) }
+    let x = match tracked_transfer(repo,.Some(base.clone()),changes) {
+        .Ok(value) => value
+        .Err(why) => return .Err(why)
+    }
+    if x.head_oid!=top || head(repo)!=top { return .Err("The checkout changed during transfer") }
+    x.branch = ""
+    if x.bundle.len()+x.patch.len()>11184812 { return .Err("The Git transfer exceeds 8 MiB") }
+    .Ok(x)
+}
+
+pub fn mesh_init(repo: Repo) -> bool needs { std.sys.Process } {
+    git(repo,["init","--template=","-q","-b","main"]).is_some()
+}
+
+pub fn mesh_checkout(repo: Repo,top: str) -> bool needs { std.sys.Process } {
+    mesh_oid(top) && arrival(repo,["checkout","--no-overwrite-ignore","-b","main",top.clone()]).is_some()
+}
+
+// Import objects only. Never fetch a remote refspec or move an existing branch.
+pub fn mesh_return(repo: Repo,x: Transfer,task: str) -> Option<str> needs { std.sys.Process,std.sys.Fs } {
+    if !mesh_oid(x.base) || !mesh_oid(x.head_oid) || !std.enc.is_lower_hex(task) || task.len()!=32 || x.bundle.is_empty()
+        || !x.patch.is_empty() || x.bundle.len()>11184812 || !is_checkout(repo) { return .None }
+    let dir = provide { std.sys.Env.Empty } { std.r#test.TempDir.with_prefix("returned") ?? return .None }
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = "${dir.path()}/bundle"
+    let bytes = std.enc.base64_decode_vec(x.bundle,.Standard) ?? return .None
+    if (try std.sys.Fs.write(path,bytes)).is_err() || !checked_fetch(repo,path,x.head_oid)
+        || git(repo,["merge-base","--is-ancestor",x.base.clone(),x.head_oid.clone()]).is_none() { return .None }
+    let branch = "flesh/mesh-$task-${x.head_oid[0..12]}"
+    let key = "refs/heads/$branch"
+    if git(repo,["update-ref",key.clone(),x.head_oid.clone(),""]).is_none()
+        && (git(repo,["rev-parse","--verify",key]) ?? "").trim()!=x.head_oid { return .None }
+    .Some(branch)
+}
+
+// A receiving checkout may have advanced independently. Compare a bounded
+// window of commit ids without changing either checkout or exchanging refs.
+pub fn mesh_recent(repo: Repo) -> Vec<str> needs { std.sys.Process } {
+    (git(repo,["rev-list","--max-count=512","HEAD"]) ?? "").lines()
+}
+
+pub fn mesh_common(repo: Repo,remote: Vec<str>) -> str needs { std.sys.Process } {
+    let own = mesh_recent(repo)
+    for id in remote {
+        if mesh_oid(id) && own.contains(id) { return id.clone() }
+    }
+    ""
+}

@@ -37,6 +37,8 @@ struct TaskWire {
     details: str = ""
     /// What the agents it started there are doing
     below: flesh.agents.WorkBelow = flesh.agents.WorkBelow {}
+    isolated_copy: bool = false
+    commits: Option<flesh.gitops.Transfer> = .None
     files: Vec<TransferFile> = []
     citations: Vec<flesh.agents.CitationRef> = []
     /// Who wrote a message, for the chat on the sending machine
@@ -50,7 +52,7 @@ fn task_event_status(prev: i64,next: i64) -> u16 {
 fn task_snapshot(o: flesh.agents.Orchestrator,row: RemoteTask) -> Option<TaskWire> {
     let i = flesh.agents.find_agent_idx(o.subagents,row.agent) ?? return .None
     let n = o.subagents[i]
-    let w = TaskWire { task_id: row.id.clone(),status: n.status.clone(),summary: n.result_summary.clone(),details: flesh.agents.truncate_str_safe(n.result_details,131072) }
+    let w = TaskWire { task_id: row.id.clone(),status: n.status.clone(),summary: flesh.agents.truncate_str_safe(n.result_summary,16384),details: flesh.agents.truncate_str_safe(n.result_details,131072) }
     if n.status!="running" && !n.message_queue.is_empty() { w.status = "queued" }
     w.below = flesh.agents.work_below_agent(o.subagents,o.user_prompts,n.id)
     for p in o.user_prompts {
@@ -107,12 +109,23 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         let project = if proxy { w.project_id.clone() } else { w.remote_project_id.clone() }
         let .Some(p) = flesh.store.Project.find(project)? else { return db_error(404,"unknown project") }
         if p.archived_at.is_some() || w.task.is_empty() || w.task.len()>262144 { return db_error(400,"invalid project or task") }
+        let isolated = ""
+        if w.isolated_copy {
+            if proxy {
+                keep_copy(peer,id,ProjectCopy { project: project.clone(),root: c.session.clone(),path: "",top: c.event.clone() })?
+            } else {
+                let .Some(copy) = project_copy(peer,id)? else { return db_error(409,"Project setup incomplete") }
+                if copy.project!=project || copy.root!=p.path { return db_error(409,"Project changed during setup") }
+                isolated = copy.path.clone()
+            }
+        }
         let files: Vec<flesh.agents.AttachmentRef> = w.files.map { f => f.attachment.clone() }
         if !proxy {
             files = match store_task_files(w.files,state) { .Ok(list) => list
                 .Err(reason) => return db_error(400,reason) }
         }
         let result = std.sync.Shared.with_mutex(state,{ mut o =>
+            if !(o.projects.any { prof => prof.id==project && prof.path==p.path }) { return "" }
             let spawn = flesh.agents.SpawnAgentReq { attachments: files.clone(),task: w.task.clone(),project: project.clone(),name: w.name.clone(),
                 harness: if proxy { "" } else { w.harness.clone() },model: w.model.clone(),effort: w.effort.clone(),
                 permission_mode: w.permission_mode.clone(),parent_id: if proxy { c.run.clone() } else { "" } }
@@ -128,6 +141,10 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
             } else {
                 let i = o.subagents.len()-1
                 o.subagents[i].remote_origin = peer.clone()
+                if !isolated.is_empty() {
+                    o.subagents[i].isolation = "worktree"
+                    o.subagents[i].worktree_path = isolated.clone()
+                }
             }
             flesh.agents.save_agents_disk(o.home_dir,o.subagents)
             node.id.clone()
@@ -177,7 +194,7 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
             if flesh.agents.find_agent_idx(o.subagents,row.agent) is .Some(i) {
                 if w.status!="running" { o.subagents[i].started_unix = 0 } else if o.subagents[i].started_unix==0 { o.subagents[i].started_unix = (now/1000).to_u64() }
                 o.subagents[i].below = w.below
-                if w.status=="archived" && row.state!="archived" {
+                if w.status=="archived" && (row.state!="archived" || w.summary!=row.detail) {
                     let _ = flesh.agents.orchestrator_return_result(mut o,flesh.agents.ReturnResultReq {
                         agent_id: row.agent.clone(),summary: w.summary.clone(),details: w.details.clone() })
                 } else if w.status=="failed" && row.state!="failed" {
@@ -268,6 +285,7 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
     if rid==171 { return Store.call(DbCommand { op: "remote_list" }) }
     let home = std.sync.Shared.with_mutex(state,{ o => o.home_dir.clone() })
     let raw = flesh.a2ui.json_encode_val(args)
+    if rid==177 && arg(args,"action").starts_with("project-") { return receive_project(peer,home,env,raw) }
     if rid==177 { return receive_handoff(peer,home,env,raw) }
     if rid==178 {
         let target = arg(args,"environment_id")
@@ -289,8 +307,10 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
         let (rank,found) = std.sync.Shared.with_mutex(mesh,{ m =>
             (flesh.mesh.mesh_access_rank(flesh.mesh.mesh_link_access(m,local,target)),flesh.mesh.mesh_find_stored_peer(m,target)) })
         let .Some(sp) = found else { return db_error(404,"unknown environment") }
-        if rank<5 { return db_error(403,"full access link required") }
-        if rid==176 { return send_handoff(local,sp,args,env,home,caller) }
+        if rank<5 { return db_error(403,"${sp.peer.hostname} requires Full access to start agents or set up projects") }
+        if rid==176 { return send_handoff(state,local,sp,args,env,home,caller) }
+        if sp.peer.status=="offline" && arg(args,"remote_project_id").is_empty() && arg(args,"action").is_empty() { return db_error(502,"${sp.peer.hostname} is offline") }
+        if arg(args,"remote_project_id").is_empty() && arg(args,"action").is_empty() && !sp.caps.contains("projects1") { return db_error(409,"Update FLESH on ${sp.peer.hostname} first") }
         if !sp.caps.contains("tasks1") { return db_error(409,"peer lacks tasks1") }
         let w = std.json.decode<TaskWire>(raw) ?? return db_error(400,"invalid task")
         if !w.task_id.is_empty() && !w.action.is_empty() {
@@ -309,7 +329,22 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
             w.permission_mode = flesh.agents.clamp_permission_mode(w.permission_mode,caller.effective_permission_mode)
         }
         if w.project_id.is_empty() { w.project_id = std.sync.Shared.with_mutex(state,{ o => flesh.agents.orchestrator_active_profile(o).id }) }
-        if w.remote_project_id.is_empty() { w.remote_project_id = w.project_id.clone() }
+        if w.remote_project_id.is_empty() {
+            if caller.run_id!=0 && caller.effective_permission_mode!="full-access" { return db_error(403,"Sharing a project requires full access") }
+            if w.task.trim().is_empty() || w.task.len()>262144 { return db_error(400,"Invalid agent task") }
+            let ready = prepare_project(state,local,sp,env,ProjectPacket { action: "",id: w.task_id.clone(),project_id: w.project_id.clone() })
+            if ready.status!=200 { return ready }
+            let (provider,model,effort) = project_defaults(state,w.project_id,w.harness)
+            w.harness = provider
+            if w.model.is_empty() { w.model = model }
+            if w.effort.is_empty() { w.effort = effort }
+            w.remote_project_id = w.project_id.clone()
+            w.isolated_copy = true
+            w.task.push(ready.data)
+            let started = Store.call(DbCommand { op: "remote_new",scope_id: target,payload: std.json.encode(w),run: caller.agent_id.clone(),
+                thread: caller.thread_id.clone(),session: ready.root.clone(),event: ready.run.clone() })
+            return local_files(started,flesh.gitops.Repo { root: ready.root.clone(),env: env.clone() })
+        }
         // An unreachable peer still gets the task later. A reachable one can name its projects now.
         if sp.peer.status!="offline" && peer_projects(local,sp) is .Some(projects) {
             if unknown_project(sp.peer.hostname,w.remote_project_id,projects) is .Some(error) { return db_error(404,error) }
@@ -321,7 +356,30 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
         for f in sent.files { if !is_whole(f) { return db_error(400,"${f.attachment.name} was damaged on the way") } }
     }
     let op = if rid==173 { "remote_submit" } else if rid==174 { "remote_control" } else { "remote_event" }
+    let returned = ""
+    if rid==175 {
+        let w = std.json.decode<TaskWire>(raw) ?? return db_error(400,"Invalid event")
+        // The extra request budget is exclusively for the Git attachment.
+        // Count unknown fields too, before either importing or touching state.
+        if raw.len()>1048576 {
+            if w.commits.is_none() || flesh.a2ui.json_encode_val(flesh.a2ui.json_obj_set(args.clone(),"commits",.Null)).len()>1048576 {
+                return db_error(413,"Task report exceeds 1 MiB without commits")
+            }
+        }
+        w.summary = flesh.agents.truncate_str_safe(w.summary,16384)
+        w.details = flesh.agents.truncate_str_safe(w.details,131072)
+        if w.commits.is_some() {
+            let full = std.sync.Shared.with_mutex(mesh,{ m =>
+                flesh.mesh.mesh_access_rank(flesh.mesh.mesh_link_access(m,local,peer))>=5 })
+            if full { returned = receive_commits(peer,env,mut w) } else {
+                w.commits = .None
+                w.summary.push("\nCommits stayed on the other machine. Full access is required.")
+            }
+        }
+        raw = std.json.encode(w)
+    }
     let out = Store.call(DbCommand { op,scope_id: peer.clone(),payload: raw })
+    if out.status==200 && !returned.is_empty() { out.json = "{\"returned_head\":${std.json.encode(returned)}}" }
     if out.status==200 { let _ = wakeup.try_send(if rid==175 { 1u64 } else { 2u64 }) }
     out
 }

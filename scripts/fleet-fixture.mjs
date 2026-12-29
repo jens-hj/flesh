@@ -6,7 +6,7 @@ export function machines(count = 9, linked = true) {
     fingerprint: '0123456789abcdef'.repeat(4), pubkey_b64: '', os_arch: 'macOS / arm64',
     transport: i ? 'Tailscale' : 'LAN', status: !i ? 'in_use' : i % 2 ? 'offline' : 'standby',
     version: i ? '0.1.1' : '0.1.2', available_agents: ['Claude Code', 'Codex', 'OpenCode', 'Antigravity'],
-    is_local: !i, links_out: linked && i % 2 === 0 && i < count - 2 ? 1 : 0,
+    projects_ready: i === 2, is_local: !i, links_out: linked && i % 2 === 0 && i < count - 2 ? 1 : 0,
   }))
   const links = peers.filter(p => p.links_out).map((p, i) => ({
     from_id: p.machine_id, to_id: peers[2*i+2].machine_id,
