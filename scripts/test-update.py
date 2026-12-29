@@ -193,6 +193,14 @@ class Update(unittest.TestCase):
         if (self.home / "calls").exists():
             self.assertNotIn("restart", (self.home / "calls").read_text())
 
+    def test_managed_bad_checksum(self):
+        old = self.holder()
+        (self.home / "flesh-2.0.0-linux-x86_64.tar.gz").write_bytes(b"damaged")
+        output = self.invoke("update", "--managed", "--version", "2.0.0", success=False)
+        self.assertIn("unchanged and running", output)
+        self.assertIsNone(old.poll())
+        self.assertFalse(list(self.marker.parent.glob(".rollback.*")))
+
     def test_success(self):
         self.assertIn("updated to v2.0.0", self.invoke("update"))
         self.assertEqual(self.marker.read_text().strip(), "2.0.0")

@@ -14,43 +14,75 @@ case ${0##*/} in
   flock)
     if [[ -n $FLESH_RUN_TOKEN && $1 == /tmp/flesh-heavy.lock && $# -ge 2 && $2 != -* ]]; then
       shift
-      exec "$dir/flesh" heavy -- "$@"
+      exec "$dir/flesh" heavy --gb 65536 -- "$@"
     fi
     PATH=$plain_path exec flock "$@" ;;
 esac
 if [[ $1 != heavy ]]; then PATH=$plain_path exec flesh "$@"; fi
 shift
 gb=4
-if [[ $1 == --gb ]]; then gb=$2; shift 2; fi
+explicit=0
+if [[ $1 == --gb ]]; then explicit=1; gb=$2; shift 2; fi
 if [[ $1 == -- ]]; then shift; fi
 if [[ ! $gb =~ ^[1-9][0-9]{0,4}$ || $gb -gt 65536 || $# == 0 ]]; then
   echo 'usage: flesh heavy [--gb N] -- command [args...]' >&2
   exit 64
 fi
-# Fast path survives PID namespaces. Independent commands started by the
-# same harness never inherit this variable from one another.
-if [[ -n $FLESH_HEAVY_TURN || -z $FLESH_RUN_TOKEN ]]; then exec "$@"; fi
-# A caller using the old absolute flock binary may already own the lock.
-# Never wait inside it. The PATH shim above translates ordinary legacy calls.
-if [[ -e /tmp/flesh-heavy.lock ]]; then
-  for fd in /proc/$$/fd/*; do
-    if [[ $fd -ef /tmp/flesh-heavy.lock ]]; then export FLESH_HEAVY_TURN=$$; exec "$@"; fi
-  done
-fi
-if [[ ! $FLESH_DAEMON_URL =~ ^http://127\.0\.0\.1:[0-9]+$ ]]; then
-  echo 'FLESH build queue unavailable. Running directly.' >&2
+request() {
+  printf 'Authorization: Bearer %s\n' "$FLESH_RUN_TOKEN" |
+    curl -q --noproxy '*' -s --max-time 3 -H @- -H 'Content-Type: application/json' \
+      -d "{\"op\":\"$1\",\"pid\":$leader,\"key\":$key,\"gb\":$gb,\"ancestors\":[$parents]}" \
+      -w ' %{http_code}' "$FLESH_DAEMON_URL/heavy"
+}
+leader=$$
+if [[ -z $FLESH_RUN_TOKEN ]]; then exec "$@"; fi
+# A larger explicit estimate can restrict further admissions, never wait on
+# the enclosing command. The reservation stays at the peak until it ends.
+if [[ -n $FLESH_HEAVY_TURN ]]; then
+  if (( explicit )) && [[ $FLESH_DAEMON_URL =~ ^http://127\.0\.0\.1:[0-9]+$ && $FLESH_HEAVY_TURN =~ ^([0-9]+)-([0-9]+)$ ]]; then
+    leader=${BASH_REMATCH[1]}; key=${BASH_REMATCH[2]}; parents=
+    request grow >/dev/null
+  fi
   exec "$@"
 fi
+# A shared kernel lock lets admitted jobs coexist, but keeps legacy exclusive
+# users out. An offline command takes the same lock exclusively. Do not retain
+# an exclusive fallback lock while polling a daemon that may have come back.
+lock=/tmp/flesh-heavy.lock
+for fd in /proc/$$/fd/*; do
+  if [[ -e $lock && $fd -ef $lock ]]; then export FLESH_HEAVY_TURN=$$; exec "$@"; fi
+done
+bridge=
+take_lock() {
+  if [[ -d /proc/self ]]; then
+    exec {bridge}>>"$lock" || exit 1
+    while :; do
+      PATH=$plain_path flock "$1" -w 10 -E 75 "$bridge" && break
+      [[ $? == 75 ]] || exit 1
+      # flock reports errors separately from a lock timeout.
+      echo 'Waiting for an earlier local build. Keep this session open or extend the timeout.' >&2
+    done
+  fi
+}
+offline() {
+  trap - EXIT
+  echo 'FLESH build queue unavailable. Waiting for the local build lock.' >&2
+  export FLESH_HEAVY_TURN=$$
+  if [[ ! -d /proc/self ]]; then
+    exec /usr/bin/perl -MFcntl=:flock -e '
+      open(my $f, ">>", shift) or die $!;
+      flock($f, LOCK_EX) or die $!;
+      $^F = fileno($f); fcntl($f, Fcntl::F_SETFD(), 0) or die $!;
+      exec {$ARGV[0]} @ARGV or die $!' "$dir/offline.lock" "$@"
+  fi
+  take_lock -x
+  exec "$@"
+}
+if [[ ! $FLESH_DAEMON_URL =~ ^http://127\.0\.0\.1:[0-9]+$ ]]; then offline "$@"; fi
 # If a script filtered the environment, identify the enclosing turn by
 # ancestry. Only numeric process IDs go over the wire, never argv.
 parents=$(ps -A -o pid= -o ppid= | awk -v p="$$" '{a[$1]=$2} END{for(i=0;i<256 && a[p]>1;i++){p=a[p];printf "%s%d",i?",":"",p}}')
 key=$((RANDOM * 32768 + RANDOM + 1))
-request() {
-  printf 'Authorization: Bearer %s\n' "$FLESH_RUN_TOKEN" |
-    curl -q --noproxy '*' -s --max-time 3 -H @- -H 'Content-Type: application/json' \
-      -d "{\"op\":\"$1\",\"pid\":$$,\"key\":$key,\"gb\":$gb,\"ancestors\":[$parents]}" \
-      -w ' %{http_code}' "$FLESH_DAEMON_URL/heavy"
-}
 # The command replaces this shell, keeping its stdin, signals and exit status.
 # Its descendants inherit the writer. Wait for the last one, even if the
 # command itself is killed. Some programs close extra descriptors on launch.
@@ -60,37 +92,53 @@ monitor() {
   unset FLESH_HEAVY_TURN
   # Local proof for a replacement daemon, even after the run token is revoked.
   # Never follow an existing file or store a bearer in it.
-  pulse="$dir/turn-${FLESH_DAEMON_URL##*:}-$$-$key-$gb-${BASHPID:-0}"
+  guard=${BASHPID:-$(sh -c 'echo "$PPID"')}
+  pulse="$dir/turn-${FLESH_DAEMON_URL##*:}-$$-$key-$gb-$guard"
   umask 077
   if ! (set -C; : > "$pulse"); then pulse=; fi
+  if [[ -n $pulse ]]; then rm -f -- "$dir/wait-${FLESH_DAEMON_URL##*:}-$$-$key-$gb"; fi
   while :; do
     IFS= read -r -t 2
     rc=$?
-    if (( rc == 1 )); then
-      # Python and Node commonly close the pipe when starting a child. On
-      # Linux check for the inherited turn too, even after reparenting.
-      if ! kill -0 "$$" 2>/dev/null; then
-        [[ -d /proc/self ]] && pgrep -u "$UID" --env "FLESH_HEAVY_TURN=$$-$key" >/dev/null 2>&1 || break
+    if ! kill -0 "$$" 2>/dev/null; then
+      if [[ -d /proc/self ]]; then
+        # Children may close all extra descriptors. A new session, however,
+        # belongs to a detached service and must not reserve memory forever.
+        pgrep -u "$UID" -s "$session" --env "FLESH_HEAVY_TURN=$$-$key" >/dev/null 2>&1 || break
+      elif (( rc == 1 )); then break
       fi
-      sleep 1
     fi
-    if [[ -n $pulse ]]; then touch -h "$pulse"; else request live; fi
+    if (( rc == 1 )); then sleep 1; fi
+    if [[ -z $pulse ]]; then request live; fi
   done
+  if [[ -n $bridge ]]; then PATH=$plain_path flock -u "$bridge"; fi
   if [[ -n $pulse ]]; then rm -f -- "$pulse"; fi
   request done
 }
 # Cancellation while waiting should not cost the next command a polling interval.
 trap 'request done >/dev/null' EXIT
 next=0
+waiting=0
+unavailable=-1
 while :; do
   reply=$(request ask)
+  status=$?
   case $reply in
     'go 200')
+      take_lock -s
+      session=$(ps -p "$$" -o sid= | tr -d ' ')
       export FLESH_HEAVY_TURN=$$-$key
-      exec 9> >(monitor >/dev/null 2>&1)
+      # The short-lived process substitution forks the real reader, so a
+      # command using wait(-1) cannot wait on its own monitor.
+      if (( BASH_VERSINFO[0] >= 4 )); then
+        exec {writer}> >(monitor <&0 >/dev/null 2>&1 &)
+      else
+        exec 9> >(monitor <&0 >/dev/null 2>&1 &)
+      fi
       exec "$@" ;;
     'nested 200') export FLESH_HEAVY_TURN=$$; exec "$@" ;;
     Waiting*' 200')
+      waiting=1; unavailable=-1
       if (( SECONDS >= next )); then
         echo "${reply% 200} ($SECONDS s). Keep this session open or extend the timeout." >&2
         next=$((SECONDS+10))
@@ -99,9 +147,16 @@ while :; do
     *' 401'|*' 403'|'gone 200')
       echo 'FLESH denied this build request. The agent run may have ended.' >&2
       exit 77 ;;
-    *) echo 'FLESH build queue unavailable. Running directly.' >&2
-       export FLESH_HEAVY_TURN=$$
-       exec "$@" ;;
+    *)
+      if (( unavailable < 0 )); then unavailable=$SECONDS; fi
+      # curl 7 is connection refused. A timeout is a busy daemon, never
+      # permission to run. Existing waiters survive a deploy or restart.
+      if (( status == 7 && (!waiting || SECONDS - unavailable >= 180) )); then offline "$@"; fi
+      if (( SECONDS >= next )); then
+        echo 'Waiting for the FLESH build queue to reconnect. Keep this session open or extend the timeout.' >&2
+        next=$((SECONDS+10))
+      fi
+      sleep 1 ;;
   esac
 done
 "#
