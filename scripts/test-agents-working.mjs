@@ -248,9 +248,16 @@ for (const w of [400, 790, 1300]) {
 
 // A goal that an error stopped says so and starts again; before and after it is pursued
 for (const [w, h] of [[1300, 860], [400, 820], [267, 547]]) {
-  const page = await openPage(wasm, w, h), what = `a goal, ${w} px`, texts = () => page.draw().runs.filter(r => w >= 780 || !r.cut).map(r => r.text)
+  const page = await openPage(wasm, w, h), what = `a goal, ${w} px`, texts = () => page.draw().runs.filter(r => !r.cut).map(r => r.text)
   const show = status => page.send('flesh_apply_snapshot', snap({ goals: [{ project_id: 'alpha', text: 'ship it', active: true, iteration: 3, status }] }))
   show('pursuing')
+  if (w === 1300) {
+    const { runs } = page.draw()
+    const head = runs.find(r => r.text === 'Pursuing goal · #3')
+    const goal = runs.find(r => r.text === 'ship it')
+    const gap = goal?.x - (head?.x + head?.w)
+    say(gap >= 0 && gap <= 20, `${what}: gap after short heading is ${gap} px`)
+  }
   say(texts().includes('Pursuing goal · #3') && !names(page).includes('Try again'), `${what}: while it goes on`)
   show('failed')
   const said = texts(), again = control(page.draw(), 'Try again'), clear = control(page.draw(), /^Clear/)
