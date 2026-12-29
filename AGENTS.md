@@ -139,7 +139,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   - An overlay that spans an element must have `blocks_input: false`, or the hover that shows it ends at once. Nested elements all hear the mouse, innermost first (`component_inside`).
   - In Edit Mode, hover (desktop) or tap (mobile) reveals 4 edge-snapped vector icon buttons: **Lock** (hard-protected in prompt + runtime), **Like** (keep & polish only), **Change** (inserts `@ui[surface:comp] ` into composer; bare ref lets agent decide), **Remove** (instant discard via `POST /api/ui/remove`).
   - Always inject `store_summarize_for_prompt` via `a2ui_system_prompt_with_state` and apply agent updates through `store_apply_with_curation` so agents make targeted edits and cannot drop locked/liked subtrees.
-- **Autocomplete:** Typing `/`, `/model `, `/agent `, `/skill:`, `$`, or `@` opens inline suggestions (`compute_autocomplete`) with `ArrowUp`/`ArrowDown`/`Tab`/`Escape` wired via `v.on_key` + `flesh_has_autocomplete`.
+- **Autocomplete:** While suggestions are open, plain Enter and Tab take the selected item. Up and Down wrap, Escape dismisses. The web textarea owns focus, so route these keys through `flesh_completion_key` before submit. Keep Shift+Enter and Ctrl/Cmd+Enter unchanged. Test with `node scripts/test-completion.mjs <daemon> <web-root>`.
 - **Phone / Mobile (`v.width() < 780.0f32`):**
   - Collapses sidebar into hamburger drawer, collapses multi-column A2UI `Grid`s to 1 column, wraps 3+ button `Row`s into 2-column grids, switches Settings to top tabs and Environments to List view, shows `+Queue` next to `Steer` when running, supports 1-finger touch-drag scrolling (`host.js`), `visualViewport` keyboard resize, and tap-to-inspect Edit Mode (no `Leave` clear on mobile).
 

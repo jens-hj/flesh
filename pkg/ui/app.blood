@@ -473,6 +473,9 @@ pub struct FleshState {
     pub quote_seq: u64 = 0
     /// The last change to the text by the app is one that undo in the web page takes back
     pub prompt_keep_undo: bool = false
+    // Text to the right of the web caret. Native editors complete at the end.
+    pub ac_tail: str = ""
+    pub ac_inserted: bool = false
     pub ac_selected: u64 = 0
     pub ac_dismissed: bool = false
     pub submit_morph_t: f32 = 0.0
@@ -859,11 +862,46 @@ pub fn prompt_current_text(s: FleshState) -> str {
     }
 }
 
+/// Ignore only complete, numbered inline tags before a leading command.
+pub fn command_start(text: str) -> u64 {
+    let b = std.bytes.of_str(text)
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8 { i += 1u64; continue }
+        if b[i] != 91u8 { break }
+        let rest = text[i..text.len()]
+        let n = if rest.starts_with("[QTE #") || rest.starts_with("[IMG #") { 6u64 } else if rest.starts_with("[FILE #") { 7u64 } else { break }
+        let j = i + n
+        while j < b.len() && b[j] >= 48u8 && b[j] <= 57u8 { j += 1u64 }
+        if j == i + n || j >= b.len() || b[j] != 93u8 { break }
+        i = j + 1u64
+    }
+    if i < b.len() && b[i] == 47u8 { i } else { 0u64 }
+}
+
+pub fn completion_items(s: FleshState) -> Vec<flesh.agents.AutocompleteItem> {
+    if s.ac_dismissed { return [] }
+    let text = prompt_current_text(s)
+    let end = if text.ends_with(s.ac_tail) { text.len() - s.ac_tail.len() } else { text.len() }
+    let head = text[0..end]
+    let start = command_start(head)
+    let items = flesh.agents.compute_autocomplete_with_providers(
+        head[start..end], s.orch.active_agent, s.orch.settings, s.orch.skills, s.orch.store,
+        s.orch.subagents, flesh.agents.orchestrator_active_profile(s.orch).path, s.orch.provider_states, s.orch.active_provider_id,
+    )
+    if start > 0u64 {
+        for item in mut items { item.insert_text = "${head[0..start]}${item.insert_text}" }
+    }
+    items
+}
+
 pub fn prompt_set_programmatic(mut s: FleshState, text: str) {
     s.prompt_text = text.clone()
     s.prompt_field.set(text)
     s.prompt_rev += 1u64
     s.prompt_keep_undo = false
+    s.ac_tail = ""
+    s.ac_inserted = false
     if text.is_empty() {
         s.prompt_height = 38.0f32
     }
@@ -5586,23 +5624,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     }
 
                     // Context-aware Autocomplete Popover (smooth animated open/close using cached items during exit)
-                    let active_proj_path = flesh.agents.orchestrator_active_profile(s.orch).path
-                    let ac_items = if s.ac_dismissed {
-                        let empty_ac: Vec<flesh.agents.AutocompleteItem> = []
-                        empty_ac
-                    } else {
-                        flesh.agents.compute_autocomplete_with_providers(
-                            prompt_current_text(s),
-                            s.orch.active_agent,
-                            s.orch.settings,
-                            s.orch.skills,
-                            s.orch.store,
-                            s.orch.subagents,
-                            active_proj_path,
-                            s.orch.provider_states,
-                            s.orch.active_provider_id,
-                        )
-                    }
+                    let ac_items = completion_items(s)
                     let ac_sel = if ac_items.is_empty() {
                         0u64
                     } else if s.ac_selected < ac_items.len() {
@@ -5613,7 +5635,10 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     let ac_render_items = if !ac_items.is_empty() { ac_items.clone() } else { s.ac_last_items.clone() }
                     if !ac_items.is_empty() || (s.ac_anim_t > 0.006f32 && !ac_render_items.is_empty()) {
                         let ac_t = if !ac_items.is_empty() && s.ac_anim_t < 0.04f32 { 0.04f32 } else { s.ac_anim_t }
-                        let ac_h = 38.0f32 + ac_render_items.len().to_f32() * 31.0f32
+                        let rows = if v.height() < 450.0f32 { 3u64 } else if v.height() < 580.0f32 { 5u64 } else { 8u64 }
+                        let first = if ac_sel >= rows { ac_sel + 1u64 - rows } else { 0u64 }
+                        let last = std.num.min(first + rows, ac_render_items.len())
+                        let ac_h = 38.0f32 + (last - first).to_f32() * 31.0f32
                         popup_reveal(mut v, "ac_rev", SUGGEST_SLOT, ac_t, !ac_items.is_empty(), ac_h) { mut v, alpha =>
                             let ac_box_st = v.style(ui.Style {
                                 bg: .Some(ui.Color.with_alpha(th.bg_elevated, alpha))
@@ -5625,33 +5650,36 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             v.col("ac_popup", ui.Box { gap: 4.0, style: ac_box_st }) { mut v =>
                                 v.row("ac_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                                     v.text("ac_t", "SUGGESTIONS (${ac_render_items.len()})", sec_st)
-                                    v.text("ac_h", "↑↓ navigate · Tab / click insert · Esc close", muted_st)
+                                    v.text("ac_h", "↑↓ move · Enter / Tab insert · Esc close", muted_st)
                                 }
-                                for ai in 0..ac_render_items.len() {
-                                    let item = ac_render_items[ai].clone()
-                                    let is_sel = ai == ac_sel
-                                    let row_st = v.style(ui.Style {
-                                        bg: .Some(if is_sel { th.bg_selected } else { th.bg_elevated })
-                                        hover_bg: .Some(th.bg_selected)
-                                        border: .Some(if is_sel { th.border_primary } else { ui.Color.with_alpha(th.border, 0.0f32) })
-                                        border_w: 1.0
-                                        radius: 7.0
-                                        pad: ui.Insets.xy(8.0, 5.0)
-                                    })
-                                    let badge_tone = match item.kind {
-                                        "SKILL" => "accent"
-                                        "MODEL" => "bone"
-                                        "AGENT" => "ok"
-                                        "UI" => "bone"
-                                        _ => "muted"
-                                    }
-                                    v.row_ix(ai, ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0, style: row_st }) { mut v =>
-                                        v.on_click(Msg.AutocompleteAccept(ai))
-                                        v.row("ac_l", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                                            flesh_badge(mut v, th, "ac_k", item.kind, badge_tone)
-                                            v.text("ac_d", item.display, body_st)
+                                // Start a fresh scroll position when the keyboard moves the selection.
+                                v.scroll("choices_$ac_sel", ui.Box { w: .Fill, h: .Hug, max_h: rows.to_f32() * 31.0f32, gap: 4.0 }) { mut v =>
+                                    for ai in first..ac_render_items.len() {
+                                        let item = ac_render_items[ai].clone()
+                                        let is_sel = ai == ac_sel
+                                        let row_st = v.style(ui.Style {
+                                            bg: .Some(if is_sel { th.bg_selected } else { th.bg_elevated })
+                                            hover_bg: .Some(th.bg_selected)
+                                            border: .Some(if is_sel { th.border_primary } else { ui.Color.with_alpha(th.border, 0.0f32) })
+                                            border_w: 1.0
+                                            radius: 7.0
+                                            pad: ui.Insets.xy(8.0, 5.0)
+                                        })
+                                        let badge_tone = match item.kind {
+                                            "SKILL" => "accent"
+                                            "MODEL" => "bone"
+                                            "AGENT" => "ok"
+                                            "UI" => "bone"
+                                            _ => "muted"
                                         }
-                                        v.text("ac_det", item.detail, muted_st)
+                                        v.row_ix(ai, ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0, style: row_st }) { mut v =>
+                                            v.on_click(Msg.AutocompleteAccept(ai))
+                                            v.row("ac_l", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                                flesh_badge(mut v, th, "ac_k", item.kind, badge_tone)
+                                                v.text("ac_d", item.display, body_st)
+                                            }
+                                            v.text("ac_det", item.detail, muted_st)
+                                        }
                                     }
                                 }
                             }
@@ -5845,8 +5873,10 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             v.on_key(ui.KeyIn.Down, ui.Mods {}, Msg.AutocompleteNext)
                             v.on_key(ui.KeyIn.Tab, ui.Mods {}, Msg.AutocompleteAccept(ac_sel))
                             v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.AutocompleteDismiss)
+                            v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.AutocompleteAccept(ac_sel))
+                        } else {
+                            v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.SubmitSteer)
                         }
-                        v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.SubmitSteer)
                         v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, Msg.SubmitQueue)
                         v.key(ui.KeyIn.Enter, ui.Mods { ctrl: true }, Msg.SubmitQueue)
 
@@ -7246,23 +7276,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                 s.radial_open_t = 0.0f32
                 s.radial_sub_t = 0.0f32
             } else {
-                let ap = flesh.agents.orchestrator_active_profile(s.orch).path
-                let ac = if s.ac_dismissed {
-                    let e: Vec<flesh.agents.AutocompleteItem> = []
-                    e
-                } else {
-                    flesh.agents.compute_autocomplete_with_providers(
-                        prompt_current_text(s),
-                        s.orch.active_agent,
-                        s.orch.settings,
-                        s.orch.skills,
-                        s.orch.store,
-                        s.orch.subagents,
-                        ap,
-                        s.orch.provider_states,
-                        s.orch.active_provider_id,
-                    )
-                }
+                let ac = completion_items(s)
                 if !ac.is_empty() {
                     s.ac_dismissed = true
                 } else if s.perm_slider_open {
@@ -8142,58 +8156,37 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.status_banner = "Cleared citations"
         }
         Msg.AutocompleteNext => {
-            let ap = flesh.agents.orchestrator_active_profile(s.orch).path
-            let items = flesh.agents.compute_autocomplete_with_providers(
-                prompt_current_text(s),
-                s.orch.active_agent,
-                s.orch.settings,
-                s.orch.skills,
-                s.orch.store,
-                s.orch.subagents,
-                ap,
-                s.orch.provider_states,
-                s.orch.active_provider_id,
-            )
+            let items = completion_items(s)
             if !items.is_empty() {
                 s.ac_selected = (s.ac_selected + 1u64) % items.len()
             }
         }
         Msg.AutocompletePrev => {
-            let ap = flesh.agents.orchestrator_active_profile(s.orch).path
-            let items = flesh.agents.compute_autocomplete_with_providers(
-                prompt_current_text(s),
-                s.orch.active_agent,
-                s.orch.settings,
-                s.orch.skills,
-                s.orch.store,
-                s.orch.subagents,
-                ap,
-                s.orch.provider_states,
-                s.orch.active_provider_id,
-            )
+            let items = completion_items(s)
             if !items.is_empty() {
                 s.ac_selected = if s.ac_selected == 0u64 { items.len() - 1u64 } else { s.ac_selected - 1u64 }
             }
         }
         Msg.AutocompleteAccept(idx) => {
-            let ap = flesh.agents.orchestrator_active_profile(s.orch).path
-            let items = flesh.agents.compute_autocomplete_with_providers(
-                prompt_current_text(s),
-                s.orch.active_agent,
-                s.orch.settings,
-                s.orch.skills,
-                s.orch.store,
-                s.orch.subagents,
-                ap,
-                s.orch.provider_states,
-                s.orch.active_provider_id,
-            )
+            let items = completion_items(s)
             if idx < items.len() {
                 let ins = items[idx].insert_text.clone()
-                prompt_set_programmatic(mut s, ins.clone())
+                let tail = s.ac_tail.clone()
+                let bytes = std.bytes.of_str(tail)
+                let i = 0u64
+                while i < bytes.len() {
+                    let b = bytes[i]
+                    if !(b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b == 45u8 || b == 95u8 || b >= 128u8) { break }
+                    i += 1u64
+                }
+                if ins.ends_with(" ") && i < bytes.len() && bytes[i] == 32u8 { i += 1u64 }
+                let after = tail[i..tail.len()].clone()
+                prompt_set_programmatic(mut s, "$ins$after")
+                s.ac_tail = after
+                s.ac_inserted = true
                 s.ac_selected = 0u64
                 // Keep suggestions open for chained completions like `/model `, `/agent `, `/skill:`
-                let keep_open = ins == "/model " || ins == "/agent " || ins == "/skill:"
+                let keep_open = ins.ends_with("/model ") || ins.ends_with("/agent ") || ins.ends_with("/skill:")
                 s.ac_dismissed = !keep_open
                 s.status_banner = "Inserted ${items[idx].display}"
             }

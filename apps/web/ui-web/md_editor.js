@@ -337,7 +337,11 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
     backdrop.scrollLeft = ta.scrollLeft
   }
 
+  let completing = false, completed = false
   const pushToWasm = () => {
+    // execCommand fires input synchronously for the edit already made in Blood.
+    if (completing) return
+    completed = false
     updateBackdrop()
     const h = measureHeight()
     lastSentHeight = h
@@ -351,7 +355,7 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
       if (bytes.length > 0) {
         new Uint8Array(br.exports.memory.buffer, ptr, bytes.length).set(bytes)
       }
-      br.exports.flesh_set_prompt(br.handle, ptr, bytes.length, h)
+      br.exports.flesh_set_prompt(br.handle, ptr, bytes.length, h, encoder.encode(ta.value.slice(ta.selectionStart)).length)
     } finally {
       br.exports.blood_free(ptr, allocLen)
     }
@@ -368,6 +372,11 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
   })
   ta.addEventListener('keydown', e => {
     if (e.isComposing) return
+    // WebKitGTK exposes undo for insertText but does not always bind Ctrl+Z to it.
+    if (completed && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key === 'z') {
+      if (document.execCommand?.('undo')) e.preventDefault()
+      return
+    }
     if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault()
       handleMarkdownNewline(ta)
@@ -411,7 +420,25 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
       if (len < cap) break // a full buffer may hold only the start
     }
     const how = br.exports.flesh_prompt_keeps_undo?.(br.handle)
-    if (ta.value !== nextText && how === 1) {
+    completed = false
+    if (how === 3) {
+      const tail = br.exports.flesh_completion_tail(br.handle)
+      const bytes = encoder.encode(nextText)
+      const caret = decoder.decode(bytes.subarray(0, bytes.length - tail)).length
+      completing = true
+      try {
+        if (ta.value !== nextText) {
+          // Replace the whole token so WebKit separates this undo step from typing.
+          const [start, end, text] = changedRange(ta.value, nextText)
+          const word = ta.value.slice(0, start).search(/\S*$/)
+          replaceRangePreserveUndo(ta, word, end, ta.value.slice(word, start) + text)
+          completed = true
+        }
+        ta.focus({ preventScroll: true })
+        ta.setSelectionRange(caret, caret)
+        updateBackdrop()
+      } finally { completing = false }
+    } else if (ta.value !== nextText && how === 1) {
       const [start, end, text] = changedRange(ta.value, nextText)
       replaceRangePreserveUndo(ta, start, end, text)
       pushToWasm()

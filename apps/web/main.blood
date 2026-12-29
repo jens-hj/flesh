@@ -2213,22 +2213,34 @@ pub fn flesh_has_autocomplete(handle: u64) -> u32 {
     } else if sess.app.state.show_settings || sess.app.state.show_fleet || sess.app.state.ac_dismissed {
         0u32
     } else {
-        let ap = flesh.agents.orchestrator_active_profile(sess.app.state.orch).path
-        let items = flesh.agents.compute_autocomplete_with_providers(
-            flesh.ui.prompt_current_text(sess.app.state),
-            sess.app.state.orch.active_agent,
-            sess.app.state.orch.settings,
-            sess.app.state.orch.skills,
-            sess.app.state.orch.store,
-            sess.app.state.orch.subagents,
-            ap,
-            sess.app.state.orch.provider_states,
-            sess.app.state.orch.active_provider_id,
-        )
+        let items = flesh.ui.completion_items(sess.app.state)
         if items.is_empty() { 0u32 } else { 1u32 }
     }
     std.hot.box_put(handle, move sess)
     has
+}
+
+/// DOM focus belongs to the editor, so the toolkit field cannot receive these keys.
+@export("flesh_completion_key")
+pub fn flesh_completion_key(handle: u64, code: u32) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let msg = if sess.app.state.show_palette {
+        if code == 1u32 { flesh.ui.Msg.PalettePrev } else if code == 2u32 { flesh.ui.Msg.PaletteNext } else { flesh.ui.Msg.PaletteAccept(sess.app.state.palette_selected) }
+    } else {
+        if code == 1u32 { flesh.ui.Msg.AutocompletePrev } else if code == 2u32 { flesh.ui.Msg.AutocompleteNext } else { flesh.ui.Msg.AutocompleteAccept(sess.app.state.ac_selected) }
+    }
+    let _ = handle_web_msg(mut sess.app, move msg, ui.Cmds.new<flesh.ui.Msg>())
+    sess.app.dirty = true
+    std.hot.box_put(handle, move sess)
+    1u32
+}
+
+@export("flesh_completion_tail")
+pub fn flesh_completion_tail(handle: u64) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let n = sess.app.state.ac_tail.len().to_u32()
+    std.hot.box_put(handle, move sess)
+    n
 }
 
 /// Ctrl/Cmd is held: the submit button queues instead of steering.
@@ -2253,7 +2265,7 @@ pub fn flesh_set_submit_morph(handle: u64, t_milli: u32) -> u32 {
 
 /// Syncs multiline Markdown prompt text and auto-measured textarea height from the web editor.
 @export("flesh_set_prompt")
-pub fn flesh_set_prompt(handle: u64, data: [u8], height_px: u32) -> u32 {
+pub fn flesh_set_prompt(handle: u64, data: [u8], height_px: u32, tail_bytes: u32) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     let txt = std.text.from_utf8_lossy(data)
     let h = if height_px < 38u32 { 38.0f32 } else if height_px > 220u32 { 220.0f32 } else { height_px.to_f32() }
@@ -2261,6 +2273,9 @@ pub fn flesh_set_prompt(handle: u64, data: [u8], height_px: u32) -> u32 {
     let before = flesh.ui.prompt_current_text(sess.app.state)
     // The other field counts while this one is empty, and would bring back a text that was put in earlier
     if txt.is_empty() { sess.app.state.prompt_field.set("") }
+    let n = std.num.min(tail_bytes.to_u64(), txt.len())
+    sess.app.state.ac_tail = txt[txt.len() - n..txt.len()].clone()
+    sess.app.state.ac_inserted = false
     sess.app.state.prompt_text = move txt
     flesh.ui.quotes_follow_text(mut sess.app.state, before)
     sess.app.state.prompt_height = h
@@ -2288,7 +2303,7 @@ pub fn flesh_get_prompt_rev(handle: u64) -> u32 {
 pub fn flesh_prompt_keeps_undo(handle: u64) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     let st = sess.app.state
-    let keep = if st.prompt_keep_undo { 1u32 } else if st.drafts.quiet_rev == st.prompt_rev { 2u32 } else { 0u32 }
+    let keep = if st.ac_inserted { 3u32 } else if st.prompt_keep_undo { 1u32 } else if st.drafts.quiet_rev == st.prompt_rev { 2u32 } else { 0u32 }
     std.hot.box_put(handle, move sess)
     keep
 }
@@ -2354,23 +2369,7 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
     sess.app.state.model_picker_t = mp_next
     if mp_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
 
-    let ap_path = flesh.agents.orchestrator_active_profile(sess.app.state.orch).path
-    let ac_now = if sess.app.state.ac_dismissed {
-        let e: Vec<flesh.agents.AutocompleteItem> = []
-        e
-    } else {
-        flesh.agents.compute_autocomplete_with_providers(
-            flesh.ui.prompt_current_text(sess.app.state),
-            sess.app.state.orch.active_agent,
-            sess.app.state.orch.settings,
-            sess.app.state.orch.skills,
-            sess.app.state.orch.store,
-            sess.app.state.orch.subagents,
-            ap_path,
-            sess.app.state.orch.provider_states,
-            sess.app.state.orch.active_provider_id,
-        )
-    }
+    let ac_now = flesh.ui.completion_items(sess.app.state)
     let ac_open = !ac_now.is_empty()
     if ac_open {
         sess.app.state.ac_last_items = ac_now
