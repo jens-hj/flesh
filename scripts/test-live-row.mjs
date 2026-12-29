@@ -70,8 +70,9 @@ const server = createServer((req, res) => {
   const { pathname } = new URL(req.url, 'http://x')
   if (pathname === '/') return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(page)
   if (pathname === '/surface.wasm') return res.writeHead(200, { 'Content-Type': 'application/wasm' }).end(wasm)
-  try { if (/^\/(ui-web|fonts)\/[\w./-]+$/.test(pathname)) return res.writeHead(200, { 'Content-Type': types[pathname.split('.').pop()] ?? 'text/plain' }).end(readFileSync(new URL(pathname.slice(1), root))) } catch {}
-  res.writeHead(404).end()
+  let file
+  try { if (/^\/(ui-web|fonts)\/[\w./-]+$/.test(pathname)) file = readFileSync(new URL(pathname.slice(1), root)) } catch {}
+  res.writeHead(file ? 200 : 404, { 'Content-Type': types[pathname.split('.').pop()] ?? 'text/plain' }).end(file)
 })
 await new Promise(r => server.listen(0, '127.0.0.1', r))
 const url = `http://127.0.0.1:${server.address().port}/`, home = mkdtempSync(join(tmpdir(), 'flesh-live-row-')), end = guard(home)
