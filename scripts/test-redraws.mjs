@@ -9,6 +9,58 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import assert from 'node:assert/strict'
 
+async function checkFeedback() {
+  const { createFeedbackView } = await import('/ui-web/feedback.js')
+  const { FEEDBACK_SLOT } = await import('/ui-web/embeds.js')
+  for (const can_post of [true, false]) {
+    const paths = []
+    const view = createFeedbackView({ container: document.body, onEvent() {}, apiFetch: async path => {
+      paths.push(path)
+      return { ok: true, json: () => ({ can_post, title: 'Title', body: 'Details', by_agent: true, issues_url: 'https://example.invalid' }) }
+    } })
+    view.sync({ surfaces: [{ slotId: FEEDBACK_SLOT, visible: true, rect: [0, 0, 240, 460] }] }, 1, 66536, 0)
+    const form = view.el.querySelector('form')
+    const [text, title, body] = form.elements
+    const submit = form.querySelector('button[type=submit]')
+    const input = (field, value) => {
+      field.value = value
+      field.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    const blocked = () => {
+      if (!submit.disabled) throw Error('Empty feedback enabled')
+      form.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }))
+      form.requestSubmit()
+      if (paths.length > expected) throw Error('Empty feedback submitted')
+    }
+    let expected = 0
+    if (submit.textContent !== 'Preview') throw Error('Missing preview action')
+    if (form.querySelector('[role=switch],input[type=checkbox]') || paths.length) throw Error('Feedback queried automation')
+    blocked()
+    input(text, '   ')
+    blocked()
+    input(text, 'x')
+    if (submit.disabled) throw Error('First character did not enable feedback')
+    input(text, '')
+    blocked()
+    input(text, 'Details')
+    form.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expected = 1
+    if (submit.textContent !== (can_post ? 'Send to GitHub' : 'Open on GitHub')) throw Error('Wrong review action')
+    if (paths.join() !== '/api/feedback/draft' || submit.disabled) throw Error('No review')
+    for (const field of [title, body]) {
+      input(field, '')
+      blocked()
+      input(field, '  ')
+      blocked()
+      input(field, 'x')
+      if (submit.disabled) throw Error('Review did not recover')
+    }
+    view.destroy()
+    view.el.remove()
+  }
+}
+
 async function exercise() {
   let phaseCanvas
   let frames = 0, lastToken = '', pulses = 0
@@ -105,6 +157,7 @@ async function exercise() {
   e.flesh_set_motion(h, 0)
   window.__fleshRedraw()
   const still = await count('reducedMotion')
+  await checkFeedback()
   return { counts, moving, still }
 }
 
@@ -113,6 +166,7 @@ const wasm = readFileSync(process.argv[2] ?? new URL('surface.wasm', root))
 const fixture = readFileSync(new URL('fixtures/corners.json', import.meta.url))
 const page = readFileSync(new URL('index.html', root), 'utf8').split('<script type="module">')[0] + `
 <script type="module">
+${checkFeedback.toString()}
 const done = data => fetch('/done', { method: 'POST', body: JSON.stringify(data) });
 (${exercise.toString()})().then(done, e => done({ error: String(e) }))
 </script>`
