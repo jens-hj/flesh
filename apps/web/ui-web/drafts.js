@@ -8,6 +8,7 @@
 const PAUSE = 1000 // after the last edit
 const KEEP = 'flesh.draft:'
 const IDLE = 30000 // a field where nothing happened for so long is not being typed in
+const LEAVING = 400 // a press on a button takes the focus away before it counts
 const EMPTY = { text: '', attachments: [], citations: [] }
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 const isEmpty = d => !d.text.trim() && !d.attachments.length && !d.citations.length
@@ -33,14 +34,14 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
   const chats = new Map() // key -> what this page knows about the chat's draft
   const locks = new Map() // line -> release
   let open = '', local = '', active = '', pauseTimer = 0, copyTimer = 0, marks = [], shownMarks = '[]', loaded = false
-  let composing = false, typed = false, lastTouch = -Infinity
+  let composing = false, typed = false, lastTouch = -Infinity, left = -Infinity
 
   // ---- Is someone typing in the field? Then nothing from outside may change it.
   const inUse = key => {
     if (key !== open) return false
     if (composing) return true
     const ta = field()
-    return !!ta && typed && document.activeElement === ta && document.hasFocus() && env.now() - lastTouch < IDLE
+    return !!ta && typed && ((document.activeElement === ta && document.hasFocus()) || env.now() - left < LEAVING) && env.now() - lastTouch < IDLE
   }
   const inField = e => { const ta = field(); return !!ta && e.target === ta }
 
@@ -231,9 +232,14 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
     collect()
     const c = chat(open)
     let other
-    for (let i = 0; i < 40 && c.busy; i++) await new Promise(r => env.setTimeout(r, 50))
-    if (c.dirty || c.extras.length) await flush(c)
-    other = hidden(c)[0]
+    const want = c.extras[0]?.draft ?? hidden(c)[0]?.draft // what the button showed
+    // Saving can start another request, so wait until both are done
+    for (let i = 0; i < 40 && (c.busy || c.dirty || c.extras.length); i++) {
+      if (!c.busy) await flush(c)
+      if (c.busy || c.dirty || c.extras.length) await new Promise(r => env.setTimeout(r, 50))
+    }
+    if (want && same(c.draft, want)) return // it came by itself in the meantime
+    other = hidden(c).find(e => same(e.draft, want)) ?? hidden(c)[0]
     if (!other || !c.view || c.busy || c.dirty) return
     c.busy = true
     const n = c.n
@@ -270,7 +276,7 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
     on('compositionend', e => { if (inField(e)) { composing = false; lastTouch = env.now() } })
     on('keydown', e => { if (inField(e)) lastTouch = env.now() })
     on('focusin', e => { if (inField(e)) typed = false })
-    on('focusout', e => { if (inField(e)) composing = false })
+    on('focusout', e => { if (inField(e)) { composing = false; left = env.now() } })
     on('pointerdown', e => { if (inField(e)) lastTouch = env.now() })
     // A click can open another chat, or take out a quote or an attachment
     on('pointerup', () => { look(); touch() })
@@ -366,7 +372,10 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
             collect()
             const back = { ...e, n: e.n + 1, at: env.now() }
             if (where === 1 && !c.line) { Object.assign(c, back, { dirty: true }); keep(c.key, c.line, copyOf(c)) }
-            else { c.extras.push(back); keep(c.key, back.line, back); c.base = 0; if (c.line) c.dirty = true }
+            else {
+              back.at = e.at // older than what was typed since, which stays on top
+              c.extras.push(back); keep(c.key, back.line, back); c.base = 0; if (c.line) c.dirty = true
+            }
           }
           touch()
           load(c)
