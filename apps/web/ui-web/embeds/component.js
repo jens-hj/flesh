@@ -49,27 +49,42 @@ async function fontData({ url, ...rule }) {
 // Web Lock for as long as it lives. When it is closed or loaded again it takes the note away. A note whose page is gone,
 // or does not answer, means that FLESH crashed or hangs. Which part it was cannot be known, so the page does not guess:
 // it tells the daemon, and there everything custom in that project waits for a start (`ComponentPause`).
-const NOTE = 'flesh.parts.', ANSWER_MS = 6000, SILENT = 8, TICK_MS = 1000
+// Browsers also end a page without a word when the user signs out. So an end is excused once an hour if everything on the
+// page had been running for a while: what stops FLESH at every start does not get that far, or is back within the hour.
+const NOTE = 'flesh.parts.', EXCUSED = 'flesh.partsExcused', ANSWER_MS = 6000, SILENT = 8, TICK_MS = 1000, SETTLED_MS = 60_000, AGAIN_MS = 3_600_000
 const PAGE = NOTE + Array.from(crypto.getRandomValues(new Uint8Array(8)), b => b.toString(16).padStart(2, '0')).join('')
 const store = {
   get(key) { try { return JSON.parse(localStorage.getItem(key)) } catch { return null } },
   set(key, value) { try { if (value === null) localStorage.removeItem(key); else localStorage.setItem(key, JSON.stringify(value)) } catch {} },
 }
 const running = new Map() // project -> how many parts of it this page shows
-let left = false, line = null
+const ran = new Set() // what this page has started: project and hash
+let left = false, line = null, settling = 0, settled = false
 // Only a phone ends pages in the background without a word. A hidden tab of a computer that is gone has crashed or hung
 const phone = () => globalThis.matchMedia?.('(pointer: coarse)').matches === true
-const jot = () => { if (!left) store.set(PAGE, running.size ? { projects: [...running.keys()], hidden: !!document.hidden && phone() } : null) }
+const jot = () => { if (!left) store.set(PAGE, running.size ? { projects: [...running.keys()], hidden: !!document.hidden && phone(), settled } : null) }
+/** Code that this page has not run before may be what stops it. */
+function begin(project, hash) {
+  const key = `${project} ${hash}`
+  if (ran.has(key)) return
+  ran.add(key)
+  settled = false
+  clearTimeout(settling)
+  settling = setTimeout(() => { settled = true; jot() }, SETTLED_MS)
+  settling.unref?.() // for the tests, which run outside a browser
+}
+/** Whether the end of a settled page is excused, when the last one was at `last`. Tabs that went together count as one. */
+export const excused = (last, now) => !(last > 0 && last + SETTLED_MS <= now && now < last + AGAIN_MS)
 function goodbye() { left = true; store.set(PAGE, null) }
 /** An older desktop window closes without a word, so nothing could tell a crash in it from the user closing it. */
 export const oldWindow = (g = globalThis) => !!g.__fleshIpcNonce && !g.__fleshSaysGoodbye
 
-/** Which of these pages are gone or hang. `held` are those that are sure to live or hang, or null when nobody can say. */
+/** Which of these pages are gone or hang, as [key, projects, settled and gone]. `held` are those that are sure to live or hang, or null when nobody can say. */
 export async function lostPages(notes, held, channel, ms = ANSWER_MS) {
   const lost = [], unsure = new Set()
   for (const [key, note] of notes) {
     // A phone may drop a page in the background without a word. One that is still there writes its note again when it shows
-    if (note?.hidden) { if (!held?.has(key)) lost.push([key, []]) } else if (held && !held.has(key)) lost.push([key, note?.projects])
+    if (note?.hidden) { if (!held?.has(key)) lost.push([key, []]) } else if (held && !held.has(key)) lost.push([key, note?.projects, note?.settled === true])
     else unsure.add(key)
   }
   if (unsure.size) await new Promise(done => {
@@ -77,8 +92,8 @@ export async function lostPages(notes, held, channel, ms = ANSWER_MS) {
     channel.onmessage = ({ data }) => { if (unsure.delete(data?.here) && !unsure.size) { clearTimeout(end); done() } }
     channel.postMessage({ who: true })
   })
-  for (const [key, note] of notes) if (unsure.has(key)) lost.push([key, note?.projects])
-  return lost.map(([key, projects]) => [key, Array.isArray(projects) ? projects.filter(p => typeof p === 'string') : []])
+  for (const [key, note] of notes) if (unsure.has(key)) lost.push([key, note?.projects, !held && note?.settled === true])
+  return lost.map(([key, projects, settled = false]) => [key, Array.isArray(projects) ? projects.filter(p => typeof p === 'string') : [], settled])
 }
 async function lookBack(apiFetch) {
   if (!line) {
@@ -97,8 +112,10 @@ async function lookBack(apiFetch) {
   try { notes = Object.keys(localStorage).filter(key => key.startsWith(NOTE) && key !== PAGE).map(key => [key, store.get(key)]) } catch {}
   if (!notes.length) return
   const held = globalThis.navigator?.locks ? new Set((await navigator.locks.query()).held.map(l => l.name)) : null
-  for (const [key, projects] of await lostPages(notes, held, line)) {
-    for (const project_id of projects) {
+  const last = store.get(EXCUSED), now = Date.now(), excuse = excused(last, now)
+  for (const [key, projects, wasSettled] of await lostPages(notes, held, line)) {
+    if (wasSettled && excuse && projects.length) store.set(EXCUSED, now)
+    else for (const project_id of projects) {
       const res = await apiFetch('/api/components', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'ended', project_id }) })
       if (res.status >= 500) throw new Error(`FLESH did not answer (HTTP ${res.status}).`)
     }
@@ -218,6 +235,7 @@ export function mount(root, ctx) {
         port.postMessage({ start: { runtime: String(runtime), script: code.script, style: code.style } })
       },
     })
+    begin(String(d.props?.project ?? ''), hash)
     count(String(d.props?.project ?? '')) // before the frame can do anything
     // Chromium gives the frame a process of its own, so there this page can see that it hangs, and end it
     silent = 0

@@ -198,6 +198,12 @@ happens once, and FLESH does not guess which one it was:
 Closing a desktop window that hides in the tray asks its page first. If that does not answer within five seconds, the program ends,
 or the tray would show the same hanging window again.
 
+**Signing out** ends Chrome, Brave, Edge and Firefox without a word to their pages, also those in front (measured on Linux with
+SIGTERM; closing the window or the tab does tell them). To a page that looks like a crash. So each note also says whether its
+page had `settled`: all code on it had been running for a minute. The end of a settled page is excused, but only once an hour, and tabs that
+went together count as one. What stops FLESH at every start does not get as far as a minute, or is back within the hour.
+A page that is still there and hangs is never excused.
+
 A desktop window from before this version closes without a word, so nothing could tell a crash in it. No component runs there:
 the card says that the window has to be updated. In Chromium the frames have a process of their own, all of them the same one.
 So there a hang does not reach the page: it ends the frames that are silent for eight seconds, and each has **Start again**.
@@ -224,7 +230,10 @@ second argument picks tests by name. `FLESH_MEASURE=all` prints the numbers of t
 - **An agent can hold FLESH up again on purpose.** On Auto it can start what is paused, or save it with one space more, which is new
   code. After an end that works for the first and the second time within an hour, and also skips the 20 seconds; the third stops it.
   A drawing that ends by itself is not counted, so that can be repeated, once per start or saved version.
-- A computer's browser that unloads a hidden tab to save memory looks like an end. Then the components wait for a start.
+- Signing out within a minute after a component was opened or changed, or twice within an hour, looks like an end. So does a
+  computer's browser that unloads a hidden tab to save memory. Then the components wait for a start.
+- A component that ends FLESH only after a minute does so twice before all of them wait. The same goes for one that hangs at once
+  on a settled page, if the browser is ended before it has written the note to the disk, which takes up to five seconds.
 - Several components that each stay just below 1.5 s add up at every start.
 - What is not on the lists is left out silently. The guide tells agents to look at the result.
 - A component starts again, without its state, after it was out of sight for 10 seconds.
