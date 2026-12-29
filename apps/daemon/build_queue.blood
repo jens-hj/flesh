@@ -44,14 +44,14 @@ fn build_request(mut o: flesh.agents.Orchestrator, scope: flesh.agents.RunScope,
     flesh.agents.build_label(flesh.agents.builds(o.build_queue)[pos])
 }
 
-fn build_changed(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>) needs { http.SseHub, std.sys.Clock, flesh.mesh.Crypto } {
+fn build_changed(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>) needs { http.SseHub, flesh.mesh.Crypto } {
     let (epoch,seq) = std.sync.Shared.with_mutex(cursor,{ h => (h.epoch.clone(),h.head) })
     publish_delta(epoch,DbReply { seq, event: "build_update", data: "{}" },db_now(),true)
 }
 
 fn heavy_route(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,
     env: Vec<(str,str)>, caller: flesh.agents.RunScope, req: http.Request) -> http.Response
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, flesh.mesh.Crypto, http.SseHub } {
+    needs { std.sys.Fs, std.sys.Process, flesh.mesh.Crypto, http.SseHub } {
     if caller.run_id==0 { return protected_response(http.Response.error_json(403,"run_required","Agent runs only")) }
     let r = req.json<Heavy>() ?? return protected_response(http.Response.error_json(400,"bad_json","Invalid build request"))
     if r.pid<2 || r.gb==0 || r.gb>65536 || r.ancestors.len()>256 || (r.op!="ask" && r.op!="live" && r.op!="done") {
@@ -95,17 +95,18 @@ fn build_pulses(home: str, port: u16, now: u64) -> Vec<flesh.agents.BuildRequest
         let gone = std.os.linux() && guard>1 && !(std.sys.Fs.exists("/proc/$guard") ?? true)
             && !(std.sys.Fs.exists("/proc/$pid") ?? true)
         if gone || stamp>now+5 || now>stamp+6 {
-            let _ = try std.sys.Fs.remove(path)
-            continue
+            // The monitor can unlink the same pulse between stat and removal.
+            std.sys.Fs.remove(path) ?? continue
+        } else {
+            let job = flesh.agents.Build { thread: "", project: "", owner: "an earlier build", gb, since: stamp }
+            out.push(flesh.agents.BuildRequest { job, run: 0, pid, key, last_seen: stamp })
         }
-        let job = flesh.agents.Build { thread: "", project: "", owner: "an earlier build", gb, since: stamp }
-        out.push(flesh.agents.BuildRequest { job, run: 0, pid, key, last_seen: stamp })
     }
     out
 }
 
 fn expire_builds(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,
-    home: str,port: u16) needs { std.sys.Fs,flesh.mesh.Crypto,http.SseHub,std.sys.Clock } {
+    home: str,port: u16) needs { std.sys.Fs,flesh.mesh.Crypto,http.SseHub } {
     let jobs = std.sync.Shared.with_mutex(state,{ o => o.build_queue.clone() })
     if jobs.is_empty() { return }
     let now = flesh.mesh.Crypto.now_unix_sec()
