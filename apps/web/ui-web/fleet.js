@@ -88,7 +88,8 @@ export function buildFleetGraph(snapshot, { expanded = [] } = {}) {
   const machines = (snapshot?.machines ?? []).map(m => {
     const id = m.machine_id, key = `x|${id}`
     const card = { key, id, m, rows: [], idle: null, headerOnly: HEADER_ONLY.has(m.state), ...{ active: 0, total: 0 } }
-    const list = card.headerOnly ? [] : (m.workloads ?? []).map(w => {
+    // Older peers include idle threads that have never selected a provider.
+    const list = card.headerOnly ? [] : (m.workloads ?? []).filter(w => w.status !== 'archived' && (w.harness_id || w.status !== 'idle')).map(w => {
       const status = w.status in RANK ? w.status : 'idle'
       const harness = String(w.harness_id || 'unknown'), model = String(w.model_id ?? '')
       const hKey = `h|${harness}`, mKey = `m|${harness}|${model}`

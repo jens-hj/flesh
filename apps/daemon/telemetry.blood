@@ -39,7 +39,16 @@ fn local_workloads(now: i64, state: std.sync.Shared<std.sync.Mutex<flesh.agents.
     let out = DbReply {}
     let projects: Map<str,str> = Map.new()
     for p in flesh.store.projects()? { projects.insert(p.id.clone(),p.name.clone()) }
-    let rows = sql"SELECT * FROM threads WHERE archived_at IS NULL ORDER BY status IN ('running','waiting','queued') DESC,last_activity_at DESC LIMIT 513".query_as<flesh.store.Thread>()?
+    // Removed projects remain in the database for history. Filter before the
+    // cap so that inactive rows cannot crowd real work out of the snapshot.
+    let rows = sql.query_as<flesh.store.Thread>("""
+        SELECT t.* FROM threads t JOIN projects p ON p.id=t.project_id
+        WHERE t.id IN (SELECT thread_id FROM runs WHERE status='running')
+           OR (t.archived_at IS NULL AND p.archived_at IS NULL
+               AND p.path IN (SELECT value FROM json_each((SELECT value FROM kv WHERE key='open_paths')))
+               AND (t.harness<>'' OR t.status NOT IN ('idle','settled') OR t.kind='agent'))
+        ORDER BY t.status IN ('running','waiting','queued') DESC,t.last_activity_at DESC LIMIT 513
+    """,[])?
     let runs = sql"SELECT * FROM runs WHERE status='running'".query_as<flesh.store.Run>()?
     for t in rows {
         if out.machine.workloads.len()>=512 { out.machine.truncated += 1
@@ -63,6 +72,7 @@ fn local_workloads(now: i64, state: std.sync.Shared<std.sync.Mutex<flesh.agents.
             if !r.model.is_empty() { w.model_id = r.model.clone() }
             out.procs.push(flesh.telemetry.RunProc { id: r.id.clone(),path: checkout_path(t)? })
         }
+        if w.status=="idle" && w.harness_id.is_empty() { continue }
         out.machine.workloads.push(move w)
     }
     for key in sql"SELECT key FROM kv WHERE key LIKE 'rollback/%'".query_as<FleetResource>()? {
