@@ -10,8 +10,8 @@ import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
 
 const DIR = new URL('../apps/web/ui-web/', import.meta.url)
-const RENDERERS = ['diff', 'file', 'html', 'chart', 'table', 'image', 'terminal']
-const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', 'fresh.js', ...RENDERERS.map(x => `embeds/${x}.js`)]
+const RENDERERS = ['diff', 'file', 'html', 'chart', 'table', 'image', 'terminal', 'component']
+const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', 'fresh.js', ...RENDERERS.map(x => `embeds/${x}.js`), 'embeds/component_frame.js']
 const CSS = ['embeds.css', 'fleet.css', 'feedback.css']
 const read = file => readFileSync(new URL(file, DIR), 'utf8')
 
@@ -1047,6 +1047,38 @@ test('html: height reports need our frame and nonce, and are clamped', () => {
   assert.equal(R.html.frameHeight(msg({ height: '500' }), win, 'n'), 0)
   const css = R.html.themeCss({ getPropertyValue: k => (k === '--fg' ? '#fff' : k === '--ok' ? 'red}</style><script>' : '') }, false)
   assert.equal(css, ':root{color-scheme:dark;--fg:#fff}')
+})
+
+// The attacks themselves run in real browsers: scripts/test-components.mjs
+test('component: the frame holds only our own code, behind a policy with a number of its own', async () => {
+  const { frameDocument, frameCsp } = await import(new URL('embeds/component_frame.js', DIR))
+  const csp = frameCsp('abc')
+  assert.doesNotMatch(csp, /https?:|\*|unsafe-eval|script-src[^;]*unsafe-inline|same-origin/)
+  assert.match(csp, /^default-src 'none'; script-src 'nonce-abc';/)
+  const doc = frameDocument('abc')
+  assert.ok(doc.startsWith('<!doctype html><meta http-equiv="Content-Security-Policy"'))
+  assert.equal(doc.match(/<script/g).length, 1)
+  assert.equal(doc.match(/<\/script/g).length, 1, 'our own code cannot close its tag')
+  const props = { name: 'burn', owner: '', hash: 'h1', inputs: { a: 1 }, text: 'plain' }, asked = []
+  const apiFetch = async url => { asked.push(url); return { ok: true, json: async () => ({ hash: 'h1', script: '</script>evil', style: 'x' }) } }
+  const { root, view } = mountIn(R.component, props, { apiFetch })
+  await settle()
+  const frame = root.querySelector('iframe')
+  assert.equal(frame.getAttribute('sandbox'), 'allow-scripts')
+  assert.equal(frame.getAttribute('src'), null)
+  assert.doesNotMatch(frame.getAttribute('srcdoc'), /evil/, "the component's code is not in the document")
+  assert.deepEqual(asked, ['/api/components/code?owner=&name=burn'])
+  view.destroy()
+  assert.equal(root.querySelector('iframe'), null)
+})
+
+test('component: a press needs the right shape, an action, a visible part, the user and some time', () => {
+  const ok = { action: true, visible: true, last: 0, now: 1000, activation: { isActive: true } }
+  const allowed = (m, more) => R.component.pressAllowed(m, { ...ok, ...more })
+  assert.equal(allowed({ press: true }), true)
+  assert.equal(allowed({ press: true }, { activation: undefined }), true, 'a browser that cannot tell')
+  for (const m of [null, 'press', { press: 1 }, { press: 'true' }, { press: true, action: 'run_command' }, [true]]) assert.equal(allowed(m), false)
+  for (const more of [{ action: false }, { action: 'yes' }, { visible: false }, { now: 300 }, { activation: { isActive: false } }]) assert.equal(allowed({ press: true }, more), false)
 })
 
 const PATCH = `diff --git a/src/a.js b/src/a.js
