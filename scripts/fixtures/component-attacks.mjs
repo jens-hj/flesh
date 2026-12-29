@@ -136,7 +136,7 @@ export const FULL = {
   flexes: { ...bush(5, '<div style="display:flex;flex-wrap:wrap;align-items:baseline">', 6, 1190) },
   tracks: { script: raw(many(45, i => `<div class="g">${'<i>a b</i>'.repeat(12)}</div>`)), style: '.g{display:grid;grid-template-columns:repeat(23,minmax(min-content,max-content)) auto;grid-auto-flow:dense}.g i:nth-child(3n){grid-column:span 5;grid-row:span 9}' },
   shrink: { script: raw(('<div class="z">'.repeat(10) + '<i>a b</i>'.repeat(20) + '</div>'.repeat(10)).repeat(9)), style: '.z{display:inline-block;padding:1px}' },
-  table: { script: raw(`<table>${many(54, () => `<tr>${many(9, i => `<td colspan="2" rowspan="${1 + i % 3}">a b</td>`)}</tr>`)}</table>`), style: 'table{border-collapse:collapse}td{border:1px dashed red;padding:2px}' },
+  table: { script: raw(`<table>${many(54, () => `<tr>${many(9, i => `<td colspan="2" rowspan="${1 + i % 3}">a b</td>`)}</tr>`)}</table>`), style: 'table{border-collapse:collapse}td{border:1px solid red;padding:2px}' },
   cover: { script: raw(many(18, () => '<div class="z"></div>')), style: '.z{position:absolute;inset:0;background:linear-gradient(1deg,#f001,#0f01,#00f1),radial-gradient(#f001,#0f01),conic-gradient(#f001,#0f01);opacity:.9;border-radius:50px;box-shadow:inset 0 0 0 24px #0001}' },
   plain: { script: raw(many(118, () => '<div class="z"></div>')), style: '.z{position:absolute;inset:0;background:#f001;border-radius:50px;border:9px solid #0f01}' },
   boxes: { script: raw(many(88, i => `<i style="left:${i % 10 * 22}px;top:${i % 9 * 15}px"></i>`)), style: 'i{position:absolute;width:40px;height:30px;border:3px dotted var(--accent);border-radius:50%;background:linear-gradient(red,blue);box-shadow:4px 4px 0 24px #0002;opacity:.5;overflow:hidden;transform:rotate(9deg)}' },
