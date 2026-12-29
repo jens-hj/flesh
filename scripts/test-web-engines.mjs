@@ -1365,6 +1365,12 @@ function fleetRig(width, snapshot = FLEET) {
   sync(width)
   return { view, events, sync, root: view.el, byKey: k => view.el.querySelectorAll('[data-key]').find(x => x.dataset.key === k) }
 }
+test('fleet: a full-access machine can take a project before it has workloads', () => {
+  const { view, byKey } = fleetRig(1200, { machines: [{ ...FLEET.machines[0], is_local: false, projects_ready: true, workloads: [] }] })
+  assert.equal(byKey('x|a').querySelector('.ff-state').textContent, 'READY')
+  view.destroy()
+})
+
 test('fleet view: draws every state, expands idle rows, jumps and pins', () => {
   const { view, events, root, byKey } = fleetRig(1200)
   assert.equal(layoutReads, 0)
@@ -1784,10 +1790,4 @@ test('a terminal fits as many cells at every interface size, in larger letters',
 test('an HTML preview keeps its own sizes', () => {
   const style = { getPropertyValue: k => (k === '--cite-shadow' ? '0 calc(4px * 1.5) 0 calc(2px * 1.5) rgba(0, 0, 0, 0.42)' : '') }
   assert.match(R.html.themeCss(style, false), /--cite-shadow:0 4px 0 2px rgba\(0, 0, 0, 0\.42\)/)
-})
-
-test('fleet: a full-access machine can take a project before it has workloads', () => {
-  const { view, byKey } = fleetRig(1200, { machines: [{ ...FLEET.machines[0], is_local: false, projects_ready: true, workloads: [] }] })
-  assert.equal(byKey('x|a').querySelector('.ff-state').textContent, 'READY')
-  view.destroy()
 })
