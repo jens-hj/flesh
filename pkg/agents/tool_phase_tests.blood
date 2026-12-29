@@ -223,6 +223,48 @@ test "an id that a harness uses twice names two steps" {
     assert rows_of(t.parser) == "1 command done|2 command running" && live_of(t.parser) == LiveStep { id: "2" }
 }
 
+fn claude_call(name: str, input: str) -> str { "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"x\",\"name\":\"$name\",\"input\":$input}]}}" }
+
+const X_DONE: str = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"x","content":"done"}]}}"#
+
+/// A command, its end, and a new task with the id of the command. With `reads` 1 the last two come together.
+fn task_after_command(reads: u64) {
+    let c = StepClock {}
+    let p = fed(.Claude, [claude_call("Bash", r#"{"command":"make","description":"Build site"}"#)])
+    time_steps(mut c, p.activities, 100)
+    let command = timed_step(c, live_of(p), p.activities)
+    assert command == LiveStep { id: "1", about: "Build site", since: 100 }
+    stream_parser_feed_line(mut p, X_DONE)
+    if reads == 2u64 { time_steps(mut c, p.activities, 130) }
+    stream_parser_feed_line(mut p, claude_call("TaskCreate", "{}"))
+    time_steps(mut c, p.activities, 160)
+    assert rows_of(p) == "1 command done|2 task running" && !p.notes.any({ n => n.id == "2" && !n.about.is_empty() })
+    assert timed_step(c, live_of(p), p.activities) == LiveStep {} && c.ran.lookup("2") == .Some(160u64) && !c.ran.contains("1")
+    // Also with what the page still has from the command
+    let line = chat_step(p.activities, p.active_phase, p.is_thinking, command, [])
+    assert line.0 == "Updating tasks" && line.2 == 0u64
+}
+
+test "a task with the id of a finished command is a new step, in one read" { task_after_command(1) }
+
+test "a task with the id of a finished command is a new step, in two reads" { task_after_command(2) }
+
+test "only the entry of a plan is taken up again under its id" {
+    let p = fed(.Claude, [claude_call("TaskCreate", "{}"), X_DONE, claude_call("TaskCreate", "{}")])
+    assert rows_of(p) == "1 task done|2 task running"
+    let t = acp_prompting("full-access")
+    for status in ["in_progress", "completed", "in_progress"] {
+        let _ = acp_talk(mut t, ["{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"plan\",\"entries\":[{\"content\":\"First\",\"status\":\"$status\"}]}}}"])
+    }
+    assert rows_of(t.parser) == "1 task running"
+}
+
+test "an id is forgotten with its row" {
+    let p = stream_parser_new(.Codex)
+    for i in 0..MAX_ACTIVITIES + 20u64 { let _ = upsert_activity(mut p, ActivityItem { id: "c$i", kind: "command", title: "x", status: "done" }) }
+    assert p.activities.len() == MAX_ACTIVITIES && p.names.len() == MAX_ACTIVITIES && find_step(p, "c19").is_none() && find_step(p, "c20") == .Some(0u64)
+}
+
 test "a step keeps the shape and the sizes it had" {
     assert std.json.encode(ActivityItem { id: "a", kind: "command", title: "t" }) == r#"{"id":"a","kind":"command","title":"t","detail":"","status":"running","done_count":0,"total_count":0}"#
     // The output of a running command comes with its command, as one text
