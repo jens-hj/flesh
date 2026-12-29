@@ -613,6 +613,35 @@ const crashes = {
     await until('the daemon knows', async () => paused.has('slow1') || ends.length > 0)
     fresh()
   },
+  async 'a hidden tab that hangs counts as an end on a computer, and a phone may end one'() {
+    fresh()
+    await open('hang')
+    await place('a', 'fresh')
+    await until('it runs', async () => (await text('a', '.t')) === 'fresh')
+    const notes = () => js(`Object.keys(localStorage).filter(k => k.startsWith('flesh.parts.')).map(k => JSON.parse(localStorage[k]).hidden)`)
+    const hide = on => js(`(Object.defineProperty(document, 'hidden', { get: () => ${on}, configurable: true }), document.dispatchEvent(new Event('visibilitychange')), 1)`)
+    await hide(true)
+    assert.deepEqual(await notes(), [false])
+    await js(`(window.matchMedia = (real => q => q === '(pointer: coarse)' ? { matches: true } : real.call(window, q))(window.matchMedia), 1)`)
+    await hide(true)
+    assert.deepEqual(await notes(), [true])
+    if (!gecko) return
+    // For real: the user works in another tab while an agent saves something that hangs
+    await open('hang')
+    await place('a', 'fresh')
+    await until('it runs', async () => (await text('a', '.t')) === 'fresh')
+    const other = (await call('browsingContext.create', { type: 'tab' })).context
+    await call('browsingContext.activate', { context: other })
+    await until('it is hidden', () => js('document.hidden'))
+    js('place("b","hang",{},[320,0,300,200]) ?? 1').catch(() => {})
+    await sleep(7000) // Firefox writes localStorage every five seconds
+    await kill()
+    await start()
+    await open('hang')
+    await place('b', 'hang')
+    assert.match(await until('the note', () => js('note("b")'), 9000), /is paused.*stopped unexpectedly/)
+    assert.deepEqual(ends, ['p1'])
+  },
   async 'an older desktop window runs nothing, and says why'() {
     fresh()
     await open('')

@@ -57,7 +57,9 @@ const store = {
 }
 const running = new Map() // project -> how many parts of it this page shows
 let left = false, line = null
-const jot = () => { if (!left) store.set(PAGE, running.size ? { projects: [...running.keys()], hidden: !!document.hidden } : null) }
+// Only a phone ends pages in the background without a word. A hidden tab of a computer that is gone has crashed or hung
+const phone = () => globalThis.matchMedia?.('(pointer: coarse)').matches === true
+const jot = () => { if (!left) store.set(PAGE, running.size ? { projects: [...running.keys()], hidden: !!document.hidden && phone() } : null) }
 function goodbye() { left = true; store.set(PAGE, null) }
 /** An older desktop window closes without a word, so nothing could tell a crash in it from the user closing it. */
 export const oldWindow = (g = globalThis) => !!g.__fleshIpcNonce && !g.__fleshSaysGoodbye
