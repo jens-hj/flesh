@@ -72,6 +72,20 @@ pub fn is_checkout(repo: Repo) -> bool needs { std.sys.Process, std.sys.Fs } {
     checkout_matches(std.sys.Fs.resolve(repo.root) ?? "",top,std.os.windows())
 }
 
+// Git rechecks same-size edits when the file time is at least the index
+// time. A freshly written copy can otherwise make those edits disappear.
+fn copy_index(source: str,target: str,limit: u64) -> Result<(),str> needs { std.sys.Fs } {
+    let written = (std.sys.Fs.stat(source) ?? return .Err("Cannot read the Git index time")).modified
+    let data = std.sys.Fs.read_regular_bounded_nofollow(source,limit) ?? return .Err("Cannot read the Git index")
+    if (try std.sys.Fs.write(target,std.bytes.Bytes.into_vec(move data))).is_err() { return .Err("Cannot copy the Git index") }
+    let error = "Cannot preserve the Git index time"
+    if (try std.sys.Fs.set_times(target,.Omit,.At { value: written })).is_err() { return .Err(error) }
+    // A different filesystem may round up. Git disables the recheck at epoch zero.
+    let actual = (std.sys.Fs.stat(target) ?? return .Err(error)).modified
+    if actual.ns<1_000_000_000 || actual.ns>written.ns { return .Err(error) }
+    .Ok(())
+}
+
 pub fn capture(repo: Repo, thread: str, turn: str, phase: str) -> Snapshot needs { std.sys.Fs, std.sys.Process } {
     if !is_checkout(repo) { return Snapshot { status: "unsupported" } }
     let tmp = git_scratch(repo,"flesh-index") ?? return Snapshot {}
@@ -80,8 +94,7 @@ pub fn capture(repo: Repo, thread: str, turn: str, phase: str) -> Snapshot needs
     let path = (git(repo,["rev-parse","--path-format=absolute","--git-path","index"]) ?? return Snapshot {}).trim()
     r.index = "${tmp.path()}/index"
     if (std.sys.Fs.exists(path) ?? return Snapshot {}) {
-        let original = std.sys.Fs.read_regular_bounded_nofollow(path,268435456) ?? return Snapshot {}
-        if (try std.sys.Fs.write(r.index,std.bytes.Bytes.into_vec(move original))).is_err() { return Snapshot {} }
+        if copy_index(path,r.index,268435456).is_err() { return Snapshot {} }
     }
     let snap = Snapshot { head: head(repo) }
     let add: Vec<str> = ["add","-A","--","."]
