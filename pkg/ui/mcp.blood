@@ -75,22 +75,6 @@ pub struct AttentionPrefsDto {
 }
 
 @derive(std.Json)
-pub struct SelfUpdateReq {
-    pub environment_id: str
-    pub version: str
-    pub confirm: str
-    pub when_busy: str = "refuse"
-}
-
-@derive(Eq)
-pub struct SelfUpdateTarget {
-    pub machine_id: str = ""
-    pub hostname: str = ""
-    pub current_version: str = ""
-    pub target_version: str = ""
-}
-
-@derive(std.Json)
 pub struct SelfUpdateResultDto {
     pub machine_id: str = ""
     pub ok: bool = false
@@ -214,23 +198,8 @@ pub fn version_strip_v(raw: str) -> str {
     }
 }
 
-fn version_parse_parts(raw: str) -> Option<(u64, u64, u64)> {
-    let clean = version_strip_v(raw)
-    if clean.is_empty() { return .None }
-    let parts = clean.split(".")
-    if parts.len() != 3u64 { return .None }
-    let a = std.num.parse_u64(parts[0]) ?? return .None
-    let b = std.num.parse_u64(parts[1]) ?? return .None
-    let c = std.num.parse_u64(parts[2]) ?? return .None
-    .Some((a, b, c))
-}
-
 pub fn version_is_older(peer_ver: str, latest_ver: str) -> bool {
-    let .Some((a1, b1, c1)) = version_parse_parts(peer_ver) else { return false }
-    let .Some((a2, b2, c2)) = version_parse_parts(latest_ver) else { return false }
-    if a1 != a2 { return a1 < a2 }
-    if b1 != b2 { return b1 < b2 }
-    c1 < c2
+    !peer_ver.is_empty() && flesh.mesh.newer_release(version_strip_v(latest_ver),version_strip_v(peer_ver))
 }
 
 pub fn local_daemon_version(s: FleshState) -> str {
@@ -265,90 +234,6 @@ pub fn peer_raw_version(s: FleshState, machine_id: str, peer_ver: str, is_local:
 pub fn peer_display_version(s: FleshState, machine_id: str, peer_ver: str, is_local: bool) -> str {
     let v = peer_raw_version(s, machine_id, peer_ver, is_local)
     if v.is_empty() { "unknown" } else { "v$v" }
-}
-
-pub fn latest_mesh_version(s: FleshState) -> str {
-    let best = local_daemon_version(s)
-    for i in 0..s.mesh.peers.len() {
-        let pv = version_strip_v(s.mesh.peers[i].version)
-        if !pv.is_empty() && version_is_older(best, pv) {
-            best = pv
-        }
-    }
-    for i in 0..s.fleet_snapshot.machines.len() {
-        let fv = version_strip_v(s.fleet_snapshot.machines[i].version)
-        if !fv.is_empty() && version_is_older(best, fv) {
-            best = fv
-        }
-    }
-    best
-}
-
-pub fn peer_can_self_update(s: FleshState, machine_id: str, peer_ver: str, status: str, is_local: bool) -> bool {
-    if status == "offline" || s.update_unsupported_peers.contains(machine_id) {
-        return false
-    }
-    let raw = peer_raw_version(s, machine_id, peer_ver, is_local)
-    if raw.is_empty() { return false }
-    let latest = latest_mesh_version(s)
-    version_is_older(raw, latest)
-}
-
-/// Crisp cel-shaded confirm modal for 1-click remote/local daemon self-update.
-pub fn draw_self_update_modal(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
-    let .Some(target) = s.self_update_modal.clone() else { return }
-    let vp_w = if v.width() > 1.0f32 { v.width() } else { 1280.0f32 }
-    let vp_h = if v.height() > 1.0f32 { v.height() } else { 800.0f32 }
-    let is_mobile = vp_w < 780.0f32
-    let card_w = if is_mobile { std.f32.clamp(vp_w - 28.0f32, 260.0f32, 420.0f32) } else { 440.0f32 }
-
-    let scrim_st = v.style(ui.Style {
-        bg: .Some(ui.Color.with_alpha(th.bg_app, 0.72f32))
-        overlay: true
-    })
-    // Concentric outer radius: button R=8 + card pad 16 -> outer R=24
-    let card_st = v.style(ui.Style {
-        bg: .Some(th.bg_overlay)
-        border: .Some(th.border_strong)
-        border_w: 1.0
-        radius: 24.0
-        pad: ui.Insets.all(16.0)
-        shadow_blur: 0.0
-        shadow_dy: 6.0
-        shadow_alpha: theme_shadow(th, 0.42f32)
-    })
-    let title_st = style_card_title(mut v, th)
-    let body_st = style_body(mut v, th)
-    let muted_st = style_muted(mut v, th)
-    let code_st = style_code(mut v, th)
-
-    let host_lbl = if target.hostname.is_empty() { target.machine_id.clone() } else { target.hostname.clone() }
-    v.row("su_modal_scrim", ui.Box { w: .Fixed(vp_w), h: .Fixed(vp_h), align: .Center, justify: .Center, style: scrim_st }) { mut v =>
-        v.col("su_modal_card", ui.Box { w: .Fixed(card_w), gap: 12.0, style: card_st }) { mut v =>
-            v.row("su_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-                v.row("su_hl", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                    flesh_inline_icon(mut v, "su_ic", "update", th.fg_primary)
-                    v.text_box("su_title", "Update $host_lbl to v${target.target_version}?", .Fill, .Hug, title_st)
-                }
-                flesh_icon_button(mut v, th, "su_x", "close", "Cancel update", false, "ghost", 28.0, Msg.SelfUpdateCancel)
-            }
-            v.text_box(
-                "su_desc",
-                "Sends a signed update request to $host_lbl (currently v${target.current_version}). The daemon will refuse if any agent run is active.",
-                .Fill,
-                .Hug,
-                body_st,
-            )
-            v.text_box("su_confirm_code", "confirm: ${target.machine_id}:${target.target_version}", .Fill, .Hug, code_st)
-            if !s.self_update_busy.is_empty() {
-                v.text_box("su_busy", "Sending update request…", .Fill, .Hug, muted_st)
-            }
-            v.row("su_acts", ui.Box { w: .Fill, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
-                flesh_button(mut v, th, "su_cancel", "Cancel", "ghost", Msg.SelfUpdateCancel)
-                flesh_button(mut v, th, "su_go", "Update to v${target.target_version}", "primary", Msg.SelfUpdateConfirm)
-            }
-        }
-    }
 }
 
 // ----------------------------------------------------------------------------
