@@ -106,6 +106,12 @@ try {
   await once(returns,'listening')
   const a = await machine('here', port, 'alpha', 'http://127.0.0.1:' + (port+3))
   const b = await machine('there', port+1, 'other', 'http://127.0.0.1:' + (port+2))
+  // Like test-build-queue, isolate the receiving daemon's legacy build lock.
+  // Its simulated turn must never wait for the test runner's own lock.
+  for (const cmd of ['flesh','flock']) {
+    const launcher = join(b.home,'.cache/flesh/agent-bin',cmd)
+    if (existsSync(launcher)) writeFileSync(launcher,readFileSync(launcher,'utf8').replaceAll('/tmp/flesh-heavy.lock',join(b.home,'legacy.lock')))
+  }
   const root = join(a.home,'alpha')
   const git = (cwd,...args) => execFileSync('git',['-c','user.name=Test','-c','user.email=test@localhost',...args],{cwd,encoding:'utf8'}).trim()
   const commit = value => {
@@ -168,7 +174,7 @@ try {
       assert.match(result.detail,/Commits stayed.*(too large|8 MiB)/)
       return
     }
-    assert.ok(branch,'result missing branch, task state ' + result.state)
+    assert.ok(branch,'result missing branch, task state ' + result.state + ' ' + result.detail)
     if (expected==='one') assert.equal(+git(root,'cat-file','-s',branch+':made'),big)
     assert.equal(git(root,'show',branch+':answer'),expected)
     assert.equal(git(root,'branch','--show-current'),'main')
