@@ -328,17 +328,32 @@ fn open_window(app: &gio::Application, home: &Path, url: &Url) -> Result<gtk4::W
     let hold = app.hold();
     let app = app.clone();
     quit_on_signals(&app, &view);
-    // WebKit finds out that a page hangs when input gets no answer for a few seconds.
     window.connect_close_request(move |window| {
         let _hold = &hold;
         window.set_visible(false);
-        // A page that hangs would still hang when the tray shows it again.
-        if !view.is_web_process_responsive() || !tray.as_ref().is_some_and(|tray| tray.can_hide()) {
+        if tray.as_ref().is_some_and(|tray| tray.can_hide()) {
+            quit_if_silent(&app, window, &view);
+        } else {
             quit(&app, &view);
         }
         glib::Propagation::Stop
     });
     Ok(window)
+}
+
+/// A page that hangs would still hang when the tray shows its window again, so then the program ends.
+fn quit_if_silent(app: &gio::Application, window: &gtk4::Window, view: &WebView) {
+    let answered = std::rc::Rc::new(std::cell::Cell::new(false));
+    let answer = answered.clone();
+    view.evaluate_javascript("1", None, None, gio::Cancellable::NONE, move |_| {
+        answer.set(true)
+    });
+    let (app, window) = (app.clone(), window.clone());
+    glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || {
+        if !answered.get() && !window.is_visible() {
+            app.quit();
+        }
+    });
 }
 
 /// Ends the program after telling the page. A page that ends without this counts as crashed, and then

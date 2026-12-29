@@ -195,6 +195,9 @@ happens once, and FLESH does not guess which one it was:
 5. After three ends within an hour, code that is new waits as well, whatever it is called, and agents cannot start anything
    until the hour is over. The user always can.
 
+Closing a desktop window that hides in the tray asks its page first. If that does not answer within five seconds, the program ends,
+or the tray would show the same hanging window again.
+
 A desktop window from before this version closes without a word, so nothing could tell a crash in it. No component runs there:
 the card says that the window has to be updated. In Chromium the frames have a process of their own, all of them the same one.
 So there a hang does not reach the page: it ends the frames that are silent for eight seconds, and each has **Start again**.
