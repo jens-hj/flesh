@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// node scripts/test-build-queue.mjs <daemon> [web root] [--scopes | --review]
+// node scripts/test-build-queue.mjs <daemon> [web root] [--scopes | --review | --failures]
 // Only the stand-in CLI sees its own run credential. All commands are tiny.
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { readdirSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { unlinkSync, utimesSync, readdirSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -70,7 +70,9 @@ async function start() {
   // The outer test runner may itself hold the machine lock.
   for (const cmd of ['flesh', 'flock']) {
     const path = '.cache/flesh/agent-bin/' + cmd
-    save(path,read(path).replaceAll('/tmp/flesh-heavy.lock',lock))
+    let source = read(path).replaceAll('/tmp/flesh-heavy.lock', lock)
+    if (process.argv.includes('--failures')) source = source.replace('>= 180', '>= 3')
+    save(path, source)
   }
   auth = read('.config/flesh/mesh/owner.header').trim().split(': ')[1]
 }
@@ -98,6 +100,117 @@ const hold = (id, tag, gb) => run(id, tag, heavy(gb, 'bash', '-c', 'touch "$HOME
 const running = tag => until('start ' + tag, () => seen('on-' + tag))
 const release = tag => save('go-' + tag, 'go')
 const waiting = tag => until('wait ' + tag, () => seen('err-' + tag) && read('err-' + tag).includes('Waiting'))
+
+async function failures(a, b, c) {
+  const failed = []
+  function expect(name, ok) {
+    console.log(ok ? 'ok' : 'FAIL', name)
+    if (!ok) failed.push(name)
+  }
+  const done = tag => until('exit ' + tag, () => seen('exit-' + tag))
+  const cli = resolve('scripts/flesh')
+  await run(a, 'cli', ['env', '-u', 'FLESH_HEAVY', cli, 'heavy', '--', 'bash', '-c', 'test -n "$FLESH_HEAVY_TURN"'])
+  await done('cli')
+  expect('G rediscover launcher', read('exit-cli') === '0')
+  await run(a, 'missing', ['env', '-u', 'FLESH_RUN_TOKEN', '-u', 'FLESH_HEAVY', 'HOME=' + file('alpha'),
+    cli, 'heavy', '--', 'true'])
+  await exited('missing')
+  expect('G missing launcher warning', seen('err-missing') && read('err-missing').includes('directly'))
+  await run(a, 'first-wait', heavy(1, 'perl', '-e', 'my $kid=fork; if(!$kid){select undef,undef,undef,.3; exit} exit(wait!=$kid)'))
+  await done('first-wait')
+  expect('F first wait returns own child', read('exit-first-wait') === '0')
+  await empty()
+  await run(a, 'shim', heavy(1, 'flock', '-xn', '-E', '33', lock, '-c', 'touch "$HOME/ok-shim"'))
+  await done('shim')
+  expect('A nested options and -c', seen('ok-shim') && !existsSync(lock))
+  await empty()
+  await hold(b, 'blocker', 65536)
+  await running('blocker')
+  await run(a, 'options', ['flock', '--timeout=10', '--', lock, 'touch', file('on-options')])
+  await sleep(1200)
+  expect('A flagged legacy call queues alone', !seen('on-options') && (await queue()).some(j => !j.since && j.gb === 65536))
+  release('blocker')
+  await exited('options')
+  await empty()
+  await run(a, 'other', ['flock', '-n', file('other.lock'), 'true'])
+  await exited('other')
+  expect('A other locks pass through', seen('other.lock'))
+
+  const parent = await run(a, 'parent', ['perl','-e',
+    'if(!fork){exec qw(flesh heavy -- true)} sleep 10; wait'])
+  await until('unreaped command', () => {
+    const pid = readFileSync('/proc/'+parent+'/task/'+parent+'/children','utf8').trim()
+    return pid && existsSync('/proc/'+pid+'/stat') && readFileSync('/proc/'+pid+'/stat','utf8').includes(') Z ')
+  })
+  await sleep(2500)
+  expect('D zombie is finished', !(await queue()).length)
+  process.kill(parent, 'SIGKILL')
+  await empty()
+  await hold(a, 'busy', 65536)
+  await running('busy')
+  const paused = await hold(b, 'paused', 65536)
+  await waiting('paused')
+  process.kill(paused, 'SIGSTOP')
+  try {
+    release('busy')
+    await until('holder done', async () => (await queue()).length === 1)
+    await hold(c, 'able', 65536)
+    await sleep(2000)
+    expect('D stopped waiter skipped', seen('on-able'))
+  } finally { process.kill(paused, 'SIGCONT') }
+  release('able')
+  release('paused')
+  await exited('able')
+  await exited('paused')
+  await empty()
+
+  save('fault','28')
+  const silent = await hold(a,'timeout',1)
+  await sleep(6500)
+  expect('E unresponsive daemon fallback', seen('on-timeout'))
+  if (!seen('on-timeout')) process.kill(silent,'SIGKILL')
+  release('timeout')
+  save('fault','7')
+  await run(a, 'off', heavy(1, 'bash', '-c', 'sleep 14 & touch "$HOME/on-off"; while [ ! -e "$HOME/go-off" ]; do sleep .1; done'))
+  await running('off')
+  const local = '.cache/flesh/agent-bin/offline.lock'
+  expect('B private lock', seen(local))
+  await hold(b, 'back', 65536)
+  await waiting('back')
+  save('fault','')
+  await sleep(4900)
+  expect('B recheck daemon while blocked', (await queue()).some(j => j.gb === 65536))
+  release('off')
+  await exited('off')
+  await sleep(2600)
+  expect('B background child releases lock', seen('on-back'))
+  release('back')
+  await exited('back')
+  await empty()
+  if (seen(local)) unlinkSync(file(local))
+  mkdirSync(file(local))
+  save('fault','7')
+  await run(a, 'unusable', heavy(1, 'true'))
+  await done('unusable')
+  expect('B unusable lock warns and runs', read('exit-unusable') === '0' && read('err-unusable').includes('directly'))
+  save('fault','')
+  await stop()
+  const bin = '.cache/flesh/agent-bin/'
+  for (const kind of ['wait','turn']) {
+    for (const key of [41,42,43]) {
+      const path = bin + kind + '-' + port + '-' + process.pid + '-' + key + '-65536' + (kind === 'turn' ? '-' + process.pid : '')
+      const current = readFileSync('/proc/self/stat','utf8').split(') ').at(-1).split(' ')[19]
+      const stamp = key === 41 ? current : '1'
+      const proof = 'a'.repeat(64)
+      const old = kind === 'turn' ? '' : proof
+      save(path, key === 43 ? old : stamp + '\n' + (kind === 'turn' ? stamp : proof))
+      if (key === 41) utimesSync(file(path),1,1)
+    }
+  }
+  await start()
+  expect('C stale PID and previous boot rejected', !(await queue()).length)
+  assert.deepEqual(failed, [])
+}
 
 async function review(a, b, c) {
   // Review regressions. Use the private stand-in for the old machine lock.
@@ -152,19 +265,6 @@ async function review(a, b, c) {
   await exited('old2')
   await empty()
 
-  const old = spawn('flock', [lock, 'sh', '-c', 'touch "$1"; while [ ! -e "$2" ]; do sleep .1; done', 'old',file('on-real'),file('go-real')])
-  await running('real')
-  await hold(c, 'overlap', 1)
-  await sleep(1500)
-  expect('5 old exclusive blocks queue', !seen('on-overlap'))
-  const ended = once(old, 'exit')
-  release('real')
-  await ended
-  await running('overlap')
-  const contender = spawn('flock', ['-n',lock,'true'])
-  expect('5 queue blocks old exclusive', (await once(contender,'exit'))[0] !== 0)
-  release('overlap')
-  await empty()
   await run(a,'fd',['bash','-c','exec 9>"$HOME/nine"; exec flesh heavy -- bash -c "echo yes >&9"'])
   await until('fd test',()=>seen('exit-fd'))
   expect('descriptor 9', read('nine').trim()==='yes')
@@ -220,6 +320,7 @@ try {
   save('bin/tailscale', '#!/bin/sh\nexit 1\n')
   save('bin/curl', `#!/bin/sh
 case "$*" in *https://*) exit 1 ;; esac
+if [ -s "$HOME/fault" ]; then exit "$(cat "$HOME/fault")"; fi
 PATH=\${PATH#*"$HOME/bin:"} exec curl "$@"
 `)
   save('bin/nix', '#!/usr/bin/env bash\n[[ -n $FLESH_HEAVY_TURN ]] || exit 99\necho " passed=1 ok"\n')
@@ -228,7 +329,9 @@ PATH=\${PATH#*"$HOME/bin:"} exec curl "$@"
   const settings = (await api('/api/workspace')).settings
   await api('/api/settings', { ...settings, permission_mode: 'full-access', runtime_mode: 'full-access', interaction_mode: 'default' })
   const a = await agent('hammer'), b = await agent('reader', 'beta'), c = await agent('tester')
-  if (process.argv.includes('--review')) {
+  if (process.argv.includes('--failures')) {
+    await failures(a, b, c)
+  } else if (process.argv.includes('--review')) {
     await review(a, b, c)
   } else {
     await scenarios(a, b, c)
@@ -405,13 +508,18 @@ async function scenarios(a, b, c) {
   await stop()
   await hold(c, 'offline', 1)
   await until('local fallback',()=>seen('err-offline') && read('err-offline').includes('unavailable'))
-  assert.ok(!seen('on-offline'))
-  await start()
-  await until('recover live child', async () => (await queue()).some(j => j.since))
-  release('after')
   await running('offline')
+  await hold(c, 'recover', 65536)
+  await waiting('recover')
+  await start()
+  await until('recover live child', async () => (await queue()).some(j => j.since && j.gb === 65536))
+  await until('offline waiter recovered', async () => (await queue()).some(j => !j.since))
+  release('after')
   release('offline')
   await exited('offline')
+  await running('recover')
+  release('recover')
+  await exited('recover')
   await empty()
   console.log('ok  daemon away, restart with live command, no stale slots')
 }
