@@ -121,9 +121,15 @@ const status = (settings = {}) => (p, w) => {
 screens.push(['every status, 1300 px', 1300, 860, status()], ['every status, Business', 1300, 860, status({ no_gore: true })], ['every status, phone', 400, 820, status()])
 const building = (p, w) => {
   const job = (thread, since) => ({ thread, project: 'alpha', owner: '@' + thread, gb: 6, since, ahead: since ? 0 : 1, blocker: since ? '' : '@typesetter' })
-  p.send('flesh_apply_snapshot', { ...snapshot, subagents, builds: [job('typesetter', 100), job('helper', 0)] })
+  const a2ui_jsonl = snapshot.a2ui_jsonl.split('\n').map(line => {
+    const m = JSON.parse(line)
+    if (m.updateComponents?.surfaceId === 'workspace') m.updateComponents.components = [{ ...live[0], id: 'root' }]
+    return JSON.stringify(m)
+  }).join('\n')
+  p.send('flesh_apply_snapshot', { ...snapshot, a2ui_jsonl, subagents, builds: [job('typesetter', 100), job('helper', 0)] })
   p.send('flesh_apply_threads', { threads })
   p.send('flesh_set_clock', { now: 220, offset_min: 0 })
+  if (w >= 780 && !p.draw().runs.some(r => r.text === 'Waiting for @typesetter to finish building')) throw Error('Missing build in the Agents live card')
   if (p.send('flesh_set_clock', { now: 240, offset_min: 0 })) throw Error('A build redrew the same minute')
   if (w < 780) p.press('Open menu')
   p.press('Expand subagents')
