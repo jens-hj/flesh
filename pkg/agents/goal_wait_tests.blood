@@ -204,3 +204,86 @@ test "goal waits: a project taken out and added again" {
         assert n==0 && tick_goal_waits(mut o,900000)==0 && o.message_queue.is_empty()
     }
 }
+
+test "goal waits: archived child, endless descendant, limit" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let kid = goal_child("oak")
+        kid.parent_id = "elm"
+        let o = goal_with([goal_child("elm"),kid])
+        orchestrator_finish_subagent_job(mut o,"elm",goal_reply())
+        assert o.subagents[0].status=="archived"
+        // The goal rests again after handling the report.
+        let .Some(p) = orchestrator_begin_next_job(mut o) else { assert false }
+        orchestrator_finish_job(mut o,p.job,goal_reply(),2000)
+        assert o.project_goals[0].waiting.is_some() && o.message_queue.is_empty()
+        assert tick_goal_waits(mut o,2899)==0
+        assert tick_goal_waits(mut o,2900)==1 && o.message_queue.len()==1
+        assert tick_goal_waits(mut o,2901)==0
+    }
+}
+
+test "goal waits: an old question from a finished agent does not hold the goal" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        for st in ["archived","failed"] {
+            let o = goal_with([goal_child("elm")])
+            o.user_prompts.push(UserPromptItem { id: "q", kind: "question", title: "Which?", agent_id: "elm", project_id: "alpha", status: "pending" })
+            o.subagents[0].status = st.clone()
+            assert tick_goal_waits(mut o,1001)==1
+        }
+    }
+}
+
+test "goal waits: archiving through the real path leaves the question pending" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = goal_with([goal_child("elm")])
+        o.user_prompts.push(UserPromptItem { id: "q", kind: "async_question", blocking: false, title: "Which?", agent_id: "elm", project_id: "alpha", status: "pending" })
+        orchestrator_finish_subagent_job(mut o,"elm",goal_reply())
+        assert o.subagents[0].status=="archived"
+        let .Some(p) = orchestrator_begin_next_job(mut o) else { assert false }
+        orchestrator_finish_job(mut o,p.job,goal_reply(),2000)
+        assert o.project_goals[0].waiting.is_none()
+    }
+}
+
+test "goal waits: dropped with another queued" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = goal_with([goal_child("elm")])
+        for i in [71u64,72u64] { o.message_queue.push(QueuedMessage { project_id: "alpha", permission_ceiling: "full-access", id: i, prompt: "x", agent: if i==71 { "nobody" } else { "claude" }, mode: "queue" }) }
+        let .Some(p) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert p.job.id==72 && o.project_goals[0].status=="pursuing"
+    }
+}
+
+test "goal waits: dropped while an agent still runs keeps the rest" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = goal_with([goal_child("elm")])
+        o.message_queue.push(QueuedMessage { project_id: "alpha", permission_ceiling: "full-access", id: 71, prompt: "x", agent: "nobody", mode: "queue" })
+        assert orchestrator_begin_next_job(mut o).is_none()
+        assert o.project_goals[0].status=="pursuing"
+    }
+}
+
+test "goal waits: a report wakes the goal after a dropped message" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = goal_with([goal_child("elm")])
+        o.message_queue.push(QueuedMessage { project_id: "alpha", permission_ceiling: "full-access", id: 71, prompt: "x", agent: "nobody", mode: "queue" })
+        assert orchestrator_begin_next_job(mut o).is_none()
+        let _ = orchestrator_return_result(mut o,ReturnResultReq { agent_id: "elm", summary: "Ready", details: "" })
+        let .Some(p) = orchestrator_begin_next_job(mut o) else { assert false }
+        orchestrator_finish_job(mut o,p.job,goal_reply(),3000)
+        assert o.project_goals[0].status=="pursuing" && o.message_queue.len()==1
+    }
+}
+
+test "goal waits: dropped report, then the round itself is dropped" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = goal_with([goal_child("elm")])
+        o.message_queue.push(QueuedMessage { project_id: "alpha", permission_ceiling: "full-access", id: 71, prompt: "x", agent: "nobody", mode: "queue" })
+        assert orchestrator_begin_next_job(mut o).is_none() && o.project_goals[0].waiting.is_some()
+        o.subagents[0].status = "archived"
+        assert tick_goal_waits(mut o,1100)==1 && o.message_queue.len()==1
+        o.message_queue[0].agent = "nobody"
+        assert orchestrator_begin_next_job(mut o).is_none()
+        assert o.project_goals[0].status=="failed" && o.project_goals[0].waiting.is_none()
+    }
+}
