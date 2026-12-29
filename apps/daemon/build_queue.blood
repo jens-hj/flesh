@@ -80,7 +80,7 @@ fn build_pulses(home: str, port: u16, now: u64) -> Vec<flesh.agents.BuildRequest
     for entry in std.sys.Fs.list(dir) ?? [] {
         if !entry.name.starts_with("turn-$port-") { continue }
         let parts = entry.name.split("-")
-        if parts.len()!=5 { continue }
+        if parts.len()!=5 && parts.len()!=6 { continue }
         let pid = std.num.parse_u64(parts[2]) ?? continue
         let key = std.num.parse_u64(parts[3]) ?? continue
         let gb = std.num.parse_u64(parts[4]) ?? continue
@@ -89,7 +89,12 @@ fn build_pulses(home: str, port: u16, now: u64) -> Vec<flesh.agents.BuildRequest
         let stat = std.sys.Fs.stat(path) ?? continue
         if !(stat.kind is .File) || stat.modified.ns<=0 { continue }
         let stamp = stat.modified.ns.to_u64()/1000000000
-        if stamp>now+5 || now>stamp+6 {
+        // Linux can notice a killed process group before the next heartbeat.
+        // Keep the reservation when the leader died but its pipe reader lives.
+        let guard = if parts.len()==6 { std.num.parse_u64(parts[5]) ?? 0u64 } else { 0u64 }
+        let gone = std.os.linux() && guard>1 && !(std.sys.Fs.exists("/proc/$guard") ?? true)
+            && !(std.sys.Fs.exists("/proc/$pid") ?? true)
+        if gone || stamp>now+5 || now>stamp+6 {
             let _ = try std.sys.Fs.remove(path)
             continue
         }
@@ -101,14 +106,22 @@ fn build_pulses(home: str, port: u16, now: u64) -> Vec<flesh.agents.BuildRequest
 
 fn expire_builds(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,
     home: str,port: u16) needs { std.sys.Fs,flesh.mesh.Crypto,http.SseHub,std.sys.Clock } {
-    if std.sync.Shared.with_mutex(state,{ o => o.build_queue.is_empty() }) { return }
+    let jobs = std.sync.Shared.with_mutex(state,{ o => o.build_queue.clone() })
+    if jobs.is_empty() { return }
     let now = flesh.mesh.Crypto.now_unix_sec()
     let alive = build_pulses(home,port,now)
+    let gone: Set<u64> = Set.new()
+    if std.os.linux() {
+        for r in jobs {
+            if !(std.sys.Fs.exists("/proc/${r.pid}") ?? true) { let _ = gone.insert(r.pid) }
+        }
+    }
     let changed = std.sync.Shared.with_mutex(state,{ mut o =>
         let kept: Vec<flesh.agents.BuildRequest> = []
         for r in o.build_queue {
             let pulse = alive.any { p => p.pid==r.pid && p.key==r.key }
-            if pulse || (r.run!=0 && now<=r.last_seen+5) { kept.push(r.clone()) }
+            let recent = r.run!=0 && now<=r.last_seen+5 && (r.last_seen>=now || !gone.contains(r.pid))
+            if pulse || recent { kept.push(r.clone()) }
         }
         if kept.len()==o.build_queue.len() { return false }
         o.build_queue = move kept
