@@ -328,10 +328,12 @@ fn open_window(app: &gio::Application, home: &Path, url: &Url) -> Result<gtk4::W
     let hold = app.hold();
     let app = app.clone();
     quit_on_signals(&app, &view);
+    // WebKit finds out that a page hangs when input gets no answer for a few seconds.
     window.connect_close_request(move |window| {
         let _hold = &hold;
         window.set_visible(false);
-        if !tray.as_ref().is_some_and(|tray| tray.can_hide()) {
+        // A page that hangs would still hang when the tray shows it again.
+        if !view.is_web_process_responsive() || !tray.as_ref().is_some_and(|tray| tray.can_hide()) {
             quit(&app, &view);
         }
         glib::Propagation::Stop
