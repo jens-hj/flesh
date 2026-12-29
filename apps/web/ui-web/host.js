@@ -1400,7 +1400,7 @@ export async function start(opts = {}) {
   }
 
   function resize(force = false) {
-    if (tornDown || ui.dead) return
+    if (tornDown || ui.dead || document.hidden) return
     const cssW = posFinite(surface.clientWidth)
     const cssH = fixedHeight || posFinite(surface.clientHeight)
     const rawDpr = typeof devicePixelRatio === 'number' ? posFinite(devicePixelRatio) : 0
@@ -2399,7 +2399,10 @@ export async function start(opts = {}) {
         clearSchedule()
         cancelAnimationFrame(fxRaf)
         fxRaf = fxLastMs = 0
-      } else window.__fleshRedraw()
+      } else {
+        window.__fleshRedraw()
+        resize() // Also consume a resize or scale change that happened while hidden.
+      }
     })
     if (!showShapes) applyShapesVis()
     if (!showLabels) applyLabelsVis()

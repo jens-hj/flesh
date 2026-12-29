@@ -47,6 +47,17 @@ async function exercise() {
   }
   run(false)
   await document.fonts.ready
+  await wait(650)
+  frames = 0
+  e.flesh_dispatch_shortcut(h, 2) // the sidebar spring must start immediately and then settle
+  window.__fleshRedraw()
+  await frame()
+  await frame()
+  if (!frames) throw Error('Sidebar did not respond within two frames')
+  await wait(350)
+  if (frames < 3) throw Error('Sidebar stopped mid-transition')
+  e.flesh_dispatch_shortcut(h, 2)
+  window.__fleshRedraw()
   await count('idle')
   send('flesh_apply_threads', { threads: [{ id: 't1', title: 'Other', project_id: 'alpha', status: 'running', created_at: 1, last_activity_at: 1 }] })
   await count('anotherThread')
