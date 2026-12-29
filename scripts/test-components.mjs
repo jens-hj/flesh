@@ -84,7 +84,7 @@ const CODE = {
 }
 
 // ---- The page: FLESH's embed host with one card per component
-const page = `<!doctype html><html data-theme="dark"><head><link rel="stylesheet" href="/ui-web/embeds.css"><link rel="stylesheet" href="/fonts/fonts.css"><style>:root{--flesh-font-body:"IBM Plex Sans",sans-serif;--fg:#efe8df;--ok:#0f0}body{margin:0;height:3000px}#embeds{position:absolute;inset:0}</style></head><body><div id="embeds"></div><script type="module">
+const page = `<!doctype html><html data-theme="dark"><head><link rel="icon" href="data:,"><link rel="stylesheet" href="/ui-web/embeds.css"><link rel="stylesheet" href="/fonts/fonts.css"><style>:root{--flesh-font-body:"IBM Plex Sans",sans-serif;--fg:#efe8df;--ok:#0f0}body{margin:0;height:3000px}#embeds{position:absolute;inset:0}</style></head><body><div id="embeds"></div><script type="module">
 import { createEmbedHost, EMBED_SLOT_MIN as S } from '/ui-web/embeds.js'
 const log = window.log = { events: [], heard: [], menu: [], scroll: [] }, slots = window.slots = new Map()
 document.cookie = 'secret=1'; localStorage.setItem('flesh.owner', 'secret')
