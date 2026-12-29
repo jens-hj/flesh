@@ -54,13 +54,9 @@ const HTML = `
   </section>
   <section data-step="done"><p>Thanks, your feedback is posted. <a target="_blank" rel="noopener noreferrer">View it on GitHub</a></p></section>
   <output role="status"></output>
-  <label class="fb-auto" hidden>
-    <input type="checkbox" role="switch" />
-    <span>Work on new feedback<small>Every new issue gets a plan. Yours are fixed too, up to a draft pull request. Others wait for you.</small></span>
-  </label>
   <footer>
     <button type="button" class="fb-quiet"></button>
-    <button type="submit" class="fb-main"></button>
+    <button type="submit" class="fb-main" disabled></button>
   </footer>
 </form>`
 
@@ -85,28 +81,28 @@ export function createFeedbackView({ container, apiFetch, onEvent, win = window 
   const quiet = $('.fb-quiet')
   const main = $('.fb-main')
 
-  const auto = $('.fb-auto')
-  const autoOn = $('.fb-auto input')
-
   let step = 'write'
   let busy = false
   let draft = null
   let posted = null
-  let maintains = false // this machine has FLESH's repository and may push to it
+
+  const ready = () => !busy && (step === 'write' ? !!text.value.trim()
+    : step === 'done' || !!(title.value.trim() && body.value.trim()))
+  const syncSubmit = () => { main.disabled = !ready() }
+  root.addEventListener('input', syncSubmit)
 
   const show = (note = '', failed = false) => {
     for (const s of root.querySelectorAll('[data-step]')) s.hidden = s.dataset.step !== step
     status.textContent = note
     status.classList.toggle('fb-failed', failed)
     text.disabled = title.disabled = body.disabled = busy
-    auto.hidden = !maintains || step !== 'write'
     quiet.hidden = step === 'done'
     quiet.disabled = busy && step === 'review'
     quiet.textContent = step === 'write' ? 'Close' : 'Back'
-    main.disabled = busy
-    main.textContent = step === 'write' ? (busy ? 'Writing it up…' : 'Continue')
+    syncSubmit()
+    main.textContent = step === 'write' ? (busy ? 'Writing it up…' : 'Preview')
       : step === 'done' ? 'Done'
-        : draft.can_post ? (busy ? 'Posting…' : 'Post issue') : 'Open on GitHub'
+        : draft.can_post ? (busy ? 'Sending…' : 'Send to GitHub') : 'Open on GitHub'
   }
 
   const post = async (path, data, seconds) => {
@@ -122,11 +118,6 @@ export function createFeedbackView({ container, apiFetch, onEvent, win = window 
   }
 
   const write = async () => {
-    if (!text.value.trim()) {
-      show('Write a few words first.', true)
-      text.focus({ preventScroll: true })
-      return
-    }
     busy = true
     show('An agent is writing this up. It can take a minute, and you can close this meanwhile.')
     // The disabled text box dropped the focus
@@ -160,10 +151,6 @@ export function createFeedbackView({ container, apiFetch, onEvent, win = window 
   }
 
   const publish = async () => {
-    if (!title.value.trim() || !body.value.trim()) {
-      show('The issue needs a title and a text.', true)
-      return
-    }
     if (!draft.can_post) {
       win.open(issueUrl(draft.issues_url, title.value.trim(), body.value.trim()), '_blank', 'noopener,noreferrer')
       show('Finish it in your browser. Your text stays here in case you need it again.')
@@ -188,27 +175,9 @@ export function createFeedbackView({ container, apiFetch, onEvent, win = window 
     main.focus({ preventScroll: true })
   }
 
-  /** Asks for the switch's state, or changes it. It stays hidden for everyone but the maintainer. */
-  const syncAuto = async data => {
-    autoOn.disabled = true
-    try {
-      const reply = await post('/api/feedback/auto', data, 30)
-      maintains = reply.allowed
-      autoOn.checked = reply.on
-      auto.hidden = !maintains || step !== 'write'
-    } catch {
-      if ('on' in data) {
-        autoOn.checked = !data.on
-        show('Could not change this. Try again.', true)
-      }
-    }
-    autoOn.disabled = false
-  }
-  autoOn.addEventListener('change', () => syncAuto({ on: autoOn.checked }))
-
   $('form').addEventListener('submit', e => {
     e.preventDefault()
-    if (busy) return
+    if (!ready()) return
     if (step === 'write') write()
     else if (step === 'review') publish()
     else onEvent(0)
@@ -230,7 +199,7 @@ export function createFeedbackView({ container, apiFetch, onEvent, win = window 
     }
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) {
       e.preventDefault()
-      $('form').requestSubmit()
+      if (ready()) $('form').requestSubmit()
     }
   })
   // Pasted and dropped files belong to the composer, never to a public issue
@@ -260,7 +229,13 @@ export function createFeedbackView({ container, apiFetch, onEvent, win = window 
         shown = wanted = false
         return
       }
-      scale = uiScale
+      if (scale !== uiScale) { // the same pixels are now another height in window points
+        scale = uiScale
+        natural = 0
+        measure.unobserve(form)
+        measure.observe(form)
+      }
+      root.classList.toggle('is-phone', win.innerWidth / uiScale < 780)
       const still = applySurfaceStyle(root, cache, surfaceStyle(surface, uiScale, win.devicePixelRatio || 1)) === false
       if (!shown) {
         shown = true
@@ -276,7 +251,6 @@ export function createFeedbackView({ container, apiFetch, onEvent, win = window 
       if (open && !wanted) {
         if (step === 'done') step = 'write'
         if (!busy) show()
-        syncAuto({})
         ;(busy ? quiet : step === 'write' ? text : main).focus({ preventScroll: true })
       } else if (!open && wanted && root.contains(doc.activeElement)) doc.activeElement.blur()
       wanted = open

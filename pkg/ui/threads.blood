@@ -226,21 +226,6 @@ pub fn threads_for_project(s: FleshState, project_id: str) -> Vec<ThreadSummary>
     out
 }
 
-/// Computes `(has_running, has_waiting, has_unread)` across all non-archived threads of `project_id`.
-pub fn project_thread_indicators(s: FleshState, project_id: str) -> (bool, bool, bool) {
-    let has_run = false
-    let has_wait = false
-    let has_unread = false
-    for i in 0..s.threads.len() {
-        let t = s.threads[i].clone()
-        if t.project_id != project_id || t.archived { continue }
-        if t.status == "running" { has_run = true }
-        if t.status == "waiting" { has_wait = true }
-        if t.unread && t.id != s.active_thread_id { has_unread = true }
-    }
-    (has_run, has_wait, has_unread)
-}
-
 /// Applies `GET /api/threads` response JSON into `FleshState`.
 pub fn threads_apply_list_json(mut s: FleshState, json_text: str) -> bool {
     try {
@@ -303,10 +288,6 @@ pub fn draw_project_threads(
     let body_st = style_body(mut v, th)
     let muted_st = style_muted(mut v, th)
     let sec_st = style_section_label(mut v, th)
-    let unread_dot_st = v.style(ui.Style { bg: .Some(th.accent_bright), radius: 99.0 })
-    let run_dot_st = v.style(ui.Style { bg: .Some(th.vital), radius: 99.0 })
-    let wait_dot_st = v.style(ui.Style { bg: .Some(th.warn), radius: 99.0 })
-    let idle_dot_st = v.style(ui.Style { bg: .Some(th.fg_dim), radius: 99.0 })
     let creating_here = s.show_new_thread_for == proj.id
 
     v.col("${prefix}_th_wrap_${proj.id}", ui.Box {
@@ -381,8 +362,7 @@ pub fn draw_project_threads(
             let tree_key = "thread:$tid"
             let is_exp = is_tree_expanded(s.expanded_tree_keys, tree_key)
             let is_run = item.status == "running"
-            let is_wait = item.status == "waiting"
-            let is_unread = item.unread && !is_sel
+            let mark = status_mark_for(item.status, item.unread && !is_sel, item.settled)
             let row_st = v.style(ui.Style {
                 bg: if is_sel { .Some(th.bg_selected) } else { .None }
                 hover_bg: .Some(ui.Color.with_alpha(th.bg_elevated, 0.75f32))
@@ -398,43 +378,21 @@ pub fn draw_project_threads(
             } else {
                 item.title.clone()
             }
-            // Plain coloured words: a round badge does not fit inside the tighter corners of this low row
-            let word_color = if is_run { th.vital } else if is_wait { th.warn } else { th.fg_muted }
-            let word_st = v.style(ui.Style { color: .Some(word_color), font: ui.Font.sized(11.0, FACE_BODY_MED), text_align: .Some(.Right), text_trim: .Cap })
             v.col_ix(ti, ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
                 v.col("tr_card", ui.Box { w: .Fill, gap: 3.0, style: row_st }) { mut v =>
                     v.on_click(Msg.SelectThread { project_id: proj.id.clone(), thread_id: tid.clone() })
+                    v.describe(0u8, status_described(title_lbl, mark))
                     // Buttons only on the row under the pointer. A phone has no pointer, so it always shows them.
                     let row_id = v.scope_id()
                     let show_actions = is_mobile || v.hover_within(row_id)
-                    // They take room from the title, and so does a badge
-                    let has_badge = is_run || is_wait || item.settled
-                    let max_chars = if is_mobile { 22u64 } else if !show_actions { 18u64 } else if has_badge { 10u64 } else { 15u64 }
                     v.row("tr_top", ui.Box { w: .Fill, min_h: 20.0, align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
                         v.row("tr_l", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
-                            if is_run {
-                                v.rect("td_r", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: run_dot_st })
-                            } else if is_wait {
-                                v.rect("td_w", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: wait_dot_st })
-                            } else if is_unread {
-                                v.rect("td_u", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: unread_dot_st })
-                            } else {
-                                // Keeps the titles in line and gives the agent tree its starting point
-                                v.rect("td_i", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: idle_dot_st })
-                            }
-                            if item.pinned {
-                                flesh_inline_icon(mut v, "tpin", "pin", th.fg_primary)
-                            }
-                            v.text_box("tnm", settings_truncate_label(title_lbl, max_chars), .Fill, .Hug, if is_sel { body_st } else { muted_st })
+                            flesh_status_mark(mut v, th, "tmark", mark, s.marks_move)
+                            flesh_cut_line(mut v, "tnm", title_lbl, 18.0f32, if is_sel { body_st } else { muted_st })
                         }
                         v.row("tr_r", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
-                            if is_run {
-                                v.text_box("br", "RUN", .Fixed(32.0), .Hug, word_st)
-                            } else if is_wait {
-                                v.text_box("bw", "WAIT", .Fixed(32.0), .Hug, word_st)
-                            } else if item.settled {
-                                v.text_box("bs", "DONE", .Fixed(32.0), .Hug, word_st)
-                            }
+                            // On the right, so that names stay in line. Its button shows the same while it is there.
+                            if item.pinned && !show_actions { flesh_inline_icon(mut v, "tpin", "pin", th.fg_primary) }
                             if show_actions {
                                 flesh_icon_button(
                                     mut v,
@@ -486,11 +444,7 @@ pub fn draw_project_threads(
                                 }
                             }
                             if !agents.is_empty() {
-                                if agents_run > 0u64 {
-                                    flesh_badge(mut v, th, "tarun", "$agents_run", "accent")
-                                } else {
-                                    v.text("tacnt", "$agents_total", muted_st)
-                                }
+                                if agents_run > 0u64 { v.text("tarun", "$agents_run", body_st) } else { v.text("tacnt", "$agents_total", muted_st) }
                                 flesh_icon_button(
                                     mut v,
                                     th,

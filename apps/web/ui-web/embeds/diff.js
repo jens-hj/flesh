@@ -4,7 +4,7 @@ import { createHighlighter, langFor, serverSpans, codeCell } from './file.js'
 
 const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@[ \t]?(.*)$/
 const LARGE = 1500 // rows; bigger files start folded
-const SPLIT_MIN = 720 // px
+const SPLIT_MIN = 720 // window points
 
 /** Git C-quotes paths holding special or non-ASCII bytes: "a/\303\245.txt". */
 function unquote(label) {
@@ -185,7 +185,7 @@ export function mount(root, ctx) {
   st.viewed ??= {}
   st.folded ??= {} // "path" or "path#hunk" -> bool
   let d = ctx.descriptor, files = [], abort = null, sel = null, rowsBySide = new Map()
-  let width = ctx.width
+  let width = ctx.width / ctx.uiScale
   // Two readable columns do not fit a narrow slot; the chosen layout returns when it widens.
   const wantSplit = () => width >= SPLIT_MIN && (st.split ?? d.props?.view === 'split')
   let split = wantSplit()
@@ -404,6 +404,7 @@ export function mount(root, ctx) {
   return {
     update(next) { d = next; loadDiff() },
     resize(w) {
+      w /= ctx.uiScale
       const crossed = (w < SPLIT_MIN) !== (width < SPLIT_MIN)
       width = w
       if (crossed) { split = wantSplit(); paint() }

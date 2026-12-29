@@ -3,6 +3,7 @@
 // native selection/undo/IME/touch-scroll, live Markdown rendering, and smart list editing.
 
 import { ROLE, CTRL_OVERLAY } from './abi.js'
+import { applySurfaceStyle, surfaceStyle } from './embeds.js'
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -308,13 +309,17 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
   let lastSentHeight = 38
   let lastPlaceholder = ''
   let visible = false
+  let scale = 1, width = 0
+  const placed = {}
 
+  /** Height the text needs, in window points. The field is laid out at its real size, so it is measured in that. */
   const measureHeight = () => {
     const prev = ta.style.height
     ta.style.height = '0px'
     const sh = ta.scrollHeight || 38
     ta.style.height = prev || '100%'
-    return Math.max(38, Math.min(220, Math.ceil(sh)))
+    // The field snaps to device pixels and may lose part of one; without the spare pixel it would scroll
+    return Math.max(38, Math.min(220, Math.ceil(scale === 1 ? sh : (sh + 1) / scale)))
   }
 
   const updateBackdrop = () => {
@@ -465,13 +470,8 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
       return null
     }
     const s = Number.isFinite(uiScale) && uiScale > 0 ? uiScale : 1
-    const [x, y, w, h] = ctrl.rect
-    wrap.style.transformOrigin = '0 0'
-    wrap.style.transform = s === 1
-      ? `translate3d(${x}px,${y}px,0)`
-      : `translate3d(${x * s}px,${y * s}px,0) scale(${s})`
-    wrap.style.width = `${w}px`
-    wrap.style.height = `${h}px`
+    // Never scale() a text field: WebKitGTK stretches its picture. The styles use `--ui-scale` instead.
+    applySurfaceStyle(wrap, placed, surfaceStyle({ rect: ctrl.rect }, s, globalThis.devicePixelRatio || 1))
     if (!visible) {
       visible = true
       wrap.style.display = 'block'
@@ -480,6 +480,12 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
       lastPlaceholder = ctrl.name
       ta.placeholder = ctrl.name
       ta.setAttribute('aria-label', ctrl.name)
+    }
+    // Lines can break elsewhere at another size or width
+    if (s !== scale || ctrl.rect[2] !== width) {
+      scale = s
+      width = ctrl.rect[2]
+      if (ta.value && measureHeight() !== lastSentHeight) pushToWasm()
     }
     return ctrl.id
   }

@@ -9,9 +9,10 @@
 // and may export `fill = true` (sizes itself to the slot, never measured) or `keepAlive = true`
 // (stays mounted off-screen for as long as its descriptor exists).
 
-export const EMBED_SLOT_MIN = 0x10000 // lower slots are layout probes (chat scroll 9001-9003)
+export const EMBED_SLOT_MIN = 0x10000 // lower slots are layout probes (chat scroll 9001-9003, footer 9004-9006)
 export const FLEET_SLOT = 0xF0001 // owned by fleet.js
 export const FEEDBACK_SLOT = 0xF0002 // owned by feedback.js
+export const STATUS_MARK_SLOT = 0xF0003 // owned by status_marks.js; every running mark uses it
 export const THUMB_SLOT_BASE = 0xD0000 // owned by attachments.js, plus the attachment's number
 export const ZOOM_SLOT_BASE = 0xE0000
 const GRACE_MS = 10000
@@ -154,6 +155,7 @@ export function createEmbedHost({
     const ctx = {
       slot: rec.descriptor.slot, kind: rec.kind, descriptor: rec.descriptor, state: rec.state, apiFetch,
       width: rec.cache.w, height: rec.cache.h,
+      get uiScale() { return uiScale }, // CSS pixels in a window point
       emit: ev => emit(rec, ev),
       measured: height => report(rec, height),
       // For frames, which keep their events to themselves
@@ -235,6 +237,7 @@ export function createEmbedHost({
   /** Call in the same task as canvas paint, right after host.js `sync(frame, ...)`. */
   function sync(frame, scale = 1, { editMode: edit = false, descriptors } = {}) {
     if (destroyed) return
+    const rescaled = uiScale !== (scale || 1)
     uiScale = scale || 1
     editMode = !!edit
     modal = !!frame.modal
@@ -264,7 +267,12 @@ export function createEmbedHost({
         mount(rec)
         continue
       }
-      if (sized) rec.view?.resize?.(rec.cache.w, rec.cache.h)
+      if (sized || rescaled) rec.view?.resize?.(rec.cache.w, rec.cache.h)
+      if (rescaled && rec.view && !rec.fill) { // the same pixels are now another height in window points
+        rec.measured = 0
+        observer?.unobserve(rec.body)
+        observer?.observe(rec.body)
+      }
       if (rec.descriptor !== d) {
         rec.descriptor = d
         if (rec.view && rec.rev !== d.rev) { rec.rev = d.rev; rec.view.update?.(d) }

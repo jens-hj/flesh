@@ -11,6 +11,7 @@ const R_SUB_IN = R_MID + GAP_PX
 const R_SUB_OUT = R_SUB_IN + 76 // 185px outer radius
 const CANCEL_PAD = 18
 const EDGE_PAD = 14
+const MOVE_MIN = 8 // the pointer has to move this far before it picks anything
 
 function sliceCenterAngle(idx) {
   if (idx === 0) return -Math.PI * 0.5 // North
@@ -553,6 +554,8 @@ export function createRadialOverlay(surface, getUiScale = () => 1) {
   let baseCx = 0
   let baseCy = 0
   let scale = 1
+  // Near an edge the menu opens beside the pointer, which then lies on an entry that nobody picked
+  let moved = false
   let px = 0
   let py = 0
   let curShiftX = 0
@@ -589,7 +592,7 @@ export function createRadialOverlay(surface, getUiScale = () => 1) {
     const slices = menuSpec.slices || []
     const effCx = baseCx + curShiftX
     const effCy = baseCy + curShiftY
-    const hit = hitTestRadial(slices, effCx, effCy, px, py, scale, activeSlice)
+    const hit = moved ? hitTestRadial(slices, effCx, effCy, px, py, scale, activeSlice) : { slice: -1, sub: -1, inCenter: true, outside: false }
     const prevSlice = activeSlice
     activeSlice = hit.slice
     activeSub = hit.sub
@@ -915,6 +918,7 @@ export function createRadialOverlay(surface, getUiScale = () => 1) {
     baseCy = base.cy
     px = st.px
     py = st.py
+    moved = false
     curShiftX = 0
     curShiftY = 0
     targetShiftX = 0
@@ -985,6 +989,7 @@ export function createRadialOverlay(surface, getUiScale = () => 1) {
     const rect = surface.getBoundingClientRect()
     px = (clientX - rect.left) / uiScale
     py = (clientY - rect.top) / uiScale
+    if (menuSpec && Math.hypot(px - menuSpec.px, py - menuSpec.py) > MOVE_MIN) moved = true
     updateHitState()
   }
 
