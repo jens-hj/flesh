@@ -1,0 +1,134 @@
+#!/usr/bin/env node
+// node scripts/test-redraws.mjs [surface.wasm]  (Firefox, no daemon or accounts)
+// Exercise the actual browser host, including the frame scheduler and Canvas2D text.
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { createServer } from 'node:http'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import assert from 'node:assert/strict'
+
+async function exercise() {
+  let frames = 0, lastToken = '', pulses = 0
+  window.__fleshOnStep = () => frames++
+  const fill = CanvasRenderingContext2D.prototype.fillText
+  CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
+    if (text.startsWith('token')) lastToken = text
+    if (text === 'Thinking' && this.canvas.width < 400) pulses++
+    return fill.call(this, text, ...args)
+  }
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
+  const frame = () => new Promise(requestAnimationFrame)
+  await import('/ui-web/host.js')
+  while (!window.__fleshRedraw) {
+    if (document.querySelector('#error').textContent) throw Error(document.querySelector('#error').textContent)
+    await frame()
+  }
+  const { exports: e, handle: h } = window.__fleshWasm
+  const send = (name, data) => {
+    const bytes = new TextEncoder().encode(JSON.stringify(data))
+    const p = e.blood_alloc(bytes.length, 16)
+    new Uint8Array(e.memory.buffer, p, bytes.length).set(bytes)
+    const changed = e[name](h, p, bytes.length)
+    e.blood_free(p, bytes.length)
+    if (!changed) throw Error('Rejected ' + name)
+    window.__fleshRedraw()
+  }
+  const snap = await (await fetch('/snapshot')).json()
+  const run = is_running => send('flesh_apply_snapshot', { ...snap, queue: [], schedules: [], is_running, is_thinking: is_running })
+  const stream = text => send('flesh_apply_event', { type: 'stream_delta', d: { text, thinking: true } })
+  const counts = {}
+  const count = async name => {
+    await wait(650) // let fonts, pills and any panel transition settle
+    frames = pulses = 0
+    for (let i = 0; i < 24; i++) await frame()
+    counts[name] = frames
+    return pulses
+  }
+  run(false)
+  await document.fonts.ready
+  await count('idle')
+  send('flesh_apply_threads', { threads: [{ id: 't1', title: 'Other', project_id: 'alpha', status: 'running', created_at: 1, last_activity_at: 1 }] })
+  await count('anotherThread')
+  run(true)
+  await count('workspace')
+  send('flesh_resume', { project_id: 'alpha', raw_chat: true })
+  const moving = await count('chat')
+  frames = 0
+  for (let i = 0; i < 5; i++) {
+    for (let n = 0; n < 3; n++) stream('token' + i + n)
+    await frame()
+    await frame()
+    if (lastToken !== 'token' + i + 2) throw Error('Stream late or stale at burst ' + i + ': ' + lastToken)
+  }
+  counts.streaming = frames
+  // Keep the test clock running even while simulating a browser that throttles hidden tabs only partially.
+  Object.defineProperty(document, 'hidden', { value: true, configurable: true })
+  document.dispatchEvent(new Event('visibilitychange'))
+  frames = 0
+  stream('tokenHidden')
+  await frame()
+  await frame()
+  counts.hidden = frames
+  delete document.hidden
+  document.dispatchEvent(new Event('visibilitychange'))
+  await frame()
+  await frame()
+  if (lastToken !== 'tokenHidden') throw Error('No current text on return')
+  e.flesh_set_motion(h, 0)
+  window.__fleshRedraw()
+  const still = await count('reducedMotion')
+  return { counts, moving, still }
+}
+
+const root = new URL('../apps/web/', import.meta.url)
+const wasm = readFileSync(process.argv[2] ?? new URL('surface.wasm', root))
+const fixture = readFileSync(new URL('fixtures/corners.json', import.meta.url))
+const page = readFileSync(new URL('index.html', root), 'utf8').split('<script type="module">')[0] + `
+<script type="module">
+const done = data => fetch('/done', { method: 'POST', body: JSON.stringify(data) });
+(${exercise.toString()})().then(done, e => done({ error: String(e) }))
+</script>`
+const types = { js: 'text/javascript', css: 'text/css', woff2: 'font/woff2', svg: 'image/svg+xml', wgsl: 'text/plain' }
+const result = Promise.withResolvers()
+const server = createServer(async (req, res) => {
+  const path = new URL(req.url, 'http://localhost').pathname
+  if (path === '/done') {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    res.end()
+    result.resolve(body)
+    return
+  }
+  if (path === '/') return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(page)
+  if (path === '/snapshot') return res.end(fixture)
+  if (path === '/surface.wasm') return res.writeHead(200, { 'Content-Type': 'application/wasm' }).end(wasm)
+  const type = types[path.split('.').pop()]
+  if (type && /^\/(ui-web|fonts)\/[\w./-]+$/.test(path)) {
+    try {
+      const file = readFileSync(new URL(path.slice(1), root))
+      return res.writeHead(200, { 'Content-Type': type }).end(file)
+    } catch {}
+  }
+  res.writeHead(404).end()
+})
+server.listen(0, '127.0.0.1')
+await once(server, 'listening')
+const profile = mkdtempSync(tmpdir() + '/flesh-redraw-')
+const ff = spawn('firefox', ['--headless', '--no-remote', '--profile', profile, 'http://127.0.0.1:' + server.address().port], { stdio: 'ignore' })
+const closed = once(ff, 'close')
+const timeout = setTimeout(() => result.reject(Error('Timed out waiting for Firefox')), 30000)
+try {
+  const report = JSON.parse(await Promise.race([result.promise, closed.then(() => { throw Error('Firefox exited early') })]))
+  console.log(report)
+  assert.ifError(report.error)
+  assert.deepEqual(report.counts, { idle: 0, anotherThread: 0, workspace: 0, chat: 0, streaming: 5, hidden: 0, reducedMotion: 0 })
+  assert.ok(report.moving > 1, 'Visible phase label did not animate')
+  assert.equal(report.still, 0)
+} finally {
+  clearTimeout(timeout)
+  ff.kill()
+  await closed
+  server.close()
+  rmSync(profile, { recursive: true, force: true })
+}
