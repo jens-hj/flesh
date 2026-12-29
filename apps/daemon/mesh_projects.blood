@@ -56,6 +56,15 @@ fn project_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.
         let .Some(copy) = project_copy(peer,id)? else { return DbReply {} }
         let .Some(r) = sql"SELECT * FROM remote_tasks WHERE id=$id AND peer=$peer".query_opt<RemoteTask>()? else { return DbReply {} }
         if r.project!=copy.project || r.direction!=c.run || (c.run=="out" && (withdrawn(r) || task_event_status(r.seq,c.revision)!=202)) { return DbReply {} }
+        // The store actor serializes claims. Outbox retries may resend the
+        // same sequence, but no later report can create another branch.
+        let key = "mesh-final/$peer/$id/${c.run}"
+        let seq = "${c.revision}"
+        if sql"SELECT value FROM kv WHERE key=$key".scalar_opt<str>()? is .Some(prior) {
+            if c.run=="out" || prior!=seq { return DbReply {} }
+        } else {
+            let _ = sql"INSERT INTO kv(key,value) VALUES($key,$seq)".exec()?
+        }
         return DbReply { json: std.json.encode(copy) }
     }
     let h = std.json.decode<ProjectPacket>(c.payload) ?? return db_error(400,"Invalid project")

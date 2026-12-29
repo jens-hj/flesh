@@ -67,13 +67,24 @@ fn prepare_project(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrat
     result
 }
 
+fn without_commits(payload: str) -> str {
+    let w = std.json.decode<TaskWire>(payload) ?? return payload.clone()
+    w.commits = .None
+    w.summary.push("\nCommits stayed on this machine because the transfer was too large.")
+    std.json.encode(w)
+}
+
+fn final_report(status: str) -> bool {
+    status=="archived" || status=="completed" || status=="settled" || status=="failed"
+}
+
 // The signed event travels in the normal durable outbox. Attach only committed
 // descendants of the launch commit, never the agent's dirty files or config.
 fn attach_commits(row: Delivery,env: Vec<(str,str)>) -> str needs { Store,std.sys.Process,std.sys.Fs } {
     if row.path!="/api/mesh/task/event" { return row.payload.clone() }
     let w = std.json.decode<TaskWire>(row.payload) ?? return row.payload.clone()
-    if w.status!="archived" && w.status!="idle" && w.status!="completed" && w.status!="settled" && w.status!="failed" { return row.payload.clone() }
-    let out = Store.call(DbCommand { op: "copy_result",thread: row.task.clone(),scope_id: row.peer.clone(),run: "in" })
+    if !final_report(w.status) { return row.payload.clone() }
+    let out = Store.call(DbCommand { op: "copy_result",thread: row.task.clone(),scope_id: row.peer.clone(),run: "in",revision: w.seq })
     let copy = std.json.decode<ProjectCopy>(out.json) ?? return row.payload.clone()
     let repo = flesh.gitops.Repo { root: copy.path.clone(),env: env.clone() }
     if flesh.gitops.head(repo)==copy.top { return row.payload.clone() }
@@ -87,6 +98,7 @@ fn attach_commits(row: Delivery,env: Vec<(str,str)>) -> str needs { Store,std.sy
 fn receive_commits(peer: str,env: Vec<(str,str)>,mut w: TaskWire) needs { Store,std.sys.Process,std.sys.Fs } {
     let .Some(x) = w.commits.clone() else { return }
     w.commits = .None
+    if !final_report(w.status) { return }
     let out = Store.call(DbCommand { op: "copy_result",thread: w.task_id.clone(),scope_id: peer.clone(),run: "out",revision: w.seq })
     let copy = std.json.decode<ProjectCopy>(out.json) ?? return
     let repo = flesh.gitops.Repo { root: copy.root.clone(),env: env.clone() }
