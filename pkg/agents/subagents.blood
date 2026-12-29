@@ -17,6 +17,7 @@ pub struct AgentMessage {
     pub mode: str = "steer"
     pub prev_prompt: str = ""
     pub delivered: bool = false
+    pub citations: Vec<CitationRef> = []
 }
 
 @derive(std.Json, Eq)
@@ -53,6 +54,8 @@ pub struct AgentNode {
     /// Ordered pending work queue (steer jumps to index 0; queue appends FIFO)
     pub message_queue: Vec<AgentMessage> = []
     pub active_prompt: str = ""
+    /// What `active_prompt` quotes
+    pub active_quotes: Vec<CitationRef> = []
     pub pending_prompt: str = ""
     pub session_id: str = ""
     pub cancel_gen: u64 = 0
@@ -83,6 +86,7 @@ pub struct MessageAgentReq {
     pub from_id: str = ""
     pub from_handle: str = ""
     pub mode: str = "steer"
+    pub citations: Vec<CitationRef> = []
 }
 
 @derive(std.Json, Eq)
@@ -694,7 +698,7 @@ pub fn orchestrator_finish_subagent_worktree(
 /// Automatically unarchives the target if it is currently archived.
 /// Returns `(updated_agent, should_interrupt_running)`.
 pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typed_by: str = "") -> Result<(AgentNode, bool), str> needs { std.sys.Fs } {
-    let body = req.message.trim()
+    let body = if req.citations.is_empty() { req.message.trim() } else { text_or_default(req.message.trim(), req.citations) }
     if body.is_empty() {
         return .Err("message_agent requires a non-empty message")
     }
@@ -739,6 +743,7 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
             model: orchestrator_active_model(o)
             mode: mode.clone()
             from_handle: sender_handle.clone()
+            citations: req.citations.clone()
             prev_prompt: if !is_q && o.is_running && prof.id == o.active_job_project_id { o.active_prompt.clone() } else { "" }
         }
         let ws_interrupt = false
@@ -806,12 +811,14 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
         mode: mode.clone()
         prev_prompt: prev_p
         delivered: false
+        citations: req.citations.clone()
     }
+    let shown = agent_message_shown(formatted, req.citations)
     o.subagents[idx].inbox.push(msg_item.clone())
 
     if mode == "steer" {
         // Steer: jump straight to front of message_queue without dropping queued items behind it
-        if !req.private_delivery { o.subagents[idx].logs.push(">> [STEER] $formatted") }
+        if !req.private_delivery { o.subagents[idx].logs.push(">> [STEER] $shown") }
         let next_q: Vec<AgentMessage> = [move msg_item]
         for qi in 0..o.subagents[idx].message_queue.len() {
             next_q.push(o.subagents[idx].message_queue[qi].clone())
@@ -823,7 +830,7 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
         }
     } else {
         // Queue: append FIFO without interrupting active turn
-        if !req.private_delivery { o.subagents[idx].logs.push("+ [QUEUED] $formatted") }
+        if !req.private_delivery { o.subagents[idx].logs.push("+ [QUEUED] $shown") }
         o.subagents[idx].message_queue.push(move msg_item)
         if o.subagents[idx].pending_prompt.is_empty() {
             o.subagents[idx].pending_prompt = formatted
@@ -836,6 +843,11 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
     if !req.private_delivery { o.logs.push("[subagent] Messaged @${snap.handle} [$mode_tag]${if was_archived { " (auto-unarchived)" } else { "" }}: ${derive_title_from_task(body, snap.handle)}") }
     sync_console_logs(mut o, "Sent $mode_tag message to @${snap.handle}")
     .Ok((move snap, should_interrupt))
+}
+
+/// A message in an agent's log. The quotes come after it, since the line has to start with how it was sent.
+fn agent_message_shown(body: str, citations: Vec<CitationRef>) -> str {
+    if citations.is_empty() { body.clone() } else { "$body\n${quote_lines(citations)}" }
 }
 
 pub fn is_workspace_target(target: str) -> bool {
@@ -866,6 +878,7 @@ pub fn orchestrator_get_agent_queue(o: Orchestrator, target: str) -> Result<Vec<
                 mode: m.mode
                 prev_prompt: m.prev_prompt
                 delivered: false
+                citations: m.citations
             })
         }
         return .Ok(move out)
@@ -879,7 +892,7 @@ pub fn orchestrator_get_agent_queue(o: Orchestrator, target: str) -> Result<Vec<
 /// Changes a message waiting for a subagent. `who` must be the person who typed it.
 pub fn orchestrator_edit_agent_queued(mut o: Orchestrator, req: QueueEditReq, who: str) -> Result<(), str> needs { std.sys.Fs } {
     let .Some(idx) = find_agent_idx(o.subagents, req.target) else { return .Err("agent not found: ${req.target}") }
-    let text = req.prompt.trim()
+    let text = if req.citations.is_empty() { req.prompt.trim() } else { text_or_default(req.prompt.trim(), req.citations) }
     if text.is_empty() { return .Err("Write something, or remove the message") }
     for qi in 0..o.subagents[idx].message_queue.len() {
         let old = o.subagents[idx].message_queue[qi].clone()
@@ -888,7 +901,13 @@ pub fn orchestrator_edit_agent_queued(mut o: Orchestrator, req: QueueEditReq, wh
         let head = old.body[0u64..old.body.len() - strip_msg_sender_prefix(old.body).len()].clone()
         let body = "$head$text"
         o.subagents[idx].message_queue[qi].body = body.clone()
-        for m in mut o.subagents[idx].inbox { if m.id == req.id { m.body = body.clone() } }
+        o.subagents[idx].message_queue[qi].citations = req.citations.clone()
+        for m in mut o.subagents[idx].inbox {
+            if m.id == req.id {
+                m.body = body.clone()
+                m.citations = req.citations.clone()
+            }
+        }
         if o.subagents[idx].pending_prompt == old.body { o.subagents[idx].pending_prompt = body }
         record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
         return .Ok(())
@@ -980,13 +999,11 @@ pub fn orchestrator_merge_agent_queue(
         }
     }
     let parts: Vec<str> = []
+    let citations: Vec<CitationRef> = []
     for pi in 0..picked.len() {
         let m = picked[pi].clone()
-        if same_author {
-            parts.push(strip_msg_sender_prefix(m.body))
-        } else {
-            parts.push(m.body.trim())
-        }
+        let text = if same_author { strip_msg_sender_prefix(m.body) } else { m.body.trim() }
+        parts.push(join_quotes(mut citations, std.text.join(parts, sep), text, m.citations))
     }
     let combined_raw = std.text.join(parts, sep)
     let final_body = if same_author && !base.from_handle.is_empty() && base.from_handle != "user" {
@@ -1005,6 +1022,7 @@ pub fn orchestrator_merge_agent_queue(
         mode: "queue"
         prev_prompt: ""
         delivered: false
+        citations: move citations
     }
     let next_q: Vec<AgentMessage> = []
     let inserted = false
@@ -1095,7 +1113,7 @@ pub fn orchestrator_force_send_agent_queue(
     }
     o.subagents[idx].message_queue = move next_q
     o.subagents[idx].pending_prompt = promoted.body.clone()
-    let display = if promoted.private_delivery { "[Private reply]" } else { promoted.body.clone() }
+    let display = if promoted.private_delivery { "[Private reply]" } else { agent_message_shown(promoted.body, promoted.citations) }
     o.subagents[idx].logs.push(">> [STEER] $display")
     record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
     .Ok((move promoted, is_running))
@@ -1376,6 +1394,7 @@ pub fn orchestrator_begin_next_subagent_job(
             }
             o.subagents[i].permission_mode = mode
             let prompt = ""
+            let quotes: Vec<CitationRef> = []
             let private_delivery = has_q && o.subagents[i].message_queue[0].private_delivery
             if has_q {
                 let first = o.subagents[i].message_queue[0].clone()
@@ -1385,10 +1404,11 @@ pub fn orchestrator_begin_next_subagent_job(
                 }
                 o.subagents[i].message_queue = move rest
                 prompt = if first.mode == "steer" && !first.prev_prompt.is_empty() {
-                    "[Steering note: @${first.from_handle} interrupted your previous in-flight work (\"${first.prev_prompt}\") to redirect you now.]\n${first.body}"
+                    "[Steering note: @${first.from_handle} interrupted your previous in-flight work (\"${mark_earlier_quotes(first.prev_prompt)}\") to redirect you now.]\n${first.body}"
                 } else {
                     first.body.clone()
                 }
+                quotes = first.citations.clone()
                 for mi in 0..o.subagents[i].inbox.len() {
                     if o.subagents[i].inbox[mi].id == first.id {
                         o.subagents[i].inbox[mi].delivered = true
@@ -1410,6 +1430,8 @@ pub fn orchestrator_begin_next_subagent_job(
             o.subagents[i].status = "running"
             o.subagents[i].worker_busy = true
             let kind = provider_legacy_kind(def.id)
+            if kind != AgentKind.Shell { prompt = join_prompt_blocks(format_citations_block(quotes, prompt), prompt) }
+            o.subagents[i].active_quotes = move quotes
             o.subagents[i].is_thinking = kind != AgentKind.Shell
             o.subagents[i].active_phase = if kind == AgentKind.Shell { "Running command" } else { "Thinking" }
             o.subagents[i].live_stream_text = ""

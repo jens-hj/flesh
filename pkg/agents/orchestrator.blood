@@ -2877,50 +2877,6 @@ fn xml_escape(s: str) -> str {
     s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&apos;")
 }
 
-fn format_citations_block(citations: Vec<CitationRef>, prompt: str) -> str {
-    if citations.is_empty() {
-        return ""
-    }
-    let has_inline_ref = for i in 0..citations.len() {
-        if prompt.contains("[${citations[i].id}]") {
-            break true
-        }
-    } else {
-        false
-    }
-    let header = if has_inline_ref {
-        "The user's message references the following exact quoted excerpt(s) from the conversation (matched by [id]):"
-    } else {
-        "The user is replying directly to the following exact quoted excerpt(s) from the conversation:"
-    }
-    let parts: Vec<str> = ["<citations>", header]
-    for i in 0..citations.len() {
-        let c = citations[i].clone()
-        let src = if c.source == "user" { "user_message" } else { "agent_message" }
-        let attrs = if c.context.is_empty() { "" } else { " context=\"${xml_escape(c.context)}\"" }
-        if !c.path.is_empty() {
-            attrs.push(" kind=\"${xml_escape(c.kind)}\" path=\"${xml_escape(c.path)}\" line_start=\"${c.line_start}\" line_end=\"${c.line_end}\" side=\"${xml_escape(c.side)}\" rev=\"${xml_escape(c.rev)}\"")
-        }
-        parts.push("<citation id=\"${xml_escape(c.id)}\" from=\"$src\"$attrs>\n${xml_escape(c.text)}\n</citation>")
-    }
-    parts.push("</citations>")
-    std.text.join(parts, "\n")
-}
-
-fn format_citations_log_prefix(citations: Vec<CitationRef>) -> str {
-    if citations.is_empty() {
-        return ""
-    }
-    let lines: Vec<str> = []
-    for i in 0..citations.len() {
-        let c = citations[i].clone()
-        let who = if c.source == "user" { "you" } else { "agent" }
-        let single = c.text.replace("\n", " ")
-        lines.push("> [${c.id} · $who] $single")
-    }
-    "${std.text.join(lines, "\n")}\n"
-}
-
 /// Internal delivery never reinterprets an answer as a directive or logs its contents.
 fn route_followup(mut o: Orchestrator, thread: str, move job: QueuedMessage) {
     if thread.is_empty() || thread.starts_with("main/") { o.message_queue.push(move job) }
@@ -3009,6 +2965,7 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
                     from_id: ""
                     from_handle: "user"
                     mode: if is_q { "queue" } else { "steer" }
+                    citations: req.citations.clone()
                 }, typed_by)
                 match res {
                     // The subagent stops through its own `cancel_gen`; the workspace turn keeps running
@@ -3297,9 +3254,8 @@ pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: 
         if m.from_handle != base.from_handle {
             same_author = false
         }
-        parts.push(m.prompt.trim())
+        parts.push(join_quotes(mut all_cits, std.text.join(parts, sep), m.prompt.trim(), m.citations))
         for ai in 0..m.attachments.len() { all_atts.push(m.attachments[ai].clone()) }
-        for ci in 0..m.citations.len() { all_cits.push(m.citations[ci].clone()) }
     }
     let merged_id = o.next_queue_id
     o.next_queue_id += 1u64
@@ -3510,15 +3466,16 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
         _ => {}
     }
 
+    let cit_block = format_citations_block(job.citations, eff_prompt)
+
     // If this turn steered an interrupted run on an LLM vessel, carry steering context forward.
     if job.mode == "steer" && !job.prev_prompt.is_empty() && kind != AgentKind.Shell && !is_raw_slash {
-        eff_prompt = "[Steering note: the user interrupted the previous in-flight request (\"${job.prev_prompt}\") and is redirecting you now.]\n$eff_prompt"
+        eff_prompt = "[Steering note: the user interrupted the previous in-flight request (\"${mark_earlier_quotes(job.prev_prompt)}\") and is redirecting you now.]\n$eff_prompt"
     }
 
-    // Prepend structured citations so the agent treats this as a direct reply/reference to exact excerpts.
-    if !job.citations.is_empty() && kind != AgentKind.Shell && !is_raw_slash {
-        let cit_block = format_citations_block(job.citations, eff_prompt.clone())
-        eff_prompt = "$cit_block\n\n$eff_prompt"
+    // A slash command has to stay in front
+    if !job.citations.is_empty() && kind != AgentKind.Shell {
+        eff_prompt = if is_raw_slash { join_prompt_blocks(eff_prompt, cit_block) } else { join_prompt_blocks(cit_block, eff_prompt) }
     }
 
     // Append inline attachment metadata / small text excerpts for LLM vessels.
@@ -3540,8 +3497,8 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     let mode_tag = if job.mode == "steer" && !job.prev_prompt.is_empty() { "STEER" } else if job.mode == "queue" { "QUEUED" } else { "" }
     let meta = if !tag.is_empty() { " · $tag" } else { "" }
     let prefix = if !mode_tag.is_empty() { "[$mode_tag] " } else { "" }
-    let cit_log = format_citations_log_prefix(job.citations)
-    o.logs.push("> $prefix[$vessel · $model_lbl$meta] $cit_log${o.active_prompt}")
+    let shown = if job.private_delivery { o.active_prompt.clone() } else { message_with_quotes(job.prompt, job.citations) }
+    o.logs.push("> $prefix[$vessel · $model_lbl$meta] $shown")
     flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/status", flesh.a2ui.json_str("Running"))
     flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/badge", flesh.a2ui.json_str("$vessel · Running"))
     flesh.a2ui.store_set_data_path(mut o.store, "agent-console", "/agent/progress", flesh.a2ui.json_float(0.35))
@@ -3685,7 +3642,7 @@ fn finish_project_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResu
     }
 
     // Record user prompt + assistant/shell reply into canonical project chat history
-    let user_txt = if job.private_delivery { "[Private reply]" } else { job.prompt.trim() }
+    let user_txt = if job.private_delivery { "[Private reply]" } else { message_with_quotes(job.prompt.trim(), job.citations) }
     if !user_txt.is_empty() {
         o.chat_history.push(ChatTurn {
             project_id: target_pid.clone()
