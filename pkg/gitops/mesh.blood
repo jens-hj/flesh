@@ -24,68 +24,141 @@ fn private_path(path: str) -> bool {
     false
 }
 
-// Use the same case-insensitive expression for history and the exact index
-// used to create the patch. Match values are never included in an error.
-const PRIVATE_PATTERN: str = r#"-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----|(^|[^[:alnum:].])sk-[a-z0-9_-]{16,}|(^|[^[:alnum:]])((sk_live_|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|AIza|glpat-|npm_)[a-z0-9_-]{16,}|eyJ[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}\.[a-z0-9_-]{6,})|(token|password|api[_-]?key|secret|secret[_-]?access[_-]?key|_auth)["']?[[:blank:]]*[:=][[:blank:]]*(["'][a-z0-9_./+!@%#&*?-]{4,}|[a-z0-9_./+!@%#&*?-]{8,})|Bearer[[:blank:]]+[a-z0-9_./+-]{12,}|[a-z][a-z0-9+.-]*://[^ /:@]+:[^ /@]+@"#
+// Git narrows the candidate list. Only actual assignments and known
+// credential formats count, never identifiers or calls in ordinary code.
+const PRIVATE_PATTERN: str = r#"-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----|(^|[^[:alnum:].])sk-([a-z0-9_]{16,}|[a-z0-9_-]{30,})|(^|[^[:alnum:]])((sk_live_|github_pat_|xox[baprs]-|AKIA|AIza|glpat-|npm_)[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9]{20,}|eyJ[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}\.[a-z0-9_-]{6,})|Bearer[[:blank:]]+[a-z0-9_./+-]{16,}|Authorization:[[:blank:]]*Basic[[:blank:]]+[a-z0-9+/=]{8,}|[a-z][a-z0-9+.-]*://[^ /:@]+:[^ /@]+@[a-z0-9.-]*|https://hooks.slack.com/services/[a-z0-9_/+-]{12,}|(token|password|passwd|_pass|api[_-]?key|secret|secret[_-]?access[_-]?key|encryption[_-]?key|accountkey|_auth)["']?[[:blank:]]*[:=][[:blank:]]*(process\.env\.[a-z0-9_]+[[:blank:]]*\|\|[[:blank:]]*)?("[a-z0-9_./+!@%#&*?=:-]{12,}"|'[a-z0-9_./+!@%#&*?=:-]{12,}')|<password>[^<]{12,}</password>|^[[:blank:]]*[a-z0-9_]*(token|password|passwd|_pass|api[_-]?key|secret|secret[_-]?access[_-]?key|encryption[_-]?key|accountkey|_auth)[[:blank:]]*=[[:blank:]]*[^[:space:]'"]*[0-9][^[:space:]'"]*[[:blank:]]*$"#
 
-fn placeholder(hit: str) -> bool {
+fn private_hit(hit: str) -> bool {
     let v = hit.lower()
-    let value = v.clone()
-    for sep in ["=",":","bearer "] {
-        let parts = v.split(sep)
-        if parts.len()==2 {
-            value = parts[1].trim()
-            break
-        }
+    if v.contains("://") {
+        if (v.starts_with("https://user:") && v.ends_with("@example.com") && v.len()<=31)
+            || v.ends_with("://user:pass@localhost")
+            || (v.starts_with("http://127.0.0.1:") && v.ends_with("@example.org") && v.len()<=34) { return false }
+        return true
     }
-    if value.starts_with("\"") || value.starts_with("'") { value = value[1..value.len()].clone() }
-    let examples: Vec<str> = ["your_access_token_here","your_api_key_here","your_token_here","your_password_here","your_api_key",
-        "your_password","your_token","changeme","placeholder","example_value","get_password_from_env"]
-    examples.contains(value) || value.starts_with("process.env.") || value.starts_with("os.environ") || value=="os.getenv"
+    if v.starts_with("bearer ") { return !v.ends_with("your_access_token_here") }
+    if v.starts_with("authorization:") || v.contains("-----begin ") { return true }
+    let quoted = v.ends_with("\"") || v.ends_with("'")
+    if !quoted && (!v.contains("=") || v.starts_with("=")) && !v.starts_with("<password>") { return true }
+    let value = v.clone()
+    if quoted {
+        let parts = v.split(v[v.len()-1..v.len()])
+        value = parts[parts.len()-2].clone()
+        // Recognize repeated counting sequences used as dummy hex values.
+        for unit in ["0123456789abcdef","1234567890abcdef"] {
+            if value=="$unit$unit" || value=="$unit$unit$unit$unit" { return false }
+        }
+    } else if v.starts_with("<password>") { value = v[10..v.len()-11].clone() }
+    else { value = v.split("=")[1].trim() }
+    let digit = false
+    let letter = false
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c>=48 && c<=57 { digit = true }
+        if c>=97 && c<=122 { letter = true }
+    }
+    digit && (!quoted || letter)
 }
 
-fn screen_files(repo: Repo,id: str,index: bool) -> str needs { std.sys.Process } {
+// Only additions in zero-context hunks travel in a patch. An old fixture
+// elsewhere in the file or in the index must not block an unrelated edit.
+fn added_line(repo: Repo,id: str,index: bool,name: str,line: u64) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = ["--literal-pathspecs"]
+    if index { args.push("diff")
+        args.push("--cached") }
+    else { args.push("diff-tree")
+        args.push("--root")
+        args.push("-m")
+        args.push("-r") }
+    for a in ["--text","--no-color","--no-ext-diff","--no-textconv","--no-renames","-U0",id.clone(),"--",name.clone()] { args.push(a.clone()) }
+    let patch = git(repo,args) ?? return true
+    for row in patch.lines() {
+        if !row.starts_with("@@ ") { continue }
+        let fields = row.split(" ")
+        if fields.len()<3 || !fields[2].starts_with("+") { return true }
+        let span = fields[2][1..fields[2].len()].clone().split(",")
+        let start = std.num.parse_u64(span[0]) ?? return true
+        let count = if span.len()==1 { 1u64 } else { std.num.parse_u64(span[1]) ?? return true }
+        if line>=start && line-start<count { return true }
+    }
+    false
+}
+
+fn screen_file(repo: Repo,id: str,index: bool,name: str,allow: Vec<str>) -> str needs { std.sys.Process } {
     let at = if index { "tracked changes at $id" } else { id.clone() }
-    let args: Vec<str> = ["grep","--threads=1","--no-color","--no-textconv","-a","-z","-o","-i","-E","-e",PRIVATE_PATTERN]
+    if private_path(name) { return "Private file $name in $at" }
+    if allow.contains(name) { return "" }
+    let args: Vec<str> = ["--literal-pathspecs","grep","--threads=1","--no-color","--no-textconv","-a","-z","-n","-o","-i","-E","-e",PRIVATE_PATTERN]
     args.push(if index { "--cached" } else { id.clone() })
     args.push("--")
+    args.push(name.clone())
     let .Some(hits) = git(repo,args.clone()) else {
         if git(repo,args,1).is_some() { return "" }
-        return "Cannot check files in $at"
+        return "Cannot check $name in $at"
     }
     for hit in hits.lines() {
         let fields = hit.split("\u{0}")
-        if fields.len()!=2 { return "Cannot check files in $at" }
-        if !placeholder(fields[1]) { return "Possible credential in ${fields[0]} ($at)" }
+        if fields.len()!=3 { return "Cannot check $name in $at" }
+        if !private_hit(fields[2]) { continue }
+        let line = std.num.parse_u64(fields[1]) ?? return "Cannot check $name in $at"
+        if added_line(repo,id,index,name,line) {
+            let quoted = name.replace("'","'\\''")
+            return "Possible credential in $name ($at). For a verified false alarm, run git config --local --add flesh.allowPaths '$quoted' in the sending project."
+        }
     }
     ""
 }
 
-// Inspect every version, including files deleted later. NUL separates paths,
-// and an extra NUL marks commit boundaries independently of file names.
+// Only exact paths from the local repository config. No globs, inherited
+// settings, or exceptions for private filenames or commit messages.
+fn allowed_files(repo: Repo) -> Vec<str> needs { std.sys.Process } {
+    (git(repo,["config","--local","--no-includes","-z","--get-all","flesh.allowPaths"]) ?? "").split("\u{0}")
+}
+
+fn screen_index(repo: Repo,top: str) -> str needs { std.sys.Process } {
+    let names = git(repo,["diff","--cached","--no-renames","--name-only","--diff-filter=AMT","-z",top.clone(),"--"]) ?? return "Cannot check tracked changes"
+    let allow = allowed_files(repo)
+    for name in names.split("\u{0}") {
+        if name.is_empty() { continue }
+        let reason = screen_file(repo,top,true,name,allow)
+        if !reason.is_empty() { return reason }
+    }
+    ""
+}
+
 fn screen_history(repo: Repo,top: str,base: str) -> str needs { std.sys.Process } {
     if base==top { return "" }
     let range = if base.is_empty() { top.clone() } else { "$base..$top" }
     let error = "Cannot check Git history at $top"
-    let names = git(repo,["log","--full-history","-m","--root","--no-renames","--format=%x00%H%x00","--name-only","-z",range.clone(),"--"]) ?? return error
-    let id = ""
-    let header = true
-    for field in names.split("\u{0}") {
-        if field.is_empty() { header = true
-            continue }
-        if header && mesh_oid(field) { id = field.clone()
+    let allow = allowed_files(repo)
+    let messages = git(repo,["log","-i","-E","--format=%H","--grep=$PRIVATE_PATTERN",range.clone(),"--"]) ?? return error
+    for commit in messages.lines() { return "Possible credential in commit message $commit" }
+    // NUL separates paths and an extra NUL marks commit boundaries.
+    for contents in [false,true] {
+        let args: Vec<str> = ["log","--full-history","-m","--root","--no-renames","--format=%x00%H%x00","--name-only","-z","--no-ext-diff","--no-textconv"]
+        if contents {
+            args.push("-i")
+            args.push("--text")
+            args.push("-G$PRIVATE_PATTERN")
+        }
+        args.push(range.clone())
+        args.push("--")
+        let names = git(repo,args) ?? return error
+        let id = ""
+        let header = true
+        for field in names.split("\u{0}") {
+            if field.is_empty() { header = true
+                continue }
+            if header && mesh_oid(field) { id = field.clone()
+                header = false
+                continue }
+            let name = if header && field.starts_with("\n") { field[1..field.len()].clone() } else { field.clone() }
             header = false
-            continue }
-        let name = if header && field.starts_with("\n") { field[1..field.len()].clone() } else { field.clone() }
-        header = false
-        if private_path(name) { return "Private file $name in $id" }
-    }
-    for filter in ["-G$PRIVATE_PATTERN","--grep=$PRIVATE_PATTERN"] {
-        let found = git(repo,["log","--no-ext-diff","--no-textconv","--no-renames","--full-history","-m","--root","-i","-E","--format=%H","--text",filter.clone(),range.clone(),"--"]) ?? return error
-        for commit in found.lines() {
-            if !mesh_oid(commit) { return error }
-            if filter.starts_with("--grep") { return "Possible credential in commit message $commit" }
-            let reason = screen_files(repo,commit,false)
+            if !contents {
+                if private_path(name) { return "Private file $name in $id" }
+                continue
+            }
+            let reason = screen_file(repo,id,false,name,allow)
             if !reason.is_empty() { return reason }
         }
     }
