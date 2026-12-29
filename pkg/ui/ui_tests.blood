@@ -157,7 +157,7 @@ test "business mode renders, hides the Flesh tab, and never swells" {
         handle_msg(mut s, Msg.OpenSettings(6u64), mut cmds)
         assert settings_tab_shown(s) == 6u64
         handle_msg(mut s, Msg.SetThemeMode("light"), mut cmds)
-        assert s.orch.settings.theme_mode == "light"
+        assert s.device.values.theme_mode == "light"
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         handle_msg(mut s, Msg.SetNoGore(true), mut cmds)
         assert s.orch.settings.no_gore
@@ -170,7 +170,7 @@ test "business mode renders, hides the Flesh tab, and never swells" {
 
         // Unknown values fall back to dark instead of being stored
         handle_msg(mut s, Msg.SetThemeMode("sepia"), mut cmds)
-        assert s.orch.settings.theme_mode == "dark"
+        assert s.device.values.theme_mode == "dark"
         // Appearance, where the switch is, stays open
         handle_msg(mut s, Msg.SetNoGore(false), mut cmds)
         assert settings_tab_shown(s) == 4u64
@@ -412,5 +412,44 @@ test "attachments and their tags leave and return together" {
         assert waiting_files(s) == ["att-3"] && s.dropped_files.len() == 2
         composer_clear(mut s)
         assert s.dropped_files.is_empty() && waiting_files(s).is_empty()
+    }
+}
+
+test "device settings migrate once and never cause cluster drift" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let s = state_demo()
+        let snap = flesh.agents.orchestrator_snapshot(s.orch)
+        snap.settings.ui_scale_pct = 150
+        snap.settings.theme_mode = "light"
+        s.device.window_id = "desk"
+        let phone = Device { window_id: "phone", narrow: true }
+        device_snapshot(mut s.device,snap)
+        device_snapshot(mut phone,snap)
+        assert device_scale(s)==150 && device_light(s)
+        assert phone.values.ui_scale_pct==100 && phone.values.theme_mode=="light"
+
+        let cmds = ui.Cmds.new<Msg>()
+        handle_msg(mut s,Msg.SetUiScale { pct: 125, dragging: false, commit: true },mut cmds)
+        handle_msg(mut s,Msg.SetThemeMode("dark"),mut cmds)
+        device_snapshot(mut s.device,snap)
+        assert device_scale(s)==125 && !device_light(s)
+        assert s.orch.settings.ui_scale_pct==100 && s.orch.settings.theme_mode=="dark"
+        s.cluster_peer_settings = [flesh.mesh.PeerSettingsView { ok: true, settings_json: std.json.encode(snap.settings) }]
+        assert list_setting_differences(s,s.orch.settings).is_empty()
+        snap.settings.no_gore = !snap.settings.no_gore
+        s.cluster_peer_settings[0].settings_json = std.json.encode(snap.settings)
+        assert !list_setting_differences(s,s.orch.settings).is_empty()
+
+        snap.device_change = flesh.agents.DeviceChange {
+            window_id: "desk", epoch: "one", scale_rev: 1, theme_rev: 2, values: phone.values.clone()
+        }
+        device_snapshot(mut s.device,snap)
+        assert device_scale(s)==100 && device_light(s)
+        handle_msg(mut s,Msg.SetThemeMode("dark"),mut cmds)
+        snap.device_change.scale_rev = 3
+        snap.device_change.values.ui_scale_pct = 90
+        device_snapshot(mut s.device,snap)
+        device_snapshot(mut phone,snap)
+        assert device_scale(s)==90 && !device_light(s) && phone.values.ui_scale_pct==100
     }
 }

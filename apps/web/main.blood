@@ -526,7 +526,6 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetThemeMode(mode), mut cmds)
             }
-            push_active_settings_outbound(mut app)
         }
         flesh.ui.Msg.SetNoGore(on) => {
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
@@ -543,13 +542,6 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
         flesh.ui.Msg.SetUiScale { pct, dragging, commit } => {
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetUiScale { pct, dragging, commit }, mut cmds)
-            }
-            if commit {
-                if !flesh.ui.settings_is_remote(app.state) {
-                    let clamped = app.state.ui_scale_preview
-                    push_outbound(mut app, "__local__:set_ui_scale", "${clamped}")
-                }
-                push_active_settings_outbound(mut app)
             }
         }
         flesh.ui.Msg.SetBloodSeepSpeed { pct, dragging, commit } => {
@@ -1856,6 +1848,7 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     let ok = try {
         let snap = std.json.decode_bytes<flesh.agents.WorkspaceSnapshot>(data)?
+        flesh.ui.device_snapshot(mut sess.app.state.device, snap)
         let prev_q_len = sess.app.state.orch.message_queue.len()
         let prev_sub_len = sess.app.state.orch.subagents.len()
         let prev_running = sess.app.state.orch.is_running
@@ -2625,7 +2618,7 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
         sess.app.state.seg_settings_tab_pos = st_t; sess.app.dirty = true
     }
 
-    let tm_t = if act_st.theme_mode == "light" { 1.0f32 } else { 0.0f32 }
+    let tm_t = if flesh.ui.device_light(sess.app.state) { 1.0f32 } else { 0.0f32 }
     let d_tm = tm_t - sess.app.state.seg_theme_mode_pos
     if d_tm > 0.005f32 || d_tm < -0.005f32 {
         active = true
@@ -2839,10 +2832,11 @@ pub fn flesh_get_cursor(handle: u64) -> u32 {
 @export("flesh_get_theme_flags")
 pub fn flesh_get_theme_flags(handle: u64) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
-    let light = if sess.app.state.orch.settings.theme_mode == "light" { 1u32 } else { 0u32 }
+    let light = if flesh.ui.device_light(sess.app.state) { 1u32 } else { 0u32 }
     let clean = if sess.app.state.orch.settings.no_gore { 2u32 } else { 0u32 }
+    let scale = sess.app.state.device.values.ui_scale_pct.to_u32()
     std.hot.box_put(handle, move sess)
-    light | clean
+    light | clean | (scale << 8u32)
 }
 
 /// Presets the theme from the page's cached value (same bits as `flesh_get_theme_flags`) so the first
@@ -3497,7 +3491,7 @@ pub fn flesh_set_glyph_widths(handle: u64, data: [u8]) -> u32 {
 @export("flesh_phase_rgb")
 pub fn flesh_phase_rgb(handle: u64, phase: f32) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
-    let c = flesh.ui.phase_color(flesh.ui.theme_from_settings(sess.app.state.orch.settings), phase)
+    let c = flesh.ui.phase_color(flesh.ui.device_theme(sess.app.state), phase)
     std.hot.box_put(handle, move sess)
     ui.linear_to_srgb_u8(c.r).to_u32() * 65536u32 + ui.linear_to_srgb_u8(c.g).to_u32() * 256u32 + ui.linear_to_srgb_u8(c.b).to_u32()
 }
@@ -3532,7 +3526,7 @@ pub fn flesh_status_mark(handle: u64, mark: u32, phase: f32, mut out: [f32]) -> 
         8u32 => flesh.ui.StatusMark.Paused
         _ => flesh.ui.StatusMark.Idle
     }
-    let th = flesh.ui.theme_from_settings(sess.app.state.orch.settings)
+    let th = flesh.ui.device_theme(sess.app.state)
     let numbers = flesh.ui.status_mark_numbers(th, m, if phase < 0.0f32 { .None } else { .Some(phase) })
     std.hot.box_put(handle, move sess)
     if numbers.len() > out.len() { return 0u32 }
@@ -3754,6 +3748,26 @@ pub fn flesh_registry_done(handle: u64, data: [u8]) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     let err = std.json.decode_bytes<str>(data) ?? ""
     flesh.ui.remote_registry_done(mut sess.app.state, err)
+    sess.app.dirty = true
+    std.hot.box_put(handle, move sess)
+    1u32
+}
+
+@export("flesh_set_device")
+pub fn flesh_set_device(handle: u64, data: [u8]) -> u32 {
+    let device = std.json.decode_bytes<flesh.ui.Device>(data) ?? return 0u32
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    sess.app.state.device = move device
+    sess.app.dirty = true
+    std.hot.box_put(handle, move sess)
+    1u32
+}
+
+@export("flesh_device_change")
+pub fn flesh_device_change(handle: u64, data: [u8]) -> u32 {
+    let change = std.json.decode_bytes<flesh.agents.DeviceChange>(data) ?? return 0u32
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    flesh.ui.device_change(mut sess.app.state.device, change)
     sess.app.dirty = true
     std.hot.box_put(handle, move sess)
     1u32
