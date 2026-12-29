@@ -78,5 +78,23 @@ for (const [w, theme_mode, no_gore] of [[1300, 'dark', false], [1300, 'light', f
   say(!texts.some(t => /flesh_control/.test(t)), 'a raw name shows beside the bar')
   bar.close()
 }
+// An agent named by its id, tools loaded by their raw names, and totals longer than the phone is wide
+for (const w of [1300, 390]) {
+  const kinds = ['command', 'read', 'edit', 'search', 'tool', 'command', 'read', 'edit'], open_ = await open(w, 1400, {
+    a2ui_jsonl: chat([]), subagents: [{ id: 'ag-5', handle: 'ship', title: 'ship', project_id: 'alpha', project_path: '/home/me/alpha', parent_id: '', status: 'idle', task: '' }],
+    live_activities: [
+      step('a', 'mcp__flesh__flesh_message_agent · ag-5'), step('b', 'mcp__flesh__flesh_message_agent · ag-77'),
+      step('c', 'Search `select:mcp__flesh__flesh_message_agent,mcp__flesh__flesh_merge_agent_queue`', { kind: 'search' }),
+      ...kinds.map((kind, n) => step(`k${n}`, `step ${n}`, { kind })),
+    ],
+  })
+  const f = open_.draw(), texts = f.runs.map(r => clean(r.text)), named = rows(f).map(r => r.rest.map(t => clean(t.text)).join(' ')).join(' | ')
+  say(named === 'Message Agent · @ship | Message Agent', `${w} px: agents show as "${named}"`)
+  say(texts.includes('Load tools · Message Agent, Merge Agent Queue'), `${w} px: loading tools shows as "${texts.find(t => /select|Load/.test(t))}"`)
+  const sum = f.runs.find(r => /^Ran 2 commands, /i.test(r.text)), end = sum && (sum.bounds?.[2] ? sum.bounds[0] + sum.bounds[2] : sum.x + sum.w)
+  say(sum && end <= w - 12, `${w} px: the totals end at ${end}`)
+  open_.close()
+}
+
 console.log(bad ? `${bad} of ${checked} checks failed` : `ok: ${checked} checks`)
 process.exit(bad ? 1 : 0)

@@ -1,0 +1,36 @@
+namespace flesh.daemon
+
+fn step_frame(kind: str, text: str, last: bool = false) -> flesh.agents.RunMsg {
+    .Frame { text: text.clone(), activities: [flesh.agents.ActivityItem { id: "a1", kind: kind.clone(), title: "secret title", status: "running" }], phase: "", thinking: false, final_frame: last, settled: false }
+}
+
+test "pages with another thread open hear what kind of step an agent is at, once per change" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.Memory(.{}), flesh.mesh.Crypto.Stub("dev","host",1700000000), flesh.terminal.Sessions.Off } {
+        let cursor = std.sync.Shared.new_mutex(CursorState {})
+        defer std.sync.Shared.release_mutex(move cursor)
+        let main = http.ConnId { slot: 1, gen: 1 }
+        let alerts = http.ConnId { slot: 2, gen: 1 }
+        std.sync.Shared.with_mutex(cursor,{ mut h =>
+            h.clients.push(Subscription { conn: main, peer: "", thread: "main/alpha", topics: "" })
+            h.clients.push(Subscription { conn: alerts, peer: "", thread: "", topics: "notify" })
+        })
+        subscribe_client(cursor,main)
+        subscribe_client(cursor,alerts)
+        let _ = http.SseHub.drain_pending()
+        let req = flesh.agents.AgentRequest { kind: flesh.agents.AgentKind.Claude, cwd: "/", prompt: "", run_id: "r1", thread_id: "ag-1", agent_id: "ag-1" }
+        provide { NoStore, RunEvents(cursor) } {
+            for (kind, text) in [("command","one"), ("command","two"), ("read","three")] { flesh.agents.RunObserver.event(req,step_frame(kind,text)) }
+            flesh.agents.RunObserver.event(req,step_frame("read","four",true))
+            // The main chat is no agent
+            flesh.agents.RunObserver.event(flesh.agents.AgentRequest { kind: flesh.agents.AgentKind.Claude, cwd: "/", prompt: "", run_id: "r2", thread_id: "main/beta" },step_frame("edit","x"))
+        }
+        let got: Vec<str> = []
+        for d in http.SseHub.drain_pending() {
+            assert d.conn == main && d.frame.event == "agent_step" && !d.frame.data.contains("secret")
+            let ev = std.json.Cursor.new(std.bytes.of_str(d.frame.data)).field("d")?
+            got.push("${ev.str_or("agent","")?}:${ev.str_or("step","")?}")
+        }
+        assert got == ["ag-1:command", "ag-1:read", "ag-1:"]
+        assert std.sync.Shared.with_mutex(cursor,{ h => h.steps.is_empty() })
+    }
+}

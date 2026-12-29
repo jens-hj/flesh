@@ -1,0 +1,111 @@
+namespace flesh.ui
+
+// The icon at the right end of a running agent's row in the sidebar: what the agent is doing now.
+
+/// The icons of the whole sidebar change at most this often, all at once. Whatever began and ended in between is skipped,
+/// so many short steps neither flicker nor draw the page more than once a second.
+const STEP_CALM_MS: f32 = 1000.0
+/// As wide as the chevron, so the two stand in columns
+const STEP_SLOT_W: f32 = 22.0
+
+/// What the daemon said about one agent. The page only hears whole states of agents it has not open, and seldom.
+@derive(Eq)
+pub struct StepNews {
+    pub agent: str
+    /// What it does now
+    pub step: str
+    /// What its icon shows. Empty until the first change was let through.
+    pub shown: str = ""
+    /// The page's state showed the agent running, so that its end can be noticed
+    pub seen: bool = false
+}
+
+priv fn agent_runs(s: FleshState, id: str) -> bool { s.orch.subagents.any { a => a.id == id && a.status == "running" } }
+
+/// The step as the last whole state had it.
+priv fn step_of(ag: flesh.agents.AgentNode) -> str { flesh.agents.agent_step(ag.live_activities, ag.active_phase, ag.is_thinking, ag.finishing) }
+
+priv fn shown_step(s: FleshState, ag: flesh.agents.AgentNode) -> str {
+    for n in s.steps { if n.agent == ag.id && !n.shown.is_empty() { return n.shown.clone() } }
+    // The sidebar has slim copies without the steps
+    for a in s.orch.subagents { if a.id == ag.id { return step_of(a) } }
+    step_of(ag)
+}
+
+/// Icon and words for the row of an agent, both empty unless it is running.
+fn sidebar_step(s: FleshState, ag: flesh.agents.AgentNode) -> (str, str) {
+    let build = build_phase(s, ag.id)
+    if ag.status != "running" { return ("", build) }
+    if !build.is_empty() {
+        let turn = s.builds.any({ b => b.thread == ag.id && b.since > 0u64 })
+        return (if turn { "command" } else { "clock" }, build)
+    }
+    let step = shown_step(s, ag)
+    let words = flesh.agents.agent_step_text(step)
+    (step, words)
+}
+
+/// Lets the icons catch up. True when one of them looks different now.
+priv fn steps_show(mut s: FleshState) -> bool {
+    let changed = false
+    for i in 0..s.steps.len() {
+        if s.steps[i].shown == s.steps[i].step { continue }
+        s.steps[i].shown = s.steps[i].step.clone()
+        if agent_runs(s, s.steps[i].agent) { changed = true }
+    }
+    changed
+}
+
+/// An agent does something else since `at` ms on the page's clock, or nothing any more. True when the page has to be drawn.
+pub fn step_arrived(mut s: FleshState, agent: str, step: str, at: f32) -> bool {
+    if agent.is_empty() { return false }
+    if step.is_empty() { s.steps = s.steps.filter { n => n.agent != agent }; return false }
+    let idx: Option<u64> = .None
+    for i in 0..s.steps.len() { if s.steps[i].agent == agent { idx = .Some(i) } }
+    if idx is .Some(i) {
+        s.steps[i].step = step.clone()
+    } else {
+        // Until the change is let through, the icon stays as the page had it
+        let was = ""
+        for a in s.orch.subagents { if a.id == agent && a.status == "running" { was = step_of(a) } }
+        s.steps.push(StepNews { agent: agent.clone(), step: step.clone(), shown: was.clone(), seen: !was.is_empty() })
+    }
+    let waits = s.steps.any({ n => n.shown != n.step })
+    if !waits { s.steps_wait_ms = 0.0f32; return false }
+    let since = at - s.steps_at_ms
+    if s.steps_at_ms > 0.0f32 && since >= 0.0f32 && since < STEP_CALM_MS {
+        s.steps_wait_ms = STEP_CALM_MS - since
+        return false
+    }
+    s.steps_at_ms = at
+    s.steps_wait_ms = 0.0f32
+    steps_show(mut s)
+}
+
+/// Counts down to a change that has to wait. `(still going on, something to draw)`
+pub fn steps_tick(mut s: FleshState, dt: f32) -> (bool, bool) {
+    if s.steps_wait_ms <= 0.0f32 { return (false, false) }
+    s.steps_wait_ms -= dt
+    if s.steps_wait_ms > 0.0f32 { return (true, false) }
+    s.steps_wait_ms = 0.0f32
+    s.steps_at_ms += STEP_CALM_MS
+    (false, steps_show(mut s))
+}
+
+/// Call when the page got a whole state: what was heard about a turn that is over must not show in the next one.
+pub fn steps_sync(mut s: FleshState) {
+    if s.steps.is_empty() { return }
+    let kept: Vec<StepNews> = []
+    for n in s.steps {
+        let runs = agent_runs(s, n.agent)
+        if n.seen && !runs { continue }
+        kept.push(StepNews { agent: n.agent.clone(), step: n.step.clone(), shown: n.shown.clone(), seen: runs })
+    }
+    s.steps = move kept
+}
+
+fn draw_step_icon(mut v: ui.View<Msg>, th: Theme, step: str) {
+    v.row("step", ui.Box { w: .Fixed(STEP_SLOT_W), h: .Fixed(14.0), align: .Center, justify: .Center }) { mut v =>
+        flesh_inline_icon(mut v, "ic", if step == "thinking" && th.no_gore { "spark" } else { step }, th.fg_muted)
+    }
+}

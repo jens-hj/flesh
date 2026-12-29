@@ -2,6 +2,8 @@ namespace flesh.daemon
 
 struct CursorState {
     pids: Map<str,u32> = Map.new()
+    /// What each running agent did when the pages last heard of it, by run
+    steps: Map<str,str> = Map.new()
     epoch: str = ""
     head: i64 = 0
     clients: Vec<Subscription> = []
@@ -170,6 +172,8 @@ fn subscribe_client(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>, conn: 
         let base = if sub.thread.is_empty() { "all" } else { "thread:${sub.thread}" }
         if sub.topics.is_empty() {
             let _ = http.SseHub.subscribe(conn,base)
+            // The sidebar shows the agents of every thread
+            if base != "all" && sub.peer.is_empty() { let _ = http.SseHub.subscribe(conn,"event:agent_step") }
         } else {
             let filter = sub.topics.split(",")
             if !filter.contains("resync_required") && !sub.topics.starts_with("peer:") { filter.push("resync_required") }
@@ -233,6 +237,20 @@ layer RunEvents(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>): flesh.age
             }
             .Frame { text, activities, phase, thinking, final_frame, settled } => {
                 if final_frame { std.sync.Shared.with_mutex(cursor,{ mut h => let _ = h.pids.remove(req.run_id) }) }
+                // Pages show what every agent does, not only the one they have open. They hear the kind of step, never its text.
+                if !req.agent_id.is_empty() {
+                    let step = if final_frame { "" } else { flesh.agents.agent_step(activities,phase,thinking,settled) }
+                    let is_new = std.sync.Shared.with_mutex(cursor,{ mut h =>
+                        let known = h.steps.lookup(req.run_id) ?? ""
+                        if step.is_empty() { let _ = h.steps.remove(req.run_id) } else { h.steps.insert(req.run_id.clone(),step.clone()) }
+                        known != step
+                    })
+                    if is_new {
+                        let news = DbReply { seq, thread: req.thread_id.clone(), run: req.run_id.clone(), event: "agent_step" }
+                        news.data = "{\"agent\":${std.json.encode(req.agent_id)},\"step\":\"$step\"}"
+                        publish_delta(epoch,news,db_now(),true)
+                    }
+                }
                 delta.event = "stream_delta"
                 delta.data = "{\"text\":${std.json.encode(text)},\"replace\":true,\"phase\":${std.json.encode(phase)},\"thinking\":$thinking,\"finishing\":$settled}"
                 publish_delta(epoch,delta,db_now(),true)
