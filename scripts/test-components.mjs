@@ -142,13 +142,14 @@ window.ready = true
 const types = { js: 'text/javascript', css: 'text/css' }, asked = []
 // `bare`: without the names the runtime takes away, so that the policy and the bridge stand alone. `loose`: without the page's
 // policy. `tight`: any drawing counts as slow. `hang`: one drawing never ends, as with an attack nobody
-// thought of yet. `slow`: one takes a while and then ends by itself
+// thought of yet. `slow`: one takes a while and then ends by itself. `calm`: a page counts as settled after a second
 let mode = ''
 const CHANGES = {
   bare: [[/for \(const name of \['fetch'[^\]]*\]/, 'for (const name of []'], ['if (KEEP.has(name)) continue', 'continue'], ['delete URL.createObjectURL', '']],
   tight: [['slowMs: 400', 'slowMs: 0']],
   hang: [['weigh(tree)\n', "weigh(tree)\n        if (next.includes('HANG')) for (;;);\n"]],
   slow: [['weigh(tree)\n', "weigh(tree)\n        if (next.includes('SLOW')) for (const end = performance.now() + 2000; performance.now() < end;);\n"]],
+  calm: [['SETTLED_MS = 60_000', 'SETTLED_MS = 1000']],
 }
 // What the daemon keeps after an end without a goodbye: everything waits (pkg/agents/components.blood has the real rules)
 const paused = new Set(), slow = new Set(), ends = []
@@ -161,7 +162,7 @@ const server = http.createServer((q, r) => {
   if (u.pathname === '/api/components' && q.method === 'POST') { let body = ''; q.on('data', d => { body += d }).on('end', () => { const m = JSON.parse(body); if (m.action === 'ended') { ends.push(m.project_id); for (const name of Object.keys(CODE)) paused.add(name) } else if (m.action === 'slow') { paused.add(m.hash); slow.add(m.hash) } else { paused.delete(m.hash); slow.delete(m.hash) }; r.end('{}') }); return }
   if (u.pathname.startsWith('/ui-web/') && !u.pathname.includes('..')) { r.setHeader('Content-Type', types[u.pathname.split('.').pop()] ?? 'text/plain'); 
     const file = readFileSync(WEB + u.pathname)
-    const change = u.pathname.endsWith('component_frame.js') && CHANGES[mode]
+    const change = u.pathname.endsWith(mode === 'calm' ? 'embeds/component.js' : 'component_frame.js') && CHANGES[mode]
     if (!change) { r.end(file); return }
     const cut = change.reduce((text, [from, to]) => text.replace(from, () => to), String(file))
     assert.ok(cut !== String(file), 'the page file has changed, and this test with it')
@@ -221,6 +222,12 @@ async function start() {
   }
   if (gecko) { await call('session.new', { capabilities: {} }); context = (await call('browsingContext.getTree')).contexts[0].context }
   else await call('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true })
+}
+/** Asks all of the browser to end, as signing out does. It does not tell its pages. */
+async function signOut() {
+  if (capped) spawnSync('systemctl', ['--user', 'kill', '-s', 'TERM', `${scope}-${runs}.scope`])
+  else try { process.kill(-child.pid, 'SIGTERM') } catch {}
+  await sleep(1500)
 }
 /** Ends the browser at once, as when it crashed or the user killed it. */
 async function kill() {
@@ -609,8 +616,20 @@ const crashes = {
     await start('a')
     await until('it started', async () => !paused.has('slow1'))
     await sleep(700)
-    await open('')
-    await until('the daemon knows', async () => paused.has('slow1') || ends.length > 0)
+    if (gecko || webkit) {
+      await open('')
+      await until('the daemon knows', async () => paused.has('slow1') || ends.length > 0)
+    } else {
+      // In Chromium only the frame stands still. Loading the page again ends it, so nobody measured that drawing. It costs
+      // the user nothing, and the next start measures it
+      assert.ok(await js('gap(600)') < 400, 'the page itself stood still')
+      await open('')
+      await open('slow')
+      await place('a', 'slow1')
+      assert.match(await until('the end', () => js('note("a")'), 9000), /takes too long/)
+      await until('the daemon knows', async () => paused.has('slow1'))
+      assert.equal(ends.length, 0)
+    }
     fresh()
   },
   async 'a hidden tab that hangs counts as an end on a computer, and a phone may end one'() {
@@ -671,7 +690,8 @@ const crashes = {
       await wd('/window', { handle })
     } else {
       await sleep(gecko ? 6000 : 500)
-      if (gecko) await call('browser.close').catch(() => {}); else await call('Browser.close').catch(() => {})
+      // `Browser.close` would end Chromium without telling the page. Closing the window or the tab does tell it
+      await Promise.race([call(gecko ? 'browser.close' : 'Page.close').catch(() => {}), sleep(1000)])
       await sleep(2500)
       await kill()
       await start()
@@ -680,6 +700,35 @@ const crashes = {
     await place('a', 'fresh')
     await until('it runs', async () => (await text('a', '.t')) === 'fresh', 5000)
     assert.deepEqual([paused.size, ends.length], [0, 0])
+  },
+  async 'signing out is no crash either, but what ends the browser again within the hour is'() {
+    if (webkit) return // its test browser forgets everything, and the Linux app tells the page
+    fresh()
+    const run = async () => { await open('calm'); await place('a', 'fresh') }
+    await run()
+    await until('it runs', async () => (await text('a', '.t')) === 'fresh')
+    await sleep(7000) // both write localStorage to the disk every few seconds
+    await signOut()
+    await kill()
+    await start()
+    await run()
+    await until('it still runs', async () => (await text('a', '.t')) === 'fresh', 5000)
+    assert.deepEqual([paused.size, ends.length], [0, 0])
+    // Code that is new to the page has to settle first
+    await sleep(1500)
+    const calm = () => js(`JSON.parse(localStorage[Object.keys(localStorage).find(k => k.startsWith('flesh.parts.'))]).settled`)
+    assert.equal(await calm(), true)
+    await place('b', 'good', { inputs: { title: 'x' } }, [320, 0, 300, 200])
+    await until('the new one', () => text('b', '.t'))
+    assert.equal(await calm(), false)
+    await sleep(7000)
+    assert.equal(await calm(), true)
+    await signOut()
+    await kill()
+    await start()
+    await run()
+    assert.match(await until('the note', () => js('note("a")'), 5000), /is paused.*stopped unexpectedly/)
+    assert.deepEqual(ends, ['p1'])
   },
 }
 

@@ -1125,13 +1125,19 @@ test('component: a page counts as lost when it is gone or does not answer', asyn
     return R.component.lostPages(Object.entries(notes), held && new Set(held), line, 30)
   }
   const on = { projects: ['p1', 'p2'] }
-  assert.deepEqual(await lost({ a: on }, []), [['a', ['p1', 'p2']]], 'gone')
-  assert.deepEqual(await lost({ a: on, b: on }, ['a', 'b'], ['a']), [['b', ['p1', 'p2']]], 'there, but it hangs')
-  assert.deepEqual(await lost({ a: on, b: on }, null, ['a']), [['b', ['p1', 'p2']]], 'a browser that cannot say who is there')
+  assert.deepEqual(await lost({ a: on }, []), [['a', ['p1', 'p2'], false]], 'gone')
+  assert.deepEqual(await lost({ a: on, b: on }, ['a', 'b'], ['a']), [['b', ['p1', 'p2'], false]], 'there, but it hangs')
+  assert.deepEqual(await lost({ a: on, b: on }, null, ['a']), [['b', ['p1', 'p2'], false]], 'a browser that cannot say who is there')
   // A phone may drop a page in the background
-  assert.deepEqual(await lost({ a: { ...on, hidden: true } }, []), [['a', []]])
+  assert.deepEqual(await lost({ a: { ...on, hidden: true } }, []), [['a', [], false]])
   assert.deepEqual(await lost({ a: { ...on, hidden: true } }, ['a']), [])
-  assert.deepEqual(await lost({ a: null, b: { projects: 'x' }, c: { projects: [1, 'p'] } }, []), [['a', []], ['b', []], ['c', ['p']]])
+  assert.deepEqual(await lost({ a: null, b: { projects: 'x' }, c: { projects: [1, 'p'] } }, []), [['a', [], false], ['b', [], false], ['c', ['p'], false]])
+  // Only a page that is gone can have been ended by signing out. One that hangs has not
+  const calm = { ...on, settled: true }
+  assert.deepEqual(await lost({ a: calm, b: calm, c: { ...on, settled: 1 } }, ['b']), [['a', ['p1', 'p2'], true], ['c', ['p1', 'p2'], false], ['b', ['p1', 'p2'], false]])
+  assert.deepEqual(await lost({ a: calm }, null), [['a', ['p1', 'p2'], true]])
+  const { excused } = R.component, at = 1_000_000_000, minute = 60_000
+  assert.deepEqual([null, 0, 'x', at, at - 5000, at - minute, at - 59 * minute, at - 60 * minute, at + minute].map(last => excused(last, at)), [true, true, true, true, true, false, false, true, true])
 })
 
 test('component: nothing runs where a crash would go unnoticed, or before the daemon has looked', async () => {
