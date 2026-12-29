@@ -57,9 +57,20 @@ export async function open(bytes, width, height) {
       return this.step(EV.scroll, 0, dy, 0)
     },
     drain() {
-      let count = 0
-      while (wasm.flesh_pop_outbound(handle, 0, 0)) count++
-      return count
+      // A zero-size read reports the next message's size without consuming it.
+      for (let count = 0; ; count++) {
+        const size = wasm.flesh_pop_outbound(handle, 0, 0) >>> 0
+        if (!size) return count
+        if (count >= 1024) throw Error('Mobile fixture outbound queue did not drain')
+        const ptr = wasm.blood_alloc(size, 16)
+        if (!ptr) throw Error(`Cannot allocate ${size} bytes for outbound message`)
+        try {
+          const read = wasm.flesh_pop_outbound(handle, ptr, size) >>> 0
+          if (read !== size) throw Error(`Expected ${size} outbound bytes, got ${read}`)
+        } finally {
+          wasm.blood_free(ptr, size)
+        }
+      }
     },
     cancelAt(x, y) {
       this.step(EV.down, x, y)
