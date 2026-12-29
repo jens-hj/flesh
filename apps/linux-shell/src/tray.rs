@@ -183,7 +183,10 @@ impl Tray {
     fn menu_event(&self, id: i32, event: &str) {
         match (id, event) {
             (1, "clicked") => self.open(),
-            (2, "clicked") => self.app.quit(),
+            (2, "clicked") => match self.view.upgrade() {
+                Some(view) => crate::quit(&self.app, &view),
+                None => self.app.quit(),
+            },
             (3, "clicked") => {
                 if let Some(view) = self.view.upgrade() {
                     view.reload_bypass_cache();

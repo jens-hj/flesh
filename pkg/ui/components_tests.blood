@@ -1,0 +1,182 @@
+namespace flesh.ui
+
+fn part_info(owner: str, name: str, version: u64) -> flesh.agents.ComponentInfo {
+    flesh.agents.ComponentInfo {
+        owner: owner.clone(), name: name.clone(), version, description: "Shows how much is left", height: 180, hash: "h-$owner-$version"
+        inputs: [flesh.agents.ComponentInput { name: "title", kind: "text", default_json: "\"Burndown\"" }]
+    }
+}
+
+/// A workspace with one custom component `x`; `more` is the rest of its JSON.
+fn with_part(mut s: FleshState, surface_id: str, more: str) {
+    s.orch.store = flesh.a2ui.store_new()
+    let _ = flesh.a2ui.store_apply_jsonl(mut s.orch.store, "{\"version\":\"v0.9\",\"createSurface\":{\"surfaceId\":\"$surface_id\",\"rootComponentId\":\"x\"}}\n{\"version\":\"v0.9\",\"updateComponents\":{\"surfaceId\":\"$surface_id\",\"components\":[{\"id\":\"x\",\"component\":\"Custom\",$more}]}}\n{\"version\":\"v0.9\",\"beginRendering\":{\"surfaceId\":\"$surface_id\",\"root\":\"x\"}}")
+    embeds_sync_descriptors(mut s)
+}
+
+/// Everything the page says, without spaces: a long text is drawn line by line.
+fn scene_text(s: FleshState) -> str {
+    let w = ui.Scene.open<Msg>(256, 1280.0, 2400.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of()).replace(" ", "")
+}
+
+fn says(page: str, text: str) -> bool { page.contains(text.replace(" ", "")) }
+
+fn press_of(s: FleshState, surface_id: str, id: str) -> str {
+    "{\"type\":\"press\",\"slot\":${embeds_find_slot(s, surface_id, id)},\"surface_id\":\"$surface_id\",\"component_id\":\"$id\"}"
+}
+
+test "a workspace shows the project's own component before the shared one" {
+    let s = state_demo()
+    let here = flesh.agents.orchestrator_active_profile(s.orch).id
+    s.orch.component_infos = [part_info("", "burn", 7u64)]
+    with_part(mut s, "workspace", "\"props\":{\"name\":\"burn\",\"inputs\":{\"title\":\"Sprint 4\"}}")
+    assert s.embed_descriptors_json.contains("h--7") && s.embed_descriptors_json.contains("Sprint 4")
+    s.orch.component_infos.push(part_info(here, "burn", 2u64))
+    embeds_sync_descriptors(mut s)
+    assert s.embed_descriptors_json.contains("h-$here-2") && !s.embed_descriptors_json.contains("h--7")
+    // Those of another project are never used here
+    s.orch.component_infos = [part_info("somewhere-else", "burn", 3u64)]
+    embeds_sync_descriptors(mut s)
+    assert !s.embed_descriptors_json.contains("h-somewhere-else-3")
+}
+
+test "a component that cannot run says why and shows its plain text" {
+    let s = state_demo()
+    with_part(mut s, "workspace", "\"props\":{\"name\":\"gone\"},\"text\":\"12 of 40 done\"")
+    let missing = scene_text(s)
+    assert says(missing, "There is no custom component called gone") && says(missing, "12 of 40 done")
+
+    s.orch.component_infos = [part_info("", "gone", 1u64)]
+    with_part(mut s, "workspace", "\"props\":{\"name\":\"gone\",\"live\":{\"source\":\"weather\"}},\"text\":\"12 of 40 done\"")
+    assert says(scene_text(s), "which FLESH does not know")
+
+    // The desktop app has no frame
+    with_part(mut s, "workspace", "\"props\":{\"name\":\"gone\"},\"text\":\"12 of 40 done\"")
+    s.native_mode = true
+    let native = scene_text(s)
+    assert says(native, "12 of 40 done") && !says(native, "There is no custom component")
+}
+
+test "a component with a new command waits for Start" {
+    let s = state_demo()
+    s.orch.component_infos = [part_info("", "burn", 1u64)]
+    with_part(mut s, "workspace", "\"props\":{\"name\":\"burn\",\"live\":{\"source\":\"command\",\"command\":\"./burn.sh\"}}")
+    let surf = flesh.a2ui.store_get_surface(s.orch.store, "workspace") ?? return
+    let comp = flesh.a2ui.surface_find_component(surf, "x") ?? return
+    let spec = flesh.agents.live_spec("workspace", comp) ?? return
+    s.live_thread = active_thread_id(s)
+    s.live = [flesh.agents.LiveData { key: spec.key.clone(),  waiting: true, note: "./burn.sh" }]
+    let waits = scene_text(s)
+    assert says(waits, "./burn.sh") && says(waits, "Start")
+    s.live = [flesh.agents.LiveData { key: spec.key.clone(),  headline: "12 left" }]
+    embeds_sync_descriptors(mut s)
+    assert s.embed_descriptors_json.contains("12 left")
+}
+
+test "a press runs only the action that the workspace placed on that component" {
+    let s = state_demo()
+    s.orch.component_infos = [part_info("", "burn", 1u64)]
+    with_part(mut s, "workspace", "\"props\":{\"name\":\"burn\"},\"action\":{\"name\":\"run_tests\"}")
+    let press = press_of(s, "workspace", "x")
+    let ok = component_pressed(s, press) is .Some(m) && m is Msg.A2uiAction { surface_id, component_id } && surface_id == "workspace" && component_id == "x"
+    assert ok
+    // Another component's name, a wrong frame, another kind of message, no JSON
+    assert component_pressed(s, press.replace("\"component_id\":\"x\"", "\"component_id\":\"other\"")).is_none()
+    assert component_pressed(s, press.replace("\"slot\":", "\"slot\":9")).is_none()
+    assert component_pressed(s, press.replace("press", "activate")).is_none()
+    assert component_pressed(s, "press").is_none()
+    s.edit_mode = true
+    assert component_pressed(s, press).is_none()
+    s.edit_mode = false
+    with_part(mut s, "workspace", "\"props\":{\"name\":\"burn\"}")
+    assert component_pressed(s, press_of(s, "workspace", "x")).is_none()
+}
+
+test "the list of custom components says what each button does" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let s = state_demo()
+        let here = flesh.agents.orchestrator_active_profile(s.orch).id
+        s.show_settings = true
+        s.settings_tab = TEMPLATES_TAB
+        assert says(scene_text(s), "There are none yet")
+        let own = part_info(here, "burn", 2u64)
+        let use = flesh.agents.ComponentUse { owner: here.clone(), name: "burn", place: "workspace", title: "alpha" }
+        let raw = "{\"components\":[${std.json.encode(own)}],\"uses\":[${std.json.encode(use)}],\"removed\":[],\"paired\":2}"
+        assert components_apply(mut s, raw) && !components_apply(mut s, raw)
+        let (_, none) = templates_submit(mut s, Msg.Component(ComponentMsg.Toggle { owner: here.clone(), name: "burn" }))
+        assert none.is_none() && s.cmp.open && s.embed_descriptors_json.contains(COMPONENT_PREVIEW)
+        s.cmp.open_t = 1.0f32
+        let shown = std.text.join(component_help(s, own), " ")
+        assert shown.contains("Used in the workspace of alpha.") && shown.contains("your 2 other machines") && shown.contains("a note appears in its place")
+        assert (s.cmp.preview.clone() ?? return).ready
+        let page = scene_text(s)
+        assert says(page, "Use on all my machines") && says(page, "Remove") && says(page, "THIS PROJECT")
+
+        // A press in the preview reaches nothing
+        let (taken, rpc) = templates_submit(mut s, Msg.A2uiAction { surface_id: COMPONENT_PREVIEW, component_id: "part" })
+        assert taken && rpc.is_none() && s.cmp.said.contains("In a workspace")
+
+        let (_, up) = templates_submit(mut s, Msg.Component(ComponentMsg.Promote))
+        let promote = up ?? return
+        assert promote.endpoint == "/api/components" && promote.body_json.contains("\"promote\"")
+
+        // The panel stays open on what is now shared
+        assert components_apply(mut s, "{\"components\":[${std.json.encode(part_info("", "burn", 2u64))}],\"uses\":[],\"removed\":[],\"paired\":2}")
+        assert s.cmp.open && s.cmp.owner.is_empty() && says(scene_text(s), "Stop sharing")
+        assert components_apply(mut s, raw) && s.cmp.open && s.cmp.owner == here
+
+        let (_, rm) = templates_submit(mut s, Msg.Component(ComponentMsg.Remove))
+        assert (rm ?? return).body_json.contains("\"delete\"") && s.cmp.gone_open && !s.cmp.open
+        components_said(mut s, "Removed burn", false)
+        assert components_apply(mut s, "{\"components\":[],\"uses\":[],\"removed\":[${std.json.encode(own)}],\"paired\":2}")
+        s.cmp.gone_t = 1.0f32
+        let after = scene_text(s)
+        assert says(after, "There is a note in its place now in the workspace of alpha") && says(after, "Undo")
+        let (_, back) = templates_submit(mut s, Msg.Component(ComponentMsg.Undo))
+        let undo = back ?? return
+        assert undo.body_json.contains("\"restore\"") && undo.body_json.contains("\"project_id\":\"$here\"") && !s.cmp.gone_open
+    }
+}
+
+test "what a component is called and what its version is stay text in the data for the page" {
+    let s = state_demo()
+    let sly = part_info("", "burn", 1u64)
+    // While looking at a paired machine these come from there
+    sly.hash = "h\",\"owner\":\"other\",\"action\":true,\"x\":\""
+    let here = flesh.agents.orchestrator_active_profile(s.orch).id
+    sly.paused_in = ["\",\"action\":true,\"y\":\"", here.clone()]
+    s.orch.component_infos = [sly.clone()]
+    with_part(mut s, "workspace", "\"props\":{\"name\":\"burn\"}")
+    let surf = flesh.a2ui.store_get_surface(s.orch.store, "workspace") ?? return
+    let comp = flesh.a2ui.surface_find_component(surf, "x") ?? return
+    let v = flesh.a2ui.parse_json_val(component_props(s, surf, comp)) ?? .Null
+    assert flesh.a2ui.json_get_path(v, "/hash") is .Some(.Str(hash)) && hash == sly.hash
+    assert flesh.a2ui.json_get_path(v, "/action") is .Some(.Bool(on)) && !on
+    assert flesh.a2ui.json_get_path(v, "/paused") is .Some(.Bool(waits)) && waits
+    assert flesh.a2ui.json_get_path(v, "/project") is .Some(.Str(project)) && project == here
+    assert flesh.a2ui.json_get_path(v, "/x").is_none() && flesh.a2ui.json_get_path(v, "/y").is_none()
+}
+
+test "a placed component says that an agent made it" {
+    let s = state_demo()
+    s.orch.component_infos = [part_info("", "burn", 1u64)]
+    with_part(mut s, "workspace", "\"props\":{\"name\":\"burn\"}")
+    assert says(scene_text(s), "burn, made by an agent")
+}
+
+test "removing a component names the templates that still have it, and a template says that it brings code" {
+    let s = state_demo()
+    let here = flesh.agents.orchestrator_active_profile(s.orch).id
+    s.orch.component_infos = [part_info(here, "burn", 1u64), part_info("template:tpl-1", "burn", 1u64)]
+    s.cmp.uses = [flesh.agents.ComponentUse { owner: here.clone(), name: "burn", place: "template", title: "Board" }]
+    assert !use_text(s, "tpl-1").contains("burn")
+    let _ = component_msg(mut s, ComponentMsg.Toggle { owner: here.clone(), name: "burn" })
+    let _ = component_msg(mut s, ComponentMsg.Remove)
+    assert s.cmp.gone_said.contains("still in the template Board") && s.cmp.gone_open
+    assert component_msg(mut s, ComponentMsg.TakeOut) is .Some(rpc) && rpc.body_json.contains("take_out") && s.cmp.gone_in.is_empty()
+    s.orch.component_infos = [part_info("template:tpl-1", "burn", 1u64)]
+    assert use_text(s, "tpl-1").contains("adds burn") && use_text(s, "tpl-1").contains("code that an agent wrote")
+}

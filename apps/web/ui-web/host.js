@@ -1484,6 +1484,11 @@ export async function start(opts = {}) {
           const sy = clampI32(-info.dy * mult * 16 / uiScale)
           if (sx !== 0 || sy !== 0) dispatchScroll(pt, sx, sy)
         },
+        onFrameMenu: at => {
+          const pt = tornDown || ui.dead ? null : readPoint(at)
+          if (!pt) return
+          for (const type of ['move', 'down', 'up']) send(EV[type], rightMod, pt[0], pt[1])
+        },
       })
       feedbackView = createFeedbackView({
         container: embedsLayer,

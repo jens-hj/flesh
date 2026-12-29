@@ -24,10 +24,10 @@ const EDITABLE = 'input, textarea, select, [contenteditable="true"]'
 const load = file => () => import(`./embeds/${file}.js`)
 const RENDERERS = Object.freeze({
   diff: load('diff'), file: load('file'), terminal: load('terminal'), html: load('html'),
-  chart: load('chart'), image: load('image'), table: load('table'),
+  chart: load('chart'), image: load('image'), table: load('table'), component: load('component'),
 })
 const KIND_ALIASES = Object.freeze({
-  diffview: 'diff', filepreview: 'file', htmlframe: 'html',
+  diffview: 'diff', filepreview: 'file', htmlframe: 'html', custom: 'component',
 })
 export const embedKind = kind => {
   const k = String(kind || '').toLowerCase()
@@ -103,9 +103,10 @@ const canScrollWithin = (from, root, dx, dy) => {
  * @param onRightClick   ({ slot, descriptor, clientX, clientY, event }) on `contextmenu`
  * @param onScrollBubble ({ slot, kind: 'wheel'|'touch', phase, dx, dy, clientX, clientY, deltaMode, event })
  *                       scroll the embed could not use. dx/dy are viewport offsets, as in WheelEvent.
+ * @param onFrameMenu    ({ clientX, clientY }) a right click inside a frame, whose events never get here
  */
 export function createEmbedHost({
-  container, onEvent, onMeasured, onRightClick, onScrollBubble, apiFetch,
+  container, onEvent, onMeasured, onRightClick, onScrollBubble, onFrameMenu, apiFetch,
   renderers = RENDERERS, graceMs = GRACE_MS,
 }) {
   const slots = new Map() // slot id -> record
@@ -158,6 +159,9 @@ export function createEmbedHost({
       get uiScale() { return uiScale }, // CSS pixels in a window point
       emit: ev => emit(rec, ev),
       measured: height => report(rec, height),
+      // For frames, which keep their events to themselves
+      bubble: info => { if (!rec.dead && !rec.inert) bubble(rec, info) },
+      menu: at => { if (!rec.dead && !rec.inert) onFrameMenu?.(at) },
     }
     try {
       rec.view = mod.mount(rec.body, ctx)

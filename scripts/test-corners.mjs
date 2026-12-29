@@ -54,8 +54,15 @@ snapshot.templates = [{ id: 'tpl-1', name: 'Live', note: '', created_unix: 0, a2
   { updateComponents: { surfaceId: 'workspace', components: [{ id: 'root', component: 'Grid', columns: 2, children: live.map(c => c.id) }, ...live] } },
   { beginRendering: { surfaceId: 'workspace', root: 'root' } },
 ].map(line => JSON.stringify(line)).join('\n') }]
+const part = (owner, name) => ({ owner, name, version: 3, description: 'Shows how much of the sprint is left, with one bar for each day', inputs: [{ name: 'title', kind: 'text', default_json: '"Sprint"', note: '' }], height: 200, hash: 'h' })
+snapshot.components = [part('alpha', 'burndown'), part('', 'release-train')]
 // The gear carries no text
 const openTemplate = name => (p, w, h) => { p.tap(...(w < 780 ? [w - 25, 24] : [230, h - 30])); p.press('Templates'); p.press(`Try the template ${name}`) }
+const openPart = (name, then = () => {}) => (p, w, h) => {
+  p.tap(...(w < 780 ? [w - 25, 24] : [230, h - 30])); p.press('Templates')
+  p.send('flesh_apply_components', { components: snapshot.components, uses: [{ owner: 'alpha', name: 'burndown', project_id: 'alpha', place: 'workspace', title: 'alpha' }, { owner: '', name: 'release-train', project_id: '', place: 'template', title: 'Weekly overview' }], removed: [], paired: 2 })
+  p.press(`Show the component ${name}`); then(p)
+}
 const schedules = /scheduled, next|^Scheduled: /
 const fleetTab = tab => p => { openFleet(p, snapshot); switchTab(p, tab) }
 const screens = [
@@ -71,6 +78,13 @@ const screens = [
   ['editing a queued message, 1300 px', 1300, 860, p => p.press('Edit queued message')],
   ['open template, 1300 px', 1300, 860, openTemplate('Adaptive')],
   ['live cards, 1300 px', 1300, 1400, openTemplate('Live')],
+  ['open custom component, 1300 px', 1300, 2600, openPart('burndown')],
+  ['open shared component, 1300 px', 1300, 2600, openPart('release-train')],
+  ['removed custom component, 1300 px', 1300, 2600, openPart('burndown', p => p.press('Remove'))],
+  ['removed component that a template still has, 1300 px', 1300, 2600, openPart('release-train', p => p.press('Remove'))],
+  ['removed component that a template still has, phone', 400, 3600, openPart('release-train', p => p.press('Remove'))],
+  ['open custom component, phone', 400, 3600, openPart('burndown')],
+  ['open shared component, phone', 400, 3600, openPart('release-train')],
   ['workspace, phone', 400, 820, () => {}],
   ['editing a queued message, phone', 400, 820, p => p.press('Edit queued message')],
   ['open template, phone', 400, 820, openTemplate('Adaptive')],

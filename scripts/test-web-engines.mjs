@@ -10,8 +10,8 @@ import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
 
 const DIR = new URL('../apps/web/ui-web/', import.meta.url)
-const RENDERERS = ['diff', 'file', 'html', 'chart', 'table', 'image', 'terminal']
-const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', 'fresh.js', 'tooltip.js', 'drafts.js', ...RENDERERS.map(x => `embeds/${x}.js`)]
+const RENDERERS = ['diff', 'file', 'html', 'chart', 'table', 'image', 'terminal', 'component']
+const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', 'fresh.js', 'tooltip.js', 'drafts.js', ...RENDERERS.map(x => `embeds/${x}.js`), 'embeds/component_frame.js', 'embeds/component_rules.js']
 const CSS = ['embeds.css', 'fleet.css', 'feedback.css']
 const read = file => readFileSync(new URL(file, DIR), 'utf8')
 /** The stylesheet as it is at this interface size, with plain lengths. */
@@ -1081,6 +1081,80 @@ test('html: height reports need our frame and nonce, and are clamped', () => {
   assert.equal(css, ':root{color-scheme:dark;--fg:#fff}')
 })
 
+// The attacks themselves run in real browsers: scripts/test-components.mjs
+test('component: the frame holds only our own code, behind a policy with a number of its own', async () => {
+  const { frameDocument, frameCsp } = await import(new URL('embeds/component_frame.js', DIR))
+  const csp = frameCsp('abc')
+  assert.doesNotMatch(csp, /https?:|\*|unsafe-eval|script-src[^;]*unsafe-inline|same-origin/)
+  assert.match(csp, /^default-src 'none'; script-src 'nonce-abc';/)
+  const doc = frameDocument('abc')
+  assert.ok(doc.startsWith('<!doctype html><meta http-equiv="Content-Security-Policy"'))
+  assert.equal(doc.match(/<script/g).length, 1)
+  assert.equal(doc.match(/<\/script/g).length, 1, 'our own code cannot close its tag')
+  const props = { name: 'burn', owner: '', hash: 'h1', project: 'p1', inputs: { a: 1 }, text: 'plain' }, asked = []
+  const apiFetch = async url => { asked.push(url); return { ok: true, json: async () => ({ hash: 'h1', script: '</script>evil', style: 'x', paused: false }) } }
+  const { root, view } = mountIn(R.component, props, { apiFetch })
+  await settle()
+  const frame = root.querySelector('iframe')
+  assert.equal(frame.getAttribute('sandbox'), 'allow-scripts')
+  assert.equal(frame.getAttribute('src'), null)
+  assert.doesNotMatch(frame.getAttribute('srcdoc'), /evil/, "the component's code is not in the document")
+  assert.deepEqual(asked, ['/api/components/code?owner=&name=burn&project=p1'])
+  view.destroy()
+  assert.equal(root.querySelector('iframe'), null)
+})
+
+test('component: the frame gets only the fonts that the page uses itself', () => {
+  const face = (family, src) => ({ type: 5, style: { getPropertyValue: k => ({ 'font-family': `"${family}"`, src, 'font-weight': '400' })[k] ?? '' } })
+  const sheets = [{ href: 'http://flesh/fonts/fonts.css', cssRules: [face('Inter', "url('/fonts/inter.woff2') format('woff2')"), face('Syne', 'url(/fonts/syne.woff2)'), { type: 1 }] }, { get cssRules() { throw new Error('foreign') } }]
+  assert.deepEqual(R.component.fontRules(':root{--font:"Inter",sans-serif}', sheets), [{ family: 'Inter', url: 'http://flesh/fonts/inter.woff2', weight: '400', style: 'normal', range: 'U+0-10FFFF' }])
+})
+
+test('component: a place that a frame reports stays inside its card', () => {
+  const box = { left: 100, top: 50, width: 300, height: 200 }
+  assert.deepEqual(R.component.placeIn(box, 20, 30), [120, 80])
+  assert.deepEqual(R.component.placeIn(box, -500, 9999), [100, 250])
+  assert.deepEqual(R.component.placeIn(box, 'x', NaN), [100, 50])
+  assert.deepEqual(R.component.placeIn(box, Infinity, undefined), [400, 50])
+})
+
+test('component: a page counts as lost when it is gone or does not answer', async () => {
+  // `alive` are the pages that answer the question on the channel
+  const lost = async (notes, held, alive = []) => {
+    const line = { postMessage: () => { for (const here of alive) line.onmessage({ data: { here } }) } }
+    return R.component.lostPages(Object.entries(notes), held && new Set(held), line, 30)
+  }
+  const on = { projects: ['p1', 'p2'] }
+  assert.deepEqual(await lost({ a: on }, []), [['a', ['p1', 'p2']]], 'gone')
+  assert.deepEqual(await lost({ a: on, b: on }, ['a', 'b'], ['a']), [['b', ['p1', 'p2']]], 'there, but it hangs')
+  assert.deepEqual(await lost({ a: on, b: on }, null, ['a']), [['b', ['p1', 'p2']]], 'a browser that cannot say who is there')
+  // A phone may drop a page in the background
+  assert.deepEqual(await lost({ a: { ...on, hidden: true } }, []), [['a', []]])
+  assert.deepEqual(await lost({ a: { ...on, hidden: true } }, ['a']), [])
+  assert.deepEqual(await lost({ a: null, b: { projects: 'x' }, c: { projects: [1, 'p'] } }, []), [['a', []], ['b', []], ['c', ['p']]])
+})
+
+test('component: nothing runs where a crash would go unnoticed, or before the daemon has looked', async () => {
+  assert.equal(R.component.oldWindow({}), false)
+  assert.equal(R.component.oldWindow({ __fleshIpcNonce: 'x' }), true)
+  assert.equal(R.component.oldWindow({ __fleshIpcNonce: 'x', __fleshSaysGoodbye: true }), false)
+  for (const paused of [true, undefined, 'no']) {
+    const { root, view } = mountIn(R.component, { name: 'burn', owner: '', hash: 'h1', project: 'p1' }, { apiFetch: async () => ({ ok: true, json: async () => ({ hash: 'h1', script: '', style: '', paused }) }) })
+    await settle()
+    assert.equal(root.querySelector('iframe'), null)
+    view.destroy()
+  }
+})
+
+test('component: a press needs the right shape, an action, a visible part, the user and some time', () => {
+  const ok = { action: true, visible: true, last: 0, now: 1000, activation: { isActive: true } }
+  const allowed = (m, more) => R.component.pressAllowed(m, { ...ok, ...more })
+  assert.equal(allowed({ press: true }), true)
+  assert.equal(allowed({ press: true }, { activation: undefined }), true, 'a browser that cannot tell')
+  for (const m of [null, 'press', { press: 1 }, { press: 'true' }, { press: true, action: 'run_command' }, [true]]) assert.equal(allowed(m), false)
+  for (const more of [{ action: false }, { action: 'yes' }, { visible: false }, { now: 300 }, { activation: { isActive: false } }]) assert.equal(allowed({ press: true }, more), false)
+})
+
 const PATCH = `diff --git a/src/a.js b/src/a.js
 index 1..2 100644
 --- a/src/a.js
@@ -1650,7 +1724,9 @@ test('nothing on the page is stretched, so no text goes soft in the Linux app', 
   const files = readdirSync(DIR, { recursive: true }).filter(f => /\.(js|css)$/.test(f))
   for (const [name, text] of [['index.html', css[0]], ...files.map(f => [f, readFileSync(new URL(f, DIR), 'utf8')])]) {
     const code = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$|\s\/\/ .*$/gm, '')
-    const found = code.split('\n').filter(l => /(?<![.\w])(?:scale(?:3d|X|Y)?|matrix(?:3d)?)\(|(?:^|[\s;{'"])(?:zoom|scale)\s*:\s*[^;]*(?:var\(|\$\{|\d)|style\.(?:zoom|scale)\b/.test(l))
+    // A component writes its own sizes, so its frame gets one zoom. That lays the text out anew and leaves it sharp
+    const own = name === 'embeds/component.js' ? 'body{zoom:${size = ctx.uiScale ?? 1}}' : ''
+    const found = code.replace(own, '').split('\n').filter(l => /(?<![.\w])(?:scale(?:3d|X|Y)?|matrix(?:3d)?)\(|(?:^|[\s;{'"])(?:zoom|scale)\s*:\s*[^;]*(?:var\(|\$\{|\d)|style\.(?:zoom|scale)\b/.test(l))
     assert.deepEqual(found, [], `${name}: use var(--ui-scale) and surfaceStyle instead`)
   }
 })

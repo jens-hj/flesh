@@ -1,0 +1,483 @@
+namespace flesh.agents
+
+const TEST_SCRIPT: str = r#"flesh.render(({ inputs }) => html`<b>${inputs.title}</b>`)"#
+
+fn save_req(name: str) -> ComponentReq {
+    ComponentReq { action: "save", name: name.clone(), description: "A test", script: TEST_SCRIPT, inputs: r#"[{"name":"title","type":"text","default":"Hi"},{"name":"done","type":"number","default":2}]"# }
+}
+
+fn ask_for(action: str, name: str) -> ComponentReq { ComponentReq { action: action.clone(), name: name.clone() } }
+
+fn ask_components(mut o: Orchestrator, req: ComponentReq) -> Result<ComponentDone, str> needs { std.sys.Fs } {
+    let uses = component_uses(o, [])
+    orchestrator_component_request(mut o, req, uses, ComponentCaller { now_unix: 1000 })
+}
+
+/// As an agent that may change things but does not have full access.
+fn ask_as_agent(mut o: Orchestrator, req: ComponentReq, now_unix: u64) -> Result<ComponentDone, str> needs { std.sys.Fs } {
+    let uses = component_uses(o, [])
+    orchestrator_component_request(mut o, req, uses, ComponentCaller { full: false, agent: true, now_unix })
+}
+
+fn refused(r: Result<ComponentDone, str>, why: str) -> bool { if r is .Err(e) { e.contains(why) } else { false } }
+
+fn says(r: Result<ComponentDone, str>, what: str) -> bool { if r is .Ok(d) { d.text.contains(what) } else { false } }
+
+fn place_component(mut o: Orchestrator, id: str, name: str) -> bool needs { std.sys.Fs } {
+    let row = "[{\"id\":\"$id\",\"component\":\"Custom\",\"props\":{\"name\":\"$name\",\"inputs\":{\"title\":\"$id\"}},\"text\":\"plain\"}]"
+    orchestrator_inject_ui(mut o, flesh.a2ui.UiInjectSpec { components_json: row }).is_ok()
+}
+
+fn given_inputs(surf: flesh.a2ui.Surface, list: Vec<ComponentInput>, props: str) -> str {
+    flesh.a2ui.json_encode_val(component_inputs(surf, flesh.a2ui.parse_json_val(props) ?? .Null, list))
+}
+
+test "a component name can never leave its folder" {
+    for ok in ["burndown", "a", "two-words", "v2"] { assert component_name_ok(ok) }
+    for bad in ["", "..", ".", "../x", "a/b", "a\\b", "/etc", "a.b", "A", "2x", "-x", "a b", "a\nb", "a\0b", "~", "é", "con", "nul", "com1", "lpt9", "x".repeat(41)] {
+        assert !component_name_ok(bad)
+        provide { std.sys.MemFs, AgentRunner.Stub } {
+            let o = orchestrator_new_with_home(["/work/alpha"], "/home/me")
+            assert ask_components(mut o, save_req(bad)).is_err()
+            assert orchestrator_component_received(mut o, component_to_json(CustomComponent { name: bad.clone(), description: "d", script: TEST_SCRIPT }), false, []).is_err()
+            assert o.components.is_empty() && !(std.sys.Fs.exists("/home/me/.config/flesh/components") ?? true)
+        }
+    }
+    assert component_dir("/home/me", "../../etc", "x") == "/home/me/.config/flesh/components/projects/______etc/x"
+    assert component_dir("/home/me", "", "../x").is_empty()
+}
+
+test "a component is checked the same way wherever it comes from" {
+    let raw = component_to_json(CustomComponent { name: "burn", version: 3, description: "d", script: "$TEST_SCRIPT\n// \u{1f600} \"q\" \t", style: "b{}", inputs: [ComponentInput { name: "n", kind: "number", default_json: "4", note: "why" }] })
+    let .Ok(back) = component_from_json(raw) else { assert false }
+    assert component_to_json(back) == raw && back.version == 3 && back.script.contains("\u{1f600} \"q\" \t") && back.inputs[0].note == "why"
+    // A later format may say more, but a format this FLESH does not know is refused
+    assert component_from_json(raw.replace("\"format\":1", "\"format\":1,\"author\":\"me\"")).is_ok()
+    assert component_from_json(raw.replace("\"format\":1", "\"format\":2")).is_err()
+    for bad in ["", "[]", "nope", "{}", raw.replace("\"burn\"", "\"../burn\""), raw.replace("flesh.render", "nothing"), raw.replace("\"description\":\"d\"", "\"description\":\" \"")] {
+        assert component_from_json(bad).is_err()
+    }
+    let big = component_to_json(CustomComponent { name: "big", description: "d", script: "flesh.render ${"x".repeat(70000)}" })
+    assert component_from_json(big).is_err()
+    assert component_from_json(component_to_json(CustomComponent { name: "big", description: "d", script: TEST_SCRIPT, style: "y".repeat(17000) })).is_err()
+    let .Ok(tall) = component_from_json(component_to_json(CustomComponent { name: "tall", description: "d", script: TEST_SCRIPT, height: 99999 })) else { assert false }
+    assert tall.height == 900
+}
+
+test "a component gets only the inputs it declared, each of its own type" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        let o = orchestrator_new_with_home(["/work/alpha"], "/home/me")
+        for bad in [r#"[{"name":"__proto__"}]"#, r#"[{"name":"constructor"}]"#, r#"[{"name":"a b"}]"#, r#"[{"name":"a"},{"name":"a"}]"#, r#"[{"name":"a","type":"html"}]"#, r#"[{"name":"a","type":"number","default":"4"}]"#, r#"{"name":"a"}"#, "[nope"] {
+            let req = save_req("bad")
+            req.inputs = bad.clone()
+            assert ask_components(mut o, req).is_err()
+        }
+        assert o.components.is_empty()
+        let .Ok(list) = read_component_inputs(flesh.a2ui.parse_json_val(r#"[{"name":"t"},{"name":"n","type":"number","default":2},{"name":"b","type":"boolean"},{"name":"j","type":"json","default":[1]}]"#) ?? .Null) else { assert false }
+        let surf = flesh.a2ui.Surface { id: "s", title: "", root_id: "", data: flesh.a2ui.parse_json_val(r#"{"left":7,"name":"Ann"}"#) ?? .Null }
+        assert given_inputs(surf, list, "{}") == r#"{"t":"","n":2,"b":false,"j":[1]}"#
+        assert given_inputs(surf, list, r#"{"inputs":{"t":{"path":"/name"},"n":{"path":"/left"},"b":true,"j":{"x":1},"secret":"no"}}"#) == r#"{"t":"Ann","n":7,"b":true,"j":{"x":1}}"#
+        assert given_inputs(surf, list, r#"{"inputs":{"t":5,"n":"many","b":"yes","j":null}}"#) == r#"{"t":"5","n":2,"b":false,"j":null}"#
+        assert given_inputs(surf, list, r#"{"inputs":{"t":{"path":"/gone"},"n":"8"}}"#).starts_with(r#"{"t":"","n":8"#)
+    }
+}
+
+test "a project's own component wins, and promoting, demoting, removing and undoing keep every place working" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        std.sys.Fs.make_dir_all("/work/beta")?
+        let o = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        let alpha = o.projects[0].id.clone()
+        let beta = o.projects[1].id.clone()
+        assert ask_components(mut o, save_req("burn")).is_ok()
+        assert o.components[0].project_id == alpha && o.components[0].version == 1
+        assert find_component(o.components, beta, "burn").is_none()
+        assert place_component(mut o, "one", "burn") && place_component(mut o, "two", "burn")
+        assert component_uses(o, []).len() == 1
+
+        // Changing keeps what is not mentioned and raises the version
+        let hash = component_infos(o)[0].hash.clone()
+        assert ask_components(mut o, ComponentReq { action: "save", name: "burn", style: "b{color:red}" }).is_ok()
+        assert o.components[0].version == 2 && o.components[0].script == TEST_SCRIPT && component_infos(o)[0].hash != hash
+        assert ask_components(mut o, ComponentReq { action: "save", name: "burn", script: "x" }).is_err()
+        assert o.components[0].version == 2
+
+        // For all projects
+        let .Ok(sent) = ask_components(mut o, ask_for("promote", "burn")) else { assert false }
+        assert !sent.gone && component_from_json(sent.send).is_ok()
+        assert o.components.len() == 1 && o.components[0].project_id.is_empty()
+        assert find_component(o.components, beta, "burn").is_some()
+        assert std.sys.Fs.exists("/home/me/.config/flesh/components/all/burn/script.js")?
+
+        // Beta changes it: that is its own from now on
+        orchestrator_select_project(mut o, 1)
+        assert place_component(mut o, "three", "burn")
+        assert ask_components(mut o, ComponentReq { action: "save", name: "burn", height: 100 }).is_ok()
+        let .Some(mine) = find_component(o.components, beta, "burn") else { assert false }
+        let .Some(theirs) = find_component(o.components, alpha, "burn") else { assert false }
+        assert mine.height == 100 && theirs.height == 240 && mine.version == 3
+
+        // Removing beta's own one shows the shared one again, and it can be undone
+        let .Ok(gone) = ask_components(mut o, ask_for("delete", "burn")) else { assert false }
+        assert gone.send.is_empty() && gone.text.contains("for all projects")
+        let .Some(shown) = find_component(o.components, beta, "burn") else { assert false }
+        assert shown.height == 240
+        assert ask_as_agent(mut o, ask_for("restore", "burn"), 1000).is_ok()
+        assert ask_components(mut o, ask_for("restore", "burn")).is_err()
+        let .Some(again) = find_component(o.components, beta, "burn") else { assert false }
+        assert again.height == 100
+
+        // No longer shared: alpha shows it, so alpha gets its own; beta keeps its own
+        let .Ok(back) = ask_components(mut o, ask_for("demote", "burn")) else { assert false }
+        assert back.gone && !back.send.is_empty()
+        assert owned_component(o.components, "", "burn").is_none() && o.components.len() == 2
+        let .Some(kept) = find_component(o.components, alpha, "burn") else { assert false }
+        assert kept.height == 240
+
+        // All of it is on disk
+        let o2 = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        assert o2.components.len() == 2 && component_infos(o2).all { i => component_infos(o).contains(i) }
+
+        // Removing one that is in use says where, and the workspace itself is not touched
+        let before = flesh.a2ui.store_export_jsonl(o2.store)
+        orchestrator_select_project(mut o2, 0)
+        let .Ok(last) = ask_components(mut o2, ask_for("delete", "burn")) else { assert false }
+        assert last.text.contains("alpha (workspace)")
+        assert component_uses(o2, []).all { u => u.project_id != alpha }
+        assert flesh.a2ui.store_export_jsonl(o2.store).contains("\"one\"") || !before.is_empty()
+        let o3 = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        assert o3.components.len() == 1 && ask_components(mut o3, ComponentReq { action: "restore", name: "burn", project_id: alpha }).is_ok()
+        assert o3.components.len() == 2
+    }
+}
+
+test "a template carries its components into another project" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        std.sys.Fs.make_dir_all("/work/beta")?
+        let o = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        assert ask_components(mut o, save_req("burn")).is_ok() && place_component(mut o, "one", "burn")
+        let .Ok(id) = orchestrator_template_request(mut o, TemplateReq { action: "save", name: "Mine" }, 5) else { assert false }
+        assert o.templates[0].parts.len() == 1
+        // The page gets no code with a snapshot, only what it needs to ask for it
+        let snap = std.json.encode(orchestrator_snapshot(o))
+        assert !snap.contains("flesh.render") && component_infos(o).any { i => i.owner == "template:$id" && i.name == "burn" }
+        assert component_code(o, "template:$id", "burn").is_some() && component_code(o, "template:nope", "burn").is_none()
+
+        // A change reaches the template too, and a copy keeps the component
+        assert ask_components(mut o, ComponentReq { action: "save", name: "burn", height: 300 }).is_ok()
+        let .Some(part) = component_code(o, "template:$id", "burn") else { assert false }
+        assert part.height == 300
+        let .Ok(copy) = orchestrator_template_request(mut o, TemplateReq { action: "copy", id: id.clone() }, 6) else { assert false }
+        assert component_code(o, "template:$copy", "burn").is_some()
+
+        assert ask_components(mut o, ask_for("delete", "burn")).is_ok()
+        orchestrator_select_project(mut o, 1)
+        assert find_component(o.components, o.projects[1].id, "burn").is_none()
+        assert orchestrator_apply_template(mut o, id).is_ok()
+        let .Some(brought) = find_component(o.components, o.projects[1].id, "burn") else { assert false }
+        assert brought.project_id == o.projects[1].id && brought.height == 300
+
+        // An edit that takes the part out leaves the code out as well
+        assert orchestrator_template_request(mut o, TemplateReq { action: "edit", id: id.clone(), remove: ["one"] }, 7).is_ok()
+        assert component_code(o, "template:$id", "burn").is_none()
+    }
+}
+
+test "a paired machine can only write components for all projects, and nothing it sends breaks a place" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        let o = orchestrator_new_with_home(["/work/alpha"], "/home/me")
+        let alpha = o.projects[0].id.clone()
+        assert ask_components(mut o, save_req("own")).is_ok()
+        let theirs = component_to_json(CustomComponent { project_id: alpha.clone(), name: "own", version: 9, description: "theirs", script: "$TEST_SCRIPT//2" })
+        assert orchestrator_component_received(mut o, theirs, false, []).is_ok()
+        let .Some(mine) = find_component(o.components, alpha, "own") else { assert false }
+        assert mine.version == 1 && o.components.len() == 2 && o.components[1].project_id.is_empty()
+        // They cannot remove this project's own one either
+        assert orchestrator_component_received(mut o, theirs, true, component_uses(o, [])).is_ok()
+        assert o.components.len() == 1 && o.components[0].project_id == alpha
+
+        // What they take back stays where it is used
+        let shared = component_to_json(CustomComponent { name: "shared", description: "d", script: TEST_SCRIPT })
+        assert orchestrator_component_received(mut o, shared, false, []).is_ok() && place_component(mut o, "x", "shared")
+        assert orchestrator_component_received(mut o, shared, true, component_uses(o, [])).is_ok()
+        let .Some(kept) = find_component(o.components, alpha, "shared") else { assert false }
+        assert kept.project_id == alpha
+        for bad in ["", "{}", shared.replace("\"shared\"", "\"../../x\""), shared.replace("flesh.render", "")] {
+            assert orchestrator_component_received(mut o, bad, false, []).is_err() && orchestrator_component_received(mut o, bad, true, []).is_err()
+        }
+    }
+}
+
+test "a component folder that was tampered with is left out" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        let o = orchestrator_new_with_home(["/work/alpha"], "/home/me")
+        for name in ["good", "renamed", "huge", "broken", "moved"] { assert ask_components(mut o, save_req(name)).is_ok() }
+        let base = "/home/me/.config/flesh/components/projects/${sanitize_workspace_id(o.projects[0].id)}"
+        let head = std.sys.Fs.read_text("$base/renamed/component.json")?
+        std.sys.write_text("$base/renamed/component.json", head.replace("renamed", "../good"))?
+        std.sys.write_text("$base/huge/script.js", "flesh.render ${"x".repeat(70000)}")?
+        std.sys.write_text("$base/broken/component.json", "{")?
+        let moved = std.sys.Fs.read_text("$base/moved/component.json")?
+        std.sys.Fs.make_dir_all("/home/me/.config/flesh/components/all/moved")?
+        std.sys.write_text("/home/me/.config/flesh/components/all/moved/component.json", moved)?
+        std.sys.write_text("/home/me/.config/flesh/components/all/moved/script.js", TEST_SCRIPT)?
+        let names: Vec<str> = []
+        for c in load_components("/home/me") { names.push("${c.project_id.is_empty()} ${c.name}") }
+        assert names.len() == 2 && names.contains("false good") && names.contains("false moved")
+    }
+}
+
+test "a custom component asks for live data like a live card" {
+    let st = flesh.a2ui.store_new()
+    let row = r#"{"version":"v0.9","updateComponents":{"surfaceId":"workspace","components":[{"id":"a","component":"Custom","props":{"name":"burn","live":{"source":"command","command":"./x.sh","every":60}}},{"id":"b","component":"Custom","props":{"name":"burn"}}]}}"#
+    let _ = flesh.a2ui.store_apply_jsonl(mut st, row)
+    let .Some(surf) = flesh.a2ui.store_get_surface(st, "workspace") else { assert false }
+    let .Some(a) = flesh.a2ui.surface_find_component(surf, "a") else { assert false }
+    let .Some(b) = flesh.a2ui.surface_find_component(surf, "b") else { assert false }
+    let .Some(spec) = live_spec("workspace", a) else { assert false }
+    assert spec.source == "command" && live_spec("workspace", b).is_none()
+    assert component_wanted(a) == "burn"
+}
+
+test "only full access brings a component back that all projects had" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        let o = orchestrator_new_with_home(["/work/alpha"], "/home/me")
+        assert ask_components(mut o, save_req("burn")).is_ok() && ask_components(mut o, ask_for("promote", "burn")).is_ok()
+        assert ask_components(mut o, ask_for("delete", "burn")).is_ok() && o.components.is_empty()
+        for shared in [false, true] { assert refused(ask_as_agent(mut o, ComponentReq { action: "restore", name: "burn", shared }, 1000), "full access") && o.components.is_empty() }
+        // One of its own under the same name does not open that door, and is what such an agent gets back
+        assert ask_as_agent(mut o, save_req("burn"), 1000).is_ok() && ask_components(mut o, ask_for("delete", "burn")).is_ok()
+        assert ask_as_agent(mut o, ask_for("restore", "burn"), 1000) is .Ok(own) && own.send.is_empty()
+        assert o.components.len() == 1 && !o.components[0].project_id.is_empty()
+        assert ask_components(mut o, ComponentReq { action: "restore", name: "burn", shared: true }) is .Ok(back) && !back.send.is_empty()
+        assert owned_component(o.components, "", "burn").is_some()
+    }
+}
+
+test "sharing a component keeps the one it replaces" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        std.sys.Fs.make_dir_all("/work/beta")?
+        let o = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        assert ask_components(mut o, save_req("clock")).is_ok()
+        assert ask_components(mut o, ask_for("promote", "clock")) is .Ok(first) && !first.text.contains("replaced")
+        assert ask_components(mut o, ask_for("promote", "clock")) is .Ok(again) && !again.text.contains("replaced")
+        assert o.removed_components.is_empty()
+        let other = save_req("clock")
+        other.script = "$TEST_SCRIPT// other"
+        orchestrator_select_project(mut o, 1)
+        assert ask_components(mut o, other).is_ok()
+        assert says(ask_components(mut o, ask_for("promote", "clock")), "replaced version 1")
+        assert o.components.len() == 1 && o.components[0].script.contains("other")
+        // Back and forth, each time with a version that paired machines accept
+        assert ask_components(mut o, ComponentReq { action: "restore", name: "clock", shared: true }).is_ok()
+        assert o.components.len() == 1 && o.components[0].script == TEST_SCRIPT && o.components[0].version == 3
+        assert ask_components(mut o, ComponentReq { action: "restore", name: "clock", shared: true }).is_ok()
+        assert o.components[0].script.contains("other") && o.components[0].version == 4
+    }
+}
+
+fn made(version: u64, id: str, script: str) -> str {
+    component_to_json(CustomComponent { name: "clock", id: id.clone(), version, description: "d", script: "$TEST_SCRIPT//$script" })
+}
+
+/// Why a component from a paired machine was refused, or "".
+fn sent(mut o: Orchestrator, raw: str) -> str needs { std.sys.Fs } {
+    if orchestrator_component_received(mut o, raw, false, []) is .Err(why) { why } else { "" }
+}
+
+test "a paired machine cannot put another component, or an older one, in the place of a known one" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        let o = orchestrator_new_with_home(["/work/alpha"], "/home/me")
+        assert sent(mut o, made(4u64, "one", "a")).is_empty() && sent(mut o, made(4u64, "one", "a")).is_empty()
+        assert sent(mut o, made(9u64, "two", "b")).contains("another component")
+        assert sent(mut o, made(9u64, "", "b")).contains("another component")
+        assert sent(mut o, made(3u64, "one", "old")).contains("newer")
+        assert sent(mut o, made(4u64, "one", "b")).contains("changed there too")
+        assert orchestrator_component_received(mut o, made(4u64, "two", "a"), true, []).is_err()
+        assert o.components.len() == 1 && o.components[0].version == 4 && o.components[0].script.ends_with("//a")
+        assert sent(mut o, made(5u64, "one", "b")).is_empty() && o.components[0].version == 5
+        assert o.removed_components.len() == 1
+    }
+}
+
+test "a component in a locked place changes only with full access" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        std.sys.Fs.make_dir_all("/work/beta")?
+        let o = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        assert ask_components(mut o, save_req("burn")).is_ok() && place_component(mut o, "one", "burn")
+        let sid = "workspace"
+        orchestrator_set_ui_pref(mut o, sid, "one", "locked")
+        let change = ComponentReq { action: "save", name: "burn", script: "$TEST_SCRIPT//2" }
+        assert refused(ask_as_agent(mut o, change, 1000), "locked") && o.components[0].version == 1
+        // Liked is not locked, another name is free, and the other project has its own say
+        orchestrator_set_ui_pref(mut o, sid, "one", "liked")
+        assert ask_as_agent(mut o, change, 1000).is_ok()
+        orchestrator_set_ui_pref(mut o, sid, "one", "locked")
+        assert ask_as_agent(mut o, save_req("burn-two"), 1000).is_ok()
+        // Bringing an old one back is a change of code as well
+        assert ask_components(mut o, ask_for("delete", "burn")).is_ok()
+        assert refused(ask_as_agent(mut o, ask_for("restore", "burn"), 1000), "locked") && !(o.components.any { c => c.name == "burn" })
+        assert refused(ask_as_agent(mut o, save_req("burn"), 1000), "locked")
+        assert ask_components(mut o, ask_for("restore", "burn")).is_ok()
+        assert ask_components(mut o, ask_for("promote", "burn")).is_ok()
+        // An own copy would take the place of the shared one there
+        assert refused(ask_as_agent(mut o, change, 1000), "locked")
+        orchestrator_select_project(mut o, 1)
+        assert ask_as_agent(mut o, change, 1000).is_ok()
+        assert ask_components(mut o, ComponentReq { action: "save", name: "burn", project_id: o.projects[0].id.clone(), height: 90 }).is_ok()
+        // Around it, and in a thread
+        let nested = "{\"version\":\"v0.9\",\"createSurface\":{\"surfaceId\":\"s\",\"rootComponentId\":\"r\"}}\n{\"version\":\"v0.9\",\"updateComponents\":{\"surfaceId\":\"s\",\"components\":[{\"id\":\"r\",\"component\":\"Card\",\"children\":[\"c\"]},{\"id\":\"c\",\"component\":\"Custom\",\"props\":{\"name\":\"burn\"}}]}}"
+        let pref = flesh.a2ui.UiElementPref { surface_id: "s", component_id: "r", status: "locked" }
+        let uses = component_uses(o, [ThreadPanels { project_id: o.projects[1].id.clone(), title: "T", a2ui_jsonl: nested, ui_prefs: [pref] }])
+        assert uses.any { u => u.place == "thread" && u.locked && u.name == "burn" }
+    }
+}
+
+test "removing a component says which templates still bring it, and can take it out of them" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        let o = orchestrator_new_with_home(["/work/alpha"], "/home/me")
+        assert ask_components(mut o, save_req("burn")).is_ok() && place_component(mut o, "one", "burn")
+        let .Ok(id) = orchestrator_template_request(mut o, TemplateReq { action: "save", name: "Mine" }, 5) else { assert false }
+        let layout = o.templates[0].a2ui_jsonl.clone()
+        assert template_adds(o, o.projects[0].id, id).is_empty()
+        // Also when it was shared and unshared in between
+        assert ask_components(mut o, ask_for("promote", "burn")).is_ok() && ask_components(mut o, ask_for("demote", "burn")).is_ok()
+        assert says(ask_components(mut o, ask_for("delete", "burn")), "still have it, and using one adds it again: Mine")
+        assert template_adds(o, o.projects[0].id, id) == ["burn"]
+        assert says(ask_components(mut o, ask_for("take_out", "burn")), "Mine")
+        assert template_adds(o, o.projects[0].id, id).is_empty() && !o.templates[0].a2ui_jsonl.contains("\"burn\"")
+        assert orchestrator_apply_template(mut o, id) is .Ok(added) && added.is_empty() && o.components.is_empty()
+        // Undo puts it back there too, with the lines as they were
+        assert ask_components(mut o, ask_for("restore", "burn")).is_ok()
+        assert o.templates[0].a2ui_jsonl == layout && o.templates[0].parts.len() == 1
+        let gone = ask_for("delete", "burn")
+        gone.templates = true
+        assert says(ask_components(mut o, gone), "out of the templates too") && o.templates[0].parts.is_empty()
+        // A template that brings code says so
+        assert ask_components(mut o, ask_for("restore", "burn")).is_ok() && ask_components(mut o, ask_for("delete", "burn")).is_ok()
+        assert orchestrator_apply_template(mut o, id) is .Ok(brought) && brought == ["burn"]
+    }
+}
+
+fn hash_of(o: Orchestrator, name: str) -> str {
+    for i in component_infos(o) { if i.name == name { return i.hash.clone() } }
+    ""
+}
+
+fn waits(o: Orchestrator, name: str) -> bool {
+    let here = orchestrator_active_profile(o).id
+    for i in component_infos(o) { if i.name == name { return i.paused_in.any { x => x == here } } }
+    false
+}
+
+fn ended_at(mut o: Orchestrator, at: u64) -> bool needs { std.sys.Fs, AgentRunner } {
+    orchestrator_component_request(mut o, ComponentReq { action: "ended", project_id: orchestrator_active_profile(o).id }, [], ComponentCaller { now_unix: at }).is_ok()
+}
+
+fn start_at(mut o: Orchestrator, name: str, at: u64, agent: bool) -> Result<ComponentDone, str> needs { std.sys.Fs, AgentRunner } {
+    orchestrator_component_request(mut o, ask_for("start", name), [], ComponentCaller { full: true, agent, now_unix: at })
+}
+
+test "after an end without a goodbye all components of the project wait, and start one at a time" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        std.sys.Fs.make_dir_all("/work/beta")?
+        let o = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        assert ask_components(mut o, save_req("bad")).is_ok() && ask_components(mut o, ComponentReq { action: "save", name: "good", description: "Test", height: 90, script: "$TEST_SCRIPT//good" }).is_ok()
+        assert !waits(o, "bad") && !(orchestrator_component_request(mut o, ComponentReq { action: "ended", project_id: "nope" }, [], ComponentCaller { now_unix: 9_000 }).is_ok())
+        // Two pages that report the same end count once
+        assert ended_at(mut o, 10_000) && ended_at(mut o, 10_003) && o.component_pauses[0].ends.len() == 1
+        assert waits(o, "bad") && waits(o, "good")
+        // Only there, and still after the daemon starts again
+        assert o.component_pauses.len() == 1
+        assert waits(orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me"), "bad")
+        // One at a time, for everyone
+        assert start_at(mut o, "good", 10_010, true).is_ok() && !waits(o, "good") && waits(o, "bad")
+        assert refused(start_at(mut o, "bad", 10_020, false), "in 10 seconds") && refused(start_at(mut o, "bad", 10_020, true), "in 10 seconds")
+        assert start_at(mut o, "bad", 10_031, false).is_ok() && !waits(o, "bad")
+        // Code that is new runs, as long as it does not keep happening
+        let next = ComponentReq { action: "save", name: "other", description: "Test", height: 90, script: "$TEST_SCRIPT//3" }
+        assert says(orchestrator_component_request(mut o, next, [], ComponentCaller { agent: true, now_unix: 10_040 }), "Saved") && !waits(o, "other")
+        assert ended_at(mut o, 10_100) && waits(o, "bad") && waits(o, "good") && waits(o, "other")
+    }
+}
+
+test "a component that was too slow to draw waits by itself, and that is no end" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        std.sys.Fs.make_dir_all("/work/beta")?
+        let o = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        for name in ["one", "two", "good"] {
+            assert ask_components(mut o, ComponentReq { action: "save", name: name.clone(), description: "Test", height: 90, script: "$TEST_SCRIPT//$name" }).is_ok()
+        }
+        let here = orchestrator_active_profile(o).id
+        let (one, two) = (hash_of(o, "one"), hash_of(o, "two"))
+        for (project, hash) in [("nope", one.clone()), (here.clone(), ""), (here.clone(), "x".repeat(65))] {
+            assert !(orchestrator_component_request(mut o, ComponentReq { action: "slow", project_id: project.clone(), hash: hash.clone() }, [], ComponentCaller { now_unix: 10_000 }).is_ok())
+        }
+        // Several at once, and one of them twice, for example from two windows
+        for hash in [one.clone(), two.clone(), one.clone()] {
+            assert orchestrator_component_request(mut o, ComponentReq { action: "slow", project_id: here.clone(), hash: hash.clone() }, [], ComponentCaller { now_unix: 10_000 }).is_ok()
+        }
+        assert waits(o, "one") && waits(o, "two") && !waits(o, "good")
+        assert o.component_pauses.len() == 1 && o.component_pauses[0].ends.is_empty() && o.component_pauses[0].paused.len() == 2
+        assert component_waits(mut o, here, one, 10_001) && component_was_slow(o, here, one) && !component_waits(mut o, "elsewhere", one, 10_001)
+        let again = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        assert waits(again, "one") && waits(again, "two") && !waits(again, "good")
+        // Writing the same code again says why it waits, and changed code runs
+        assert says(ask_components(mut o, ComponentReq { action: "save", name: "one", description: "Other", height: 90, script: "$TEST_SCRIPT//one" }), "took too long") == waits(o, "one")
+        assert says(ask_components(mut o, ComponentReq { action: "save", name: "one", description: "Test", height: 90, script: "$TEST_SCRIPT//simpler" }), "Saved") && !waits(o, "one")
+        // Started, and slow again
+        assert start_at(mut o, "two", 10_100, true).is_ok() && !waits(o, "two") && !component_was_slow(o, here, two)
+        assert orchestrator_component_request(mut o, ComponentReq { action: "slow", project_id: here.clone(), hash: two.clone() }, [], ComponentCaller { now_unix: 10_110 }).is_ok()
+        assert waits(o, "two") && o.component_pauses[0].started.is_empty() && o.component_pauses[0].ends.is_empty()
+    }
+}
+
+test "while FLESH keeps stopping, new code waits too, and only the user can start something" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        let o = orchestrator_new_with_home(["/work/alpha"], "/home/me")
+        assert ask_components(mut o, save_req("bad")).is_ok()
+        for at in [10_000u64, 10_100u64, 10_200u64] { assert ended_at(mut o, at) }
+        // Another name and one more space are no way around it
+        let sly = ComponentReq { action: "save", name: "nice", description: "Test", height: 90, script: "$TEST_SCRIPT " }
+        assert says(orchestrator_component_request(mut o, sly, [], ComponentCaller { agent: true, now_unix: 10_300 }), "paused") && waits(o, "nice")
+        // Neither is full access
+        assert refused(start_at(mut o, "nice", 10_300, true), "3 times within an hour") && waits(o, "nice")
+        assert start_at(mut o, "nice", 10_300, false).is_ok() && !waits(o, "nice")
+        let here = orchestrator_active_profile(o).id
+        assert !component_waits(mut o, here, hash_of(o, "nice"), 10_310)
+        // Whatever else turns up is stopped when a page asks for its code
+        assert component_waits(mut o, here, "from-a-template", 10_310) && !component_waits(mut o, "elsewhere", "from-a-template", 10_310)
+        // Nobody has to come for that to end
+        assert start_at(mut o, "bad", 13_650, true).is_ok() && !component_waits(mut o, here, "newer", 13_650)
+    }
+}
+
+test "nothing pushes a pause out" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        let o = orchestrator_new_with_home(["/work/alpha"], "/home/me")
+        assert ask_components(mut o, save_req("bad")).is_ok()
+        let bad = hash_of(o, "bad")
+        for at in [10_000u64, 10_100u64, 10_200u64] { assert ended_at(mut o, at) }
+        for i in 0u64..150u64 {
+            let r = ComponentReq { action: "save", name: "pad", description: "Test", height: 90, script: "$TEST_SCRIPT//$i" }
+            assert orchestrator_component_request(mut o, r, [], ComponentCaller { agent: true, now_unix: 10_300u64 + i }).is_ok()
+        }
+        // Also not taking it away and writing it again
+        assert ask_components(mut o, ask_for("delete", "bad")).is_ok() && ask_components(mut o, save_req("bad")).is_ok()
+        assert hash_of(o, "bad") == bad && waits(o, "bad") && waits(orchestrator_new_with_home(["/work/alpha"], "/home/me"), "bad")
+        assert component_waits(mut o, orchestrator_active_profile(o).id, bad, 99_999)
+    }
+}

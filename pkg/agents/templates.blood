@@ -12,6 +12,8 @@ pub struct WorkspaceTemplate {
     pub note: str = ""
     /// The one surface it holds, always with the id `workspace`
     pub a2ui_jsonl: str = ""
+    /// The custom components in it, each as `component_to_json` writes it, so that it works in other projects
+    pub parts: Vec<str> = []
     pub created_unix: u64 = 0
 }
 
@@ -239,11 +241,14 @@ fn active_agent_label(o: Orchestrator) -> str {
 }
 
 /// Replaces the project's workspace tab. Other tabs stay, and `orchestrator_undo_workspace` brings the old one back.
-pub fn orchestrator_apply_template(mut o: Orchestrator, template_id: str) -> Result<(), str> needs { std.sys.Fs } {
+/// Returns the custom components that came along, because those are code.
+pub fn orchestrator_apply_template(mut o: Orchestrator, template_id: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     let prof = orchestrator_active_profile(o)
     let name = template_name(o, template_id)
     if name.is_empty() { return .Err("Unknown template") }
     let surf = template_surface(o.templates, template_id, prof, active_agent_label(o)) ?? return .Err("This template cannot be read")
+    let added = template_adds(o, prof.id, template_id)
+    for t in o.templates.clone() { if t.id == template_id { if add_parts(mut o, prof.id, t.parts) is .Err(why) { return .Err(why) } } }
     let next = WorkspaceUndo { a2ui_jsonl: flesh.a2ui.encode_surface_jsonl(surf), active_template: template_id.clone() }
     let was = swap_surfaces(mut o, ["workspace"], next)
     was.project_id = prof.id.clone()
@@ -251,7 +256,7 @@ pub fn orchestrator_apply_template(mut o: Orchestrator, template_id: str) -> Res
     remember_undo(mut o, move was)
     o.logs.push("Applied starter template -> $template_id")
     orchestrator_persist_active_workspace(mut o)
-    .Ok(())
+    .Ok(added)
 }
 
 /// Back to the workspace a new project gets. This also removes the tabs agents added.
@@ -285,14 +290,15 @@ pub fn orchestrator_undo_workspace(mut o: Orchestrator) -> Result<(), str> needs
     .Ok(())
 }
 
-fn add_template(mut o: Orchestrator, name: str, note: str, move jsonl: str, now_unix: u64) -> Result<str, str> needs { std.sys.Fs } {
+fn add_template(mut o: Orchestrator, name: str, note: str, move jsonl: str, parts: Vec<str>, now_unix: u64) -> Result<str, str> needs { std.sys.Fs } {
     if name.trim().is_empty() { return .Err("Give the template a name") }
     if o.templates.len() >= TEMPLATES_KEPT { return .Err("The library is full ($TEMPLATES_KEPT templates). Delete one first") }
     if template_too_big(o, "", jsonl) is .Some(why) { return .Err(why) }
     let id = "tpl-${o.next_template_id}"
     o.next_template_id += 1u64
+    let parts = parts_for(o, orchestrator_active_profile(o).id, jsonl, parts)
     o.templates.push(WorkspaceTemplate {
-        id: id.clone(), name: cut_text(name.trim(), TEMPLATE_NAME_MAX), note: cut_text(note.trim(), TEMPLATE_NOTE_MAX), a2ui_jsonl: move jsonl, created_unix: now_unix
+        id: id.clone(), name: cut_text(name.trim(), TEMPLATE_NAME_MAX), note: cut_text(note.trim(), TEMPLATE_NOTE_MAX), a2ui_jsonl: move jsonl, parts, created_unix: now_unix
     })
     save_templates(mut o)
     .Ok(id)
@@ -336,6 +342,7 @@ fn edit_template(mut o: Orchestrator, req: TemplateReq) -> Result<str, str> need
     prune_surface(mut surf)
     let jsonl = flesh.a2ui.encode_surface_jsonl(surf)
     if template_too_big(o, req.id, jsonl) is .Some(why) { return .Err(why) }
+    o.templates[at].parts = parts_for(o, orchestrator_active_profile(o).id, jsonl, o.templates[at].parts)
     o.templates[at].a2ui_jsonl = move jsonl
     if !req.name.trim().is_empty() { o.templates[at].name = cut_text(req.name.trim(), TEMPLATE_NAME_MAX) }
     if !req.note.trim().is_empty() { o.templates[at].note = cut_text(req.note.trim(), TEMPLATE_NOTE_MAX) }
@@ -370,7 +377,7 @@ fn ask_template_agent(mut o: Orchestrator, req: TemplateReq) -> Result<str, str>
     let task = """
 $ask
 
-You look after the template library of FLESH: saved layouts for the workspace panel. Change only the template you are asked about, with the tool flesh_control: templates.read shows its components and data, templates.edit replaces or adds components by id, removes ids and sets data. `@ui[template:${req.id}:<component>]` points at one component. Do not touch files, the project or its live workspace. A template is used in many projects: write {{project_path}} and {{project_name}} for what differs, and take numbers from live data instead of making them up. The user sees every edit at once, so answer with one short sentence on what changed.
+You look after the template library of FLESH: saved layouts for the workspace panel. Change only the template you are asked about, with the tool flesh_control: templates.read shows its components and data, templates.edit replaces or adds components by id, removes ids and sets data. `@ui[template:${req.id}:<component>]` points at one component. Do not touch files, the project or its live workspace. A template is used in many projects: write {{project_path}} and {{project_name}} for what differs, and take numbers from live data instead of making them up. When the ready-made parts and Live cannot do what is asked, write a custom component (components.list explains how, components.save makes it) and place it as "component":"Custom"; the template then carries it to other projects. The user sees every edit at once, so answer with one short sentence on what changed.
 """
     match orchestrator_spawn_agent(mut o, SpawnAgentReq { task: task.trim(), name: TEMPLATE_AGENT }) {
         .Ok(node) => {
@@ -388,7 +395,7 @@ pub fn orchestrator_template_request(mut o: Orchestrator, req: TemplateReq, now_
     match req.action {
         "save" => {
             let surf = flesh.a2ui.store_get_surface(o.store, "workspace") ?? return .Err("This project has no workspace to save")
-            add_template(mut o, req.name, req.note, template_jsonl(move surf, prof), now_unix)
+            add_template(mut o, req.name, req.note, template_jsonl(move surf, prof), [], now_unix)
         }
         "copy" => {
             let from = template_name(o, req.id)
@@ -396,11 +403,11 @@ pub fn orchestrator_template_request(mut o: Orchestrator, req: TemplateReq, now_
             let name = if req.name.trim().is_empty() { "$from copy" } else { req.name.clone() }
             let note = req.note.clone()
             for t in o.templates {
-                if t.id == req.id { return add_template(mut o, name, if note.is_empty() { t.note.clone() } else { note }, t.a2ui_jsonl.clone(), now_unix) }
+                if t.id == req.id { return add_template(mut o, name, if note.is_empty() { t.note.clone() } else { note }, t.a2ui_jsonl.clone(), t.parts.clone(), now_unix) }
             }
             for b in builtin_templates() { if b.id == req.id && note.is_empty() { note = b.note.clone() } }
             let surf = template_surface([], req.id, prof, "") ?? return .Err("Unknown template")
-            add_template(mut o, name, note, template_jsonl(move surf, prof), now_unix)
+            add_template(mut o, name, note, template_jsonl(move surf, prof), [], now_unix)
         }
         "edit" => edit_template(mut o, req)
         "delete" => {
