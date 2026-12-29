@@ -130,10 +130,13 @@ const drafts = (p, w) => {
   if (!p.draw().controls.some(c => c.value.startsWith('Notes, Idle, unsent text'))) throw Error('No row says that it has unsent text')
   if (w < 780) p.press('Close menu')
   const draft = text => ({ text, attachments: [], citations: [] })
-  p.send('flesh_draft_arrived', { key: '|main/alpha', draft: draft('Newest text'), others: [draft('A text from the other device')] })
-  if (!p.draw().runs.some(r => /^Other draft/.test(r.text))) throw Error('No button for the other draft')
+  p.send('flesh_draft_arrived', { key: '|main/alpha', draft: draft('Newest text'), others: [draft('A text from the other device that is too long for a narrow window, so that it has to be cut')] })
+  const button = p.draw().controls.find(c => /^Other draft/.test(c.value || c.name))
+  if (!button) throw Error('No button for the other draft')
+  const text = p.draw().runs.find(r => r.text.startsWith('A text from the other')), end = button.rect[0] + button.rect[2]
+  if (end > w - 8 || !text?.bounds[2] || text.bounds[0] + text.bounds[2] > end) throw Error(`The other draft runs out of its button, which ends at ${end}`)
 }
-screens.push(['two drafts, 1300 px', 1300, 860, drafts], ['two drafts, phone', 400, 820, drafts])
+screens.push(['two drafts, 1300 px', 1300, 860, drafts], ['two drafts, phone', 400, 820, drafts], ['two drafts, phone at 150%', 267, 547, drafts])
 let bad = 0, checked = 0
 for (const [name, w, h, act] of screens) {
   const page = await openPage(wasm, w, h)
