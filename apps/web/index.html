@@ -808,7 +808,22 @@
     }
     trackVisualViewport();
 
-    function pushJsonToWasm(exportName, jsonStr) {
+    // A burst of events needs one drawing, not one each. The timer covers a page that gets no frames.
+    let redrawTimer = 0;
+    function redrawSoon() {
+      if (redrawTimer) return;
+      const draw = () => {
+        if (!redrawTimer) return;
+        clearTimeout(redrawTimer);
+        redrawTimer = 0;
+        window.__fleshRedraw?.();
+        syncTheme();
+      };
+      redrawTimer = setTimeout(draw, 50);
+      requestAnimationFrame(draw);
+    }
+
+    function pushJsonToWasm(exportName, jsonStr, { soon = false } = {}) {
       const bridge = window.__fleshWasm;
       if (!bridge || typeof bridge.exports[exportName] !== 'function') return;
       const bytes = encoder.encode(jsonStr);
@@ -821,6 +836,7 @@
       } finally {
         bridge.exports.blood_free(ptr, bytes.length);
       }
+      if (soon) { redrawSoon(); return result; }
       if (typeof window.__fleshRedraw === 'function') {
         window.__fleshRedraw();
       } else {
@@ -1317,8 +1333,10 @@
       }
     }
 
+    let turnsEnded = 0;
     const refreshThreadState = createRefresher({
-      version: () => rpcSeq,
+      // A snapshot asked for before the turn ended would show it as running again
+      version: () => `${rpcSeq}:${turnsEnded}`,
       load: async () => {
         const tid = readActiveThreadIdFromWasm();
         const res = await apiFetch(`/api/bootstrap${tid ? `?thread=${encodeURIComponent(tid)}` : ''}`);
@@ -1424,7 +1442,7 @@
           onEvent: ev => {
             if (!ev || remotePeerActive) return;
             if (ev.type !== 'hello') turnWatch.touch();
-            pushJsonToWasm('flesh_apply_event', JSON.stringify(ev));
+            pushJsonToWasm('flesh_apply_event', JSON.stringify(ev), { soon: true });
             if (ev.type === 'notify' && Array.isArray(ev.d?.notifications)) {
               syncNotificationsFromSnap({ notifications: ev.d.notifications });
             }
@@ -1437,6 +1455,7 @@
                 refreshThreadPrs(curTid);
               }
               // The event does not carry the queue, so a message that just started would still look queued
+              if (st && st !== 'running' && (!evTid || evTid === curTid)) turnsEnded++;
               if (st && (!evTid || evTid === curTid)) refreshThreadState({ full: st !== 'running' });
             }
           },
