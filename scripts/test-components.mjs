@@ -84,7 +84,7 @@ const CODE = {
 }
 
 // ---- The page: FLESH's embed host with one card per component
-const page = `<!doctype html><html data-theme="dark"><head><link rel="stylesheet" href="/ui-web/embeds.css"><style>:root{--fg:#efe8df;--ok:#0f0}body{margin:0;height:3000px}#embeds{position:absolute;inset:0}</style></head><body><div id="embeds"></div><script type="module">
+const page = `<!doctype html><html data-theme="dark"><head><link rel="stylesheet" href="/ui-web/embeds.css"><link rel="stylesheet" href="/fonts/fonts.css"><style>:root{--flesh-font-body:"IBM Plex Sans",sans-serif;--fg:#efe8df;--ok:#0f0}body{margin:0;height:3000px}#embeds{position:absolute;inset:0}</style></head><body><div id="embeds"></div><script type="module">
 import { createEmbedHost, EMBED_SLOT_MIN as S } from '/ui-web/embeds.js'
 const log = window.log = { events: [], heard: [], menu: [], scroll: [] }, slots = window.slots = new Map()
 document.cookie = 'secret=1'; localStorage.setItem('flesh.owner', 'secret')
@@ -95,7 +95,7 @@ const sync = opts => host.sync({ surfaces: [...slots.values()].map(s => ({ slotI
 window.place = (id, name, props = {}, rect = [0, 0, 300, 200]) => { const old = slots.get(id); slots.set(id, { rect, d: { slot: old?.d.slot ?? S + slots.size, kind: 'custom', rev: (old?.d.rev ?? 0) + 1, thread_id: 't', surface_id: 's', component_id: id, props: { name, owner: '', hash: name, inputs: {}, live: null, action: false, ...props } } }); sync() }
 window.drop = id => { slots.delete(id); sync() }
 window.edit = on => sync({ editMode: on })
-window.note = id => { const e = document.querySelector('[data-slot="' + slots.get(id).d.slot + '"] .fx.is-noted .fx-note'); return e ? e.textContent : '' }
+window.note = id => { const e = document.querySelector('[data-slot="' + slots.get(id).d.slot + '"] .fcu.is-noted .fcu-note'); return e ? e.textContent : '' }
 window.frames_ = () => document.querySelectorAll('iframe').length
 window.gap = ms => new Promise(done => { let last = performance.now(), worst = 0; const end = last + ms, t = setInterval(() => { const now = performance.now(); worst = Math.max(worst, now - last); last = now; if (now > end) { clearInterval(t); done(Math.round(worst)) } }, 10) })
 window.ready = true
@@ -116,6 +116,7 @@ const server = http.createServer((q, r) => {
     r.end(cut)
     return
   }
+  if (/^\/fonts\/[\w-]+\.(css|woff2)$/.test(u.pathname)) { r.setHeader('Content-Type', types[u.pathname.split('.').pop()] ?? 'font/woff2'); r.end(readFileSync(WEB + u.pathname)); return }
   asked.push(q.url); r.statusCode = 404; r.end()
 })
 await listening(server)
@@ -193,7 +194,7 @@ const tests = {
     await until('first drawing', async () => (await text('a', '.t')) === '<b>One</b>' && (await text('b', '.t')) === 'Two')
     assert.equal(await text('a', '.l'), '7')
     assert.equal(await text('a', '.m'), 'dark/flesh')
-    await inside('a', '(window.mark = 1)').catch(() => {})
+    await until("the page's font", () => inside('a', '[...document.fonts].some(f => f.family.includes("IBM Plex Sans") && f.status === "loaded")'))
     await place('a', 'good', { inputs: { title: 'New' }, live: { headline: '8' }, action: true })
     await until('new data', async () => (await text('a', '.t')) === 'New' && (await text('a', '.l')) === '8')
     await js('(document.documentElement.dataset.theme="light")')

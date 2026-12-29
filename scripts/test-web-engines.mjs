@@ -1072,6 +1072,12 @@ test('component: the frame holds only our own code, behind a policy with a numbe
   assert.equal(root.querySelector('iframe'), null)
 })
 
+test('component: the frame gets only the fonts that the page uses itself', () => {
+  const face = (family, src) => ({ type: 5, style: { getPropertyValue: k => ({ 'font-family': `"${family}"`, src, 'font-weight': '400' })[k] ?? '' } })
+  const sheets = [{ href: 'http://flesh/fonts/fonts.css', cssRules: [face('Inter', "url('/fonts/inter.woff2') format('woff2')"), face('Syne', 'url(/fonts/syne.woff2)'), { type: 1 }] }, { get cssRules() { throw new Error('foreign') } }]
+  assert.deepEqual(R.component.fontRules(':root{--font:"Inter",sans-serif}', sheets), [{ family: 'Inter', url: 'http://flesh/fonts/inter.woff2', weight: '400', style: 'normal', range: 'U+0-10FFFF' }])
+})
+
 test('component: a press needs the right shape, an action, a visible part, the user and some time', () => {
   const ok = { action: true, visible: true, last: 0, now: 1000, activation: { isActive: true } }
   const allowed = (m, more) => R.component.pressAllowed(m, { ...ok, ...more })

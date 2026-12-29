@@ -153,6 +153,18 @@ export function bridge(nonce, L) {
     }, L.pingMs)
   }
 
+  const known = new Set()
+  function addFonts(list) {
+    for (const { family, weight, style, range, data } of list) {
+      const key = [family, weight, style, range].join()
+      if (known.has(key)) continue
+      known.add(key)
+      const face = new FontFace(family, data, { weight, style, unicodeRange: range })
+      document.fonts.add(face)
+      face.load().catch(() => {})
+    }
+  }
+
   // ---- The page. Only the first message with the right number is heard, and only from the page around the frame
   addEventListener('message', function first(e) {
     if (e.source !== top || e.data?.nonce !== nonce || !e.ports[0]) return
@@ -162,6 +174,7 @@ export function bridge(nonce, L) {
       if (typeof m.theme === 'string') themeTag.textContent = m.theme
       if (m.data) { latest = m.data; worker?.postMessage({ data: m.data }) }
       if (m.start) start(m.start)
+      if (m.fonts) addFonts(m.fonts)
     }
   })
 

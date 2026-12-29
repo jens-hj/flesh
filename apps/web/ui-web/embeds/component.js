@@ -25,6 +25,26 @@ export function componentTheme(el = document.documentElement, style = getCompute
   return { css: `:root{color-scheme:${mode};${vars.join(';')}}`, theme: { mode, style: el.dataset.style === 'business' ? 'business' : 'flesh' } }
 }
 
+// The frame cannot fetch, so the page hands it the fonts it uses itself, as bytes
+const fontBytes = new Map() // address -> promise of the bytes
+export function fontRules(css, sheets = document.styleSheets ?? []) {
+  const out = []
+  for (const sheet of sheets) {
+    let rules
+    try { rules = sheet.cssRules } catch { continue }
+    for (const { type, style } of rules) {
+      if (type !== 5) continue
+      const get = name => style.getPropertyValue(name).trim(), family = get('font-family').replace(/["']/g, ''), url = /url\(["']?([^"')]+)/.exec(get('src'))?.[1]
+      if (url && css.includes(family)) out.push({ family, url: new URL(url, sheet.href ?? location.href).href, weight: get('font-weight') || '400', style: get('font-style') || 'normal', range: get('unicode-range') || 'U+0-10FFFF' })
+    }
+  }
+  return out
+}
+async function fontData({ url, ...rule }) {
+  if (!fontBytes.has(url)) fontBytes.set(url, fetch(url).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.arrayBuffer() }))
+  try { return { ...rule, data: await fontBytes.get(url) } } catch { fontBytes.delete(url); return null }
+}
+
 const codes = new Map() // hash -> { script, style }
 const starting = {
   read() { try { return JSON.parse(sessionStorage.getItem(STARTING)) ?? {} } catch { return {} } },
@@ -54,15 +74,15 @@ export function pressAllowed(message, { action, visible, last, now, activation =
 }
 
 export function mount(root, ctx) {
-  let d = ctx.descriptor, frame = null, port = null, hash = '', visible = true, last = -PRESS_GAP_MS, sent = '', settled = 0, abort = null
-  const note = h('div', { class: 'fx-note' })
-  const wrap = h('div', { class: 'fx' }, note)
+  let d = ctx.descriptor, frame = null, port = null, hash = '', visible = true, last = -PRESS_GAP_MS, sent = '', fonts = '', settled = 0, abort = null
+  const note = h('div', { class: 'fcu-note' })
+  const wrap = h('div', { class: 'fcu' }, note)
   root.append(wrap)
 
-  const button = (label, onClick) => h('button', { type: 'button', class: 'fx-again', onClick }, icon('refresh', 12), label)
+  const button = (label, onClick) => h('button', { type: 'button', class: 'fcu-again', onClick }, icon('refresh', 12), label)
   function tell(title, why, again) {
     note.replaceChildren(...[
-      h('strong', {}, title), why ? h('span', {}, why) : null, d.props?.text ? h('span', { class: 'fx-text' }, d.props.text) : null, again ?? null,
+      h('strong', {}, title), why ? h('span', {}, why) : null, d.props?.text ? h('span', { class: 'fcu-text' }, d.props.text) : null, again ?? null,
     ].filter(Boolean))
     wrap.classList.add('is-noted')
   }
@@ -76,7 +96,7 @@ export function mount(root, ctx) {
     if (port) { port.onmessage = null; port.close(); port = null }
     frame?.remove()
     frame = null
-    sent = ''
+    sent = fonts = ''
   }
   function send(force) {
     if (!port) return
@@ -86,6 +106,11 @@ export function mount(root, ctx) {
     if (!force && next === sent) return
     sent = next
     port.postMessage({ theme: css, data })
+    if (css !== fonts) sendFonts(fonts = css, port)
+  }
+  async function sendFonts(css, to) {
+    const list = (await Promise.all(fontRules(css).map(fontData))).filter(Boolean)
+    if (to === port) to.postMessage({ fonts: list })
   }
   function hear(m) {
     if (m === null || typeof m !== 'object') return
@@ -107,7 +132,7 @@ export function mount(root, ctx) {
     const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
     let loads = 0
     const mine = frame = h('iframe', {
-      class: 'fx-frame', title: d.props?.title || name(), sandbox: SANDBOX, referrerpolicy: 'no-referrer', srcdoc: frameDocument(nonce),
+      class: 'fcu-frame', title: d.props?.title || name(), sandbox: SANDBOX, referrerpolicy: 'no-referrer', srcdoc: frameDocument(nonce),
       onLoad: () => {
         if (frame !== mine) return
         if (++loads > 1) { unload(); tell(`${name()} was stopped`, 'It tried to open another page.'); return }
