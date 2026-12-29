@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { THUMB_RADIUS } from '../apps/web/ui-web/attachments.js'
 import { EV } from '../apps/web/ui-web/abi.js'
 import { boxes, MESH, openPage } from './page.mjs'
+import { openFleet, switchTab } from './fleet-fixture.mjs'
 import { STATUS_MARK_SLOT } from '../apps/web/ui-web/embeds.js'
 
 const here = file => fileURLToPath(new URL(file, import.meta.url))
@@ -56,7 +57,11 @@ snapshot.templates = [{ id: 'tpl-1', name: 'Live', note: '', created_unix: 0, a2
 // The gear carries no text
 const openTemplate = name => (p, w, h) => { p.tap(...(w < 780 ? [w - 25, 24] : [230, h - 30])); p.press('Templates'); p.press(`Try the template ${name}`) }
 const schedules = /scheduled, next|^Scheduled: /
+const fleetTab = tab => p => { openFleet(p, snapshot); switchTab(p, tab) }
 const screens = [
+  ['Fleet map, narrow', 867, 2400, fleetTab('Map')],
+  ['Fleet list, phone', 240, 2800, fleetTab('List')],
+  ['Fleet map, desktop', 1600, 2400, fleetTab('Map')],
   ['workspace, 1300 px', 1300, 860, () => {}],
   ['open schedule, 1300 px', 1300, 860, p => { p.press(schedules); p.press('Cancel', 300) }],
   ['scheduled messages, 1300 px', 1300, 860, p => p.press(schedules)],
@@ -89,6 +94,17 @@ for (const [what, items] of Object.entries(waiting)) {
 screens.push(['a quote while editing a queued message, 1300 px', 1300, 860, p => { p.press('Edit queued message'); p.send(...quote('quote-1')) }])
 for (const [what, button] of [['a quote', 'Remove citation'], ['a file', 'Remove attachment'], ['an image', 'Remove attachment'], ['two files', 'Clear (2)'], ['an image and a file', 'Clear (2)']]) {
   screens.push([`${what} in the composer, pointer on "${button}"`, 1300, 860, p => { for (const item of waiting[what]) p.send(...item); p.hover(button) }])
+}
+for (const width of [400, 1300]) {
+  screens.push(['Feedback project settings ' + width, width, 860, p => {
+    p.send('flesh_radial_commit', 'glob_proj_cfg')
+    const visible = () => p.draw().runs.some(r => r.text.startsWith('Let agents work'))
+    if (visible()) throw Error('Feedback setting visible before access check')
+    for (const [allowed, project_id, expected] of [[true, '', false], [true, 'other', false], [false, 'alpha', false], [true, 'alpha', true]]) {
+      p.send('flesh_apply_feedback_access', { allowed, project_id, on: false })
+      if (visible() !== expected) throw Error('Wrong feedback setting visibility for ' + project_id)
+    }
+  }])
 }
 // Every state of a thread and an agent. No word is drawn, so the rows have to say it.
 const at = { created_at: 1, last_activity_at: 1 }

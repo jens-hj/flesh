@@ -452,6 +452,18 @@ function Test-LocalUrl([string]$Url) {
     return $Url -match '^http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$'
 }
 
+function Get-DaemonVersion([string]$Url, [string]$Installed) {
+    try {
+        $health = Invoke-RestMethod -UseBasicParsing -MaximumRedirection 0 -Uri "$Url/api/health" -TimeoutSec 2
+    } catch { return '' }
+    $running = [string]$health.daemon_version
+    if ($Installed -and $running -and $Installed -cne $running) {
+        [Console]::Error.WriteLine("warn: FLESH v$Installed is installed, but flesh-daemon v$running is running at $Url.")
+    }
+    if ($health.ok -eq $false) { return '' }
+    return $running
+}
+
 function Test-Health([string]$Url) {
     try {
         $null = Invoke-WebRequest -UseBasicParsing -Uri "$Url/api/health" -TimeoutSec 2
@@ -620,7 +632,9 @@ function Write-Card($Rows) {
 
 function Show-Status {
     Write-ReadOnlyNote
+    $installed = Get-InstalledVersion
     $up = Test-Health $FleshUrl
+    if ($up) { $null = Get-DaemonVersion $FleshUrl $installed }
     $mesh = ''
     $meshError = ''
     if ($up) {
@@ -638,7 +652,6 @@ function Show-Status {
         return
     }
 
-    $installed = Get-InstalledVersion
     $label = 'dev build'
     if ($installed) { $label = "v$installed" }
     Write-Banner 'Agent orchestrator' $label
@@ -675,7 +688,6 @@ function Show-Status {
 }
 
 function Show-Usage {
-    $installed = Get-InstalledVersion
     $label = 'dev build'
     if ($installed) { $label = "v$installed" }
     Write-Banner 'Dynamic multi-device agent orchestrator' $label
@@ -712,6 +724,7 @@ function Show-Usage {
 
 function Get-InstalledVersion {
     $file = Join-Path $FleshHome '.version'
+    if (Test-Path -LiteralPath "$file.pending") { $file = "$file.pending" }
     if (-not (Test-Path -LiteralPath $file)) { return '' }
     return ([IO.File]::ReadAllText($file).Trim() -replace '^v', '')
 }
@@ -760,7 +773,7 @@ function Invoke-ManagedUpdate([string]$Current, [string]$Target) {
     if ($DryRun) { Write-Output "Snapshot, install and verify v$Target"; return }
     $backup = Join-Path $FleshHome ('.rollback.' + [Guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Path $backup
-    $assets = @('bin','lib','web','fonts','icon.svg','.version')
+    $assets = @('bin','lib','web','fonts','icon.svg','.version','.version.pending')
     foreach ($asset in $assets) {
         $path = Join-Path $FleshHome $asset
         if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination $backup -Recurse -Force }
@@ -832,7 +845,11 @@ function Update-Flesh([string[]]$Options) {
 
     if ($check) { Write-ReadOnlyNote }
     $current = Get-InstalledVersion
+    $running = Get-DaemonVersion $LocalUrl $current
     if ($current -eq $target -and ($check -or -not $force)) {
+        if ($running -cne $target) {
+            throw "FLESH v$target is installed but not running. Run: flesh daemon restart"
+        }
         if ($check) {
             Write-Good "FLESH v$current is up to date."
         } elseif ($DryRun) {
@@ -974,7 +991,19 @@ function Invoke-DaemonCommand([string]$Action) {
     switch ($Action) {
         'start' { Start-Daemon }
         'stop' { Stop-FleshProcess 'flesh-daemon'; Write-Good "flesh-daemon stopped$(Select-Gore ': the heart is still' '')" }
-        'restart' { Stop-FleshProcess 'flesh-daemon'; Start-Daemon }
+        'restart' {
+            Stop-FleshProcess 'flesh-daemon'
+            Start-Daemon -Quiet
+            $expected = Get-InstalledVersion
+            if ($expected -and (Get-DaemonVersion $LocalUrl $expected) -cne $expected) {
+                throw "FLESH v$expected is installed but not running. Check $LogFile"
+            }
+            $marker = Join-Path $FleshHome '.version'
+            if (Test-Path -LiteralPath "$marker.pending") {
+                Move-Item -LiteralPath "$marker.pending" -Destination $marker -Force
+            }
+            Write-Good "flesh-daemon online at $LocalUrl"
+        }
         'status' { Show-Status }
         'logs' {
             if (-not (Test-Path -LiteralPath $LogFile)) { throw "No daemon log yet at $LogFile" }
