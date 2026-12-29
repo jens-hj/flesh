@@ -9,7 +9,7 @@ const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
 // The composer is recognised by its placeholder, so a new one in `pkg/ui/app.blood` must be added here too
-export const isPromptLabel = name => /^(Ask|Steer) |^The queued message /.test(name ?? '')
+export const isPromptLabel = name => /^(Ask|Steer) |^The queued message\b/.test(name ?? '')
 export const isPromptControl = c => typeof c?.name === 'string' && isPromptLabel(c.name)
 
 function escapeHtml(s) {

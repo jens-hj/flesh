@@ -47,7 +47,7 @@ for (const [w, h] of [[1300, 860], [400, 820]]) for (const name of ['alpha', LON
   // One line, except where links are missing
   const beta = control(f, /^beta, /i), bare = control(f, /^bare, /i), lines = c => new Set(f.runs.filter(r => r.x < c.rect[0] + c.rect[2] && r.y > c.rect[1] && r.y < c.rect[1] + c.rect[3]).map(r => Math.round(r.y))).size
   say(!f.runs.some(r => /^\d+ links?/.test(r.text)) && !/link/i.test(card.name + card.value + beta.name + beta.value), `${what}: a card names its links`)
-  say(card.rect[3] === (phone ? 40 : 36) && beta.rect[3] === card.rect[3], `${what}: the cards are ${card.rect[3]} and ${beta.rect[3]} px high`)
+  say(card.rect[3] === (phone ? 44 : 36) && beta.rect[3] === card.rect[3], `${what}: the cards are ${card.rect[3]} and ${beta.rect[3]} px high`)
   say(lines(card) === 1 && lines(bare) === 2 && /No links/.test(bare.name + bare.value), `${what}: ${lines(card)} lines with links, ${lines(bare)} without`)
 
   // The threads belong to the card above them, not to the next one
@@ -191,7 +191,7 @@ for (const [w, h] of [[1300, 860], [400, 820]]) {
   let f = page.draw(), one = row(f, 'alpha, ')
   say(said(one) === 'alpha, Main, 2 agents working' && !row(f, 'Main'), `${what}: it says "${said(one)}", and the thread ${row(f, 'Main') ? 'has' : 'has no'} row`)
   say(inside(f, one).join(' ') === 'alpha / Main 2', `${what}: it shows "${inside(f, one).join(' ')}"`)
-  say(framed(f, one) && one.rect[3] === (phone ? 40 : 36), `${what}: no frame, or ${one.rect[3]} px high`)
+  say(framed(f, one) && one.rect[3] === (phone ? 44 : 36), `${what}: no frame, or ${one.rect[3]} px high`)
 
   // The agents hang directly below it, and folding moves only what follows
   page.press('Expand subagents'); away(); f = page.draw()
@@ -276,7 +276,7 @@ for (const [w, h] of [[1300, 860], [400, 820]]) {
   // A build adds its line, and nothing is cut
   const before = row(page.draw(), 'alpha, ').rect[3]
   show([main()], { builds: [{ thread: 'main/alpha', project: 'alpha', owner: 'alpha', gb: 6, since: 100, ahead: 0, blocker: '' }] }); f = page.draw(); one = row(f, 'alpha, ')
-  say(one.rect[3] === before + 16 && inside(f, one).some(t => /^Building/.test(t)), `${what}: with a build ${one.rect[3]} px, ${inside(f, one)}`)
+  say(one.rect[3] === before + (phone ? 12 : 16) && inside(f, one).some(t => /^Building/.test(t)), `${what}: with a build ${one.rect[3]} px, ${inside(f, one)}`)
 
   // The name of the thread gives way first, then it goes, and only then is the project's name cut
   const shownAt = list => { show(list[1], {}, list[0]); away(); const f = page.draw(), c = row(f, list[0]); return f.runs.filter(r => r.y > c.rect[1] && r.y < c.rect[1] + c.rect[3] && r.x > c.rect[0] && r.x < c.rect[0] + c.rect[2]).map(r => ({ ...r, end: Math.min(r.x + r.w, r.clip?.[2] ? r.clip[0] + r.clip[2] : Infinity), limit: control(f, 'Collapse subagents').rect[0] })) }

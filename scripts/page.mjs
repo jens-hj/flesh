@@ -1,5 +1,5 @@
 import './quiet-exit.mjs'
-import { EV, QUAD, QUAD_CLIP_INDEX, STRIDE } from '../apps/web/ui-web/abi.js'
+import { EV, QUAD, QUAD_CLIP_INDEX, QUAD_OVERLAY, STRIDE } from '../apps/web/ui-web/abi.js'
 
 const half = v => {
   const e = (v >> 10) & 31, m = v & 1023
@@ -7,7 +7,8 @@ const half = v => {
 }
 
 /** Rounded boxes with a visible fill or border. Radii are cut to half the box, as they are when drawn. `clip` is the area
- *  that shows, or null. */
+ *  that shows, or null, `alpha` how solid the fill is,
+ *  `overlay` whether it floats above the page. */
 export function boxes({ quads, count, clips }) {
   const view = a => new DataView(a.buffer, a.byteOffset, a.byteLength), d = view(quads), table = view(clips), out = []
   for (let i = 0; i < count; i++) {
@@ -17,7 +18,7 @@ export function boxes({ quads, count, clips }) {
     const seen = h(QUAD.fill + 6) > 0.02 || h(QUAD.border) > 0
     const flags = d.getUint32(p + QUAD.flags, true)
     const area = [0, 4, 8, 12].map(o => flags & QUAD_CLIP_INDEX ? table.getFloat32((flags >>> 16) * STRIDE.clip + o, true) : f(QUAD.clip + o))
-    if (w >= 8 && hgt >= 8 && seen) out.push({ i, x, y, w, h: hgt, clip: area.some(v => v) ? area : null, r: [0, 2, 4, 6].map(o => Math.min(h(QUAD.radii + o), top)) })
+    if (w >= 8 && hgt >= 8 && seen) out.push({ i, x, y, w, h: hgt, clip: area.some(v => v) ? area : null, alpha: h(QUAD.fill + 6), overlay: !!(flags & QUAD_OVERLAY), r: [0, 2, 4, 6].map(o => Math.min(h(QUAD.radii + o), top)) })
   }
   return out
 }

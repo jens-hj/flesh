@@ -1,0 +1,499 @@
+namespace flesh.ui
+
+// What stands above the composer in a narrow window. The same things as in a wide one, laid out so that no text is cut
+// without a way to read it: 213 points is a small phone at 150 %.
+
+fn is_phone(mut v: ui.View<Msg>) -> bool { v.width() < 780.0f32 }
+
+/// Cards above the composer are solid here: they cover most of the page, and its text would show through.
+fn phone_card_bg(th: Theme) -> ui.Color {
+    ui.Color.with_alpha(ui.Color.over_srgb(th.scrim_rgb, ui.Color.with_alpha(th.bg_overlay, 1.0f32), th.bg_overlay.a), 1.0f32)
+}
+
+/// Breaks text into lines by the widths the page draws with. A word longer than a line (a path, a link) is broken too.
+pub fn measured_lines(th: Theme, text: str, max_w: f32, face: u8, size: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    for para in text.replace("\r\n", "\n").trim().split("\n") {
+        let cur = ""
+        for part in para.split(" ") {
+            if part.is_empty() { continue }
+            let word = part.clone()
+            let next = if cur.is_empty() { word.clone() } else { "$cur $word" }
+            if md_text_width(th, next, face, size) <= max_w { cur = next; continue }
+            if !cur.is_empty() { out.push(cur.clone()) }
+            while md_text_width(th, word, face, size) > max_w {
+                let end = word.len()
+                while end > 0u64 && md_text_width(th, word[0..end].clone(), face, size) > max_w { end = word.floor_char_boundary(end - 1u64) }
+                if end == 0u64 { break }
+                out.push(word[0..end].clone())
+                word = word[end..word.len()].clone()
+            }
+            cur = word
+        }
+        out.push(cur)
+    }
+    out
+}
+
+fn measured_text(mut v: ui.View<Msg>, th: Theme, key: str, text: str, max_w: f32, face: u8, size: f32, ink: ui.Color) {
+    let st = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(size, face) })
+    let lines = measured_lines(th, text, max_w, face, size)
+    // Fixed heights: the toolkit may take a line for wider than it is, and would then leave room for a second one
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        for i in 0..lines.len() { flesh_cut_line(mut v, "l_$i", lines[i].clone(), std.f32.ceil(size * 1.4f32), st) }
+    }
+}
+
+fn phone_button(mut v: ui.View<Msg>, th: Theme, key: str, label: str, variant: str, w: ui.Sizing, move msg: Msg) {
+    let st = style_button(mut v, th, variant)
+    v.button_box(key, label, w, .Fixed { pt: phone_touch(mut v) }, st, move msg)
+}
+
+/// Height of a button for a finger. A window this narrow is a phone at 150 %, where everything is half as large again.
+fn phone_touch(mut v: ui.View<Msg>) -> f32 { if v.width() < 300.0f32 { 36.0 } else { 44.0 } }
+
+/// Side of a small icon button in a row, which is `wide` in a window with a mouse. At 150 % it is large enough already.
+fn phone_icon(mut v: ui.View<Msg>, wide: f32) -> f32 { if v.width() >= 300.0f32 && v.width() < 780.0f32 { 30.0 } else { wide } }
+
+// ---- Questions, approvals and secrets
+
+const PROMPT_GAP: f32 = 8.0
+
+/// Folded cards leave the queue and the goal their place.
+fn prompts_folded(s: FleshState) -> bool {
+    for p in page_prompts(s) {
+        let id = "prompt:${p.id}"
+        if !(s.card_folds.any { c => c.id == id && c.closed }) { return false }
+    }
+    true
+}
+
+/// One card that waits for the user. Its text scrolls, the buttons stay.
+fn draw_phone_prompt(s: FleshState, mut v: ui.View<Msg>, th: Theme, p: flesh.agents.UserPromptItem, alone: bool, max_h: f32) {
+    let pid = p.id.clone()
+    let secret = p.kind == "secret"
+    let approval = p.kind == "approval"
+    let waits = secret || approval || p.blocking
+    let card_st = v.style(ui.Style {
+        bg: .Some(phone_card_bg(th))
+        border: .Some(if waits { th.border_accent } else { th.border_strong })
+        border_w: 1.0
+        radius: radius_around(8.0f32, 12.0f32)
+        pad: ui.Insets.all(12.0)
+    })
+    // 10 beside the card and 12 inside it, on both sides
+    let room = v.width() - 44.0f32
+    // Else the field for an own answer comes after the choices and scrolls with them
+    let one_row = room >= 300.0f32
+    let what = if secret { "Secret" } else if approval { "Approval · ${p.risk.upper()}" } else if p.questions.len() == 1u64 { "1 question" } else { "${p.questions.len()} questions" }
+    let detail = if p.agent_handle.is_empty() { what } else { "$what · @${p.agent_handle}" }
+    let foot_h = if approval && !one_row { 2.0f32 * phone_touch(mut v) + PROMPT_GAP } else { phone_touch(mut v) }
+    let left = max_h - 24.0f32 - 32.0f32 - 2.0f32 * PROMPT_GAP - foot_h
+    // Several cards scroll together, and so does one in a window too low to keep its buttons in view
+    let body_h = if alone && left >= 80.0f32 { left } else { 0.0f32 }
+    v.col("prompt_$pid", ui.Box { w: .Fill, gap: PROMPT_GAP, style: card_st }) { mut v =>
+        folding_card(s, mut v, th, "prompt:$pid", p.title, if waits { "WAITING" } else { "ASYNC" }, detail, max_h) { mut v =>
+            v.col("all", ui.Box { w: .Fill, h: .Hug, gap: PROMPT_GAP }) { mut v =>
+                v.scroll("ask_body", ui.Box { w: .Fill, h: .Hug, gap: 10.0, max_h: body_h }) { mut v =>
+                    measured_text(mut v, th, "title", p.title, room, FACE_BODY_SEMI, 14.0f32, th.fg_primary)
+                    if !p.reason.is_empty() { measured_text(mut v, th, "why", p.reason, room, FACE_BODY_REG, 12.5f32, th.fg_muted) }
+                    if approval && !p.command.is_empty() {
+                        let code_st = style_code_box(mut v, th)
+                        v.col("cmd", ui.Box { w: .Fill, style: code_st }) { mut v => measured_text(mut v, th, "t", p.command, room - 28.0f32, FACE_MONO_REG, 12.0f32, th.fg_code) }
+                    }
+                    if secret {
+                        if !one_row { draw_phone_prompt_field(s, mut v, th, pid, true) }
+                        measured_text(mut v, th, "note", "Kept out of chat, in a private 0600 file this agent's commands can read for ${p.ttl_hours} hours", room, FACE_BODY_REG, 12.0f32, th.fg_muted)
+                    } else if !approval {
+                        for qi in 0..p.questions.len() {
+                            v.col_ix(qi, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v => draw_phone_question(s, mut v, th, pid, p.questions[qi].clone(), qi, room) }
+                        }
+                        if !one_row { draw_phone_prompt_field(s, mut v, th, pid, false) }
+                    }
+                }
+                draw_phone_prompt_foot(s, mut v, th, p, one_row)
+            }
+        }
+    }
+}
+
+fn draw_phone_question(s: FleshState, mut v: ui.View<Msg>, th: Theme, pid: str, q: flesh.agents.QuestionItem, qi: u64, room: f32) {
+    if !q.header.is_empty() { measured_text(mut v, th, "qh", q.header.upper(), room, FACE_BODY_SEMI, 10.5f32, th.fg_muted) }
+    measured_text(mut v, th, "qt", "${qi + 1u64}. ${q.question}", room, FACE_BODY_REG, 13.5f32, th.fg_primary)
+    for oi in 0..q.options.len() {
+        let opt = q.options[oi].clone()
+        let on = s.prompt_q_selections.contains("$pid|${q.id}|${opt.label}")
+        let st = v.style(ui.Style {
+            bg: .Some(if on { th.bg_selected } else { th.bg_track })
+            hover_bg: .Some(th.bg_elevated)
+            border: .Some(if on { th.border_primary } else { th.border_soft })
+            border_w: 1.0
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 7.0)
+        })
+        v.row_ix(oi, ui.Box { w: .Fill, h: .Hug, min_h: phone_touch(mut v), align: .Center, gap: 8.0, style: st }) { mut v =>
+            v.on_click(Msg.QuestionToggleOption { prompt_id: pid.clone(), question_id: q.id.clone(), label: opt.label.clone(), multi: q.multi_select })
+            v.describe(0u8, "${opt.label}${if on { ", chosen" } else { "" }}${if opt.description.is_empty() { "" } else { ". ${opt.description}" }}")
+            // The check keeps its place, so choosing does not move the text
+            v.col("ol", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                measured_text(mut v, th, "l", opt.label, room - 44.0f32, FACE_BODY_MED, 13.0f32, th.fg_primary)
+                if !opt.description.is_empty() { measured_text(mut v, th, "d", opt.description, room - 44.0f32, FACE_BODY_REG, 12.0f32, th.fg_muted) }
+            }
+            v.row("on", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0) }) { mut v => if on { flesh_inline_icon(mut v, "ic", "check", th.fg_primary) } }
+        }
+    }
+}
+
+fn draw_phone_prompt_foot(s: FleshState, mut v: ui.View<Msg>, th: Theme, p: flesh.agents.UserPromptItem, one_row: bool) {
+    let pid = p.id.clone()
+    if p.kind == "approval" {
+        if !one_row { phone_button(mut v, th, "apr_once", "Approve once", "primary", .Fill, Msg.ApprovalRespond { prompt_id: pid.clone(), decision: "approve_once" }) }
+        v.row("apr_btns", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            phone_button(mut v, th, "apr_deny", "Deny", "ghost", .Fill, Msg.ApprovalRespond { prompt_id: pid.clone(), decision: "deny" })
+            phone_button(mut v, th, "apr_always", "Always allow", "secondary", .Hug, Msg.ApprovalRespond { prompt_id: pid.clone(), decision: "approve_always" })
+            if one_row { phone_button(mut v, th, "apr_once", "Approve once", "primary", .Hug, Msg.ApprovalRespond { prompt_id: pid.clone(), decision: "approve_once" }) }
+        }
+        return
+    }
+    let secret = p.kind == "secret"
+    v.row("ask_foot", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+        if one_row { draw_phone_prompt_field(s, mut v, th, pid, secret) }
+        let w: ui.Sizing = if one_row { .Hug } else { .Fill }
+        if secret {
+            phone_button(mut v, th, "sec_dec", "Decline", "ghost", w, Msg.SecretPromptDecline(pid.clone()))
+            phone_button(mut v, th, "sec_save", "Save", "primary", w, Msg.SecretPromptSubmit(pid.clone()))
+        } else {
+            phone_button(mut v, th, "ask_dec", "Dismiss", "ghost", w, Msg.QuestionDecline(pid.clone()))
+            phone_button(mut v, th, "ask_sub", "Submit", "primary", w, Msg.QuestionSubmit(pid.clone()))
+        }
+    }
+}
+
+fn draw_phone_prompt_field(s: FleshState, mut v: ui.View<Msg>, th: Theme, pid: str, secret: bool) {
+    if secret {
+        flesh_field(mut v, th, "sec_inp", "Enter the secret", s.secret_input_field, { move ch => Msg.SecretPromptInput(move ch) }, phone_touch(mut v))
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.SecretPromptSubmit(pid.clone()))
+    } else {
+        flesh_field(mut v, th, "ask_other", "Own answer", s.prompt_q_other_field, { move ch => Msg.QuestionOtherInput(move ch) }, phone_touch(mut v))
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.QuestionSubmit(pid.clone()))
+    }
+}
+
+// ---- Queue
+
+pub const PHONE_QUEUE_ROW: f32 = 50.0
+
+/// Whole rows only. The number of messages stands above them, so a half row does not have to say that there are more.
+fn phone_queue_height(count: u64, window_h: f32, waiting: bool, room: f32) -> f32 {
+    if count == 0u64 || room < 24.0f32 { return 0.0f32 }
+    let step = PHONE_QUEUE_ROW + 4.0f32
+    let share = if waiting || window_h < 560.0f32 { 0.12f32 } else { 0.24f32 }
+    let fit = std.f32.floor(window_h * share / step)
+    let rows = std.f32.min(count.to_f32(), std.f32.max(1.0f32, fit))
+    std.f32.min(rows * step - 4.0f32, room)
+}
+
+fn phone_queue_head(place: u64, editing: bool, steers: bool, files: u64) -> str {
+    let head = if editing { "EDITING" } else if steers { "STEER" } else { "#$place" }
+    if files == 0u64 { head } else { "$head · +$files att" }
+}
+
+/// The place of a message and who it is from, with its buttons, and below that its text over the whole width.
+fn draw_phone_queue_row(mut v: ui.View<Msg>, th: Theme, row: QueueRow, head: str, editing: bool, order: u64, sender: Option<flesh.agents.MessageSender>, text: str, move select: Msg, edit: Option<Msg>, move steer: Msg, move remove: Msg) {
+    let muted_st = style_muted(mut v, th)
+    let text_st = v.style(ui.Style { color: .Some(th.fg_primary), font: ui.Font.sized(12.5, FACE_BODY_REG) })
+    let head_st = v.style(ui.Style { color: .Some(if editing { th.accent_text } else { th.fg_muted }), font: ui.Font.sized(11.0, FACE_BODY_MED) })
+    let who_st = v.style(ui.Style { color: .Some(th.accent_text), font: ui.Font.sized(11.0, FACE_BODY_MED) })
+    let box_st = v.style(ui.Style { bg: .Some(if order > 0u64 { th.fg_primary } else { th.bg_track }), border: .Some(if order > 0u64 { th.fg_primary } else { th.border_strong }), border_w: 1.0, radius: 5.0 })
+    let num_st = v.style(ui.Style { color: .Some(th.fg_on_primary), font: ui.Font.sized(10.5, FACE_BODY_SEMI), text_align: .Some(.Center), text_trim: .Cap })
+    v.row("pick", ui.Box { w: .Fixed(28.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move select)
+        v.describe(0u8, if order > 0u64 { "Deselect message #$order" } else { "Select queued message #${row.place}" })
+        v.row("box", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: box_st }) { mut v =>
+            if order > 0u64 { v.text("ord", "$order", num_st) }
+        }
+    }
+    v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 5.0 }) { mut v =>
+            v.row("nb", ui.Box { w: .Fixed(md_text_width(th, head, FACE_BODY_MED, 11.0f32) + 1.0f32), h: .Hug }) { mut v => v.text("n", head, head_st) }
+            if sender is .Some(m) {
+                flesh_inline_icon(mut v, "ic", m.icon, th.fg_muted)
+                flesh_cut_line(mut v, "who", if m.who.is_empty() { m.what.clone() } else { m.who.clone() }, 18.0f32, who_st)
+            } else {
+                v.row("gap", ui.Box { w: .Fill, h: .Hug }) { _v => }
+            }
+            if edit is .Some(msg) { icon_button(mut v, th, "edit", "edit", "Edit queued message", false, "ghost", 28.0, .Some(row.clone()), msg.clone()) }
+            icon_button(mut v, th, "steer", "send", "Steer now", false, "ghost", 28.0, .Some(row.clone()), move steer)
+            icon_button(mut v, th, "remove", "close", "Remove queued message", false, "ghost", 28.0, .Some(row.clone()), move remove)
+        }
+        flesh_cut_line(mut v, "text", text, 18.0f32, if editing { muted_st } else { text_st })
+    }
+}
+
+// ---- Goal
+
+const GOAL_TEXT: str = "goal_text"
+const GOAL_LINE: f32 = 18.0
+
+/// How far the goal is unfolded. It uses the list of folded cards the other way round: listed means open.
+fn phone_goal_open(s: FleshState) -> f32 {
+    for c in s.card_folds { if c.id == GOAL_TEXT { return 1.0f32 - anim_ease_panel(c.t, !c.closed) } }
+    0.0f32
+}
+
+fn phone_goal_room(window_w: f32) -> f32 { window_w - 20.0f32 - 14.0f32 - 16.0f32 - 16.0f32 - 32.0f32 }
+
+fn phone_goal_lines(th: Theme, text: str, window_w: f32) -> Vec<str> { measured_lines(th, text, phone_goal_room(window_w), FACE_BODY_REG, 12.5f32) }
+
+fn phone_goal_height(s: FleshState, th: Theme, text: str, again: str, window_w: f32, window_h: f32) -> f32 {
+    if !again.is_empty() { return 70.0f32 }
+    let lines = phone_goal_lines(th, text, window_w).len().to_f32() * GOAL_LINE
+    let full = std.f32.max(GOAL_LINE, std.f32.min(lines, window_h * 0.24f32))
+    30.0f32 + GOAL_LINE + (full - GOAL_LINE) * phone_goal_open(s)
+}
+
+/// What the goal says about itself, and below that the goal. Pressing it unfolds the whole text.
+fn draw_phone_goal(s: FleshState, mut v: ui.View<Msg>, th: Theme, pursued: bool, head: str, text: str, again: str, height: f32) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(phone_card_bg(th))
+        border: .Some(ui.Color.with_alpha(if pursued { th.border_primary } else { th.border_soft }, 0.55f32))
+        border_w: 1.0
+        radius: radius_around(7.0f32, 6.0f32)
+        pad: ui.Insets { top: 6.0, bottom: 6.0, left: 10.0, right: 6.0 }
+    })
+    let head_st = v.style(ui.Style { color: .Some(th.fg_primary), font: ui.Font.sized(12.5, FACE_BODY_SEMI) })
+    let text_st = v.style(ui.Style { color: .Some(th.fg_muted), font: ui.Font.sized(12.5, FACE_BODY_REG) })
+    let lines = phone_goal_lines(th, text, v.width())
+    let open = phone_goal_open(s)
+    v.row("goal_strip", ui.Box { w: .Fill, h: .Fixed(height), align: .Start, gap: 8.0, style: bar_st }) { mut v =>
+        v.col("ic", ui.Box { w: .Fixed(16.0), h: .Fixed(18.0), justify: .Center }) { mut v => flesh_goal_bullseye(mut v, th, "gs_ic", pursued) }
+        v.col("gs_l", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            if again.is_empty() && lines.len() > 1u64 {
+                v.on_click(Msg.ToggleCard(GOAL_TEXT))
+                v.describe(0u8, if open > 0.5f32 { "Show less of the goal" } else { "Show the whole goal: $text" })
+            }
+            if md_text_width(th, head, FACE_BODY_SEMI, 12.5f32) <= phone_goal_room(v.width()) { v.row("gs_h", ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center }) { mut v => v.text("t", head, head_st) } }
+            else { flesh_cut_line(mut v, "gs_h", head, 18.0f32, head_st) }
+            if !again.is_empty() {
+                v.row("gs_a", ui.Box { w: .Fill, h: .Fixed(40.0), align: .End }) { mut v => flesh_button_tall(mut v, th, "gs_again", again, "secondary", 34.0f32, Msg.RetryGoal) }
+            } else if open < 0.004f32 {
+                flesh_cut_line(mut v, "gs_t", text, GOAL_LINE, text_st)
+            } else {
+                v.scroll("gs_all", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                    for i in 0..lines.len() { flesh_cut_line(mut v, "gs_t$i", lines[i], GOAL_LINE, text_st) }
+                }
+            }
+        }
+        flesh_icon_button(mut v, th, "gs_clr", "close", "Clear goal", false, "ghost", 32.0, Msg.ClearGoal)
+    }
+}
+
+// ---- Composer
+
+pub struct PhoneBar {
+    /// Leaves out "Plan" beside the harness
+    pub tight: bool = false
+    /// The harness, the pen and +Queue get a row of their own
+    pub split: bool = false
+}
+
+/// Whether the buttons of the composer fit in one row. Measured, because names and sizes differ too much for a fixed width.
+fn phone_bar(s: FleshState, th: Theme, window_w: f32) -> PhoneBar {
+    let inner = window_w - 20.0f32 - 2.0f32 * COMPOSER_PAD
+    let plans = flesh.agents.orchestrator_list_schedules(s.orch, false).len()
+    let left = 68.0f32 + (if plans == 0u64 { 0.0f32 } else if plans == 1u64 { 36.0f32 } else { 41.0f32 + md_text_width(th, "$plans", FACE_BODY_MED, 12.5f32) })
+    let name = settings_truncate_label(provider_name(s.orch, flesh.agents.orchestrator_active_provider_id(s.orch), true), 13u64)
+    let queue = if s.orch.is_running { 22.0f32 + md_text_width(th, "+Queue", FACE_BODY_MED, 12.5f32) } else { 0.0f32 }
+    let need = left + 6.0f32 + 37.0f32 + md_text_width(th, name, FACE_BODY_MED, 12.5f32) + 38.0f32 + queue + 40.0f32
+    let plan = if ui_effective_interaction_mode(s.orch.settings) == "plan" { 15.0f32 + md_text_width(th, "Plan", FACE_BODY_REG, 12.0f32) } else { 0.0f32 }
+    if need + plan <= inner { return PhoneBar {} }
+    if need <= inner { return PhoneBar { tight: true } }
+    PhoneBar { tight: need - left - 46.0f32 + plan > inner, split: true }
+}
+
+/// A hint that fits. There is no Shift or Ctrl here either, and +Queue has its own button.
+fn phone_hint(s: FleshState, th: Theme, window_w: f32) -> str {
+    if s.queue_edit.id != 0u64 { return "The queued message" }
+    if s.orch.is_running { return "Steer ${active_provider_name(s.orch)}" }
+    // The page writes it at 16 px, so that iOS does not zoom in on it
+    let long = "Ask anything · @agents, /commands"
+    if md_text_width(th, long, FACE_BODY_REG, 16.0f32) < window_w - 60.0f32 { long } else { "Ask anything" }
+}
+
+// ---- Room above the composer
+
+pub struct PhoneStack {
+    /// From the tabs to the composer
+    pub room: f32 = 0.0
+    pub queue_h: f32 = 0.0
+    pub goal_h: f32 = 0.0
+    /// The goal button in the composer is lit and opens it as well
+    pub goal_hidden: bool = false
+}
+
+/// Shares out what is left between the tabs and the composer, so that nothing there reaches over either of them. In a low
+/// window (150 %, or the keyboard is open) the goal gives way first and then the queue.
+fn phone_stack(s: FleshState, th: Theme, w: f32, h: f32, quotes_h: f32, has_bar: bool, bar: PhoneBar) -> PhoneStack {
+    let room = h - 49.0f32 - 16.0f32 - (if s.prompt_height > 38.0f32 { s.prompt_height } else { 38.0f32 }) - 60.0f32 - attachment_strip_height(s) - other_draft_height(s)
+    if quotes_h > 0.0f32 { room -= quotes_h + 6.0f32 }
+    if s.edit_mode { room -= 79.0f32 }
+    if bar.split { room -= 38.0f32 }
+    if s.queue_edit.id != 0u64 { room -= 38.0f32 }
+    if s.show_goal_editor { room -= 152.0f32 }
+    if s.active_subagent_id.is_empty() && !s.raw_chat_mode {
+        room -= phone_tabs_height(phone_tabs(th, w, phone_pr_label(s)).1) + 8.0f32
+        if s.tpl.undo_strip { room -= 47.0f32 }
+    }
+    let left = room - (if has_bar { 50.0f32 } else { 0.0f32 })
+    // Title and edges. The bar shares its box with the queue.
+    let around = if has_bar { 46.0f32 } else { 60.0f32 }
+    let queue_h = phone_queue_height(flesh.agents.main_waiting(s.orch), h, !page_prompts(s).is_empty() || s.show_schedules, left - around)
+    if queue_h > 0.0f32 { left -= queue_h + around }
+    // The strip of a goal that is gone slides away with its last words
+    let again = match flesh.agents.orchestrator_active_goal(s.orch) { .Some(g) => !goal_again(g).is_empty(), .None => false }
+    let goal_h = if flesh.agents.orchestrator_active_goal(s.orch) is .Some(g) { phone_goal_height(s, th, goal_line(g, true), goal_again(g), w, h) } else { 48.0f32 }
+    let least = std.f32.min(goal_h, if again { 70.0f32 } else { 48.0f32 })
+    PhoneStack { room, queue_h, goal_h: std.f32.max(least, std.f32.min(goal_h, left - FOOTER_GAP)), goal_hidden: left < least + FOOTER_GAP }
+}
+
+// ---- Tabs
+
+const PHONE_TAB_H: f32 = 30.0
+
+/// Height of the row with the tabs, and of the row below it, with the line under them.
+fn phone_tabs_height(split: bool) -> f32 { PHONE_TAB_H + 19.0f32 + (if split { 34.0f32 } else { 0.0f32 }) }
+
+/// Too narrow for all buttons beside the name of the project. The menu has the other ones as well.
+fn phone_top_short(window_w: f32) -> bool { window_w < 240.0f32 }
+
+/// Width of a tab, and whether the pull request needs a row of its own. The palette is up beside the name when it is this narrow.
+fn phone_tabs(th: Theme, window_w: f32, pr: str) -> (f32, bool) {
+    let room = window_w - 28.0f32
+    let beside = 34.0f32 + (if pr.is_empty() { 0.0f32 } else { 37.0f32 + md_text_width(th, pr, FACE_MONO_REG, 11.5f32) })
+    let cell = (room - beside) / 5.0f32
+    if cell >= 37.0f32 { return (std.f32.min(cell, 58.0f32), false) }
+    (std.f32.min(room / 5.0f32, 58.0f32), !pr.is_empty() || !phone_top_short(window_w))
+}
+
+// ---- Settings, usage and the model picker
+
+/// Too narrow for a control beside its label.
+fn phone_narrow(mut v: ui.View<Msg>) -> bool { v.width() < 300.0f32 }
+
+/// Muted text that wraps on a phone, with `beside` points taken from the window. A wide window keeps its single line.
+fn flesh_note(mut v: ui.View<Msg>, th: Theme, key: str, text: str, beside: f32) {
+    if is_phone(mut v) { measured_text(mut v, th, key, text, v.width() - beside, FACE_BODY_REG, 12.0f32, th.fg_muted) }
+    else { let st = style_muted(mut v, th); v.text_box(key, text, .Fill, .Hug, st) }
+}
+
+/// Title of a card, on as many lines as it needs. Its face is wider than the one the page measures.
+fn phone_title(mut v: ui.View<Msg>, th: Theme, key: str, title: str, room: f32) {
+    let st = style_card_title(mut v, th)
+    let lines = measured_lines(th, title, room * 0.86f32, FACE_BODY_SEMI, 14.5f32)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        for i in 0..lines.len() { flesh_cut_line(mut v, "l_$i", lines[i].clone(), 19.0f32, st) }
+    }
+}
+
+/// Width of the cells of a segmented control with `n` of them in a card, never wider than `want`.
+fn phone_cell(mut v: ui.View<Msg>, want: f32, n: u64) -> f32 {
+    if is_phone(mut v) { std.f32.min(want, (v.width() - 58.0f32) / n.to_f32()) } else { want }
+}
+
+/// Where rows of things this wide end when they do not all fit beside each other.
+pub fn row_ends(widths: Vec<f32>, room: f32, gap: f32) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    let used = 0.0f32
+    for i in 0..widths.len() {
+        if used > 0.0f32 && used + gap + widths[i] > room { ends.push(i); used = widths[i] }
+        else { used += widths[i] + (if used > 0.0f32 { gap } else { 0.0f32 }) }
+    }
+    ends.push(widths.len())
+    ends
+}
+
+/// Buttons for fixed values below a slider. On a phone they go on in the next row, and "Default" is left out.
+fn draw_presets(mut v: ui.View<Msg>, th: Theme, key: str, presets: Vec<(u64, str)>, now: u64, pick: |u64| -> Msg) {
+    let phone = is_phone(mut v)
+    let widths: Vec<f32> = []
+    for (_n, label) in presets { widths.push(if phone { md_text_width(th, label.replace(" Default", ""), FACE_BODY_SEMI, 12.5f32) + 24.0f32 } else { 0.0f32 }) }
+    let ends = row_ends(widths, if phone { v.width() - 50.0f32 } else { 1.0e9f32 }, 6.0f32)
+    let first = 0u64
+    v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+        for row in 0..ends.len() {
+            v.row_ix(row, ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                for i in first..ends[row] {
+                    let (value, label) = presets[i].clone()
+                    let kind = if now == value { "primary" } else { "secondary" }
+                    if phone {
+                        let st = style_button(mut v, th, kind)
+                        v.button_box("p_$i", label.replace(" Default", ""), .Fixed { pt: widths[i] }, .Fixed { pt: 34.0 }, st, pick(value))
+                    } else { flesh_button(mut v, th, "p_$i", label, kind, pick(value)) }
+                }
+            }
+            first = ends[row]
+        }
+    }
+}
+
+/// The tabs of the settings, on as many rows as their names need.
+fn draw_phone_settings_tabs(mut v: ui.View<Msg>, th: Theme, tabs: Vec<str>, now: u64) {
+    let bar_st = v.style(ui.Style { bg: .Some(th.bg_header), pad: ui.Insets.xy(8.0, 7.0) })
+    let names = 0.0f32
+    let widths: Vec<f32> = []
+    for t in tabs { let w = md_text_width(th, t, FACE_BODY_SEMI, 11.5f32) + 2.0f32; names += w; widths.push(w) }
+    // One row with less room around the names is better than two
+    let room = v.width() - 16.0f32
+    let spare = (room - names - 4.0f32 * (tabs.len() - 1u64).to_f32()) / tabs.len().to_f32()
+    let around = if spare >= 7.0f32 { std.f32.min(spare, 14.0f32) } else { 16.0f32 }
+    for i in 0..widths.len() { widths[i] = widths[i] + around }
+    let ends = row_ends(widths, room + 0.5f32, 4.0f32)
+    let first = 0u64
+    v.col("s_mob_tabs", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: bar_st }) { mut v =>
+        for row in 0..ends.len() {
+            v.row_ix(row, ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                for i in first..ends[row] {
+                    let on = now == i
+                    let st = v.style(ui.Style {
+                        bg: .Some(if on { th.fg_primary } else { th.bg_track })
+                        hover_bg: .Some(if on { th.fg_primary_hover } else { th.bg_elevated })
+                        border: .Some(if on { th.fg_primary } else { th.border_soft })
+                        border_w: 1.0
+                        radius: 8.0
+                        color: .Some(if on { th.fg_on_primary } else { th.fg_muted })
+                        font: ui.Font.sized(11.5, if on { FACE_BODY_SEMI } else { FACE_BODY_MED })
+                        text_align: .Some(.Center)
+                        text_trim: .Cap
+                    })
+                    v.button_box("smt_$i", tabs[i], .Fixed { pt: widths[i] }, .Fixed { pt: 32.0 }, st, Msg.SelectSettingsTab(i))
+                }
+            }
+            first = ends[row]
+        }
+    }
+}
+
+/// A label with its control beside it, or below it when `stacked`.
+fn phone_pair(mut v: ui.View<Msg>, key: str, stacked: bool, body: |mut ui.View<Msg>| -> ()) {
+    if stacked { v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v => body(mut v) } }
+    else { v.row(key, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v => body(mut v) } }
+}
+
+/// The same row as ever, or its parts below each other.
+fn phone_or_row(mut v: ui.View<Msg>, key: str, stacked: bool, row: ui.Box, body: |mut ui.View<Msg>| -> ()) {
+    if stacked { v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v => body(mut v) } }
+    else { v.row(key, row) { mut v => body(mut v) } }
+}
+
+/// The harnesses in the picker stand two in a row and show whole rows. From the ninth on they scroll, and a cut row says so.
+fn phone_rail_height(count: u64) -> f32 {
+    let rows = (count + 2u64) / 2u64
+    if rows > 4u64 { 142.0f32 } else { rows.to_f32() * 33.0f32 - 3.0f32 }
+}
+
+fn phone_picker_height(s: FleshState) -> f32 {
+    284.0f32 + phone_rail_height(picker_providers(s.orch, flesh.agents.orchestrator_active_provider_id(s.orch)).len())
+}
+
+/// The choices of a model option take the whole width when there are many.
+fn picker_option_stacked(window_w: f32, n: u64) -> bool { window_w < 300.0f32 || n >= 4u64 && window_w < 460.0f32 }

@@ -75,7 +75,7 @@ function reachList(d, { list, x }, issue) {
   }
   scan()
   const y = d.height / 2
-  for (const delta of [1500, ...Array(14).fill(-120)]) {
+  for (const delta of [1500, ...Array(60).fill(-30)]) {
     if (!missing.size) break
     const before = d.frame.controls.map(c => c.rect[1]).join()
     d.scroll(x, y, delta)
