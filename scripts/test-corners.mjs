@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { THUMB_RADIUS } from '../apps/web/ui-web/attachments.js'
 import { EV } from '../apps/web/ui-web/abi.js'
 import { boxes, MESH, openPage } from './page.mjs'
+import { openFleet, switchTab } from './fleet-fixture.mjs'
 import { STATUS_MARK_SLOT } from '../apps/web/ui-web/embeds.js'
 
 const here = file => fileURLToPath(new URL(file, import.meta.url))
@@ -56,7 +57,11 @@ snapshot.templates = [{ id: 'tpl-1', name: 'Live', note: '', created_unix: 0, a2
 // The gear carries no text
 const openTemplate = name => (p, w, h) => { p.tap(...(w < 780 ? [w - 25, 24] : [230, h - 30])); p.press('Templates'); p.press(`Try the template ${name}`) }
 const schedules = /scheduled, next|^Scheduled: /
+const fleetTab = tab => p => { openFleet(p, snapshot); switchTab(p, tab) }
 const screens = [
+  ['Fleet map, narrow', 867, 2400, fleetTab('Map')],
+  ['Fleet list, phone', 240, 2800, fleetTab('List')],
+  ['Fleet map, desktop', 1600, 2400, fleetTab('Map')],
   ['workspace, 1300 px', 1300, 860, () => {}],
   ['open schedule, 1300 px', 1300, 860, p => { p.press(schedules); p.press('Cancel', 300) }],
   ['scheduled messages, 1300 px', 1300, 860, p => p.press(schedules)],
