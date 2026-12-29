@@ -115,6 +115,7 @@ try {
   assert.equal(await value(), '/goal ')
   await set()
   await key('/', up)
+  await sleep(500)
   await shot('wrapped')
   await key(enter)
   assert.equal(await value(), '/adapt')
