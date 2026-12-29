@@ -1,0 +1,202 @@
+namespace flesh.agents
+
+// Quotes stand in the text as tags such as `[QTE #1]`. The quote with that id travels next to the text.
+
+pub const QUOTE_ID: str = "QTE #"
+
+pub fn quote_tag(id: str) -> str { "[$id]" }
+
+/// 12 for "QTE #12"; 0 for ids of any other form, such as the older "quote-12".
+pub fn quote_number(id: str) -> u64 {
+    if !id.starts_with(QUOTE_ID) { return 0u64 }
+    std.num.parse_u64(id[QUOTE_ID.len()..id.len()]) ?? 0u64
+}
+
+/// The highest number among the tags in `text`, or 0.
+pub fn highest_quote_tag(text: str) -> u64 {
+    let top = 0u64
+    let parts = text.split("[$QUOTE_ID")
+    for i in 1..parts.len() {
+        let end = try { parts[i].find("]")? } catch { NotFound { .. } => continue }
+        top = std.num.max(top, std.num.parse_u64(parts[i][0u64..end]) ?? 0u64)
+    }
+    top
+}
+
+/// Adds the quotes of a message to `all`, the quotes of the text in front of it, and returns the message's text.
+/// When both use the same id, the message's quotes get new numbers, in the text and in the quotes.
+pub fn join_quotes(mut all: Vec<CitationRef>, before: str, text: str, quotes: Vec<CitationRef>) -> str {
+    let fresh = quotes.filter { q => !all.contains(q) }
+    let clash = fresh.any { q => before.contains(quote_tag(q.id)) || all.any { x => x.id == q.id } }
+    if !clash {
+        for q in fresh { all.push(q.clone()) }
+        return text.clone()
+    }
+    let next = highest_quote_tag(before)
+    for q in all { next = std.num.max(next, quote_number(q.id)) }
+    let renamed: Vec<(str, str)> = []
+    for q in fresh {
+        next += 1u64
+        // A tag that someone typed has no quote and must not get one
+        while text.contains(quote_tag("$QUOTE_ID$next")) && !(fresh.any { x => x.id == "$QUOTE_ID$next" }) { next += 1u64 }
+        let id = "$QUOTE_ID$next"
+        renamed.push((quote_tag(q.id), quote_tag(id)))
+        let moved = q.clone()
+        moved.id = id
+        all.push(move moved)
+    }
+    // All at once, or #1 -> #2 and #2 -> #3 would both end at #3
+    let out = ""
+    let parts = text.split("[")
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if i > 0u64 {
+            part = "[$part"
+            for (old, new) in renamed {
+                if part.starts_with(old) {
+                    part = "$new${part[old.len()..part.len()]}"
+                    break
+                }
+            }
+        }
+        out.push(part)
+    }
+    out
+}
+
+/// Marks the tags of an earlier message, whose quotes are not sent again.
+fn mark_earlier_quotes(text: str) -> str { text.replace("[$QUOTE_ID", "[earlier $QUOTE_ID") }
+
+fn quote_place(c: CitationRef) -> str {
+    if c.path.is_empty() { return if c.source == "user" { "you" } else { "agent" } }
+    let lines = if c.line_start == 0u64 { "" } else if c.line_end > c.line_start { ":${c.line_start}-${c.line_end}" } else { ":${c.line_start}" }
+    "${c.path}$lines"
+}
+
+/// Where a quote comes from, for people: "src/a.rs:3-5 (old)", "you" or "agent".
+pub fn quote_origin(c: CitationRef) -> str {
+    if c.path.is_empty() || c.side.is_empty() { quote_place(c) } else { "${quote_place(c)} (${c.side})" }
+}
+
+/// What the agent reads in front of the message.
+fn format_citations_block(citations: Vec<CitationRef>, prompt: str) -> str {
+    if citations.is_empty() {
+        return ""
+    }
+    let tagged = citations.filter { c => prompt.contains(quote_tag(c.id)) }
+    let header = if tagged.is_empty() {
+        "The user is replying directly to the following exact quoted excerpt(s) from the conversation:"
+    } else {
+        let first = quote_tag(tagged[0].id)
+        let text = "The user's message below has quotes in it. A tag such as $first stands for the citation with that id at exactly that place in the message: read each part of the message together with the quote it names."
+        if tagged.len() < citations.len() { text.push(" Citations without a tag belong to the message as a whole.") }
+        if (citations.any { c => c.text.contains("[$QUOTE_ID") }) { text.push(" Tags inside a citation are only part of the quoted text.") }
+        let rest = prompt.clone()
+        for c in tagged { rest = rest.replace(quote_tag(c.id), "") }
+        if rest.trim().is_empty() { text.push(" The message has no other text: address or explain what is quoted.") }
+        text
+    }
+    let parts: Vec<str> = ["<citations>", header]
+    for c in citations {
+        let user = c.source == "user"
+        let attrs: Vec<(str, str)> = [
+            ("id", c.id.clone())
+            ("from", if !c.path.is_empty() { "file" } else if user { "user_message" } else { "agent_message" })
+            (if user { "message_start" } else { "in_reply_to" }, c.message.clone())
+            ("context", c.context.clone())
+        ]
+        if !c.path.is_empty() {
+            attrs.push(("kind", c.kind.clone()))
+            attrs.push(("path", c.path.clone()))
+            if c.line_start > 0u64 {
+                attrs.push(("line_start", "${c.line_start}"))
+                attrs.push(("line_end", "${c.line_end}"))
+            }
+            attrs.push(("side", c.side.clone()))
+            attrs.push(("rev", c.rev.clone()))
+        }
+        let head = "<citation"
+        for (name, value) in attrs { if !value.is_empty() { head.push(" $name=\"${xml_escape(value)}\"") } }
+        parts.push("$head>\n${xml_escape(c.text)}\n</citation>")
+    }
+    parts.push("</citations>")
+    std.text.join(parts, "\n")
+}
+
+/// One line for each quote, as the chat shows them.
+pub fn quote_lines(citations: Vec<CitationRef>) -> str {
+    let lines: Vec<str> = []
+    for c in citations { lines.push("> ${quote_tag(c.id)} ${quote_origin(c)}: ${c.text.replace("\n", " ")}") }
+    std.text.join(lines, "\n")
+}
+
+/// A sent message with what it quotes above it, for the chat and the history.
+pub fn message_with_quotes(text: str, citations: Vec<CitationRef>) -> str {
+    if citations.is_empty() { text.clone() } else { "${quote_lines(citations)}\n$text" }
+}
+
+/// The text of a message without the quotes shown above or below it.
+fn without_quote_lines(body: str) -> str {
+    let kept = body.lines().filter { l => !l.starts_with("> [$QUOTE_ID") && !l.starts_with("> [quote-") }
+    std.text.join(kept, "\n")
+}
+
+const QUOTE_SHORT: u64 = 160u64
+
+fn quote_cut(text: str, max: u64) -> str {
+    let one = text.replace("\n", " ").trim()
+    if one.len() <= max { one } else { "${one[0u64..one.floor_char_boundary(max)]}…" }
+}
+
+/// Who wrote a line of a chat log and what they wrote.
+struct LogWords {
+    user: bool = false
+    /// Another agent, a schedule, … sent it
+    sent: bool = false
+    text: str
+}
+
+fn log_words(line: str) -> LogWords {
+    if read_turn_line(line) is .Some(t) { return LogWords { user: t.from.is_empty(), sent: !t.from.is_empty(), text: without_quote_lines(t.body) } }
+    for head in [">> [STEER] [Message from @user]: ", "+ [QUEUED] [Message from @user]: "] {
+        if text_after(line, head) is .Some(text) { return LogWords { user: true, text: without_quote_lines(text) } }
+    }
+    LogWords { text: without_quote_lines(line) }
+}
+
+/// Adds which message a chat quote comes from, and the line around a short one. `log` is the chat it was picked from.
+/// Text that occurs in more than one message stays as it is, since a wrong origin would mislead.
+pub fn quote_with_origin(c: CitationRef, log: Vec<str>) -> CitationRef {
+    let out = c.clone()
+    // The page shows the text without its Markdown, so one line of it is easier to find than all of it
+    let needle = ""
+    for l in c.text.lines() { if l.trim().len() > needle.len() { needle = l.trim() } }
+    if !c.path.is_empty() || needle.is_empty() { return out }
+    let place: Option<u64> = .None
+    for i in 0..log.len() {
+        if !log[i].contains(needle) || read_work_line(log[i]).is_some() || is_page_note(log[i]) || !log_words(log[i]).text.contains(needle) { continue }
+        if place.is_some() { return out }
+        place = .Some(i)
+    }
+    let .Some(at) = place else { return out }
+    let own = log_words(log[at])
+    out.source = if own.user { "user" } else { "agent" }
+    let i = at + 1u64
+    while i > 0u64 && !own.sent {
+        i -= 1u64
+        let said = log_words(log[i])
+        if said.user || said.sent {
+            out.message = quote_cut(said.text, QUOTE_SHORT)
+            break
+        }
+    }
+    if c.text.len() <= QUOTE_SHORT {
+        for l in own.text.lines() {
+            if l.contains(needle) {
+                out.context = if l.trim() == c.text.trim() { "" } else { quote_cut(l, 400u64) }
+                break
+            }
+        }
+    }
+    out
+}

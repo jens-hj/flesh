@@ -6,7 +6,8 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { THUMB_RADIUS } from '../apps/web/ui-web/attachments.js'
 import { EV } from '../apps/web/ui-web/abi.js'
-import { boxes, openPage } from './page.mjs'
+import { boxes, MESH, openPage } from './page.mjs'
+import { openFleet, switchTab } from './fleet-fixture.mjs'
 import { STATUS_MARK_SLOT } from '../apps/web/ui-web/embeds.js'
 
 const here = file => fileURLToPath(new URL(file, import.meta.url))
@@ -56,7 +57,11 @@ snapshot.templates = [{ id: 'tpl-1', name: 'Live', note: '', created_unix: 0, a2
 // The gear carries no text
 const openTemplate = name => (p, w, h) => { p.tap(...(w < 780 ? [w - 25, 24] : [230, h - 30])); p.press('Templates'); p.press(`Try the template ${name}`) }
 const schedules = /scheduled, next|^Scheduled: /
+const fleetTab = tab => p => { openFleet(p, snapshot); switchTab(p, tab) }
 const screens = [
+  ['Fleet map, narrow', 867, 2400, fleetTab('Map')],
+  ['Fleet list, phone', 240, 2800, fleetTab('List')],
+  ['Fleet map, desktop', 1600, 2400, fleetTab('Map')],
   ['workspace, 1300 px', 1300, 860, () => {}],
   ['open schedule, 1300 px', 1300, 860, p => { p.press(schedules); p.press('Cancel', 300) }],
   ['scheduled messages, 1300 px', 1300, 860, p => p.press(schedules)],
@@ -90,6 +95,17 @@ screens.push(['a quote while editing a queued message, 1300 px', 1300, 860, p =>
 for (const [what, button] of [['a quote', 'Remove citation'], ['a file', 'Remove attachment'], ['an image', 'Remove attachment'], ['two files', 'Clear (2)'], ['an image and a file', 'Clear (2)']]) {
   screens.push([`${what} in the composer, pointer on "${button}"`, 1300, 860, p => { for (const item of waiting[what]) p.send(...item); p.hover(button) }])
 }
+for (const width of [400, 1300]) {
+  screens.push(['Feedback project settings ' + width, width, 860, p => {
+    p.send('flesh_radial_commit', 'glob_proj_cfg')
+    const visible = () => p.draw().runs.some(r => r.text.startsWith('Let agents work'))
+    if (visible()) throw Error('Feedback setting visible before access check')
+    for (const [allowed, project_id, expected] of [[true, '', false], [true, 'other', false], [false, 'alpha', false], [true, 'alpha', true]]) {
+      p.send('flesh_apply_feedback_access', { allowed, project_id, on: false })
+      if (visible() !== expected) throw Error('Wrong feedback setting visibility for ' + project_id)
+    }
+  }])
+}
 // Every state of a thread and an agent. No word is drawn, so the rows have to say it.
 const at = { created_at: 1, last_activity_at: 1 }
 const thread = (id, title, status, more) => ({ id, project_id: 'alpha', title, status, ...at, ...more })
@@ -119,6 +135,27 @@ const status = (settings = {}) => (p, w) => {
   p.press('New thread in alpha')
 }
 screens.push(['every status, 1300 px', 1300, 860, status()], ['every status, Business', 1300, 860, status({ no_gore: true })], ['every status, phone', 400, 820, status()])
+// A text from another device behind its button, and unsent text in other chats. The mark may not move a name.
+const drafts = (p, w) => {
+  const row = () => p.draw().runs.find(r => r.text === 'Notes')
+  const menu = () => { if (w < 780) p.press('Open menu') }
+  p.send('flesh_apply_threads', { threads })
+  p.send('flesh_apply_mesh_snapshot', MESH)
+  menu()
+  const before = row()
+  p.send('flesh_draft_marks', ['t5'])
+  const after = row()
+  if (!before || before.x !== after?.x || before.y !== after.y) throw Error('The mark for unsent text moves the name')
+  if (!p.draw().controls.some(c => c.value.startsWith('Notes, Idle, unsent text'))) throw Error('No row says that it has unsent text')
+  if (w < 780) p.press('Close menu')
+  const draft = text => ({ text, attachments: [], citations: [] })
+  p.send('flesh_draft_arrived', { key: '|main/alpha', draft: draft('Newest text'), others: [draft('A text from the other device that is too long for a narrow window, so that it has to be cut')] })
+  const button = p.draw().controls.find(c => /^Other draft/.test(c.value || c.name))
+  if (!button) throw Error('No button for the other draft')
+  const text = p.draw().runs.find(r => r.text.startsWith('A text from the other')), end = button.rect[0] + button.rect[2]
+  if (end > w - 8 || !text?.bounds[2] || text.bounds[0] + text.bounds[2] > end) throw Error(`The other draft runs out of its button, which ends at ${end}`)
+}
+screens.push(['two drafts, 1300 px', 1300, 860, drafts], ['two drafts, phone', 400, 820, drafts], ['two drafts, phone at 150%', 267, 547, drafts])
 // The live card with Stop on its last line, and the bar in every place it can stand
 const busy = { ...snapshot, schedules: [], is_running: true, live_activities: [{ id: 's1', kind: 'command', title: 'step', detail: '', status: 'done' }] }
 const chat = (w, queue, up) => p => {

@@ -796,7 +796,7 @@ perform_uninstall() {
     done
   fi
   for _h in "$FLESH_HOME" "$DATA_HOME"; do
-    for _c in bin lib web fonts icon.svg .version desktop-gio desktop-webkit; do
+    for _c in bin lib web fonts icon.svg .version .version.pending desktop-gio desktop-webkit; do
       remove_path "program files" "$_h/$_c"
     done
   done
@@ -915,10 +915,12 @@ EXISTING_DESKTOP_ENTRY=0
 EXISTING_RUNNING=0
 EXISTING_CONFIG=0
 
-if [ -f "$FLESH_HOME/.version" ]; then
-  EXISTING_VER="$(tr -d ' \r\n' < "$FLESH_HOME/.version" 2>/dev/null || true)"
+for marker in "$FLESH_HOME/.version.pending" "$FLESH_HOME/.version"; do
+  [ -f "$marker" ] || continue
+  EXISTING_VER="$(tr -d ' \r\n' < "$marker" 2>/dev/null || true)"
   EXISTING_VER="${EXISTING_VER#v}"
-fi
+  [ -z "$EXISTING_VER" ] || break
+done
 
 if [ -x "$BIN_DIR/flesh" ] || [ -L "$BIN_DIR/flesh" ]; then
   EXISTING_CLI=1
@@ -964,7 +966,111 @@ else
   fi
 fi
 
-if curl -sf "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
+# >>> Local daemon checks (the installer and CLI must each work standalone)
+daemon_version() {
+  # Health also contains "version", the A2UI protocol version.
+  printf '%s' "$1" | tr '\r\n' ' ' | sed -n '
+    /"ok"[[:space:]]*:[[:space:]]*false/d
+    s/^[[:space:]]*{.*"daemon_version"[[:space:]]*:[[:space:]]*"\([0-9][0-9A-Za-z.+-]*\)".*}[[:space:]]*$/\1/p'
+}
+
+local_version() {
+  _health="$(curl -q -fs --noproxy '*' --max-time 1 "$LOCAL_URL/api/health")" || return 1
+  daemon_version "$_health"
+}
+
+not_running() {
+  _fix="flesh daemon restart"
+  if [ "$PORT" != 8787 ]; then _fix="FLESH_PORT=$PORT $_fix"; fi
+  die "FLESH v$1 is installed but not running. Run: $_fix"
+}
+
+wait_release() {
+  _until=$(($(date +%s) + 15))
+  while :; do
+    _running="$(local_version || true)"
+    if [ "$_running" = "$1" ]; then return 0; fi
+    if [ "$(date +%s)" -ge "$_until" ]; then break; fi
+    sleep 0.25
+  done
+  warn "Expected v$1 at $LOCAL_URL, got ${_running:-no daemon version}."
+  return 1
+}
+
+# Ignore listeners on other interfaces, including Tailscale Serve on the same port.
+listener_pids() {
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -Fpn 2>/dev/null | awk '
+      /^p/ { pid=substr($0,2) }
+      /^n(127[.]0[.]0[.]1|[*]|0[.]0[.]0[.]0|\[::\]):/ { print pid }'
+  elif command -v ss >/dev/null 2>&1; then
+    ss -H -ltnp "sport = :$PORT" 2>/dev/null | awk '
+      $4 ~ /^(127[.]0[.]0[.]1|[*]|0[.]0[.]0[.]0|\[::\]):/ {
+        if (!/pid=[0-9]+/) print "unknown"
+        while (match($0,/pid=[0-9]+/)) {
+          print substr($0,RSTART+4,RLENGTH-4)
+          $0=substr($0,RSTART+RLENGTH)
+        }
+      }'
+  fi
+}
+
+# Do not match argv, or stop other FLESH instances on this machine.
+clear_listener() {
+  for _pid in $(listener_pids | sort -u); do
+    case "$_pid" in
+      ''|0|1|*[!0-9]*) warn "Port $PORT is busy. The OS hid the listener PID and command."; return 1 ;;
+    esac
+    _uid="$(ps -p "$_pid" -o uid= 2>/dev/null | tr -d ' ')"
+    _exe="$(ps -p "$_pid" -o comm= 2>/dev/null)" || continue
+    if [ -e "/proc/$_pid/exe" ]; then
+      _exe="$(readlink "/proc/$_pid/exe")" || continue
+      _exe=${_exe%" (deleted)"}
+    fi
+    if [ "$_uid" != "$(id -u)" ] || [ "${_exe##*/}" != flesh-daemon ]; then
+      warn "Port $PORT is in use by PID $_pid ($_exe). Left it running."
+      return 1
+    fi
+    listener_pids | grep -qx "$_pid" || continue
+    step "Stopping flesh-daemon on port $PORT (PID $_pid)..."
+    kill -TERM "$_pid" 2>/dev/null || :
+    _tries=0
+    while listener_pids | grep -qx "$_pid"; do
+      if [ "$_tries" -ge 50 ]; then warn "PID $_pid still holds port $PORT."; return 1; fi
+      sleep 0.1
+      _tries=$((_tries + 1))
+    done
+  done
+}
+
+stop_local() {
+  case "$1" in
+    launchd)
+      _job="gui/$(id -u)/sh.flesh.daemon"
+      if _info="$(launchctl print "$_job" 2>/dev/null)"; then
+        _old="$(printf '%s\n' "$_info" | awk '$1=="pid" && $2=="=" {print $3; exit}')"
+        launchctl bootout "$_job" || { warn "launchctl bootout failed."; return 1; }
+        _tries=0
+        while launchctl print "$_job" >/dev/null 2>&1 || { [ -n "$_old" ] && kill -0 "$_old" 2>/dev/null; }; do
+          if [ "$_tries" -ge 100 ]; then warn "Timed out waiting for $_job to stop."; return 1; fi
+          sleep 0.1
+          _tries=$((_tries + 1))
+        done
+      fi ;;
+    systemd)
+      if systemctl --user is-active --quiet flesh-daemon.service; then
+        systemctl --user stop flesh-daemon.service || { warn "systemctl --user stop failed."; return 1; }
+      fi ;;
+  esac
+  clear_listener
+}
+# <<< Local daemon checks
+
+case "$PORT" in ''|*[!0-9]*) die "Invalid port: $PORT" ;; esac
+[ "$PORT" -gt 0 ] && [ "$PORT" -le 65535 ] || die "Invalid port: $PORT"
+LOCAL_URL="http://127.0.0.1:$PORT"
+RUNNING_VER="$(local_version || true)"
+if [ -n "$RUNNING_VER" ]; then
   EXISTING_RUNNING=1
 fi
 if [ -d "$HOME/.config/flesh" ]; then
@@ -995,9 +1101,17 @@ if [ -z "$VER" ]; then
   [ -n "$TAG" ] || die "Could not determine latest release for ${REPO}. Check https://github.com/${REPO}/releases"
   VER="${TAG#v}"
 fi
+VER="${VER#v}"
 TAG="v${VER}"
 ARCHIVE="flesh-${VER}-${TARGET}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+
+MANAGER=direct
+if [ "$OS" = Darwin ] && command -v launchctl >/dev/null 2>&1; then
+  MANAGER=launchd
+elif [ "$OS" = Linux ] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+  MANAGER=systemd
+fi
 
 plan_join() {
   would "POST http://127.0.0.1:${PORT}/api/mesh/join"
@@ -1053,7 +1167,6 @@ print_install_plan() {
     plan_write "icon" "$HOME/.local/share/icons/hicolor/scalable/apps/flesh.svg"
     plan_write "icon" "$HOME/.local/share/icons/hicolor/512x512/apps/flesh.png"
   fi
-  plan_write "version" "$FLESH_HOME/.version"
   if [ "$PRESET_BUSINESS" = "1" ]; then plan_write "Business mode setting" "$SETTINGS_FILE"; fi
   if [ -n "$SERVER_URL" ]; then plan_write "default server ($SERVER_URL)" "$HOME/.config/flesh/desktop.json"; fi
 
@@ -1063,19 +1176,20 @@ print_install_plan() {
   else
     item SKIPPED "Tailscale Serve: tailscale is not installed"
   fi
-  if [ "$OS" = "Darwin" ]; then
+  if [ "$MANAGER" = launchd ]; then
     plan_write "LaunchAgent" "$HOME/Library/LaunchAgents/sh.flesh.daemon.plist"
     would "launchctl bootout gui/$(id -u)/sh.flesh.daemon"
     would "launchctl bootstrap gui/$(id -u) $HOME/Library/LaunchAgents/sh.flesh.daemon.plist"
-  elif command -v systemctl >/dev/null 2>&1; then
+  elif [ "$MANAGER" = systemd ]; then
     plan_write "systemd service" "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/flesh-daemon.service"
     would "systemctl --user daemon-reload"
     would "systemctl --user enable flesh-daemon.service"
     would "systemctl --user restart flesh-daemon.service"
   else
-    item SKIPPED "service: systemd is not available, so start it with: flesh daemon start"
+    would "start flesh-daemon directly on port $PORT (no service manager)"
   fi
-  would "wait up to 15s for GET http://127.0.0.1:${PORT}/api/health"
+  would "wait up to 15s for $LOCAL_URL/api/health to report daemon_version=$VER"
+  plan_write "verified version" "$FLESH_HOME/.version"
   if [ -n "$PAIR_URI" ]; then plan_join; fi
 
   step "Left alone"
@@ -1089,7 +1203,7 @@ print_install_plan() {
 }
 
 # Fast-path: if pairing onto an already-installed, up-to-date, running FLESH daemon, join directly
-if [ -n "$PAIR_URI" ] && [ -z "$REQUESTED_ACTION" ] && [ "$EXISTING_FOUND" = "1" ] && [ "$EXISTING_PARTIAL" = "0" ] && [ "$EXISTING_RUNNING" = "1" ] && [ -n "$EXISTING_VER" ] && [ "$EXISTING_VER" = "$VER" ]; then
+if [ -n "$PAIR_URI" ] && [ "$RUNNING_VER" = "$VER" ] && [ -z "$REQUESTED_ACTION" ] && [ "$EXISTING_FOUND" = "1" ] && [ "$EXISTING_PARTIAL" = "0" ] && [ "$EXISTING_RUNNING" = "1" ] && [ -n "$EXISTING_VER" ] && [ "$EXISTING_VER" = "$VER" ]; then
   if is_dry; then
     dry_header "pair the FLESH ${TAG} that is already running here"
     item SKIPPED "install: ${TAG} is current, so no files would change"
@@ -1238,7 +1352,7 @@ if [ "$OS" = "Darwin" ]; then
     APP_DST="$HOME/Applications/FLESH.app"
   fi
   if [ "$ACTION" = "update" ] || [ "$ACTION" = "reinstall" ]; then
-    pkill -x flesh-desktop >/dev/null 2>&1 || true
+    pkill -u "$(id -u)" -x flesh-desktop >/dev/null 2>&1 || true
   fi
   say "$(gore "Grafting" "Installing") native Metal GPU app to ${APP_DST}..."
   rm -rf "$APP_DST"
@@ -1279,10 +1393,8 @@ if [ "$OS" = "Darwin" ]; then
 </dict>
 </plist>
 EOF
-  UID_NUM="$(id -u)"
-  launchctl bootout "gui/${UID_NUM}/sh.flesh.daemon" >/dev/null 2>&1 || true
-  launchctl bootstrap "gui/${UID_NUM}" "$PLIST" >/dev/null 2>&1 || true
-  good "Started macOS LaunchAgent (sh.flesh.daemon)"
+  DAEMON="$APP_DST/Contents/MacOS/flesh-daemon"
+  WEB_ROOT="$APP_DST/Contents/Resources/web"
 else
   say "$(gore "Grafting" "Installing") FLESH binaries into ${FLESH_HOME} and ${BIN_DIR}..."
   rm -rf "$FLESH_HOME/web"
@@ -1326,7 +1438,9 @@ StartupWMClass=flesh-desktop
 EOF
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
 
-  if command -v systemctl >/dev/null 2>&1; then
+  DAEMON="$FLESH_HOME/bin/flesh-daemon"
+  WEB_ROOT="$FLESH_HOME/web"
+  if [ "$MANAGER" = systemd ]; then
     UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     mkdir -p "$UNIT_DIR"
     USER_NAME="$(id -un 2>/dev/null || basename "$HOME")"
@@ -1347,43 +1461,54 @@ RestartSec=1
 [Install]
 WantedBy=default.target
 EOF
-    systemctl --user daemon-reload >/dev/null 2>&1 || true
-    systemctl --user enable flesh-daemon.service >/dev/null 2>&1 || true
-    systemctl --user restart flesh-daemon.service >/dev/null 2>&1 || true
-    good "Started Linux systemd user service (flesh-daemon.service)"
   fi
 fi
 
-# Record installed version for future update/reinstall detection
-printf '%s\n' "$VER" > "$FLESH_HOME/.version"
+# Keep the last confirmed release in .version. A failed restart must be
+# repairable without downloading anything again, even on a first install.
+printf '%s\n' "$VER" > "$FLESH_HOME/.version.pending"
+if [ "$MANAGER" = systemd ]; then
+  systemctl --user daemon-reload || { warn "systemctl --user daemon-reload failed."; not_running "$VER"; }
+  systemctl --user enable flesh-daemon.service || warn "Could not enable flesh-daemon at login."
+fi
+stop_local "$MANAGER" || not_running "$VER"
+case "$MANAGER" in
+  launchd)
+    launchctl bootstrap "gui/$(id -u)" "$PLIST" || {
+      warn "launchctl bootstrap failed (sh.flesh.daemon)."
+      not_running "$VER"
+    } ;;
+  systemd)
+    systemctl --user restart flesh-daemon.service || {
+      warn "systemctl --user restart flesh-daemon.service failed."
+      not_running "$VER"
+    } ;;
+  direct)
+    nohup "$DAEMON" --port "$PORT" --web-root "$WEB_ROOT" >"$HOME/.cache/flesh/daemon.log" 2>&1 </dev/null & ;;
+esac
 
 # Save remote server preference if requested
 if [ -n "$SERVER_URL" ]; then
   printf '{"server_url":"%s"}\n' "$SERVER_URL" > "$HOME/.config/flesh/desktop.json"
 fi
 
-# Wait for local daemon health and owner.header before attempting mesh join
 spin_start "$(gore 'Waking the heart (flesh-daemon)' 'Waiting for flesh-daemon')"
-DAEMON_UP=0
-i=0
-while [ "$i" -lt 60 ]; do
-  if curl -sf "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1 \
-     && [ -s "$HOME/.config/flesh/mesh/owner.header" ]; then
-    DAEMON_UP=1
-    break
-  fi
-  sleep 0.25
-  i=$((i + 1))
-done
+wait_release "$VER" || not_running "$VER"
 spin_stop
-if [ "$DAEMON_UP" = "1" ]; then
-  good "flesh-daemon online at http://127.0.0.1:${PORT}$(gore ' and beating' '')"
-else
-  warn "flesh-daemon is not answering yet at http://127.0.0.1:${PORT} — check: flesh daemon logs"
-fi
+mv -f "$FLESH_HOME/.version.pending" "$FLESH_HOME/.version"
+case "$MANAGER" in
+  launchd) good "Started macOS LaunchAgent (sh.flesh.daemon)" ;;
+  systemd) good "Started Linux systemd user service (flesh-daemon.service)" ;;
+esac
+good "flesh-daemon $TAG online at $LOCAL_URL$(gore ' and beating' '')"
 
 # Auto-join existing FLESH Ed25519 mesh cluster if pairing URI was passed
 if [ -n "$PAIR_URI" ]; then
+  i=0
+  while [ ! -s "$HOME/.config/flesh/mesh/owner.header" ] && [ "$i" -lt 60 ]; do
+    sleep 0.25
+    i=$((i + 1))
+  done
   say "$(gore "Suturing into" "Joining") FLESH Ed25519 mesh cluster..."
   if [ -s "$HOME/.config/flesh/mesh/owner.header" ] && curl -q -H "@$HOME/.config/flesh/mesh/owner.header" -sfX POST "http://127.0.0.1:${PORT}/api/mesh/join" \
     -H 'Content-Type: application/json' \
@@ -1407,7 +1532,7 @@ dither
 case "$ACTION" in
   update)    good "FLESH updated to ${TAG}!" ;;
   reinstall) good "FLESH ${TAG} reinstalled!" ;;
-  *)         good "FLESH ${TAG} installed!$([ "$DAEMON_UP" != "1" ] || gore ' It lives.' '')" ;;
+  *)         good "FLESH ${TAG} installed!$(gore ' It lives.' '')" ;;
 esac
 if [ "$OS" = "Darwin" ]; then
   summary_line "App:" "${APP_DST}  (open from Spotlight, Dock, or run 'flesh')"

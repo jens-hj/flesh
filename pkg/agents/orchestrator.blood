@@ -2891,50 +2891,6 @@ fn xml_escape(s: str) -> str {
     s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&apos;")
 }
 
-fn format_citations_block(citations: Vec<CitationRef>, prompt: str) -> str {
-    if citations.is_empty() {
-        return ""
-    }
-    let has_inline_ref = for i in 0..citations.len() {
-        if prompt.contains("[${citations[i].id}]") {
-            break true
-        }
-    } else {
-        false
-    }
-    let header = if has_inline_ref {
-        "The user's message references the following exact quoted excerpt(s) from the conversation (matched by [id]):"
-    } else {
-        "The user is replying directly to the following exact quoted excerpt(s) from the conversation:"
-    }
-    let parts: Vec<str> = ["<citations>", header]
-    for i in 0..citations.len() {
-        let c = citations[i].clone()
-        let src = if c.source == "user" { "user_message" } else { "agent_message" }
-        let attrs = if c.context.is_empty() { "" } else { " context=\"${xml_escape(c.context)}\"" }
-        if !c.path.is_empty() {
-            attrs.push(" kind=\"${xml_escape(c.kind)}\" path=\"${xml_escape(c.path)}\" line_start=\"${c.line_start}\" line_end=\"${c.line_end}\" side=\"${xml_escape(c.side)}\" rev=\"${xml_escape(c.rev)}\"")
-        }
-        parts.push("<citation id=\"${xml_escape(c.id)}\" from=\"$src\"$attrs>\n${xml_escape(c.text)}\n</citation>")
-    }
-    parts.push("</citations>")
-    std.text.join(parts, "\n")
-}
-
-pub fn format_citations_log_prefix(citations: Vec<CitationRef>) -> str {
-    if citations.is_empty() {
-        return ""
-    }
-    let lines: Vec<str> = []
-    for i in 0..citations.len() {
-        let c = citations[i].clone()
-        let who = if c.source == "user" { "you" } else { "agent" }
-        let single = c.text.replace("\n", " ")
-        lines.push("> [${c.id} · $who] $single")
-    }
-    "${std.text.join(lines, "\n")}\n"
-}
-
 /// Internal delivery never reinterprets an answer as a directive or logs its contents.
 fn route_followup(mut o: Orchestrator, thread: str, move job: QueuedMessage) {
     if thread.is_empty() || thread.starts_with("main/") { o.message_queue.push(move job) }
@@ -3025,6 +2981,7 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
                     from_id: ""
                     from_handle: "user"
                     mode: if is_q { "queue" } else { "steer" }
+                    citations: req.citations.clone()
                 }, typed_by)
                 match res {
                     // The subagent stops through its own `cancel_gen`; the workspace turn keeps running
@@ -3311,9 +3268,8 @@ pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: 
         if m.from_handle != base.from_handle {
             same_author = false
         }
-        parts.push(m.prompt.trim())
+        parts.push(join_quotes(mut all_cits, std.text.join(parts, sep), m.prompt.trim(), m.citations))
         for ai in 0..m.attachments.len() { all_atts.push(m.attachments[ai].clone()) }
-        for ci in 0..m.citations.len() { all_cits.push(m.citations[ci].clone()) }
     }
     let merged_id = o.next_queue_id
     o.next_queue_id += 1u64
@@ -3527,15 +3483,16 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
         _ => {}
     }
 
+    let cit_block = format_citations_block(job.citations, eff_prompt)
+
     // If this turn steered an interrupted run on an LLM vessel, carry steering context forward.
     if job.mode == "steer" && !job.prev_prompt.is_empty() && kind != AgentKind.Shell && !is_raw_slash {
-        eff_prompt = "[Steering note: the user interrupted the previous in-flight request (\"${job.prev_prompt}\") and is redirecting you now.]\n$eff_prompt"
+        eff_prompt = "[Steering note: the user interrupted the previous in-flight request (\"${mark_earlier_quotes(job.prev_prompt)}\") and is redirecting you now.]\n$eff_prompt"
     }
 
-    // Prepend structured citations so the agent treats this as a direct reply/reference to exact excerpts.
-    if !job.citations.is_empty() && kind != AgentKind.Shell && !is_raw_slash {
-        let cit_block = format_citations_block(job.citations, eff_prompt.clone())
-        eff_prompt = "$cit_block\n\n$eff_prompt"
+    // A slash command has to stay in front
+    if !job.citations.is_empty() && kind != AgentKind.Shell {
+        eff_prompt = if is_raw_slash { join_prompt_blocks(eff_prompt, cit_block) } else { join_prompt_blocks(cit_block, eff_prompt) }
     }
 
     // Append inline attachment metadata / small text excerpts for LLM vessels.
@@ -3674,7 +3631,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
 /// Adds the prompt and its reply to the project's chat history.
 fn record_turn(mut o: Orchestrator, job: QueuedMessage, pid: str, vessel: str, kind: AgentKind, reply: str) {
     let turn = ChatTurn { project_id: pid.clone(), role: "user", agent: vessel.clone(), model: job.model.clone(),
-        text: if job.private_delivery { "[Private reply]" } else { job.prompt.trim() } }
+        text: if job.private_delivery { "[Private reply]" } else { message_with_quotes(job.prompt.trim(), job.citations) } }
     if !turn.text.is_empty() { o.chat_history.push(turn.clone()) }
     if reply.is_empty() { return }
     turn.role = if kind == AgentKind.Shell { "shell" } else { "assistant" }
@@ -3725,7 +3682,7 @@ fn finish_project_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResu
     }
 
     let reply_txt = if !res.stdout.trim().is_empty() {
-        res.stdout.trim()
+        run_reply(res).trim()
     } else if !res.stderr.trim().is_empty() {
         "${res.summary}\n${res.stderr.trim()}"
     } else {
@@ -3744,7 +3701,7 @@ fn finish_project_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResu
     record_save(mut o.logs, "chat state", save_chat_state_disk(o.home_dir, o.chat_history, o.harness_sessions))
 
     let finished_stdout = res.stdout.clone()
-    let finished_exit = if res.stopped_late { -1i32 } else { res.exit_code }
+    let continue_goal = res.ok && !res.stopped_late
     let detected_qs = res.detected_questions.clone()
     let locked = orchestrator_locked_keys(o)
     let liked = orchestrator_liked_keys(o)
@@ -3771,11 +3728,11 @@ fn finish_project_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResu
     // Persistent Goal Mode auto-continuation:
     // If the agent declared `<goal_achieved>...</goal_achieved>`, complete the goal cleanly.
     // Otherwise, if an active persistent goal is still being pursued and the queue is idle
-    // (not paused/stopped by user, not a spawn failure), automatically enqueue the next round!
+    // after a successful round, automatically enqueue the next round!
     if kind != AgentKind.Shell {
         if extract_goal_achieved_summary(finished_stdout) is .Some(note) {
             let _ = orchestrator_complete_goal(mut o, note)
-        } else if !o.queue_paused && !has_queued_work(o, target_pid) && finished_exit != -1i32 {
+        } else if !o.queue_paused && !has_queued_work(o, target_pid) && continue_goal {
             if orchestrator_active_goal(o) is .Some(g) {
                 if g.active && g.status == "pursuing" {
                     if g.iteration < 50u64 {

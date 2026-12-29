@@ -1,0 +1,35 @@
+// A mix of local, connected and offline machines. No live peers or network requests.
+export function machines(count = 9, linked = true) {
+  const peers = Array.from({ length: count }, (_, i) => ({
+    machine_id: 'node-' + i, hostname: 'Machine-' + i + '-Northwest-' + 'W'.repeat(48),
+    endpoint: 'https://node-' + i + '-' + 'remote'.repeat(8) + '.invalid:8989',
+    fingerprint: '0123456789abcdef'.repeat(4), pubkey_b64: '', os_arch: 'macOS / arm64',
+    transport: i ? 'Tailscale' : 'LAN', status: !i ? 'in_use' : i % 2 ? 'offline' : 'standby',
+    version: i ? '0.1.1' : '0.1.2', available_agents: ['Claude Code', 'Codex', 'OpenCode', 'Antigravity'],
+    is_local: !i, links_out: linked && i % 2 === 0 && i < count - 2 ? 1 : 0,
+  }))
+  const links = peers.filter(p => p.links_out).map((p, i) => ({
+    from_id: p.machine_id, to_id: peers[2*i+2].machine_id,
+    active: true, transport: 'Tailscale', access: 'Supervised',
+  }))
+  const { machine_id, hostname, endpoint, fingerprint, pubkey_b64 } = peers[0]
+  return { local: { machine_id, hostname, endpoint, fingerprint, pubkey_b64 },
+    local_enabled: true, active_machine_id: machine_id, peers, links,
+    active_invite_uri: '', active_invite_expires_in_s: 0 }
+}
+
+export function openFleet(page, snapshot, mesh = machines()) {
+  const name = 'Project ' + 'Northern station '.repeat(7)
+  const projects = snapshot.projects.map(p => ({ ...p, name }))
+  page.motion(false)
+  page.send('flesh_apply_snapshot', { ...snapshot, project_name: name, projects })
+  if (!page.send('flesh_apply_mesh_snapshot', mesh)) throw Error('Mesh fixture rejected')
+  page.press('Environments & Fleet')
+}
+
+export function switchTab(page, tab) {
+  const r = page.draw().runs.find(r => r.text === tab)
+  if (!r) throw Error('Missing Fleet tab ' + tab)
+  page.tap(r.x + r.w / 2, r.y + r.h / 2)
+  return page.draw()
+}

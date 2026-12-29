@@ -6,7 +6,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { EV } from '../apps/web/ui-web/abi.js'
-import { boxes, control, openPage } from './page.mjs'
+import { boxes, control, MESH, openPage } from './page.mjs'
 
 const here = file => fileURLToPath(new URL(file, import.meta.url))
 const wasm = readFileSync(process.argv[2] ?? here('../apps/web/surface.wasm'))
@@ -203,6 +203,40 @@ for (const [w, h] of sizes) for (const [order, steps] of Object.entries(orders))
   say(f.runs.some(r => /Not sent: FLESH did not answer/.test(r.text)), 'a message that was not sent gives no reason')
   say(rowsWith(f, TEXT).length >= 1, 'a message that was not sent is gone')
   page.close()
+}
+
+{ // With a quote, and with drafts: the text leaves the composer at Enter, and comes back once when it was not sent
+  const quote = { id: '', source: 'agent', text: 'The first answer', context: '' }, tagged = `${TEXT} [QTE #1]`
+  const shown = `> [QTE #1] agent: The first answer\n${tagged}`
+  for (const fails of [false, true]) {
+    const page = await openPage(wasm, 1300, 860), what = `a quote, ${fails ? 'refused' : 'sent'}`
+    page.send('flesh_apply_snapshot', { ...withLogs(story, live), ...settings }); page.send('flesh_apply_mesh_snapshot', MESH); raw(page); page.draw(); page.draw()
+    put(page, `${TEXT} `); page.send('flesh_add_citation', quote)
+    put(page, `${TEXT} ${page.read('flesh_take_inline_insert')}`) // what the input box does
+    page.sendAt = control(page.draw(), SEND).rect
+    const report = page.read('flesh_drafts_changed')
+    say(JSON.parse(report).changed[0]?.draft.text.trim() === tagged, `${what}: the draft is ${report}`)
+    while (page.read('flesh_pop_outbound')) { /* only what follows */ }
+    enter(page)
+    const eye = watch(page, what, [TEXT]); eye.look(page.frame(), 'after Enter')
+    const rpc = JSON.parse(page.read('flesh_pop_outbound'))
+    say(rpc.sent > 0, `${what}: the request does not name its draft`)
+    say(page.read('flesh_get_prompt') === '', `${what}: the composer still has "${page.read('flesh_get_prompt')}"`)
+    const waits = item(7, tagged, 'steer', { citations: [{ ...quote, id: 'QTE #1' }] })
+    if (fails) {
+      answered(rpc.body_json, 'No')(page); page.exports.flesh_draft_settled(page.handle, rpc.sent, 0); page.draw()
+      say(page.read('flesh_get_prompt').trim() === tagged, `${what}: the text did not come back`)
+      say(!page.draw().controls.some(c => /^Other draft/.test(c.value || c.name)), `${what}: it came back twice`)
+    } else {
+      answered(rpc.body_json)(page); page.exports.flesh_draft_settled(page.handle, rpc.sent, 1)
+      const go = (s, when) => { s(page); for (let i = 0; i < 6; i++) eye.look(page.frame(), when) }
+      const said = [...story, marker(tagged)], over = [...said, ...ended.slice(queued.length)]
+      go(full(withLogs(said, { ...live, queue: [waits] })), 'in the queue')
+      go(delta(withLogs([...over, turn(shown)], {})), 'the new log')
+      go(part(withLogs([...over, turn(shown)], { ...none, turn_id: 3, active_prompt: tagged })), 'running')
+    }
+    page.close()
+  }
 }
 
 { // An agent's page: the same from its own queue and log

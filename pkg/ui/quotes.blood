@@ -1,0 +1,78 @@
+namespace flesh.ui
+
+// Quotes in the composer. Each has a tag such as `[QTE #1]` in the text and a row above it; taking away either takes
+// away the other. A quote whose tag was deleted waits in `dropped_quotes`, so undo brings both back.
+
+/// Puts a reference where the caret is. The web page does that itself; the native field has no caret to ask for.
+pub fn insert_inline_token(mut s: FleshState, tok: str) {
+    if s.native_mode { prompt_append_inline_token(mut s, tok) }
+    else { s.pending_inline_insert = if s.pending_inline_insert.is_empty() { tok.clone() } else { "${s.pending_inline_insert} $tok" } }
+}
+
+/// The chat on screen: the open agent's, else the project's or thread's.
+fn open_chat_log(s: FleshState) -> Vec<str> {
+    if !s.active_subagent_id.is_empty() && flesh.agents.find_agent_idx(s.orch.subagents, s.active_subagent_id) is .Some(i) { return s.orch.subagents[i].logs.clone() }
+    if flesh.a2ui.store_get_surface(s.orch.store, "agent-console") is .Some(surf) { return flesh.a2ui.surface_resolve_str_list(surf, "/agent/logs", []) }
+    []
+}
+
+/// Adds a quote to the message being written and its tag to the text.
+pub fn quote_add(mut s: FleshState, cit: flesh.agents.CitationRef) {
+    let c = flesh.agents.quote_with_origin(cit, open_chat_log(s))
+    if c.id.is_empty() {
+        // Numbers of quotes that are gone are not used again: undo can bring them back
+        let top = std.num.max(s.quote_seq, flesh.agents.highest_quote_tag(prompt_current_text(s)))
+        for q in s.pending_citations { top = std.num.max(top, flesh.agents.quote_number(q.id)) }
+        s.quote_seq = top + 1u64
+        c.id = "${flesh.agents.QUOTE_ID}${s.quote_seq}"
+    }
+    s.status_banner = "Quoted as ${c.id}"
+    insert_inline_token(mut s, flesh.agents.quote_tag(c.id))
+    s.pending_citations.push(move c)
+}
+
+/// Takes a quote and all its tags away.
+fn quote_remove(mut s: FleshState, id: str) {
+    let tok = flesh.agents.quote_tag(id)
+    let before = prompt_current_text(s)
+    for q in s.pending_citations { if q.id == id { s.dropped_quotes.push(q.clone()) } }
+    s.pending_citations = s.pending_citations.filter { q => q.id != id }
+    s.pending_inline_insert = strip_inline_token(s.pending_inline_insert, tok)
+    if before.contains(tok) {
+        prompt_set_programmatic(mut s, strip_inline_token(before, tok))
+        s.prompt_keep_undo = true
+    }
+}
+
+/// Call after the user changed the text: quotes leave with their last tag and return with it. A quote that never had
+/// a tag stays.
+pub fn quotes_follow_text(mut s: FleshState, before: str) {
+    if s.pending_citations.is_empty() && s.dropped_quotes.is_empty() { return }
+    let text = "${prompt_current_text(s)} ${s.pending_inline_insert}"
+    let kept: Vec<flesh.agents.CitationRef> = []
+    let dropped: Vec<flesh.agents.CitationRef> = []
+    for q in s.pending_citations {
+        let tok = flesh.agents.quote_tag(q.id)
+        if before.contains(tok) && !text.contains(tok) { dropped.push(q.clone()) } else { kept.push(q.clone()) }
+    }
+    for q in s.dropped_quotes {
+        if !text.contains(flesh.agents.quote_tag(q.id)) {
+            dropped.push(q.clone())
+            continue
+        }
+        let n = flesh.agents.quote_number(q.id)
+        let next: Vec<flesh.agents.CitationRef> = []
+        let placed = false
+        for k in kept {
+            if !placed && flesh.agents.quote_number(k.id) > n {
+                next.push(q.clone())
+                placed = true
+            }
+            next.push(k.clone())
+        }
+        if !placed { next.push(q.clone()) }
+        kept = move next
+    }
+    s.pending_citations = move kept
+    s.dropped_quotes = move dropped
+}

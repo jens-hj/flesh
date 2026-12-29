@@ -123,7 +123,7 @@ test "an agent's steering messages join too, and its log has them where their tu
         assert after.message_queue.is_empty() && !after.inbox.any { m => !m.delivered && m.body.contains("[Message from @user]") }
         let lines = chat_lines(after.logs, false, [])
         assert lines.slice(lines.len() - 3, lines.len()) == ["half a word", "> [STEER] A", "> [STEER] B"]
-        assert [agent_message_line(ag.message_queue[0].body), agent_message_line(ag.message_queue[1].body)] == ["> [STEER] A", "> [STEER] B"]
+        assert [agent_message_line(ag.message_queue[0]), agent_message_line(ag.message_queue[1])] == ["> [STEER] A", "> [STEER] B"]
         assert node.handle == "worker"
     }
 }
@@ -153,6 +153,39 @@ test "a newer log tells whether the steps on the page still belong to the turn" 
     assert turn_changed(ended, next)
     let acts: Vec<ActivityItem> = [ActivityItem { id: "1", kind: "command", title: "ls", status: "running" }]
     assert unfinished_lines(acts, "text\n{\"updateComponents\":1}") == ["[work] Ran 1 command\n- command ls", "text"]
+}
+
+test "a message with quotes is the same one in the chat, the queue and the log" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/proj"], "/home/tester")
+        let quote = CitationRef { id: "QTE #1", source: "agent", text: "An atomic\nis enough" }
+        let _ = orchestrator_submit_message(mut o, asked("run", "steer"))
+        let .Some(run) = orchestrator_begin_next_job(mut o) else { assert false }
+        let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "Why [QTE #1]?", agent: "claude", mode: "queue", citations: [quote.clone()] })
+        let _ = orchestrator_cancel_active(mut o)
+        orchestrator_finish_job(mut o, run.job, cut_short())
+        // Stopped, then sent again
+        let _ = orchestrator_promote_queued(mut o, o.message_queue[0].id)
+        let line = turn_start_line(o, o.message_queue[0])
+        assert line.contains("An atomic is enough") && times_said(o.logs, [line.clone()], line) == 1
+        assert !chat_lines(o.logs, false, ["Why [QTE #1]?"]).any { l => l.contains("Why") }
+        let .Some(_) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert turn_has_started(o.logs, "Why [QTE #1]?") && times_said(o.logs, [], line) == 1
+        assert chat_lines(o.logs, false, []).filter { l => l.contains("Why") }.len() == 1
+
+        let .Ok(node) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "Long audit", name: "worker" }) else { assert false }
+        let .Some((id, _, _)) = orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787") else { assert false }
+        for text in ["A [QTE #1]", "B [QTE #1]"] { let _ = orchestrator_message_agent(mut o, MessageAgentReq { target: node.id.clone(), message: text.clone(), citations: [quote.clone()] }) }
+        let shown = agent_message_line(o.subagents[0].message_queue[0])
+        assert shown.starts_with("> [STEER] A [QTE #1]\n> [QTE #1] agent: ")
+        assert !chat_lines(o.subagents[0].logs, false, o.subagents[0].message_queue.map { m => m.body.clone() }).any { l => l.contains("[QTE #1]") }
+        orchestrator_finish_subagent_job(mut o, id, cut_short())
+        // Both quotes have the same number, so the second message gets a turn of its own
+        let .Some((_, req, _)) = orchestrator_begin_next_subagent_job(mut o, "http://127.0.0.1:8787") else { assert false }
+        assert req.prompt.contains("An atomic") && req.prompt.ends_with("A [QTE #1]")
+        assert o.subagents[0].message_queue.len() == 1 && o.subagents[0].message_queue[0].mode == "queue"
+        assert chat_lines(o.subagents[0].logs, false, o.subagents[0].message_queue.map { m => m.body.clone() }).filter { l => l.contains("[QTE #1]") } == [shown]
+    }
 }
 
 test "a message sent after a pause starts alone, what the pause held stays queued" {

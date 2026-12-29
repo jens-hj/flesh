@@ -24,6 +24,9 @@ export function boxes({ quads, count, clips }) {
 /** The first control with this text, or whose text matches this pattern. */
 export const control = (frame, name) => frame.controls.find(c => name instanceof RegExp ? name.test(c.name || c.value) : c.name === name || c.value === name)
 
+/** What the page learns about its own machine, which it needs before chats have drafts. */
+export const MESH = { local: { machine_id: 'm1', hostname: 'desk', endpoint: '', fingerprint: '', pubkey_b64: '' }, local_enabled: true, active_machine_id: 'm1', peers: [], links: [], active_invite_uri: '', active_invite_expires_in_s: 0 }
+
 const RIGHT = 1 << 16 // the right button in an event's modifiers
 
 /** Opens FLESH without a browser: sends it events and data, and returns what it draws. */
