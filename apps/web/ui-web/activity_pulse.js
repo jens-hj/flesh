@@ -54,7 +54,7 @@ export function createActivityPulse(under, over) {
         // The browser's font can extend beyond Blood's estimated width.
         ctx.font = getFaceFont(MEDIUM, r.size)
         const left = Math.max(0, Math.floor(r.x * scale))
-        const right = Math.ceil(Math.min(width, r.x + Math.max(r.w, ctx.measureText(r.text).width + 1)) * scale)
+        const right = Math.ceil(Math.min(width, clipped ? x + w : width, r.x + Math.max(r.w, ctx.measureText(r.text).width + 1)) * scale)
         const dpr = scale / uiScale
         if (el.width !== right - left) el.width = right - left
         if (el.height !== bottom - top) el.height = bottom - top

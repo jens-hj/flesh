@@ -9,10 +9,12 @@ import { once } from 'node:events'
 import assert from 'node:assert/strict'
 
 async function exercise() {
+  let phaseCanvas
   let frames = 0, lastToken = '', pulses = 0
   window.__fleshOnStep = () => frames++
   const fill = CanvasRenderingContext2D.prototype.fillText
   CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
+    if (text.startsWith('Long phase')) phaseCanvas = this.canvas
     if (text.startsWith('token')) lastToken = text
     if (text === 'Thinking' && this.canvas.width < 400) pulses++
     return fill.call(this, text, ...args)
@@ -70,6 +72,14 @@ async function exercise() {
   send('flesh_resume', { project_id: 'alpha', raw_chat: true })
   send('flesh_set_clock', { now: 1800000000, offset_min: 0 })
   const moving = await count('chat')
+  send('flesh_apply_event', { type: 'stream_delta', d: { text: '', phase: 'Long phase '.repeat(60), thinking: true } })
+  await frame()
+  await frame()
+  const box = phaseCanvas?.getBoundingClientRect()
+  if (!box || box.height > 25 || box.right >= innerWidth - 10) throw Error('Phase label escaped its row')
+  run(true)
+  await frame()
+  await frame()
   frames = 0
   for (let i = 0; i < 5; i++) {
     for (let n = 0; n < 3; n++) stream('token' + i + n)
