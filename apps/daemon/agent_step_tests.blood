@@ -1,10 +1,23 @@
 namespace flesh.daemon
 
-fn step_frame(kind: str, text: str, last: bool = false) -> flesh.agents.RunMsg {
-    .Frame { text: text.clone(), activities: [flesh.agents.ActivityItem { id: "a1", kind: kind.clone(), title: "secret title", status: "running" }], phase: "", thinking: false, final_frame: last, settled: false }
+fn step_frame(kind: str, text: str, last: bool = false, started: u64 = 100) -> flesh.agents.RunMsg {
+    let tool = if kind == "tool" { "draftbench/measure" } else { "" }
+    let step = flesh.agents.ActivityItem { id: "a1", kind: kind.clone(), title: "secret title", detail: "secret command", status: "running", tool, about: "secret reason", output: "secret output", started_unix: started }
+    .Frame { text: text.clone(), activities: [move step], phase: "", thinking: false, final_frame: last, settled: false }
 }
 
-test "pages with another thread open hear what kind of step an agent is at, once per change" {
+fn step_request(id: str, thread: str) -> flesh.agents.AgentRequest {
+    flesh.agents.AgentRequest { kind: flesh.agents.AgentKind.Claude, cwd: "/", prompt: "", run_id: "run-$id", thread_id: thread.clone(), agent_id: id.clone() }
+}
+
+fn step_client(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>, slot: u64, thread: str, peer: str = "", topics: str = "") -> http.ConnId needs { http.SseHub, flesh.terminal.Sessions, flesh.mesh.Crypto } {
+    let conn = http.ConnId { slot: slot.to_u32(), gen: 1 }
+    std.sync.Shared.with_mutex(cursor,{ mut h => h.clients.push(Subscription { conn, peer: peer.clone(), thread: thread.clone(), topics: topics.clone() }) })
+    subscribe_client(cursor,conn)
+    conn
+}
+
+test "pages with another thread open hear which step an agent is at, once per change, and never what it is about" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.Memory(.{}), flesh.mesh.Crypto.Stub("dev","host",1700000000), flesh.terminal.Sessions.Off } {
         let cursor = std.sync.Shared.new_mutex(CursorState {})
         defer std.sync.Shared.release_mutex(move cursor)
@@ -17,20 +30,54 @@ test "pages with another thread open hear what kind of step an agent is at, once
         subscribe_client(cursor,main)
         subscribe_client(cursor,alerts)
         let _ = http.SseHub.drain_pending()
-        let req = flesh.agents.AgentRequest { kind: flesh.agents.AgentKind.Claude, cwd: "/", prompt: "", run_id: "r1", thread_id: "ag-1", agent_id: "ag-1" }
+        let req = step_request("ag-1","ag-1")
         provide { NoStore, RunEvents(cursor) } {
-            for (kind, text) in [("command","one"), ("command","two"), ("read","three")] { flesh.agents.RunObserver.event(req,step_frame(kind,text)) }
-            flesh.agents.RunObserver.event(req,step_frame("read","four",true))
+            for (kind, text, started) in [("command","one",100u64), ("command","two",100u64), ("command","next",160u64), ("tool","three",170u64)] { flesh.agents.RunObserver.event(req,step_frame(kind,text,false,started)) }
+            flesh.agents.RunObserver.event(req,step_frame("tool","four",true))
             // The main chat is no agent
-            flesh.agents.RunObserver.event(flesh.agents.AgentRequest { kind: flesh.agents.AgentKind.Claude, cwd: "/", prompt: "", run_id: "r2", thread_id: "main/beta" },step_frame("edit","x"))
+            flesh.agents.RunObserver.event(step_request("workspace","main/beta"),step_frame("edit","x"))
         }
         let got: Vec<str> = []
         for d in http.SseHub.drain_pending() {
             assert d.conn == main && d.frame.event == "agent_step" && !d.frame.data.contains("secret")
             let ev = std.json.Cursor.new(std.bytes.of_str(d.frame.data)).field("d")?
-            got.push("${ev.str_or("agent","")?}:${ev.str_or("step","")?}")
+            got.push("${ev.str_or("agent","")?}:${ev.str_or("step","")?}:${ev.str_or("tool","")?}:${ev.i64_or("since",0)?}")
         }
-        assert got == ["ag-1:command", "ag-1:read", "ag-1:"]
+        assert got == ["ag-1:command::100", "ag-1:command::160", "ag-1:tool:draftbench/measure:170", "ag-1:::0"]
         assert std.sync.Shared.with_mutex(cursor,{ h => h.steps.is_empty() })
+    }
+}
+
+test "a page that comes in the middle of a step gets it at once, and only the step of its own thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.Memory(.{}), flesh.mesh.Crypto.Stub("dev","host",1700000000), flesh.terminal.Sessions.Off } {
+        let cursor = std.sync.Shared.new_mutex(CursorState {})
+        defer std.sync.Shared.release_mutex(move cursor)
+        provide { NoStore, RunEvents(cursor) } {
+            flesh.agents.RunObserver.event(step_request("workspace","extra/one"),step_frame("command","one",false,100))
+            flesh.agents.RunObserver.event(step_request("workspace","extra/two"),step_frame("tool","two",false,130))
+            flesh.agents.RunObserver.event(step_request("ag-1","ag-1"),step_frame("command","three",false,140))
+            let _ = http.SseHub.drain_pending()
+            let page = step_client(cursor,1,"extra/one")
+            let got: Vec<str> = []
+            for d in http.SseHub.drain_pending() {
+                assert d.conn == page
+                if d.frame.event == "activity_patch" { assert d.frame.data.contains("\"started_unix\":100") && !d.frame.data.contains("130") }
+                if d.frame.event == "agent_step" { assert d.frame.data.contains("\"since\":140") && !d.frame.data.contains("secret") }
+                got.push(d.frame.event.clone())
+            }
+            assert got == ["hello", "agent_step", "stream_delta", "activity_patch"]
+            // Neither other machines nor pages that only want alerts
+            let _ = step_client(cursor,2,"extra/one","peer-1")
+            let _ = step_client(cursor,3,"","","notify")
+            for d in http.SseHub.drain_pending() { assert d.frame.event == "hello" }
+            // Nothing is left of a run that is over
+            flesh.agents.RunObserver.event(step_request("workspace","extra/one"),step_frame("command","one",true))
+            flesh.agents.RunObserver.event(step_request("ag-1","ag-1"),step_frame("command","three",true))
+            flesh.agents.RunObserver.event(step_request("workspace","extra/two"),.HandedOver { text: "done", work: "", logs: [] })
+            let _ = http.SseHub.drain_pending()
+            let _ = step_client(cursor,4,"extra/two")
+            for d in http.SseHub.drain_pending() { assert d.frame.event == "hello" }
+            assert std.sync.Shared.with_mutex(cursor,{ h => h.steps.is_empty() && h.live.is_empty() })
+        }
     }
 }

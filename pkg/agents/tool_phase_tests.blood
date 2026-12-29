@@ -1,0 +1,207 @@
+namespace flesh.agents
+
+fn json(raw: str) -> flesh.a2ui.JsonVal { try { flesh.a2ui.parse_json_val(raw)? } catch { flesh.a2ui.ParseError { .. } => flesh.a2ui.JsonVal.Null } }
+
+fn said_as(name: str, input: str = "{}") -> str { tool_label(tool_id(name, json(input))) }
+
+test "a tool has a readable name in every spelling" {
+    for (name, want) in [
+        ("mcp__flesh__flesh_message_agent", "Message Agent"), ("flesh.flesh_pr_create", "PR Create"), ("flesh_flesh_list_agents", "List Agents")
+        ("mcp__draftbench__measure", "Measure · draftbench"), ("mcp__github__create_issue", "Create Issue · github"), ("mcp__github__search_code", "Search Code · github")
+        ("mcp__claude_ai_Notes__read_file", "Read File · Notes"), ("mcp__plugin_acme_acme__docs", "Docs · acme"), ("mcp__github__github_star", "Star · github")
+        ("Tool: draftbench/body_list", "Body List · draftbench"), ("measure (draftbench MCP Server)", "Measure · draftbench")
+        ("mcp_draftbench_measure", "Draftbench Measure"), ("draftbench_measure", "Draftbench Measure"), ("CronCreate", "Cron Create"), ("save-memory", "Save Memory")
+        ("ToolSearch", "Loading tools"), ("WebSearch", "Searching the web"), ("google_web_search", "Searching the web"), ("WebFetch", "Reading a web page")
+        ("AskUserQuestion", "Asking you"), ("request_user_input", "Asking you"), ("Task", "Starting an agent"), ("Agent", "Starting an agent"), ("TaskOutput", "Waiting"), ("Skill", "Using a skill")
+        // The general words say as much
+        ("Bash", ""), ("Read", ""), ("Edit", ""), ("Grep", ""), ("TaskCreate", ""), ("", "")
+    ] { assert said_as(name) == want }
+    assert said_as("call_mcp_tool", r#"{"ServerName":"draftbench","ToolName":"measure","Arguments":{"q":"private"}}"#) == "Measure · draftbench"
+    assert said_as("use_mcp_tool", r#"{"server_name":"flesh","tool_name":"flesh_pr_read","arguments":"{\"number\":7}"}"#) == "PR Read"
+}
+
+test "the id of a tool is a name and nothing else" {
+    for name in ["Deploy private demo", "Fetch: https://x.test/?key=s3cret", "login user=s3cret", "a/b/c", "x`y`", "Open /home/s3cret/a.txt", "ünit", "a b (c MCP Server)", "${"long_".repeat(9)}x", "mcp__${"long_".repeat(9)}__x"] {
+        assert tool_id(name, flesh.a2ui.JsonVal.Null) == ""
+    }
+    // A title of one word can still be anything
+    assert titled_tool_id("Deploy") == "" && titled_tool_id("s3cret") == "" && titled_tool_id("mcp__draftbench__measure") == "draftbench/measure"
+    for name in ["mcp__flesh__flesh_pr_create", "mcp__other__run", "Whatever", "Task", "WebFetch", "ToolSearch", "call_mcp_tool", "Skill"] {
+        let id = tool_id(name, json(r#"{"title":"s3cret","label":"s3cret","description":"s3cret","command":"s3cret","url":"s3cret","ToolName":"a s3cret","ServerName":"b"}"#))
+        assert !id.is_empty() && !id.contains("s3cret")
+    }
+    // What another machine sends is checked again
+    for raw in ["a b", "a/b/c", "<b>", "x".repeat(41u64), "a/", "/b"] { assert tool_label(raw) == "" }
+}
+
+test "what a command is for comes from its description, or is the name of its program" {
+    for (command, want) in [
+        ("npm test -- --token s3cret", "npm"), ("cd /srv/site && make all", "make"), ("set -eu; cd /a; /usr/local/bin/cargo build", "cargo")
+        ("TOKEN=s3cret KEY='a s3cret b' ./deploy.sh now", "deploy.sh"), ("env A=1 sudo timeout 60 npm ci", "npm"), ("# note\ncd /a\nnode x.js", "node")
+        ("bash -lc 'cd /a && npm test'", "npm"), ("/bin/zsh -lc \"git status\"", "git")
+        // Nothing but a folder, and then what it printed must not count
+        ("cd /srv/site", ""), ("", ""), ("A=1", "")
+        // Not certain: an option can take a value, and the shell can put anything in
+        ("sudo -u s3cret npm test", ""), ("env -i s3cret", ""), ("timeout -k 5 60 s3cret", ""), ("A=$(cat s3cret here) npm", ""), ("$(s3cret)", ""), ("`s3cret`", "")
+        ("cd \"$(s3cret && s3cret)\" && s3cret", ""), ("bash s3cret.sh", ""), ("bash -c 'bash -c s3cret'", ""), ("curl's s3cret", ""), ("for s3cret in a b", ""), ("cat<s3cret", "")
+        ("A=\\ s3cret", ""), ("'s3cret word' x", "")
+    ] {
+        assert program_name(command) == want
+        assert command_about(json("{}"), command) == want
+    }
+    assert command_about(json(r#"{"description":"Build\nthe site"}"#), "make") == "Build the site"
+    assert command_about(json("{\"description\":\"${"word ".repeat(60)}\"}"), "make").len() < 90u64
+}
+
+fn at_work(kind: str, title: str, status: str = "running", id: str = "c1", about: str = "", tool: str = "", started: u64 = 100) -> ActivityItem {
+    ActivityItem { id: id.clone(), kind: kind.clone(), title: title.clone(), status: status.clone(), about: about.clone(), tool: tool.clone(), started_unix: started }
+}
+
+test "words, icon and time come from the newest step that still runs" {
+    let search = at_work("search", "Search `x`", "running", "a", "", "web_search", 100)
+    let build = at_work("command", "Run `make`", "running", "b", "Build it", "", 140)
+    assert chat_step([search.clone(), build.clone()], "Searching", false, []) == ("Running command · Build it", "command", 140u64)
+    // The search is over: the phase it leaves behind does not name the command
+    let over = search.clone()
+    over.status = "done"
+    assert chat_step([over.clone(), build.clone()], "Searching", false, []) == ("Running command · Build it", "command", 140u64)
+    assert current_step([over.clone(), build.clone()], "Searching", false, false) == StepNow { step: "command", since: 140 }
+    // The command is over, the search goes on with its own time
+    let built = build.clone()
+    built.status = "done"
+    assert chat_step([search.clone(), built.clone()], "Running command", false, []) == ("Searching the web", "search", 100u64)
+    assert current_step([search.clone(), built.clone()], "Running command", false, false) == StepNow { step: "search", tool: "web_search", since: 100 }
+    // Nothing runs: no name and no time are left
+    assert chat_step([over.clone(), built.clone()], "Running command", false, []) == ("Thinking", "thinking", 0u64)
+    let rest = current_step([over, built], "Running command", false, false)
+    assert rest.tool.is_empty() && rest.since == 0u64
+    let thought = at_work("thinking", "Hm", "running", "t", "", "", 170)
+    assert chat_step([thought.clone()], "Thinking", true, []) == ("Thinking", "thinking", 170u64)
+    assert chat_step([], "Responding", false, []) == ("Responding", "thinking", 0u64) && chat_step([], "Using tool", false, []) == ("Using tool", "tool", 0u64)
+    // The state of an older daemon
+    assert chat_step([at_work("command", "Run `make`", "running", "b", "", "", 0)], "Running command", false, []) == ("Running command", "command", 0u64)
+}
+
+test "each step keeps its own start" {
+    let starts: Map<str, u64> = Map.new()
+    let first: Vec<ActivityItem> = [at_work("command", "x", "running", "a", "", "", 0)]
+    stamp_steps(mut starts, mut first, 100)
+    let both: Vec<ActivityItem> = [at_work("command", "x", "running", "a", "", "", 0), at_work("command", "x", "running", "b", "", "", 0), at_work("read", "x", "done", "c", "", "", 0)]
+    stamp_steps(mut starts, mut both, 150)
+    assert first[0].started_unix == 100u64 && both[0].started_unix == 100u64 && both[1].started_unix == 150u64 && both[2].started_unix == 0u64
+}
+
+fn fed(kind: AgentKind, lines: Vec<str>, secret: str = "") -> StreamParserState {
+    let p = stream_parser_new(kind)
+    if !secret.is_empty() { p.secrets = [secret.clone()] }
+    for l in lines { stream_parser_feed_line(mut p, l) }
+    p
+}
+
+fn line_of(p: StreamParserState) -> (str, str) { let l = chat_step(p.activities, p.active_phase, p.is_thinking, []); (l.0, l.1) }
+
+test "every harness names its tool to the open chat, and others only hear the general phase" {
+    let start = r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"mcp__flesh__flesh_message_agent","input":{}}}}"#
+    let input = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"target\":\"@ship\",\"message\":\"hello\"}"}}}"#
+    let stop = r#"{"type":"stream_event","event":{"type":"content_block_stop","index":1}}"#
+    let one = fed(.Claude, [start.clone()])
+    assert line_of(one) == ("Message Agent", "tool") && one.active_phase == "Using tool"
+    let all = fed(.Claude, [start, input, stop])
+    assert line_of(all) == ("Message Agent · @ship", "tool") && all.active_phase == "Using tool"
+    assert current_step(all.activities, all.active_phase, false, false).tool == "flesh/message_agent"
+    for (kind, line, want, phase) in [
+        (AgentKind.Claude, r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":"make","description":"Build the site"}}]}}"#, ("Running command · Build the site", "command"), "Running command")
+        (AgentKind.Codex, r#"{"type":"item.started","item":{"id":"a","type":"mcp_tool_call","server":"draftbench","tool":"measure","arguments":{"q":"x"}}}"#, ("Measure · draftbench", "tool"), "Using tool")
+        (AgentKind.Codex, r#"{"type":"item.started","item":{"id":"a","type":"mcp_tool_call","server":"flesh","tool":"flesh_pr_read","arguments":{"number":7}}}"#, ("PR Read · #7", "tool"), "Using tool")
+        (AgentKind.Codex, r#"{"type":"item.started","item":{"id":"a","type":"mcp_tool_call","server":"a private title","tool":"run it","arguments":{}}}"#, ("Using tool", "tool"), "Using tool")
+        (AgentKind.Codex, r#"{"type":"item.started","item":{"id":"a","type":"web_search","query":"x"}}"#, ("Searching the web", "search"), "Searching")
+        (AgentKind.Codex, r#"{"type":"item.started","item":{"id":"a","type":"command_execution","command":"bash -lc 'npm test --key x'"}}"#, ("Running command · npm", "command"), "Running command")
+        (AgentKind.Antigravity, r#"{"event":"tool_call","id":"a","name":"mcp_flesh_flesh_pr_read","input":{"number":12}}"#, ("PR Read · #12", "tool"), "Using tool")
+        (AgentKind.Antigravity, r#"{"event":"tool_call","id":"a","input":{}}"#, ("Using tool", "tool"), "Using tool")
+        (AgentKind.OpenCode, r#"{"type":"tool_use","part":{"tool":"draftbench_measure","callID":"a","state":{"status":"running","input":{}}}}"#, ("Draftbench Measure", "tool"), "Using tool")
+    ] {
+        let p = fed(kind, [line.clone()])
+        assert line_of(p) == want && p.active_phase == phase
+    }
+}
+
+test "ACP names the tool, but never shows its title as one" {
+    for (first, want, id) in [
+        (r#""title":"flesh_message_agent (flesh MCP Server)","kind":"other","rawInput":{"target":"@ship"}"#, "Message Agent · @ship", "flesh/message_agent")
+        (r#""title":"mcp__draftbench__measure","kind":"other""#, "Measure · draftbench", "draftbench/measure")
+        (r#""title":"Look for private","kind":"think","_meta":{"claudeCode":{"toolName":"Task"}}"#, "Starting an agent", "Task")
+        (r#""title":"Deploy private demo","kind":"other""#, "Using tool", "")
+        (r#""title":"rm -rf private","kind":"execute""#, "Running command", "")
+        (r#""title":"x","kind":"execute","rawInput":{"command":"make private","description":"Build it"}"#, "Running command · Build it", "")
+        (r#""kind":"other""#, "Using tool", "")
+    ] {
+        let t = acp_prompting("full-access")
+        for u in ["{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c1\",\"status\":\"pending\",$first}", r#"{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"in_progress"}"#] {
+            let _ = acp_talk(mut t, ["{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":$u}}"])
+        }
+        assert line_of(t.parser).0 == want
+        assert current_step(t.parser.activities, t.parser.active_phase, false, false).tool == id && !t.parser.active_phase.contains("private")
+    }
+}
+
+fn codex_command(kind: str, command: str, out: str) -> str { "{\"type\":\"item.$kind\",\"item\":{\"id\":\"a\",\"type\":\"command_execution\",\"command\":\"$command\",\"aggregated_output\":\"$out\"}}" }
+
+test "a running command shows the end of its output, also when the command is long" {
+    let lines: Vec<str> = []
+    for n in 1u64..=50u64 { lines.push("line $n") }
+    let many = std.text.join(lines, "\\n")
+    let long = "make ${"target ".repeat(600)}"
+    let p = fed(.Codex, [codex_command("started", long, ""), codex_command("updated", long, many)])
+    let a = p.activities[0].clone()
+    assert a.output.starts_with("line 31\n") && a.output.ends_with("line 50") && a.detail.starts_with("$ make target") && !a.detail.contains("line")
+    stream_parser_feed_line(mut p, codex_command("completed", "make", many))
+    assert p.activities[0].output.is_empty() && p.activities[0].detail.starts_with("$ make\n\nline 1\n")
+    let open = fed(.OpenCode, [r#"{"type":"tool_use","part":{"tool":"bash","callID":"a","state":{"status":"running","input":{"command":"make"},"output":"half way"}}}"#])
+    assert open.activities[0].output == "half way" && open.activities[0].detail == "$ make"
+    // The folder is all there is to the command, and its output is not a part of it
+    let only = fed(.Codex, [codex_command("started", "cd /srv/site", "s3cret line")])
+    assert only.activities[0].about == ""
+}
+
+test "a secret at the place of a cut leaves nothing behind" {
+    let key = "k3y-w1th-16chars"
+    // The tail begins 1600 bytes before the end, in the middle of the key
+    let out = "$key${"a".repeat(1592u64)}"
+    let shown: Vec<str> = []
+    for a in fed(.Codex, [codex_command("started", "make", out)], key.clone()).activities { shown.push(a.output.clone()) }
+    for a in fed(.OpenCode, ["{\"type\":\"tool_use\",\"part\":{\"tool\":\"bash\",\"callID\":\"a\",\"state\":{\"status\":\"running\",\"input\":{\"command\":\"make\"},\"output\":\"$out\"}}}"], key.clone()).activities { shown.push(a.output.clone()) }
+    // A title ends after 64 bytes, a description after 80, a detail after 2400
+    for n in [50u64, 56u64, 70u64, 2390u64] {
+        let text = "${"b".repeat(n)}$key"
+        for l in [codex_command("started", text, ""), codex_command("completed", text, text)] { for a in fed(.Codex, [l.clone()], key.clone()).activities { shown.push("${a.title}|${a.detail}|${a.about}") } }
+        for name in ["Bash", "Grep", "Whatever", "mcp__flesh__flesh_pr_create"] {
+            let p = fed(.Claude, ["{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"$name\",\"input\":{\"command\":\"$text\",\"description\":\"$text\",\"pattern\":\"$text\",\"title\":\"$text\"}}]}}"], key.clone())
+            shown.push("${p.activities[0].title}|${p.activities[0].detail}|${p.activities[0].about}")
+        }
+        let thought = fed(.Claude, ["{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"${"c".repeat(130u64)}$key\"}]}}"], key.clone())
+        shown.push(thought.activities[0].title.clone())
+    }
+    assert shown.len() == 30u64
+    for text in shown { assert !text.contains("k3y") && !text.contains("chars") && !text.contains("w1th") }
+}
+
+test "readers without the chat learn the tool and nothing about the step" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/proj"], "")
+        let node = AgentNode { id: "ag-1", handle: "a", title: "a", project_id: "", project_path: "", status: "running" }
+        o.subagents.push(move node)
+        let p = fed(.Claude, [r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"mcp__flesh__flesh_pr_create","input":{"title":"s3cret title"}},{"type":"tool_use","id":"u","name":"Bash","input":{"command":"make s3cret","description":"s3cret reason"}}]}}"#])
+        publish_cli_stream(mut o, "ag-1", p, "", false, false)
+        let full = std.json.encode(orchestrator_snapshot(o).subagents)
+        assert full.contains("s3cret reason")
+        let snap = mesh_snapshot(o)
+        let slim = std.json.encode(snap.subagents)
+        assert !slim.contains("s3cret") && snap.subagents[0].active_phase == "Running command" && snap.subagents[0].active_tool == ""
+        p.activities[1].status = "done"
+        publish_cli_stream(mut o, "ag-1", p, "", false, false)
+        let after = mesh_snapshot(o).subagents[0].clone()
+        assert after.active_tool == "flesh/pr_create" && !std.json.encode(after).contains("s3cret")
+        finish_subagent_activity(mut o.subagents[0])
+        assert o.subagents[0].active_tool.is_empty() && o.subagents[0].step_since == 0u64
+    }
+}
