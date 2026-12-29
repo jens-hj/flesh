@@ -131,6 +131,7 @@ fn bootstrap(c: DbCommand, state: std.sync.Shared<std.sync.Mutex<flesh.agents.Or
             snap.active_agent = t.harness
             snap.active_model = t.model
             snap.live_stream_text = ""
+            snap.finishing = snap.is_running && (sql"SELECT final_text<>'' FROM runs WHERE thread_id=$id AND status='running' ORDER BY rowid DESC LIMIT 1".scalar_opt<bool>()? ?? false)
             snap.active_prompt = ""
             snap.live_activities = []
             snap.queue = []
@@ -224,13 +225,24 @@ layer RunEvents(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>): flesh.age
                 delta.event = "activity_patch"
                 delta.data = "{\"pid\":$pid}"
             }
-            .Frame { text, activities, phase, thinking, final_frame } => {
+            .Frame { text, activities, phase, thinking, final_frame, settled } => {
                 if final_frame { std.sync.Shared.with_mutex(cursor,{ mut h => let _ = h.pids.remove(req.run_id) }) }
                 delta.event = "stream_delta"
-                delta.data = "{\"text\":${std.json.encode(text)},\"replace\":true,\"phase\":${std.json.encode(phase)},\"thinking\":$thinking}"
+                delta.data = "{\"text\":${std.json.encode(text)},\"replace\":true,\"phase\":${std.json.encode(phase)},\"thinking\":$thinking,\"finishing\":$settled}"
                 publish_delta(epoch,delta,db_now(),true)
                 delta.event = "activity_patch"
                 delta.data = "{\"activities\":${std.json.encode(activities)}}"
+            }
+            .HandedOver { text, work, logs } => {
+                // The page shows it from this event. Saving it comes second, since a busy disk can take seconds.
+                if !logs.is_empty() {
+                    delta.event = "reply"
+                    delta.data = "{\"logs\":${std.json.encode(logs)}}"
+                    publish_delta(epoch,delta,db_now(),true)
+                }
+                let finish = flesh.store.RunFinish { status: "running", final_text: text.clone(), activities_json: work.clone(), ended_at: 0 }
+                let _ = Store.call(DbCommand { op: "reply", event: if logs.is_empty() { "thread_update" } else { "a2ui_delta" }, thread: req.thread_id.clone(), run: req.run_id.clone(), finish: .Some(finish) })
+                return
             }
             .Ask(_) | .Withdraw(_) => {
                 let _ = Store.call(DbCommand { op: "sync", event: "prompt_event", thread: req.thread_id.clone(), run: req.run_id.clone() })

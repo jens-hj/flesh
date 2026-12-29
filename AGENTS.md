@@ -113,6 +113,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   - Whoever typed a queued message can change it until it is sent (`typed_by`, `pkg/ui/queue_edit.blood`); messages from agents and schedules cannot be changed. The text moves into the composer and keeps its place in the queue.
   - Queue routes take `?thread=`. Without it they mean the project's main chat, so an extra thread must always name itself (`remote_thread_endpoint`).
   - The chat holds the conversation. Notes about queueing, attaching, scheduling and settings stay out of it (`is_page_note`).
+  - A complete reply goes into the chat at once (`hand_over`, `RunMsg.HandedOver`, the page event `reply`), before the harness reports its result, before the checkpoint and before it is saved. The run stays busy until its result: steering, the queue, goals and workspace changes wait for that. Whatever comes after a reply is a new part.
   - Never run CLI agents synchronously while holding the `Orchestrator` mutex in HTTP handlers — route through the background worker (`orchestrator_submit_message` + `wakeup` sink).
 - **Inline Attachments:** Paperclip picker, window drag-and-drop, and clipboard `paste` upload to `POST /api/attachments/upload` (base64 decoded natively, sanitized filename, 8 MB limit, saved to `~/.cache/flesh/attachments/`). Allow attachment-only sends.
   - Attached images show a thumbnail in their chip. Clicking it grows the picture inside the composer (`ui-web/attachments.js` draws it, `zoom_step` animates it). No lightbox.
@@ -135,8 +136,8 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
 - **One line of text:** A `v.text_box(.Fill, .Hug)` paints one line but takes the height of the wrapped text. Use `flesh_cut_line` for one line and `flesh_wrapped_text` for several.
 - **Composer placeholder:** The page finds the composer by its placeholder. A new one must match `isPromptLabel` in `md_editor.js`, or the input box disappears.
 - **Open pages after an update:** `ui-web/fresh.js` reloads an open page once after the daemon restarts with new files, but only when nothing is typed or half finished. State that a reload would lose belongs in `resume_point`.
-- **Text clipping:** `v.text(...)` hugs `OutlineText` width. Inside cards, columns, metrics, and rails, prefer `v.text_box(key, text, .Fill, .Hug, style)`. `apps/web/ui-web/render.js` also fits browser font metrics to `r.w`.
 - **Last event of a burst:** WebKit (the desktop app) keeps the last bytes of an event stream until more arrive, so `Nudged` (`apps/daemon/nudge.blood`) sends an empty `nudge` frame after each burst. Send every event through `http.SseHub`, which has that built in.
+- **Text clipping:** `v.text(...)` hugs `OutlineText` width. Inside cards, columns, metrics, and rails, prefer `v.text_box(key, text, .Fill, .Hug, style)`. `apps/web/ui-web/render.js` also fits browser font metrics to `r.w`.
 - **Inline Markdown widths:** The toolkit cannot measure browser fonts, so the page sends its real glyph widths (`textAdvances` in `render.js`, `md_text_width` in `markdown.blood`). Keep both character lists the same.
 - **Icon-only buttons:** Never call `v.label(...)` inside `flesh_icon_button` — `v.label` paints visible body text! Use `v.describe(0u8, a11y_label)` for accessibility metadata instead.
 - **`on_input` vs. `on_click`:** `v.on_click` goes *inside* the container block; `v.on_input` attaches to the **just-closed** node and must be called *immediately after* the container's closing `}`.

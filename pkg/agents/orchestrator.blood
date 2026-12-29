@@ -31,6 +31,8 @@ pub struct WorkspaceSnapshot {
     pub active_prompt: str = ""
     pub is_thinking: bool = false
     pub active_phase: str = ""
+    /// The chat shows the whole reply, the run has not ended yet
+    pub finishing: bool = false
     pub live_stream_text: str = ""
     pub live_activities: Vec<ActivityItem> = []
     pub queue_paused: bool = false
@@ -223,6 +225,8 @@ pub struct Orchestrator {
     pub active_prompt: str = ""
     pub is_thinking: bool = false
     pub active_phase: str = ""
+    /// The chat shows the whole reply, the run has not ended yet
+    pub finishing: bool = false
     pub live_stream_text: str = ""
     pub live_activities: Vec<ActivityItem> = []
     pub queue_paused: bool = false
@@ -3534,6 +3538,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     o.active_prompt = if job.private_delivery { "[Private reply]" } else { job.prompt.clone() }
     o.live_activities = []
     o.live_stream_text = ""
+    o.finishing = false
     o.is_thinking = kind != AgentKind.Shell
     o.active_phase = if kind == AgentKind.Shell { "Running command" } else { "Thinking" }
 
@@ -3635,6 +3640,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
         else { orchestrator_active_profile(o).id }
     o.active_job_project_id = ""
     o.active_prompt = ""
+    o.finishing = false
     let .Some(idx) = project_index(o, target_pid) else {
         o.is_running = false
         o.active_prompt = ""
@@ -3647,6 +3653,17 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
     let prev = enter_project(mut o, idx)
     finish_project_job(mut o, job, res, def, kind, vessel, target_pid)
     leave_project(mut o, move prev)
+}
+
+/// Adds the prompt and its reply to the project's chat history.
+fn record_turn(mut o: Orchestrator, job: QueuedMessage, pid: str, vessel: str, kind: AgentKind, reply: str) {
+    let turn = ChatTurn { project_id: pid.clone(), role: "user", agent: vessel.clone(), model: job.model.clone(),
+        text: if job.private_delivery { "[Private reply]" } else { job.prompt.trim() } }
+    if !turn.text.is_empty() { o.chat_history.push(turn.clone()) }
+    if reply.is_empty() { return }
+    turn.role = if kind == AgentKind.Shell { "shell" } else { "assistant" }
+    turn.text = reply.clone()
+    o.chat_history.push(move turn)
 }
 
 fn finish_project_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResult,
@@ -3662,7 +3679,12 @@ fn finish_project_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResu
                 o.live_activities[i].status = "done"
             }
         }
-        if !res.work.is_empty() { o.logs.push(res.work.clone()) }
+        if res.handed > 0 {
+            record_turn(mut o, job, target_pid, vessel, kind, res.stdout[0..res.handed].trim())
+            record_save(mut o.logs, "chat state", save_chat_state_disk(o.home_dir, o.chat_history, o.harness_sessions))
+        }
+        let work = unseen_work(res)
+        if !work.is_empty() { o.logs.push(work) }
         o.logs.push("[$vessel] Interrupted (${if o.queue_paused { "stopped" } else { "steered" }})")
         if o.queue_paused || o.message_queue.is_empty() {
             o.is_running = false
@@ -3684,17 +3706,6 @@ fn finish_project_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResu
         }
     }
 
-    // Record user prompt + assistant/shell reply into canonical project chat history
-    let user_txt = if job.private_delivery { "[Private reply]" } else { job.prompt.trim() }
-    if !user_txt.is_empty() {
-        o.chat_history.push(ChatTurn {
-            project_id: target_pid.clone()
-            role: "user"
-            agent: vessel.clone()
-            model: job.model.clone()
-            text: user_txt
-        })
-    }
     let reply_txt = if !res.stdout.trim().is_empty() {
         res.stdout.trim()
     } else if !res.stderr.trim().is_empty() {
@@ -3702,15 +3713,7 @@ fn finish_project_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResu
     } else {
         res.summary.clone()
     }
-    if !reply_txt.is_empty() {
-        o.chat_history.push(ChatTurn {
-            project_id: target_pid.clone()
-            role: if kind == AgentKind.Shell { "shell" } else { "assistant" }
-            agent: vessel.clone()
-            model: job.model.clone()
-            text: reply_txt
-        })
-    }
+    record_turn(mut o, job, target_pid, vessel, kind, reply_txt)
     if kind != AgentKind.Shell && !job.isolated_session {
         let p_turns = project_chat_turn_count(o.chat_history, target_pid)
         if !res.session_id.is_empty() {
@@ -3723,7 +3726,7 @@ fn finish_project_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResu
     record_save(mut o.logs, "chat state", save_chat_state_disk(o.home_dir, o.chat_history, o.harness_sessions))
 
     let finished_stdout = res.stdout.clone()
-    let finished_exit = res.exit_code
+    let finished_exit = if res.stopped_late { -1i32 } else { res.exit_code }
     let detected_qs = res.detected_questions.clone()
     let locked = orchestrator_locked_keys(o)
     let liked = orchestrator_liked_keys(o)
@@ -3876,6 +3879,7 @@ pub fn orchestrator_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
         active_prompt: if visible { o.active_prompt.clone() } else { "" }
         is_thinking: o.is_thinking
         active_phase: o.active_phase.clone()
+        finishing: o.finishing && visible
         live_stream_text: if visible { o.live_stream_text.clone() } else { "" }
         live_activities: if visible { o.live_activities.clone() } else { [] }
         queue_paused: o.queue_paused
