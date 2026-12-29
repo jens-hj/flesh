@@ -21,6 +21,7 @@ jobs:
   build-wasm:
     name: Build WebGPU/Canvas2D WASM Surface
     runs-on: ubuntu-24.04
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v7
 
@@ -61,6 +62,7 @@ jobs:
     name: macOS Apple Silicon (Metal GPU App + Daemon)
     needs: [build-wasm]
     runs-on: [self-hosted, macOS, ARM64, flesh-mac]
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
@@ -153,6 +155,7 @@ jobs:
   build-linux-x86_64:
     name: Linux x86_64 (Desktop + Daemon + Web)
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
@@ -183,18 +186,55 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
-      - name: Test, Check, and Build Linux Daemon & WASM UI
+      - name: Fetch packages and check Linux sources
+        timeout-minutes: 5
+        run: |
+          blood pkg fetch
+          blood check
+
+      - name: Test Linux packages and daemon in bounded groups
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          export BLOOD_NO_VERDICT_CACHE=1
+          check_tests() {
+            local expected=$1
+            test "$expected" -gt 0
+            shift
+            echo "Testing $expected cases in $*"
+            timeout -k 15s 5m blood test "$@" 2>&1 | tee "$RUNNER_TEMP/test.log"
+            grep -qF "picked=$expected executed=$expected passed=$expected failed=0 skipped=0 refused=0" "$RUNNER_TEMP/test.log"
+          }
+          # One compiler invocation for all packages can consume nearly 15 GiB.
+          for package in pkg/telemetry pkg/terminal pkg/gitops pkg/store pkg/a2ui pkg/project pkg/agents pkg/mesh pkg/discover; do
+            count=$(awk '/^[[:space:]]*test "/ {n++} END {print n+0}' "$package"/*.blood)
+            check_tests "$count" "$package"
+          done
+          mapfile -t names < <(sed -n 's/^test "\(.*\)" {.*/\1/p' apps/daemon/*.blood)
+          count=$(awk '/^[[:space:]]*test "/ {n++} END {print n+0}' apps/daemon/*.blood)
+          test "${#names[@]}" -eq "$count"
+          for ((i=0; i<count; i+=size)); do
+            size=6
+            # The large fixtures in cases 31–36 need smaller batches.
+            if ((i == 30 || i == 33)); then size=3; fi
+            group=("${names[@]:i:size}")
+            args=()
+            for name in "${group[@]}"; do args+=(-k "$name"); done
+            check_tests "${#group[@]}" apps/daemon "${args[@]}"
+          done
+
+      - name: Build Linux daemon and verify version
+        timeout-minutes: 10
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          set -euo pipefail
           mkdir -p dist-linux
-          blood pkg fetch
-          blood check
-          blood test pkg/telemetry pkg/terminal pkg/gitops pkg/store pkg/a2ui pkg/project pkg/agents pkg/mesh pkg/discover apps/daemon
           blood build flesh.daemon.main -o dist-linux/flesh-daemon
           test "$(dist-linux/flesh-daemon --version)" = "flesh-daemon ${RELEASE_TAG#v}"
-          blood build flesh.web --emit cdylib --target wasm32-unknown-unknown -o apps/web/surface.wasm
+
+      - name: Build Linux web bundle
+        timeout-minutes: 5
+        run: blood build flesh.web --emit cdylib --target wasm32-unknown-unknown -o apps/web/surface.wasm
 
       - name: Try the native Blood Linux desktop first
         id: desktop
@@ -252,6 +292,7 @@ jobs:
     name: Windows x86_64 (Direct3D 12 App + Daemon + Web)
     needs: [build-wasm]
     runs-on: windows-2022
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
@@ -352,6 +393,7 @@ jobs:
     name: Publish GitHub Release
     needs: [build-macos-arm64, build-linux-x86_64, build-windows-x86_64]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v8
         with:
