@@ -1385,7 +1385,8 @@ export async function start(opts = {}) {
   let uiScale = 1
   // Real elements over the canvas are laid out at their real size: a scale() would blur their text in WebKitGTK
   const applyAccessScale = () => {
-    surface.style.setProperty?.('--ui-scale', String(uiScale))
+    // On the root, because notifications, the drop overlay and enlarged pictures lie outside the surface
+    document.documentElement?.style?.setProperty?.('--ui-scale', String(uiScale))
     if (lastFrame) mdPrompt?.sync(lastFrame, uiScale)
   }
 
