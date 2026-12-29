@@ -605,6 +605,9 @@ pub struct FleshState {
     pub threads: Vec<ThreadSummary> = []
     pub active_thread_id: str = ""
     pub show_new_thread_for: str = ""
+    /// The form for a new thread: how far it is open, and the project it was open for while it folds away
+    pub new_thread_t: f32 = 0.0
+    pub new_thread_last: str = ""
     pub new_thread_title_field: ui.TextField = ui.TextField {}
     pub new_thread_worktree: bool = false
     // Split panes (Workspace | Chat | Diff | File | Terminal)
@@ -690,7 +693,7 @@ fn anim_ease_panel(t: f32, opening: bool) -> f32 {
 /// - `from_bottom = true` rises upward from the composer and slides back down on close.
 /// - `from_bottom = false` unfolds downward from a top bar / search bar.
 /// At rest (`opening && t >= 0.994`), renders unclipped at natural `.Hug` height.
-priv fn flesh_anim_reveal(
+fn flesh_anim_reveal(
     mut v: ui.View<Msg>,
     key: str,
     anim_t: f32,
@@ -3532,7 +3535,7 @@ fn draw_project_browser(s: FleshState, mut v: ui.View<Msg>, th: Theme, prefix: s
                 let (sub_total, sub_run) = flesh.agents.project_subagent_counts(agents, p.path)
                 let mark = project_status_mark(s, p.id)
                 // The mark stands as far from the edge as in the thread rows below, so the tree lines meet it
-                let card_st = v.style(ui.Style { pad: ui.Insets { left: 7.0, right: 10.0, top: 8.0, bottom: 8.0 }, ..v.lookup_style(item_st) })
+                let card_st = v.style(ui.Style { pad: ui.Insets { left: 7.0, right: 7.0, top: 8.0, bottom: 8.0 }, ..v.lookup_style(item_st) })
                 v.col_ix(i, ui.Box { gap: 4.0 }) { mut v =>
                     let pcfg = flesh.agents.orchestrator_project_config_for(s.orch, p.clone())
                     let lcnt = pcfg.links.len()
@@ -3546,10 +3549,11 @@ fn draw_project_browser(s: FleshState, mut v: ui.View<Msg>, th: Theme, prefix: s
                     v.row("pcard", ui.Box { align: .Center, gap: 5.0, style: card_st }) { mut v =>
                         v.on_click(Msg.SelectProject(idx_copy))
                         v.describe(0u8, "${status_described(p.name, mark)}, $link_sub")
+                        let card_id = v.scope_id()
                         flesh_status_mark(mut v, th, "mark", mark, s.marks_move)
-                        v.col("info", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        v.col("info", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
                             v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
-                                v.text_box("name", p.name, .Fill, .Hug, body_st)
+                                flesh_cut_line(mut v, "name", p.name, 18.0f32, body_st)
                                 v.row("badges", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                                     if is_arch {
                                         flesh_badge(mut v, th, "arch", "ARCH", "muted")
@@ -3570,22 +3574,29 @@ fn draw_project_browser(s: FleshState, mut v: ui.View<Msg>, th: Theme, prefix: s
                                             Msg.ToggleTreeExpand(proj_key.clone()),
                                         )
                                     }
-                                    if is_mobile {
-                                        flesh_icon_button(
-                                            mut v,
-                                            th,
-                                            "pmore",
-                                            "more",
-                                            "Project menu",
-                                            s.ctx_menu_open && s.ctx_menu_idx == idx_copy,
-                                            "ghost",
-                                            24.0,
-                                            Msg.OpenProjectMenu { idx: idx_copy, x: 195i64, y: 300i64 },
-                                        )
-                                    }
                                 }
                             }
-                            v.text_box("path", link_sub, .Fill, .Hug, muted_st)
+                            flesh_cut_line(mut v, "path", link_sub, 15.0f32, muted_st)
+                        }
+                        if is_mobile {
+                            flesh_icon_button(
+                                mut v,
+                                th,
+                                "pmore",
+                                "more",
+                                "Project menu",
+                                s.ctx_menu_open && s.ctx_menu_idx == idx_copy,
+                                "ghost",
+                                24.0,
+                                Msg.OpenProjectMenu { idx: idx_copy, x: 195i64, y: 300i64 },
+                            )
+                        }
+                        // The only way to add a thread, so the open project always shows it
+                        if is_open || (!is_arch && (is_mobile || v.hover_within(card_id))) {
+                            new_thread_button(mut v, th, s, p)
+                        } else if has_subs {
+                            // Keeps the chevron where it is when the button comes
+                            v.rect("th_add_room", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0) })
                         }
                     }
                     let proj_rad_open = s.ctx_menu_open || s.sub_ctx_open
@@ -3623,6 +3634,8 @@ fn draw_project_browser(s: FleshState, mut v: ui.View<Msg>, th: Theme, prefix: s
                     })
                     if is_open && !s.show_settings && !s.show_fleet {
                         draw_project_threads(s, mut v, th, agents, p.clone(), prefix.clone(), is_mobile)
+                    } else {
+                        draw_new_thread(s, mut v, th, p)
                     }
                     if has_subs && is_exp {
                         let roots = flesh.agents.project_agent_ids(agents, p.path)
@@ -8784,9 +8797,12 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         }
         Msg.ToggleNewThread(pid) => {
             if s.show_new_thread_for == pid || pid.is_empty() {
+                s.new_thread_last = s.show_new_thread_for.clone()
                 s.show_new_thread_for = ""
                 s.new_thread_title_field.set("")
             } else {
+                if s.new_thread_last != pid { s.new_thread_t = 0.0f32 }
+                s.new_thread_last = pid.clone()
                 s.show_new_thread_for = pid
                 s.new_thread_title_field.set("")
             }
@@ -8800,6 +8816,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         Msg.SubmitNewThread(pid) => {
             let ttl = s.new_thread_title_field.value.trim()
             let iso = if s.new_thread_worktree { "worktree" } else { "shared" }
+            s.new_thread_last = pid.clone()
             s.show_new_thread_for = ""
             s.new_thread_title_field.set("")
             s.status_banner = "Creating $iso thread${if !ttl.is_empty() { " '$ttl'" } else { "" }} in $pid..."

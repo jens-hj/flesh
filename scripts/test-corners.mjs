@@ -114,6 +114,8 @@ const status = (settings = {}) => (p, w) => {
   p.motion(1)
   if (slots() < 3) throw Error('Running marks have no slot to move in')
   p.motion(0)
+  if (w < 780) return
+  p.press('New thread in alpha')
 }
 screens.push(['every status, 1300 px', 1300, 860, status()], ['every status, Business', 1300, 860, status({ no_gore: true })], ['every status, phone', 400, 820, status()])
 let bad = 0, checked = 0

@@ -1,0 +1,78 @@
+#!/usr/bin/env node
+// Draws the sidebar without a browser and checks the open project's card and its threads:
+//   node scripts/test-sidebar.mjs [surface.wasm]
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { control, openPage } from './page.mjs'
+
+const here = file => fileURLToPath(new URL(file, import.meta.url))
+const wasm = readFileSync(process.argv[2] ?? here('../apps/web/surface.wasm'))
+const snapshot = JSON.parse(readFileSync(here('fixtures/corners.json'), 'utf8'))
+let bad = 0, checked = 0
+const say = (ok, text) => { checked++; if (!ok) { bad++; console.log('✖', text) } }
+
+const project = (id, name) => ({ ...snapshot.projects[0], id, name, path: `/home/me/${id}`, managed_root: `/home/me/.flesh/projects/${id}`, links: [] })
+const thread = (id, project_id, title, more) => ({ id, project_id, title, status: 'idle', created_at: 1, last_activity_at: 1, ...more })
+const LONG = 'A project whose name is far too long to fit beside the button'
+const threads = [thread('p1', 'alpha', 'Pinned', { pinned: true }), thread('main/alpha', 'alpha', 'Main'), thread('t1', 'alpha', 'Deploy')]
+
+for (const [w, h] of [[1300, 860], [400, 820]]) for (const name of ['alpha', LONG]) {
+  const page = await openPage(wasm, w, h), what = `${w}×${h}, ${name.slice(0, 9)}`, phone = w < 780
+  const show = status => {
+    page.send('flesh_apply_snapshot', { ...snapshot, queue: [], schedules: [], is_running: false, projects: [project('alpha', name), project('beta', 'beta')] })
+    page.send('flesh_apply_threads', { threads: threads.map((t, i) => i === 1 ? { ...t, status } : t) })
+  }
+  const sent = () => { const out = []; for (let k = 0; k < 40; k++) { const m = page.read('flesh_pop_outbound'); if (!m) break; out.push(m) } return out }
+  const middle = c => c.rect[1] + c.rect[3] / 2
+  show('idle')
+  if (phone) page.press('Open menu')
+  let f = page.draw()
+  const add = control(f, `New thread in ${name}`), card = control(f, new RegExp(`^${name}, `, 'i')), row = t => control(page.draw(), new RegExp(`^${t}, `))
+  say(add, `${what}: no button for a new thread`)
+  say(!f.runs.some(r => /^THREADS/.test(r.text)), `${what}: a title row stands above the threads`)
+  if (!add || !card) { say(card, `${what}: no card`); page.close(); continue }
+  say(Math.abs(middle(add) - middle(card)) <= 1, `${what}: the button is ${middle(add) - middle(card)} px off the middle of the card`)
+  say(card.rect[0] + card.rect[2] - add.rect[0] - add.rect[2] === 7, `${what}: the button ends ${card.rect[0] + card.rect[2] - add.rect[0] - add.rect[2]} px before the card`)
+  const label = f.runs.find(r => r.y > card.rect[1] && r.y < middle(card) && name.startsWith(r.text.slice(0, 5)))
+  say(label && Math.min(label.x + label.w, label.clip?.[0] + label.clip?.[2] || Infinity) <= add.rect[0], `${what}: the name runs under the button`)
+
+  // The threads belong to the card above them, not to the next one
+  const first = row('Pinned'), last = row('Deploy'), next = control(f, /^beta, /i)
+  const above = first.rect[1] - card.rect[1] - card.rect[3], below = next.rect[1] - last.rect[1] - last.rect[3]
+  say(above >= 0 && above * 2 <= below, `${what}: ${above} px to the card, ${below} px to the next project`)
+
+  // A new state moves nothing
+  show('running')
+  const moved = control(page.draw(), `New thread in ${name}`)
+  say(moved && moved.rect.join() === add.rect.join(), `${what}: the button moved with the status`)
+  show('idle')
+
+  // Another project shows its button to the pointer, a phone always
+  const other = () => control(page.draw(), 'New thread in beta')
+  say(!!other() === phone, `${what}: the closed project ${phone ? 'has no' : 'has a'} button`)
+  if (!phone) { page.hover(/^beta, /i); say(other(), `${what}: no button on the project under the pointer`) }
+
+  // Only the button: the form opens where the thread will be, and the card is not pressed
+  sent(); page.press(`New thread in ${name}`)
+  const form = control(page.draw(), 'Create'), pinned = row('Pinned'), main = row('Main')
+  say(form && form.rect[1] > pinned.rect[1] && form.rect[1] < main.rect[1], `${what}: the form is not between the pinned and the other threads`)
+  say(!sent().some(m => /select|activate/i.test(m)), `${what}: the button also pressed the card`)
+  if (form) {
+    page.press('Create')
+    const made = sent().filter(m => m.includes('/api/threads/create'))
+    say(made.length === 1 && made[0].includes('alpha'), `${what}: ${made.length} threads made`)
+    say(!control(page.draw(), 'Create'), `${what}: the form stayed open`)
+  }
+  page.press(`New thread in ${name}`); page.press(`New thread in ${name}`)
+  say(!control(page.draw(), 'Create'), `${what}: a second press does not fold the form`)
+
+  // In a project that is not open
+  if (!phone) page.hover(/^beta, /i)
+  page.press('New thread in beta')
+  const below2 = control(page.draw(), 'Create')
+  say(below2 && below2.rect[1] > control(page.draw(), /^beta, /i).rect[1], `${what}: no form under the closed project`)
+  if (below2) { sent(); page.press('Create'); say(sent().some(m => m.includes('/api/threads/create') && m.includes('beta')), `${what}: no thread made in the closed project`) }
+  page.close()
+}
+console.log(bad ? `${bad} of ${checked} checks failed` : `ok: ${checked} checks, threads follow their project's card`)
+process.exit(bad ? 1 : 0)
