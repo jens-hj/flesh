@@ -4,6 +4,8 @@ namespace flesh.web
 struct OutboundRpc {
     endpoint: str
     body_json: str
+    /// The draft this message was, or 0
+    sent: u64 = 0
 }
 
 struct WebApp {
@@ -33,7 +35,7 @@ fn thread_scoped_endpoint(base: str, s: flesh.ui.FleshState) -> str {
 }
 
 fn push_outbound(mut app: WebApp, endpoint: str, body_json: str) {
-    let rpc = OutboundRpc { endpoint: endpoint.clone(), body_json: body_json.clone() }
+    let rpc = OutboundRpc { endpoint: endpoint.clone(), body_json: body_json.clone(), sent: flesh.ui.draft_sent_with(mut app.state, endpoint) }
     app.outbound.push(std.json.encode(rpc))
     if flesh.ui.remote_is_settings_rpc(endpoint) {
         app.settings_queued += 1u64
@@ -152,6 +154,7 @@ fn draw_web_app(app: WebApp, mut v: ui.View<flesh.ui.Msg>) {
 }
 
 fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<flesh.ui.Msg>) -> ui.Cmds<flesh.ui.Msg> {
+    flesh.ui.drafts_follow(mut app.state)
     if flesh.ui.provider_rpc(mut app.state, msg) is .Some(rpc) {
         push_outbound(mut app, rpc.endpoint, rpc.body_json)
     }
@@ -714,7 +717,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                 if !app.state.active_subagent_id.is_empty() && (!prompt.is_empty() || !app.state.pending_citations.is_empty()) {
                     let tgt = app.state.active_subagent_id.clone()
                     let cits = app.state.pending_citations.clone()
-                    flesh.ui.composer_clear(mut app.state)
+                    flesh.ui.draft_send(mut app.state)
                     push_outbound(mut app, "/api/agents/message", std.json.encode(flesh.agents.MessageAgentReq {
                         target: tgt
                         message: prompt
@@ -730,7 +733,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                 }
                 let atts = app.state.pending_attachments.clone()
                 let cits = app.state.pending_citations.clone()
-                flesh.ui.composer_clear(mut app.state)
+                flesh.ui.draft_send(mut app.state)
                 app.state.show_agent_picker = false
                 app.state.show_model_picker = false
                 app.state.chat_pinned_bottom = true
@@ -766,7 +769,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                 if !app.state.active_subagent_id.is_empty() && (!prompt.is_empty() || !app.state.pending_citations.is_empty()) {
                     let tgt = app.state.active_subagent_id.clone()
                     let cits = app.state.pending_citations.clone()
-                    flesh.ui.composer_clear(mut app.state)
+                    flesh.ui.draft_send(mut app.state)
                     push_outbound(mut app, "/api/agents/message", std.json.encode(flesh.agents.MessageAgentReq {
                         target: tgt
                         message: prompt
@@ -779,7 +782,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                 }
                 let atts = app.state.pending_attachments.clone()
                 let cits = app.state.pending_citations.clone()
-                flesh.ui.composer_clear(mut app.state)
+                flesh.ui.draft_send(mut app.state)
                 app.state.show_agent_picker = false
                 app.state.show_model_picker = false
                 if prompt == "/settings" && atts.is_empty() && cits.is_empty() {
@@ -1491,6 +1494,7 @@ pub fn close_surface(handle: u64) {
 /// Rebuilds the frame. Uses invalidate + EV_TICK, not a synthetic key: any EV_KEY clears `pointer_focus`,
 /// which paints the last-clicked row as keyboard-focused (a stuck hover highlight).
 fn redraw_after_step(mut sess: WebSession, now_ns: u64) -> ui.web.FrameHeader {
+    flesh.ui.drafts_follow(mut sess.app.state)
     sess.surface.win.invalidate()
     sess.surface.step_with(
         mut sess.app,
@@ -1963,6 +1967,7 @@ pub fn flesh_apply_mesh_snapshot(handle: u64, data: [u8]) -> u32 {
     let ok = try {
         let msnap = std.json.decode_bytes<flesh.mesh.Snapshot>(data)?
         sess.app.state.mesh = move msnap
+        sess.app.state.drafts.ready = true
         if !sess.app.state.mesh.active_invite_uri.is_empty() {
             sess.app.state.show_pair_panel = true
         }
@@ -2098,16 +2103,19 @@ pub fn flesh_apply_sync_field(handle: u64, data: [u8]) -> u32 {
     ok
 }
 
+@derive(std.Json)
+struct UploadTarget {
+    /// The chat that was open when the upload began
+    chat: str = ""
+}
+
 @export("flesh_add_attachment")
 pub fn flesh_add_attachment(handle: u64, data: [u8]) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     let ok = try {
         let att = std.json.decode_bytes<flesh.agents.AttachmentRef>(data)?
-        let name = att.name.clone()
-        let tok = flesh.ui.attachment_inline_token(att)
-        sess.app.state.pending_attachments.push(move att)
-        flesh.ui.insert_inline_token(mut sess.app.state, tok)
-        sess.app.state.status_banner = "Attached $name inline (${sess.app.state.pending_attachments.len()} ready)"
+        let to = std.json.decode_bytes<UploadTarget>(data)?
+        flesh.ui.draft_attach(mut sess.app.state, to.chat, att)
         sess.app.dirty = true
         1u32
     } catch { std.json.Bad { .. } => 0u32 }
@@ -2180,7 +2188,10 @@ pub fn flesh_set_prompt(handle: u64, data: [u8], height_px: u32) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     let txt = std.text.from_utf8_lossy(data)
     let h = if height_px < 38u32 { 38.0f32 } else if height_px > 220u32 { 220.0f32 } else { height_px.to_f32() }
+    flesh.ui.drafts_follow(mut sess.app.state)
     let before = flesh.ui.prompt_current_text(sess.app.state)
+    // The other field counts while this one is empty, and would bring back a text that was put in earlier
+    if txt.is_empty() { sess.app.state.prompt_field.set("") }
     sess.app.state.prompt_text = move txt
     flesh.ui.quotes_follow_text(mut sess.app.state, before)
     sess.app.state.prompt_height = h
@@ -2196,16 +2207,19 @@ pub fn flesh_set_prompt(handle: u64, data: [u8], height_px: u32) -> u32 {
 @export("flesh_get_prompt_rev")
 pub fn flesh_get_prompt_rev(handle: u64) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    flesh.ui.drafts_follow(mut sess.app.state)
     let rev = sess.app.state.prompt_rev.to_u32()
     std.hot.box_put(handle, move sess)
     rev
 }
 
 /// 1 when the page should make the last change to the text as an edit of its own, so that undo takes it back.
+/// 2 when it came by itself, so the field must not take the keyboard focus.
 @export("flesh_prompt_keeps_undo")
 pub fn flesh_prompt_keeps_undo(handle: u64) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
-    let keep = if sess.app.state.prompt_keep_undo { 1u32 } else { 0u32 }
+    let st = sess.app.state
+    let keep = if st.prompt_keep_undo { 1u32 } else if st.drafts.quiet_rev == st.prompt_rev { 2u32 } else { 0u32 }
     std.hot.box_put(handle, move sess)
     keep
 }
@@ -2362,6 +2376,7 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
     if apill_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
     if flesh.ui.feedback_step(mut sess.app.state, dt) { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
     if flesh.ui.templates_step(mut sess.app.state, dt) { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+    if flesh.ui.drafts_step(mut sess.app.state, dt) { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
     if flesh.ui.schedule_step(mut sess.app.state, dt) { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
     if flesh.ui.zoom_step(mut sess.app.state, dt) { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
 
@@ -2883,6 +2898,12 @@ pub fn flesh_pop_outbound(handle: u64, mut out: [u8]) -> u32 {
         return 0u32
     }
     let first = sess.app.outbound[0].clone()
+    // A long message needs a larger buffer. It stays here until the page has one.
+    if first.len() > out.len() {
+        let n = first.len().to_u32()
+        std.hot.box_put(handle, move sess)
+        return n
+    }
     let next: Vec<str> = []
     for i in 1..sess.app.outbound.len() {
         next.push(sess.app.outbound[i].clone())
@@ -3118,6 +3139,62 @@ pub fn flesh_queue_edit_failed(handle: u64, data: [u8]) -> u32 {
     sess.app.dirty = true
     std.hot.box_put(handle, move sess)
     1u32
+}
+
+/// What was typed since the last call, for every chat, as JSON. With too small a buffer nothing counts as read.
+@export("flesh_drafts_changed")
+pub fn flesh_drafts_changed(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    flesh.ui.drafts_follow(mut sess.app.state)
+    let report = flesh.ui.drafts_changed(sess.app.state)
+    let json = std.json.encode(report)
+    if json.len() <= out.len() { flesh.ui.drafts_reported(mut sess.app.state, report) }
+    std.hot.box_put(handle, move sess)
+    copy_str_to_out(json, mut out)
+}
+
+/// A draft from the machine that runs the chat. The page only calls this when nobody types in the field.
+@export("flesh_draft_arrived")
+pub fn flesh_draft_arrived(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let got = (try std.json.decode_bytes<flesh.ui.DraftArrival>(data)).ok()
+    if got is .Some(a) {
+        flesh.ui.drafts_follow(mut sess.app.state)
+        flesh.ui.drafts_arrive(mut sess.app.state, a)
+        sess.app.dirty = true
+    }
+    std.hot.box_put(handle, move sess)
+    if got.is_some() { 1u32 } else { 0u32 }
+}
+
+@export("flesh_draft_marks")
+pub fn flesh_draft_marks(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    if (try std.json.decode_bytes<Vec<str>>(data)).ok() is .Some(marks) {
+        sess.app.state.drafts.marks = marks
+        sess.app.dirty = true
+    }
+    std.hot.box_put(handle, move sess)
+    1u32
+}
+
+/// The text of a message on its way, as JSON.
+@export("flesh_draft_sent")
+pub fn flesh_draft_sent(handle: u64, id: u32, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let json = if flesh.ui.draft_sent(sess.app.state, id.to_u64()) is .Some(d) { std.json.encode(flesh.ui.DraftChange { key: d.key, draft: d.draft }) } else { "" }
+    std.hot.box_put(handle, move sess)
+    copy_str_to_out(json, mut out)
+}
+
+/// Whether that message arrived. If not, says where its text went: 1 into the composer, 2 beside it.
+@export("flesh_draft_settled")
+pub fn flesh_draft_settled(handle: u64, id: u32, ok: u32) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let where = flesh.ui.draft_settled(mut sess.app.state, id.to_u64(), ok == 1u32)
+    if where != 0u32 { sess.app.dirty = true }
+    std.hot.box_put(handle, move sess)
+    where
 }
 
 /// Why the daemon did not do what was asked in the template library.
