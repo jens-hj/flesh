@@ -41,21 +41,68 @@ fn thread_info(t: flesh.store.Thread) -> flesh.store.Thread {
     out
 }
 
-fn list_threads(c: DbCommand, now: i64) -> DbReply needs { sql.Db } fails { sql.Error } {
+@derive(sql.Row)
+struct ThreadRowId { id: str }
+
+/// What a thread does and what goes on below it (`work.blood`). `state` is `status` with open questions and waiting work.
+@derive(std.Json)
+struct ThreadWork {
+    state: str = ""
+    /// "queued" or "paused" for a main thread whose next message waits
+    queue_state: str = ""
+    agents_working: u64 = 0
+    agents_queued: u64 = 0
+    agents_waiting_for_user: u64 = 0
+}
+
+fn work_of(t: flesh.store.Thread, state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> ThreadWork needs { sql.Db } fails { sql.Error } {
+    let ids = sql"SELECT id FROM threads WHERE project_id=${t.project_id} AND kind='main'".query_as<ThreadRowId>()?.map { r => r.id.clone() }
+    let path = sql"SELECT path FROM projects WHERE id=${t.project_id}".scalar_opt<str>()? ?? ""
+    std.sync.Shared.with_mutex(state,{ o =>
+        let w = ThreadWork {}
+        let below = if t.kind=="agent" {
+            if flesh.agents.find_agent_idx(o.subagents,t.id) is .Some(i) { w.state = flesh.agents.agent_state(o.user_prompts,o.subagents[i]) }
+            flesh.agents.work_below_agent(o.subagents,o.user_prompts,t.id)
+        } else {
+            let is_main = t.id.starts_with("main/")
+            if is_main && t.status!="running" { w.queue_state = flesh.agents.main_queue_state(o,t.project_id) }
+            w.state = flesh.agents.thread_state(o.user_prompts,t.id,t.status)
+            if w.state!="waiting" && !w.queue_state.is_empty() { w.state = w.queue_state.clone() }
+            flesh.agents.work_below(o.subagents,o.user_prompts,flesh.agents.thread_agent_ids(o.subagents,path,t.id,ids,is_main))
+        }
+        if w.state.is_empty() { w.state = t.status.clone() }
+        w.agents_working = below.working
+        w.agents_queued = below.queued
+        w.agents_waiting_for_user = below.asking
+        w
+    })
+}
+
+fn work_goes_on(w: ThreadWork) -> bool { w.agents_working+w.agents_queued+w.agents_waiting_for_user>0 }
+
+/// A thread for clients, with what `work_of` says about it.
+fn thread_json(t: flesh.store.Thread, w: ThreadWork) -> str {
+    let a = std.json.encode(thread_info(t))
+    let b = std.json.encode(w)
+    "${a[0..a.len()-1]},${b[1..b.len()]}"
+}
+
+fn list_threads(c: DbCommand, now: i64, state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply needs { sql.Db } fails { sql.Error } {
     let a = c.args
     let project = if c.scope_id.is_empty() { arg(a,"project_id") } else { c.scope_id.clone() }
     let status = arg(a,"status")
     let q = arg(a,"q")
-    let rows = sql"SELECT * FROM threads WHERE ($project='' OR project_id=$project) AND ($status='' OR status=$status) AND ($q='' OR instr(lower(title),lower($q))>0 OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id=threads.id AND instr(lower(m.text),lower($q))>0)) ORDER BY pinned DESC,last_activity_at DESC,id".query_as<flesh.store.Thread>()?
-    let threads: Vec<flesh.store.Thread> = []
+    let rows = sql"SELECT * FROM threads WHERE ($project='' OR project_id=$project) AND ($q='' OR instr(lower(title),lower($q))>0 OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id=threads.id AND instr(lower(m.text),lower($q))>0)) ORDER BY pinned DESC,last_activity_at DESC,id".query_as<flesh.store.Thread>()?
+    let threads: Vec<str> = []
     for t in rows {
         if flesh.agents.permission_rank(t.permission_ceiling)>flesh.agents.permission_rank(c.ceiling) { continue }
         if flag_matches(a,"settled",t.settled_at.is_some()) && flag_matches(a,"archived",t.archived_at.is_some())
             && flag_matches(a,"snoozed",(t.snoozed_until ?? 0) > now) {
-            threads.push(thread_info(t))
+            let w = work_of(t,state)?
+            if status.is_empty() || t.status==status || w.state==status { threads.push(thread_json(t,w)) }
         }
     }
-    DbReply { json: "{\"threads\":${std.json.encode(threads)}}" }
+    DbReply { json: "{\"threads\":[${std.text.join(threads,",")}]}" }
 }
 
 fn read_messages(a: flesh.a2ui.JsonVal, t: flesh.store.Thread) -> DbReply needs { sql.Db } fails { sql.Error } {
@@ -81,11 +128,11 @@ fn thread_result(t: flesh.store.Thread) -> DbReply {
     DbReply { json: "{\"thread\":${std.json.encode(thread_info(t))}}", thread: t.id.clone(), event: "thread_update" }
 }
 
-fn thread_command(c: DbCommand, now: i64) -> DbReply needs { sql.Db, std.sys.Random } fails { sql.Error } {
+fn thread_command(c: DbCommand, now: i64, state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let a = c.args
     let title = arg(a,"title").trim()
     let route = c.route
-    if route == ROUTE_THREADS { return list_threads(c,now)? }
+    if route == ROUTE_THREADS { return list_threads(c,now,state)? }
     if route == ROUTE_THREAD_CREATE {
         let project = if c.scope_id.is_empty() { arg(a,"project_id") } else { c.scope_id.clone() }
         let .Some(p) = flesh.store.Project.find(project)? else { return db_error(404,"unknown project") }
@@ -139,6 +186,8 @@ fn thread_command(c: DbCommand, now: i64) -> DbReply needs { sql.Db, std.sys.Ran
             "unsnooze" => flesh.store.snooze(id,.None)?
             "settle" => {
                 if t.status=="running" || t.status=="queued" { return db_error(409,"thread busy") }
+                // Done means that the agents below are done too
+                if work_goes_on(work_of(t,state)?) { return db_error(409,"agents of this thread are not done") }
                 flesh.store.settle(id,now)?
             }
             "unsettle" => { let _ = sql"UPDATE threads SET settled_at=NULL,status=CASE WHEN status='settled' THEN 'idle' ELSE status END WHERE id=$id".exec()? }

@@ -35,6 +35,8 @@ struct TaskWire {
     summary: str = ""
     command: str = ""
     details: str = ""
+    /// What the agents it started there are doing
+    below: flesh.agents.WorkBelow = flesh.agents.WorkBelow {}
 }
 
 fn task_event_status(prev: i64,next: i64) -> u16 {
@@ -45,7 +47,8 @@ fn task_snapshot(o: flesh.agents.Orchestrator,row: RemoteTask) -> Option<TaskWir
     let i = flesh.agents.find_agent_idx(o.subagents,row.agent) ?? return .None
     let n = o.subagents[i]
     let w = TaskWire { task_id: row.id.clone(),status: n.status.clone(),summary: n.result_summary.clone(),details: flesh.agents.truncate_str_safe(n.result_details,131072) }
-    if !n.message_queue.is_empty() { w.status = "queued" }
+    if n.status!="running" && !n.message_queue.is_empty() { w.status = "queued" }
+    w.below = flesh.agents.work_below_agent(o.subagents,o.user_prompts,n.id)
     for p in o.user_prompts {
         if p.agent_id==n.id && p.status=="pending" && p.kind=="approval" && p.source!="mcp_update" {
             w.status = "waiting"
@@ -71,7 +74,9 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         return DbReply { json: "{\"tasks\":${std.json.encode(rows)}}" }
     }
     if op=="remote_poll" {
-        let rows = sql"SELECT * FROM remote_tasks WHERE direction='in' AND state NOT IN ('failed','settled','archived','canceled')".query_as<RemoteTask>()?
+        // An agent can be done before those it started. The other machine hears about them until they are done too.
+        let none = "\"below\":${std.json.encode(flesh.agents.WorkBelow {})}"
+        let rows = sql"SELECT * FROM remote_tasks WHERE direction='in' AND (state NOT IN ('failed','settled','archived','canceled') OR state='archived' AND instr(detail,'\"below\":')>0 AND instr(detail,$none)=0)".query_as<RemoteTask>()?
         for row in rows {
             let w = std.sync.Shared.with_mutex(state,{ o => task_snapshot(o,row) }) ?? continue
             let detail = std.json.encode(w)
@@ -159,6 +164,8 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         let _ = sql"UPDATE remote_tasks SET seq=${w.seq},state=${w.status},detail=${w.summary},updated=$now WHERE id=$id".exec()?
         std.sync.Shared.with_mutex(state,{ mut o =>
             if flesh.agents.find_agent_idx(o.subagents,row.agent) is .Some(i) {
+                if w.status!="running" { o.subagents[i].started_unix = 0 } else if o.subagents[i].started_unix==0 { o.subagents[i].started_unix = (now/1000).to_u64() }
+                o.subagents[i].below = w.below
                 if w.status=="archived" && row.state!="archived" {
                     let _ = flesh.agents.orchestrator_return_result(mut o,flesh.agents.ReturnResultReq {
                         agent_id: row.agent.clone(),summary: w.summary.clone(),details: w.details.clone() })
