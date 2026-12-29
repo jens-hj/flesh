@@ -34,7 +34,7 @@ fn control_actions() -> Vec<ControlAction> {
         act("projects.configure","/api/projects/settings","change","project_id, name?, root_override? (full access)"),
         act("projects.settings","/api/projects/settings-override","change","project_id, settings: same keys as settings.update, or null to use the global ones (full access)"),
         own("settings.read","","read","project_id?"),
-        act("settings.update","/api/settings","change","only the keys to change, e.g. theme_mode, no_gore, body_font, mono_font, ui_scale_pct, show_event_logs. Keys that do not concern looks need full access. See settings.read"),
+        act("settings.update","/api/settings","change","Only changed keys. theme_mode and ui_scale_pct apply to the last focused window on this daemon, or its legacy defaults if no window has registered. Other settings stay shared. Non-appearance keys need full access. See settings.read"),
         act("model.select","/api/model/select","full","agent, model, effort?"),
         act("agent.select","/api/agent/select","full","agent"),
         act("models.refresh","/api/models/refresh","change"),
@@ -245,7 +245,7 @@ fn control_request(auth: OwnerAuth, path: str, args: flesh.a2ui.JsonVal) -> Opti
 
 /// Turns what the agent sent into the body the route expects.
 fn control_args(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
-    name: str,args: flesh.a2ui.JsonVal) -> Result<flesh.a2ui.JsonVal,str> needs { std.sys.Fs, flesh.mesh.Crypto, http.Client } {
+    name: str,args: flesh.a2ui.JsonVal,local_display: bool) -> Result<flesh.a2ui.JsonVal,str> needs { std.sys.Fs, flesh.mesh.Crypto, http.Client } {
     let out = args.clone()
     if name=="projects.add" {
         if !has_key(out,"items") {
@@ -282,6 +282,7 @@ fn control_args(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>
         }
         let base = std.sync.Shared.with_mutex(state,{ o => if pid.is_empty() { o.settings.clone() } else { flesh.agents.orchestrator_effective_settings(o,pid) } })
         let next = match flesh.agents.patch_settings(base,patch) { .Ok(s) => s, .Err(e) => return .Err(e) }
+        if local_display { flesh.agents.preserve_device(mut next,base) }
         let whole = flesh.a2ui.parse_json_val(std.json.encode(next)) ?? return .Err("Invalid settings")
         return .Ok(if pid.is_empty() { whole } else { flesh.a2ui.json_obj_set(move out,"settings",move whole) })
     }
@@ -296,6 +297,7 @@ fn control_args(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>
                 base = std.json.decode<flesh.agents.HarnessSettings>(view.settings_json) ?? return .Err("Could not read that machine's settings")
             }
             let patch = flesh.a2ui.json_get_path(args,"/settings") ?? return .Err("settings is required")
+            if patch is .Obj(keys) && (keys.any { f => flesh.agents.device_field(f.key) }) { return .Err("Use settings.update for this device") }
             base = match flesh.agents.patch_settings(base,patch) { .Ok(s) => s, .Err(e) => return .Err(e) }
         }
         return .Ok(flesh.a2ui.json_obj_set(move out,"settings_json",.Str(std.json.encode(base))))
@@ -451,13 +453,21 @@ fn control_tool(
         }
     }
 
+    let display = false
+    let shared = false
+    if action.name=="settings.update" && args is .Obj(keys) {
+        for f in keys {
+            if flesh.agents.device_field(f.key) { display = true } else { shared = true }
+        }
+    }
+    let target = if display { std.sync.Shared.with_mutex(state,{ o => o.focused_window.clone() }) } else { "" }
     let result: Result<str,str> = if action.own {
         let scope_of = caller.clone()
         if !scoped { scope_of.project_id = arg(args,"project_id") }
         if action.name.starts_with("components.") { component_tool(state,mesh,scope_of.project_id,action.name,args,flesh.agents.permission_rank(mode)>=flesh.agents.permission_rank("full-access")) } else {
         control_own(state,wakeup,scope_of,action.name,args,flesh.mesh.Crypto.now_unix_sec()) }
     } else {
-        let body = match control_args(state,mesh,action.name,args) { .Ok(v) => v, .Err(e) => return mcp_tool_text_result(id,e,true) }
+        let body = match control_args(state,mesh,action.name,args,!target.is_empty()) { .Ok(v) => v, .Err(e) => return mcp_tool_text_result(id,e,true) }
         if (action.path.starts_with("/api/a2ui/") || action.name=="ui.live_start") && scoped && arg(body,"thread_id").is_empty() {
             // Without a thread the route means the project on the user's screen, which may be another one
             if !caller.thread_id.is_empty() && !caller.thread_id.starts_with("main/") {
@@ -466,11 +476,14 @@ fn control_tool(
                 return mcp_tool_text_result(id,"The user has another project open. Pass thread_id",true)
             }
         }
-        let .Some(request) = control_request(auth,action.path,body) else { return mcp_tool_text_result(id,"Invalid id",true) }
-        let reply = dispatch(fleet,gate,base_env,cursor,state,mesh,cancel_gen,wakeup,web_root,auth,request)
-        let text = control_body(reply)
-        if reply.status>=400 { .Err("${action.name} failed (${reply.status}): $text") } else { control_reply(action.name,text,home) }
+        if !target.is_empty() && !shared { .Ok("Sent to the last focused window") } else {
+            let .Some(request) = control_request(auth,action.path,body) else { return mcp_tool_text_result(id,"Invalid id",true) }
+            let reply = dispatch(fleet,gate,base_env,cursor,state,mesh,cancel_gen,wakeup,web_root,auth,request)
+            let text = control_body(reply)
+            if reply.status>=400 { .Err("${action.name} failed (${reply.status}): $text") } else { control_reply(action.name,text,home) }
+        }
     }
+    if result.is_ok() && !target.is_empty() { send_device_change(state,cursor,target,args) }
     if result.is_ok() && scoped && !control_changes_nothing(action) && !(action.name=="feedback.auto" && !has_key(args,"on")) {
         let now = flesh.mesh.Crypto.now_unix_sec()
         let detail = control_detail(action,args)
