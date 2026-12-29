@@ -21,7 +21,7 @@ fn ask_as_agent(mut o: Orchestrator, req: ComponentReq, now_unix: u64) -> Result
 
 fn refused(r: Result<ComponentDone, str>, why: str) -> bool { if r is .Err(e) { e.contains(why) } else { false } }
 
-fn said(r: Result<ComponentDone, str>, what: str) -> bool { if r is .Ok(d) { d.text.contains(what) } else { false } }
+fn says(r: Result<ComponentDone, str>, what: str) -> bool { if r is .Ok(d) { d.text.contains(what) } else { false } }
 
 fn place_component(mut o: Orchestrator, id: str, name: str) -> bool needs { std.sys.Fs } {
     let row = "[{\"id\":\"$id\",\"component\":\"Custom\",\"props\":{\"name\":\"$name\",\"inputs\":{\"title\":\"$id\"}},\"text\":\"plain\"}]"
@@ -272,7 +272,7 @@ test "sharing a component keeps the one it replaces" {
         other.script = "$TEST_SCRIPT// other"
         orchestrator_select_project(mut o, 1)
         assert ask_components(mut o, other).is_ok()
-        assert said(ask_components(mut o, ask_for("promote", "clock")), "replaced version 1")
+        assert says(ask_components(mut o, ask_for("promote", "clock")), "replaced version 1")
         assert o.components.len() == 1 && o.components[0].script.contains("other")
         // Back and forth, each time with a version that paired machines accept
         assert ask_components(mut o, ComponentReq { action: "restore", name: "clock", shared: true }).is_ok()
@@ -351,9 +351,9 @@ test "removing a component says which templates still bring it, and can take it 
         assert template_adds(o, o.projects[0].id, id).is_empty()
         // Also when it was shared and unshared in between
         assert ask_components(mut o, ask_for("promote", "burn")).is_ok() && ask_components(mut o, ask_for("demote", "burn")).is_ok()
-        assert said(ask_components(mut o, ask_for("delete", "burn")), "still have it, and using one adds it again: Mine")
+        assert says(ask_components(mut o, ask_for("delete", "burn")), "still have it, and using one adds it again: Mine")
         assert template_adds(o, o.projects[0].id, id) == ["burn"]
-        assert said(ask_components(mut o, ask_for("take_out", "burn")), "Mine")
+        assert says(ask_components(mut o, ask_for("take_out", "burn")), "Mine")
         assert template_adds(o, o.projects[0].id, id).is_empty() && !o.templates[0].a2ui_jsonl.contains("\"burn\"")
         assert orchestrator_apply_template(mut o, id) is .Ok(added) && added.is_empty() && o.components.is_empty()
         // Undo puts it back there too, with the lines as they were
@@ -361,7 +361,7 @@ test "removing a component says which templates still bring it, and can take it 
         assert o.templates[0].a2ui_jsonl == layout && o.templates[0].parts.len() == 1
         let gone = ask_for("delete", "burn")
         gone.templates = true
-        assert said(ask_components(mut o, gone), "out of the templates too") && o.templates[0].parts.is_empty()
+        assert says(ask_components(mut o, gone), "out of the templates too") && o.templates[0].parts.is_empty()
         // A template that brings code says so
         assert ask_components(mut o, ask_for("restore", "burn")).is_ok() && ask_components(mut o, ask_for("delete", "burn")).is_ok()
         assert orchestrator_apply_template(mut o, id) is .Ok(brought) && brought == ["burn"]
@@ -406,8 +406,40 @@ test "after an end without a goodbye all components of the project wait, and sta
         assert start_at(mut o, "bad", 10_031, false).is_ok() && !waits(o, "bad")
         // Code that is new runs, as long as it does not keep happening
         let next = ComponentReq { action: "save", name: "other", description: "Test", height: 90, script: "$TEST_SCRIPT//3" }
-        assert said(orchestrator_component_request(mut o, next, [], ComponentCaller { agent: true, now_unix: 10_040 }), "Saved") && !waits(o, "other")
+        assert says(orchestrator_component_request(mut o, next, [], ComponentCaller { agent: true, now_unix: 10_040 }), "Saved") && !waits(o, "other")
         assert ended_at(mut o, 10_100) && waits(o, "bad") && waits(o, "good") && waits(o, "other")
+    }
+}
+
+test "a component that was too slow to draw waits by itself, and that is no end" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        std.sys.Fs.make_dir_all("/work/beta")?
+        let o = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        for name in ["one", "two", "good"] {
+            assert ask_components(mut o, ComponentReq { action: "save", name: name.clone(), description: "Test", height: 90, script: "$TEST_SCRIPT//$name" }).is_ok()
+        }
+        let here = orchestrator_active_profile(o).id
+        let (one, two) = (hash_of(o, "one"), hash_of(o, "two"))
+        for (project, hash) in [("nope", one.clone()), (here.clone(), ""), (here.clone(), "x".repeat(65))] {
+            assert !(orchestrator_component_request(mut o, ComponentReq { action: "slow", project_id: project.clone(), hash: hash.clone() }, [], ComponentCaller { now_unix: 10_000 }).is_ok())
+        }
+        // Several at once, and one of them twice, for example from two windows
+        for hash in [one.clone(), two.clone(), one.clone()] {
+            assert orchestrator_component_request(mut o, ComponentReq { action: "slow", project_id: here.clone(), hash: hash.clone() }, [], ComponentCaller { now_unix: 10_000 }).is_ok()
+        }
+        assert waits(o, "one") && waits(o, "two") && !waits(o, "good")
+        assert o.component_pauses.len() == 1 && o.component_pauses[0].ends.is_empty() && o.component_pauses[0].paused.len() == 2
+        assert component_waits(mut o, here, one, 10_001) && component_was_slow(o, here, one) && !component_waits(mut o, "elsewhere", one, 10_001)
+        let again = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        assert waits(again, "one") && waits(again, "two") && !waits(again, "good")
+        // Writing the same code again says why it waits, and changed code runs
+        assert says(ask_components(mut o, ComponentReq { action: "save", name: "one", description: "Other", height: 90, script: "$TEST_SCRIPT//one" }), "took too long") == waits(o, "one")
+        assert says(ask_components(mut o, ComponentReq { action: "save", name: "one", description: "Test", height: 90, script: "$TEST_SCRIPT//simpler" }), "Saved") && !waits(o, "one")
+        // Started, and slow again
+        assert start_at(mut o, "two", 10_100, true).is_ok() && !waits(o, "two") && !component_was_slow(o, here, two)
+        assert orchestrator_component_request(mut o, ComponentReq { action: "slow", project_id: here.clone(), hash: two.clone() }, [], ComponentCaller { now_unix: 10_110 }).is_ok()
+        assert waits(o, "two") && o.component_pauses[0].started.is_empty() && o.component_pauses[0].ends.is_empty()
     }
 }
 
@@ -419,7 +451,7 @@ test "while FLESH keeps stopping, new code waits too, and only the user can star
         for at in [10_000u64, 10_100u64, 10_200u64] { assert ended_at(mut o, at) }
         // Another name and one more space are no way around it
         let sly = ComponentReq { action: "save", name: "nice", description: "Test", height: 90, script: "$TEST_SCRIPT " }
-        assert said(orchestrator_component_request(mut o, sly, [], ComponentCaller { agent: true, now_unix: 10_300 }), "paused") && waits(o, "nice")
+        assert says(orchestrator_component_request(mut o, sly, [], ComponentCaller { agent: true, now_unix: 10_300 }), "paused") && waits(o, "nice")
         // Neither is full access
         assert refused(start_at(mut o, "nice", 10_300, true), "3 times within an hour") && waits(o, "nice")
         assert start_at(mut o, "nice", 10_300, false).is_ok() && !waits(o, "nice")

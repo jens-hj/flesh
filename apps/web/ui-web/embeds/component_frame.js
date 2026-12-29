@@ -51,13 +51,18 @@ export function bridge(nonce, L, rulebook) {
   let count = 0, since = 0, waiting = 0, ticker = 0, failed = '', shown = false, lines = 0
 
   const say = message => port?.postMessage(message)
-  function stop(why) {
+  function stop(why, tooSlow = false) {
     if (!worker) return
     worker.terminate()
     worker = null
     clearInterval(ticker)
     clearTimeout(drawing)
-    say({ stopped: String(why).slice(0, 300) })
+    say({ stopped: String(why).slice(0, 300), slow: tooSlow })
+  }
+  /** For what held up the page. The page tells the daemon, or it would do so again at every start. */
+  function stopSlow() {
+    root.textContent = '' // painting it would take its time as well
+    stop('Drawing it takes too long', true)
   }
   function fail(why) {
     why = String(why).slice(0, 400)
@@ -202,7 +207,13 @@ export function bridge(nonce, L, rulebook) {
       else setTimeout(measure, 3000)
     })
   }
-  const measure = () => { if (worker) try { spread() } catch (e) { stop(e.message) } }
+  // A new size can lay everything out differently
+  const measure = () => {
+    if (!worker) return
+    const at = performance.now()
+    try { spread() } catch (e) { stop(e.message); return }
+    if (performance.now() - at > L.stuckMs) stopSlow()
+  }
   addEventListener('resize', measure)
   let soon = 0
   for (const name of ['animationstart', 'transitionrun']) root.addEventListener(name, () => { soon ||= setTimeout(() => { soon = 0; measure() }, 0) })
@@ -225,7 +236,7 @@ export function bridge(nonce, L, rulebook) {
     // Painting comes later. It counts for how long the next drawing has to wait
     requestAnimationFrame(from => requestAnimationFrame(to => { cost += Math.max(0, to - from - 34) }))
     slow = cost > L.slowMs ? slow + 1 : 0
-    if (slow >= L.slowTimes || cost > L.stuckMs) { stop('Drawing it takes too long'); return }
+    if (slow >= L.slowTimes || cost > L.stuckMs) { stopSlow(); return }
     if (failed || !shown) { failed = ''; shown = true; say({ drawn: true }) }
   }
 

@@ -50,6 +50,8 @@ pub struct ComponentPause {
     /// Unix time of the last times it happened
     pub ends: Vec<u64> = []
     pub paused: Vec<str> = []
+    /// Those of them that wait because drawing them held up the page. That is known for sure, so nothing else waits for it
+    pub slow: Vec<str> = []
     /// Started again since then
     pub started: Vec<str> = []
     /// The last one of those, and when: until it has run for a while, no other may start
@@ -57,9 +59,10 @@ pub struct ComponentPause {
     pub trying_at: u64 = 0
 }
 
-/// `action`: save | delete | take_out | restore | promote | demote | start | ended. When saving, empty fields keep what
+/// `action`: save | delete | take_out | restore | promote | demote | start | ended | slow. When saving, empty fields keep what
 /// is there. `take_out` removes a component that is gone from the templates too. `ended` comes from a page that found out
-/// that the one before it, which showed components of this project, ended without a goodbye.
+/// that the one before it, which showed components of this project, ended without a goodbye. `slow` comes from
+/// the page that stopped a version, named by `hash`, because drawing it took too long.
 @derive(std.Json, Eq)
 pub struct ComponentReq {
     pub action: str = ""
@@ -457,6 +460,24 @@ fn components_ended(mut o: Orchestrator, project_id: str, now_unix: u64) needs {
     save_component_pauses(mut o)
 }
 
+/// Only this version waits: the page measured its drawing, so nobody has to guess. FLESH went on, so it is not an end either.
+fn component_slow(mut o: Orchestrator, project_id: str, hash: str) needs { std.sys.Fs } {
+    if component_pause_at(o, project_id).is_none() { o.component_pauses.push(ComponentPause { project_id: project_id.clone() }) }
+    let i = component_pause_at(o, project_id) ?? return
+    let p = o.component_pauses[i].clone()
+    if !(p.paused.any { x => x == hash }) { p.paused.push(hash.clone()) }
+    if !(p.slow.any { x => x == hash }) { p.slow.push(hash.clone()) }
+    p.started = p.started.filter { x => x != hash }
+    o.component_pauses[i] = p
+    save_component_pauses(mut o)
+}
+
+/// True if this version waits because it was too slow to draw.
+pub fn component_was_slow(o: Orchestrator, project_id: str, hash: str) -> bool {
+    let i = component_pause_at(o, project_id) ?? return false
+    o.component_pauses[i].slow.any { x => x == hash }
+}
+
 fn start_component(mut o: Orchestrator, project_id: str, name: str, hash: str, who: ComponentCaller) -> Result<ComponentDone, str> needs { std.sys.Fs } {
     if !component_waits(mut o, project_id, hash, who.now_unix) { return .Ok(ComponentDone { text: "$name is not paused" }) }
     let i = component_pause_at(o, project_id) ?? return .Err("Unknown project")
@@ -470,6 +491,7 @@ fn start_component(mut o: Orchestrator, project_id: str, name: str, hash: str, w
         return .Err("Another component was started a moment ago. Start $name in ${p.trying_at + COMPONENT_TRIED - who.now_unix} seconds, so that it is clear which one it was if FLESH stops again")
     }
     p.paused = p.paused.filter { x => x != hash }
+    p.slow = p.slow.filter { x => x != hash }
     p.started.push(hash.clone())
     p.trying = hash.clone()
     p.trying_at = who.now_unix
@@ -702,7 +724,10 @@ fn save_component(mut o: Orchestrator, project_id: str, req: ComponentReq, uses:
     refresh_parts(mut o, project_id, next)
     let how = if over_shared { ". The one for all projects is unchanged; components.promote replaces it" } else { "" }
     let hash = component_info(project_id, next).hash
-    if component_waits(mut o, project_id, hash, who.now_unix) { how.push(". It is paused, because FLESH stopped unexpectedly while custom components were running; components.start runs it") }
+    if component_waits(mut o, project_id, hash, who.now_unix) { 
+        let why = if component_was_slow(o, project_id, hash) { "drawing exactly this code took too long, so make it simpler" } else { "FLESH stopped unexpectedly while custom components were running" }
+        how.push(". It is paused, because $why; components.start runs it")
+    }
     .Ok(ComponentDone { text: "Saved ${next.name} version ${next.version}$how" })
 }
 
@@ -720,6 +745,12 @@ pub fn orchestrator_component_request(mut o: Orchestrator, req: ComponentReq, us
             if req.project_id != pid { return .Err("Unknown project") }
             components_ended(mut o, pid, who.now_unix)
             .Ok(ComponentDone { text: "The components of this project are paused" })
+        }
+        "slow" => {
+            if req.project_id != pid { return .Err("Unknown project") }
+            if req.hash.is_empty() || req.hash.len() > 64 { return .Err("Unknown component") }
+            component_slow(mut o, pid, req.hash)
+            .Ok(ComponentDone { text: "This version is paused" })
         }
         "start" => {
             // Only what is here: the page knows the version by its hash

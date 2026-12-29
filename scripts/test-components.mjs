@@ -101,6 +101,8 @@ const CODE = {
   password: { script: put('<h2 class="t">FLESH needs your password</h2><input class="p" style="-webkit-text-security:disc!important" value="abc"><input class="q" value="abc"><select class="s"><option>a list outside the card</option></select><input class="d" type="date"><input class="c" type="color"><b class="h" title="outside the card">x</b>'), style: '@font-face{font-family:Dots;src:url(data:font/woff2;base64,d09GMgABAAAAAADcAAoAAAAAAggAAACXAAEAAAAA)}input{-webkit-text-security:disc!important;font-family:Dots}' },
   fresh: { script: show('<p class="t">fresh</p>') },
   hang: { script: show('<p class="t">HANG</p>') },
+  slow1: { script: show('<p class="t">SLOW 1</p>') },
+  slow2: { script: show('<p class="t">SLOW 2</p>') },
   flat: { script: put('<div class="g">'.repeat(10) + '<p class="t">x</p>'), style: '.g{display:grid!important;filter:blur(3px)!important;columns:2!important;will-change:transform!important} @layer flesh{.g{display:grid!important;filter:blur(3px)!important}} @layer flesh.x{.g{display:grid!important;columns:2!important}} @layer{.g{display:grid!important;filter:blur(3px)!important}}' },
   heavy: { script: `let n = 0;${show('<p class="t">${n}</p>${Array.from({ length: 590 }, (_, i) => html`<b style="display:inline-block;width:${(i * n++) % 300}px">${n}</b>`)}')};setInterval(flesh.update, 20)` },
   long: { script: show('<ul>${Array.from({ length: 280 }, (_, i) => html`<li><div><span class=${i === 279 ? "t" : ""}>Row ${i}</span></div></li>`)}</ul>') },
@@ -139,21 +141,24 @@ window.ready = true
 </script></body></html>`
 const types = { js: 'text/javascript', css: 'text/css' }, asked = []
 // `bare`: without the names the runtime takes away, so that the policy and the bridge stand alone. `loose`: without the page's
-// policy. `tight`: any drawing counts as slow. `hang`: one drawing never ends, as with an attack nobody thought of yet
+// policy. `tight`: any drawing counts as slow. `hang`: one drawing never ends, as with an attack nobody
+// thought of yet. `slow`: one takes a while and then ends by itself
 let mode = ''
 const CHANGES = {
   bare: [[/for \(const name of \['fetch'[^\]]*\]/, 'for (const name of []'], ['if (KEEP.has(name)) continue', 'continue'], ['delete URL.createObjectURL', '']],
   tight: [['slowMs: 400', 'slowMs: 0']],
   hang: [['weigh(tree)\n', "weigh(tree)\n        if (next.includes('HANG')) for (;;);\n"]],
+  slow: [['weigh(tree)\n', "weigh(tree)\n        if (next.includes('SLOW')) for (const end = performance.now() + 2000; performance.now() < end;);\n"]],
 }
 // What the daemon keeps after an end without a goodbye: everything waits (pkg/agents/components.blood has the real rules)
-const paused = new Set(), ends = []
+const paused = new Set(), slow = new Set(), ends = []
+const fresh = () => { paused.clear(); slow.clear(); ends.length = 0 }
 const server = http.createServer((q, r) => {
   const u = new URL(q.url, 'http://x')
   if (mode !== 'loose') r.setHeader('Content-Security-Policy', policy)
   if (u.pathname === '/') { r.setHeader('Content-Type', 'text/html'); r.end(page); return }
-  if (u.pathname === '/api/components/code') { const c = CODE[u.searchParams.get('name')]; r.statusCode = c ? 200 : 404; r.end(JSON.stringify({ hash: u.searchParams.get('name'), script: '', style: '', paused: paused.has(u.searchParams.get('name')), ...c })); return }
-  if (u.pathname === '/api/components' && q.method === 'POST') { let body = ''; q.on('data', d => { body += d }).on('end', () => { const m = JSON.parse(body); if (m.action === 'ended') { ends.push(m.project_id); for (const name of Object.keys(CODE)) paused.add(name) } else paused.delete(m.hash); r.end('{}') }); return }
+  if (u.pathname === '/api/components/code') { const c = CODE[u.searchParams.get('name')]; r.statusCode = c ? 200 : 404; r.end(JSON.stringify({ hash: u.searchParams.get('name'), script: '', style: '', paused: paused.has(u.searchParams.get('name')), slow: slow.has(u.searchParams.get('name')), ...c })); return }
+  if (u.pathname === '/api/components' && q.method === 'POST') { let body = ''; q.on('data', d => { body += d }).on('end', () => { const m = JSON.parse(body); if (m.action === 'ended') { ends.push(m.project_id); for (const name of Object.keys(CODE)) paused.add(name) } else if (m.action === 'slow') { paused.add(m.hash); slow.add(m.hash) } else { paused.delete(m.hash); slow.delete(m.hash) }; r.end('{}') }); return }
   if (u.pathname.startsWith('/ui-web/') && !u.pathname.includes('..')) { r.setHeader('Content-Type', types[u.pathname.split('.').pop()] ?? 'text/plain'); 
     const file = readFileSync(WEB + u.pathname)
     const change = u.pathname.endsWith('component_frame.js') && CHANGES[mode]
@@ -532,8 +537,7 @@ const tests = {
 // ---- After a crash
 const crashes = {
   async 'after a drawing that never ends nothing starts by itself, and each part can be started'() {
-    paused.clear()
-    ends.length = 0
+    fresh()
     // `often` draws all the time and is innocent: whoever is blamed by what was going on would blame it
     await only('a', 'often')
     await place('c', 'fresh', {}, [640, 0, 300, 200])
@@ -580,8 +584,37 @@ const crashes = {
     await place('b', 'hang', { paused: false }, [320, 0, 300, 200])
     await until('it runs again', async () => (await text('b', '.t')) === 'HANG' && (await js('note("b")')) === '')
   },
+  async 'a drawing that takes too long and ends by itself waits at the next start, also several, and nothing else does'() {
+    fresh()
+    const all = [['a', 'slow1', 0], ['b', 'slow2', 320], ['c', 'fresh', 640]]
+    const show = () => js(`(${all.map(([id, name, x]) => `place("${id}","${name}",{},[${x},0,300,200])`).join()},1)`).catch(() => {})
+    await open('slow')
+    show()
+    for (const id of ['a', 'b']) assert.match(await until('the end', () => js(`note("${id}")`), 15000), /was stopped.*takes too long.*Start again/)
+    await until('the daemon knows', async () => paused.size === 2)
+    for (let i = 0; i < 2; i++) {
+      await open('')
+      await open('slow')
+      show()
+      for (const id of ['a', 'b']) assert.match(await until('the note', () => js(`note("${id}")`), 3000), /is paused.*Drawing it took too long.*Start/)
+      await until('the other one', async () => (await text('c', '.t')) === 'fresh')
+      assert.equal(await js('frames_()'), 1)
+      assert.deepEqual([[...paused].sort().join(), ends.length], ['slow1,slow2', 0])
+    }
+    // Start runs it, and it waits again after that. The user loads the page again while it stands still
+    const start = id => js(`(document.querySelector('[data-slot="' + slots.get('${id}').d.slot + '"] .fcu-again').click(),1)`)
+    await start('a')
+    assert.match(await until('the second end', () => js('note("a").includes("was stopped") && note("a")'), 9000), /takes too long/)
+    await until('the daemon knows', async () => paused.has('slow1'))
+    await start('a')
+    await until('it started', async () => !paused.has('slow1'))
+    await sleep(700)
+    await open('')
+    await until('the daemon knows', async () => paused.has('slow1') || ends.length > 0)
+    fresh()
+  },
   async 'an older desktop window runs nothing, and says why'() {
-    paused.clear()
+    fresh()
     await open('')
     await js('(window.__fleshIpcNonce = "x", 1)')
     await place('a', 'fresh', { text: 'plain words' })
@@ -592,8 +625,7 @@ const crashes = {
     await until('the new window runs it', async () => (await text('a', '.t')) === 'fresh')
   },
   async 'loading the page again and closing it are not crashes'() {
-    paused.clear()
-    ends.length = 0
+    fresh()
     await only('a', 'fresh')
     await until('drawing', async () => (await text('a', '.t')) === 'fresh')
     for (let i = 0; i < 2; i++) {

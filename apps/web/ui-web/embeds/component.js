@@ -139,6 +139,25 @@ export function mount(root, ctx) {
     jot()
   }
   function halt(why) { unload(); tell(`${name()} was stopped`, why, button('Start again', load)) }
+  const post = body => ctx.apiFetch('/api/components', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  /** It held up the page while it was drawn, and would do so at every start. So from now on this version waits. */
+  function haltSlow(why) {
+    const project_id = String(d.props?.project ?? ''), slow = hash
+    let told = null
+    const tellDaemon = () => (told ??= post({ action: 'slow', project_id, hash: slow }).then(res => { if (!res.ok) throw new Error(`FLESH did not answer (HTTP ${res.status}).`) }).catch(err => { told = null; throw err }))
+    unload()
+    resting = true
+    tell(`${name()} was stopped`, why, button('Start again', () => startAgain(tellDaemon)))
+    tellDaemon().catch(() => setTimeout(() => tellDaemon().catch(() => {}), 3000)) // the daemon may be starting
+  }
+  async function startAgain(first) {
+    try {
+      await first?.()
+      const p = d.props ?? {}, res = await post({ action: 'start', name: p.name ?? '', project_id: p.project ?? '', hash })
+      if (!res.ok) throw new Error((await res.json().catch(() => null))?.error ?? `FLESH did not answer (HTTP ${res.status}).`)
+      load()
+    } catch (err) { note.children[1].textContent = err.message }
+  }
 
   function unload() {
     abort?.abort()
@@ -175,7 +194,7 @@ export function mount(root, ctx) {
       ctx.emit({ type: 'press' })
     } else if (m.drawn) clear()
     else if (typeof m.error === 'string') tell(`${name()} has a mistake in it`, m.error)
-    else if (typeof m.stopped === 'string') halt(m.stopped)
+    else if (typeof m.stopped === 'string') (m.slow === true ? haltSlow : halt)(m.stopped)
     else if (m.leave) { frame.blur(); globalThis.focus?.() }
     else if (m.menu) { const [clientX, clientY] = at(m.menu); ctx.menu?.({ clientX, clientY }) }
     else if (m.wheel) { const w = m.wheel, [clientX, clientY] = at(w); ctx.bubble?.({ kind: 'wheel', dx: far(w.dx), dy: far(w.dy), deltaMode: [0, 1, 2].includes(w.mode) ? w.mode : 0, clientX, clientY }) }
@@ -203,17 +222,9 @@ export function mount(root, ctx) {
     ticker = setInterval(() => { if (document.hidden || !visible) silent = 0; else if (++silent > SILENT) halt('It did not answer for a few seconds') }, TICK_MS)
     wrap.insertBefore(mine, note)
   }
-  function rest() {
+  function rest(slow) {
     resting = true
-    tell(`${name()} is paused`, 'FLESH stopped unexpectedly while custom parts were running.', button('Start', async () => {
-      try {
-        const p = d.props ?? {}, res = await ctx.apiFetch('/api/components', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'start', name: p.name ?? '', project_id: p.project ?? '', hash }),
-        })
-        if (!res.ok) throw new Error((await res.json().catch(() => null))?.error ?? `FLESH did not answer (HTTP ${res.status}).`)
-        load()
-      } catch (err) { note.children[1].textContent = err.message }
-    }))
+    tell(`${name()} is paused`, slow ? 'Drawing it took too long.' : 'FLESH stopped unexpectedly while custom parts were running.', button('Start', () => startAgain()))
   }
   async function load() {
     unload()
@@ -233,7 +244,7 @@ export function mount(root, ctx) {
       if (mine.signal.aborted) return
       hash = String(code.hash ?? hash)
       // `paused` must be there: without it, nobody has checked
-      if (code.paused === false) run(code); else { rest() }
+      if (code.paused === false) run(code); else rest(code.slow === true)
     } catch (err) {
       if (!mine.signal.aborted) tell(`${name()} is not here`, err.message, button('Try again', load))
     }
