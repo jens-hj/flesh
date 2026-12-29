@@ -1649,7 +1649,9 @@ test('nothing on the page is stretched, so no text goes soft in the Linux app', 
   const files = readdirSync(DIR, { recursive: true }).filter(f => /\.(js|css)$/.test(f))
   for (const [name, text] of [['index.html', css[0]], ...files.map(f => [f, readFileSync(new URL(f, DIR), 'utf8')])]) {
     const code = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$|\s\/\/ .*$/gm, '')
-    const found = code.split('\n').filter(l => /(?<![.\w])(?:scale(?:3d|X|Y)?|matrix(?:3d)?)\(|(?:^|[\s;{'"])(?:zoom|scale)\s*:\s*[^;]*(?:var\(|\$\{|\d)|style\.(?:zoom|scale)\b/.test(l))
+    // A component writes its own sizes, so its frame gets one zoom. That lays the text out anew and leaves it sharp
+    const own = name === 'embeds/component.js' ? 'body{zoom:${size = ctx.uiScale ?? 1}}' : ''
+    const found = code.replace(own, '').split('\n').filter(l => /(?<![.\w])(?:scale(?:3d|X|Y)?|matrix(?:3d)?)\(|(?:^|[\s;{'"])(?:zoom|scale)\s*:\s*[^;]*(?:var\(|\$\{|\d)|style\.(?:zoom|scale)\b/.test(l))
     assert.deepEqual(found, [], `${name}: use var(--ui-scale) and surfaceStyle instead`)
   }
 })
