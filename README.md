@@ -48,7 +48,7 @@ Windows (PowerShell):
 irm https://flesh.sh/install.ps1 | iex
 ```
 
-Run `flesh update` on any platform to move to the latest release.
+Run `flesh update` on any platform to move to the latest release, then close the FLESH window and open it again. Machines paired with **Full access** can be updated from **Settings → Environments**.
 
 | Platform | Delivered artifact | Runtime |
 |---|---|---|
@@ -165,7 +165,7 @@ blood build flesh.web --emit cdylib --target wasm32-unknown-unknown -o apps/web/
 
 # macOS Apple Silicon native Metal GPU app
 blood build flesh.desktop.main -o ./flesh-desktop
-./scripts/package-macos-app.sh ./flesh-desktop ./flesh-daemon ./apps/web ./dist 0.1.2
+./scripts/package-macos-app.sh ./flesh-desktop ./flesh-daemon ./apps/web ./dist 0.3.0
 ```
 
 ### Sharing build memory
@@ -175,7 +175,7 @@ Agents on the same daemon share a build queue across projects. In an agent shell
 the expected peak memory in whole GB. The default is 4. `scripts/test.sh` already asks
 for a turn, and wrapping it again is safe. Regular terminal commands run directly.
 
-The queue uses available memory and the systemd limit when present. A build larger
+On Linux with systemd, all agents share 8 GB by default; change it under **Agent memory limit** in Settings. The queue uses available memory and that limit when present. A build larger
 than the budget runs alone. Two smaller builds can go ahead of a large one. While
 waiting, keep the same session open or extend its timeout. Stop a stuck run from its
 live card. With full access, `flesh_control` provides `builds.list`, `agents.stop`
