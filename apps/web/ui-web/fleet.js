@@ -6,7 +6,7 @@
 //   createFleetView({ container, onEvent })  keyed DOM renderer for slot 0xF0001
 //
 // A model node is keyed by (harness, model), so each has one harness and each row has one wire.
-// Card heights are fixed by the constants below and fleet.css; change them together.
+// Card heights are fixed by the constants below and fleet.css; change them together. Both are in window points.
 import { h, s, icon } from './icons.js'
 import { FLEET_SLOT, surfaceStyle, applySurfaceStyle } from './embeds.js'
 
@@ -244,7 +244,7 @@ export function createFleetView({ container, onEvent, marks, pinned = '', expand
   const paths = new Map()
   const open = new Set(expanded)
   const cache = {}
-  let snapshot = null, graph = buildFleetGraph(null), layout = null, width = 0, hover = '', shown = false
+  let snapshot = null, graph = buildFleetGraph(null), layout = null, width = 0, scale = 1, hover = '', shown = false
 
   // --- element builders: structure once, then only changed text and attributes ---
   function nodeCard(kind) {
@@ -384,17 +384,21 @@ export function createFleetView({ container, onEvent, marks, pinned = '', expand
   }
   function place() {
     if (!width) return
-    layout = layoutFleet(graph, width)
+    // Laid out in window points and put on whole pixels; the drawing of the wires grows through its viewBox
+    const dpr = globalThis.devicePixelRatio || 1, px = v => `${Math.round(v * scale * dpr) / dpr}px`
+    layout = layoutFleet(graph, width / scale)
     root.classList.toggle('is-stacked', !layout)
     root.classList.toggle('is-compact', !!layout?.cols.compact)
     for (const [key, p] of parts) {
       const r = layout?.rects.get(key)
-      const box = r ? { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` } : { left: '', top: '', width: '', height: '' }
+      const box = r ? { left: px(r.x), top: px(r.y), width: px(r.w), height: px(r.h) } : { left: '', top: '', width: '', height: '' }
       for (const k in box) if (p[k] !== box[k]) { p[k] = box[k]; if (box[k]) p.el.style.setProperty(k, box[k]); else p.el.style.removeProperty(k) }
     }
-    stage.style.setProperty('height', layout ? `${layout.height}px` : 'auto')
-    setAttr(wireLayer, 'width', String(layout?.width ?? 0))
-    setAttr(wireLayer, 'height', String(layout?.height ?? 0))
+    stage.style.setProperty('height', layout ? px(layout.height) : 'auto')
+    const [w, hh] = layout ? [layout.width, layout.height] : [0, 0]
+    setAttr(wireLayer, 'viewBox', `0 0 ${w} ${hh}`)
+    setAttr(wireLayer, 'width', String(w * scale))
+    setAttr(wireLayer, 'height', String(hh * scale))
     const live = new Set()
     for (const w of layout?.wires ?? []) {
       live.add(w.key)
@@ -475,7 +479,7 @@ export function createFleetView({ container, onEvent, marks, pinned = '', expand
       }
       const opened = !shown
       if (opened) { shown = true; root.style.setProperty('display', 'block') }
-      if (opened || width !== cache.w) { width = cache.w; render() }
+      if (opened || width !== cache.w || scale !== uiScale) { width = cache.w; scale = uiScale; render() }
     },
     get graph() { return graph },
     get layout() { return layout },

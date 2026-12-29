@@ -13,7 +13,8 @@ const TOKENS = ['--bg-app', '--fg', '--fg-bold', '--fg-muted', '--fg-subtle', '-
 
 /** Live theme tokens as CSS declarations. Anything that could close the block or the tag is dropped. */
 export function themeCss(style = getComputedStyle(document.documentElement), light = document.documentElement.dataset.theme === 'light') {
-  const vars = TOKENS.map(name => [name, style.getPropertyValue(name).trim()])
+  // The document keeps its own sizes, so shadows are passed on at 100%
+  const vars = TOKENS.map(name => [name, style.getPropertyValue(name).trim().replace(/calc\((-?[\d.]+px) \* [\d.]+\)/g, '$1')])
     .filter(([, value]) => value && !/[<>{};]/.test(value))
     .map(([name, value]) => `${name}:${value}`)
   return `:root{color-scheme:${light ? 'light' : 'dark'};${vars.join(';')}}`

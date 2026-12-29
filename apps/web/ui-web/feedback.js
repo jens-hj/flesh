@@ -260,7 +260,13 @@ export function createFeedbackView({ container, apiFetch, onEvent, win = window 
         shown = wanted = false
         return
       }
-      scale = uiScale
+      if (scale !== uiScale) { // the same pixels are now another height in window points
+        scale = uiScale
+        natural = 0
+        measure.unobserve(form)
+        measure.observe(form)
+      }
+      root.classList.toggle('is-phone', win.innerWidth / uiScale < 780)
       const still = applySurfaceStyle(root, cache, surfaceStyle(surface, uiScale, win.devicePixelRatio || 1)) === false
       if (!shown) {
         shown = true

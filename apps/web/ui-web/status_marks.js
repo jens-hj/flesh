@@ -19,7 +19,7 @@ export function createStatusMarks({ under, over, read, still = () => false, win 
   const doc = under.ownerDocument
   const slots = [] // { el, ctx, x, y, clip }: canvases for the slots of the last frame, reused in order
   const views = new Set() // marks inside web views
-  let used = 0, timer = 0, raf = 0, look = '', destroyed = false
+  let used = 0, timer = 0, raf = 0, look = '', viewScale = 1, destroyed = false
 
   const paint = (item, data) => {
     const { el, ctx, k, x = 0, y = 0, clip } = item
@@ -90,6 +90,7 @@ export function createStatusMarks({ under, over, read, still = () => false, win 
         paint(item, data ??= read(MARKS.running, phase()))
       }
       for (let i = used; i < before; i++) { slots[i].el.style.display = 'none'; slots[i].at = '' }
+      viewScale = scale
       // The theme shows in the ink and the shape
       if (views.size) {
         const next = `${read(MARKS.settled, -1)}|${k}`
@@ -100,15 +101,17 @@ export function createStatusMarks({ under, over, read, still = () => false, win 
     /** A mark for a web view: put `el` in the page and call `set` with a status. */
     mark() {
       const el = doc.createElement('canvas')
-      el.style.cssText = `flex:none;width:${SIZE}px;height:${SIZE}px`
+      el.style.cssText = 'flex:none'
       el.setAttribute('role', 'img')
       const v = {
         el, ctx: el.getContext('2d'), state: '',
         draw() {
           if (!el.isConnected && v.seen) { views.delete(v); return }
           v.seen ||= el.isConnected
-          v.k = Math.max(1, win.devicePixelRatio || 1)
-          size(el, Math.round(SIZE * v.k))
+          const dpr = win.devicePixelRatio || 1, px = Math.round(SIZE * viewScale * dpr)
+          v.k = px / SIZE
+          size(el, px)
+          el.style.width = el.style.height = `${px / dpr}px`
           paint(v, read(MARKS[v.state] ?? MARKS.idle, v.state === 'running' ? phase() : -1))
         },
         set(state) {

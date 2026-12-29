@@ -14,6 +14,8 @@ const RENDERERS = ['diff', 'file', 'html', 'chart', 'table', 'image', 'terminal'
 const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', 'fresh.js', 'tooltip.js', ...RENDERERS.map(x => `embeds/${x}.js`)]
 const CSS = ['embeds.css', 'fleet.css', 'feedback.css']
 const read = file => readFileSync(new URL(file, DIR), 'utf8')
+/** The stylesheet as it is at this interface size, with plain lengths. */
+const cssAt = (css, scale = 1) => css.replace(/(-?[\d.]+)px \* var\(--ui-scale, 1\)/g, (_, v) => `${Number((v * scale).toFixed(4))}px`).replace(/calc\((-?[\d.]+px)\)/g, '$1')
 
 // ---------------------------------------------------------------------------------- DOM stand-in
 let layoutReads = 0
@@ -176,7 +178,7 @@ const shadowBlurs = css => [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/(?
 test('CSS shadows are hard-edged: 0px blur, no blurred drop-shadow', () => {
   assert.equal(shadowBlurs('a{box-shadow: 0 4px 12px rgba(0,0,0,.3)}')[0].blur, 12, 'the check itself must catch a blur')
   for (const f of CSS) {
-    const css = read(f), shadows = shadowBlurs(css)
+    const css = cssAt(read(f)), shadows = shadowBlurs(css)
     if (f !== 'feedback.css') assert.ok(shadows.length > 0, `${f} has shadows to check`) // it sits flat in the sidebar
     for (const x of shadows) assert.equal(x.blur, 0, `${f}: ${x.prop}: ${x.value}`)
     assert.doesNotMatch(css, /drop-shadow|[^-]blur\(/, f)
@@ -1021,7 +1023,7 @@ test('unknown kinds and failing renderers show a message instead of throwing', a
 // ------------------------------------------------------------------------------------- renderers
 function mountIn(mod, props, more = {}) {
   const root = new Element('div'), events = []
-  const ctx = { slot: S1, state: {}, width: 900, height: 400, apiFetch: async () => ({ ok: false, status: 500 }), emit: e => events.push(e), measured() {}, descriptor: desc(S1, 'x', { props }), ...more }
+  const ctx = { slot: S1, state: {}, width: 900, height: 400, uiScale: 1, apiFetch: async () => ({ ok: false, status: 500 }), emit: e => events.push(e), measured() {}, descriptor: desc(S1, 'x', { props }), ...more }
   return { root, events, ctx, view: mod.mount(root, ctx) }
 }
 
@@ -1321,7 +1323,7 @@ test('fleet: layout has no overlaps and wires end on their ports', () => {
 })
 
 test('fleet: CSS sizes match the numbers the wires are computed from', () => {
-  const css = read('fleet.css')
+  const css = cssAt(read('fleet.css'))
   const height = (sel, prop = 'height') => Number(new RegExp(`${sel.replace(/[.]/g, '\\.')} \\{[^}]*?[ ;]${prop}: (\\d+)px`).exec(css)[1])
   assert.equal(height('.flesh-fleet .ff-head'), fl.SIZE.header)
   assert.equal(height('\n.ff-meters'), fl.SIZE.meters)
@@ -1537,7 +1539,7 @@ const atRealSize = (el, [x, y, w, h], s, dpr, where) => {
 const everySize = run => {
   const old = globalThis.devicePixelRatio
   try {
-    for (const dpr of [1, 1.25, 1.5, 2]) for (const s of [0.75, 0.9, 1, 1.1, 1.25, 1.5]) for (const [w, h] of [[2560, 1440], [1301, 861], [390, 801]]) {
+    for (const dpr of [1, 1.25, 1.5, 2]) for (const s of [0.75, 0.9, 1, 1.1, 1.25, 1.5, 2]) for (const [w, h] of [[2560, 1440], [1301, 861], [390, 801]]) {
       globalThis.devicePixelRatio = dpr
       run([14.5, h / s - 100, w / s - 37.25, 58.75], s, dpr, `${w}x${h}, ${s * 100}%, pixel ratio ${dpr}`)
     }
@@ -1624,12 +1626,119 @@ test('the composer measures its height in window points at every interface size'
   } finally { globalThis.window = win }
 })
 
-test('what lies on the canvas as a real text field grows with the interface', () => {
-  const css = readFileSync(new URL('../index.html', DIR), 'utf8')
-  const rules = [...css.matchAll(/^\s*((?:[^{}\n]*\n)?[^{}\n]*(?:flesh-md-area|flesh-tip|\.fmd-|#access input)[^{}]*)\{([^}]*)\}/gm)]
-  assert.ok(rules.length > 20)
-  for (const [, sel, body] of rules) {
-    const bare = body.replace(/\/\*.*?\*\//g, '').replace(/calc\([^;]*?--ui-scale, 1\)\)/g, '').match(/[\d.]+px/g)?.filter(x => parseFloat(x)) ?? []
-    assert.ok(!bare.length, `${sel.trim()}: ${bare}`)
+const SIZES = [0.75, 1, 1.5, 2]
+/** `[selector, declarations]` of every rule, also those inside @media. */
+const rulesOf = css => [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(m => [m[1].trim().replace(/\s+/g, ' '), m[2]])
+// Drawings with a viewBox grow as a whole, and one pixel hides text that only screen readers get
+const OWN_SIZE = /^\.(ff-wire|fch-(label|line|dot|slice))\b|^\.flesh-sr$/
+
+test('text and boxes of real elements follow the interface size', () => {
+  const page = /<style>([\s\S]*?)<\/style>/g, html = read('../index.html')
+  const inPage = rulesOf([...html.matchAll(page)].map(m => m[1]).join('\n'))
+    .filter(([sel]) => /flesh-|\.fmd-|#access input|#drop-overlay|#error/.test(sel))
+  assert.ok(inPage.length > 40)
+  const off = []
+  for (const [file, rules] of [['index.html', inPage], ...CSS.map(f => [f, rulesOf(read(f))])]) {
+    for (const [sel, body] of rules) {
+      if (OWN_SIZE.test(sel)) continue
+      const text = body.replace(/max\(16px, /g, '(') // iOS zooms the page into smaller fields
+      const lengths = s => cssAt(text, s).match(/-?[\d.]+px/g)?.map(parseFloat) ?? []
+      const full = lengths(1)
+      for (const s of SIZES) lengths(s).forEach((v, i) => { if (Math.abs(v - full[i] * s) > 0.001) off.push(`${file} ${sel}: ${full[i]}px is ${v}px at ${s * 100}%`) })
+    }
   }
+  assert.deepEqual(off, [])
+})
+
+test('icons, status marks and the Cite button follow the interface size', async () => {
+  const { createStatusMarks } = await import(new URL('status_marks.js', DIR))
+  const { createTextSelectionOverlay } = await import(new URL('selection.js', DIR))
+  for (const size of [12, 14]) for (const s of SIZES) assert.equal(cssAt(icons.icon('close', size).style.getPropertyValue('width'), s), `${size * s}px`)
+  const old = globalThis.devicePixelRatio, layer = new Element('div')
+  layer.ownerDocument = document
+  try {
+    for (const dpr of [1, 1.25, 2]) for (const s of SIZES) {
+      globalThis.devicePixelRatio = dpr
+      const marks = createStatusMarks({ under: layer, over: layer, read: () => [0], win: { devicePixelRatio: dpr, performance, requestAnimationFrame() {}, cancelAnimationFrame() {}, clearTimeout() {}, setTimeout() {} } })
+      const mark = marks.mark()
+      layer.append(mark.el)
+      mark.el.isConnected = true
+      mark.set('settled')
+      marks.sync({ surfaces: [] }, s)
+      assert.ok(Math.abs(parseFloat(mark.el.style.width) - 14 * s) <= 0.51 / dpr, `${s}: ${mark.el.style.width}`)
+      assert.equal(mark.el.width, Math.round(parseFloat(mark.el.style.width) * dpr), 'one canvas pixel for each screen pixel')
+      marks.destroy()
+    }
+  } finally { globalThis.devicePixelRatio = old }
+  assert.doesNotMatch(read('selection.js'), /<svg width=/)
+  assert.equal(typeof createTextSelectionOverlay, 'function')
+})
+
+test('fleet view: cards, text and wires grow together, also while it is open', () => {
+  const { view, root, byKey } = fleetRig(1200), old = globalThis.devicePixelRatio
+  const at = (el, k) => parseFloat(el.style.getPropertyValue(k))
+  try {
+    for (const dpr of [1, 1.25, 2]) for (const width of [1200, 960]) for (const s of [...SIZES, 1]) {
+      globalThis.devicePixelRatio = dpr
+      view.sync({ surfaces: [surface(em.FLEET_SLOT, [0, 0, width, 800])] }, s)
+      const where = `${width} at ${s * 100}%, pixel ratio ${dpr}`, near = (a, b, what, px = 1) => assert.ok(Math.abs(a - b) <= px / dpr, `${where}: ${what} ${a}, not ${b}`)
+      assert.equal(root.classList.contains('is-stacked'), false, where)
+      assert.equal(root.classList.contains('is-compact'), width < 1108, `${where}: columns depend on the room in window points`)
+      const want = fl.layoutFleet(view.graph, width), svg = root.querySelector('.ff-wires')
+      assert.equal(svg.getAttribute('viewBox'), `0 0 ${want.width} ${want.height}`)
+      near(Number(svg.getAttribute('width')), want.width * s, 'wires')
+      near(Number(svg.getAttribute('height')), want.height * s, 'wires')
+      for (const [key, r] of want.rects) for (const [k, v] of [['left', r.x], ['top', r.y], ['width', r.w], ['height', r.h]]) {
+        const got = at(byKey(key), k)
+        near(got, v * s, `${key} ${k}`)
+        assert.ok(Math.abs(got * dpr - Math.round(got * dpr)) < 0.02, `${where}: ${key} is between two pixels`)
+      }
+      for (const w of view.layout.wires) {
+        const [x, y] = w.d.split(', ').at(-1).split(' ').map(v => v * s), card = view.graph.machines.find(m => [...m.rows, m.idle?.key].includes(w.to))
+        const to = byKey(w.to), box = card ? byKey(card.key) : to
+        near(x, at(box, 'left') - fl.SIZE.port * s, `${w.key} end`, 1.5)
+        near(y, (card ? at(box, 'top') : 0) + at(to, 'top') + at(to, 'height') / 2, `${w.key} end`, 1.5)
+      }
+      byKey('i|a').fire('click') // folds the idle rows in or out
+    }
+  } finally { globalThis.devicePixelRatio = old; view.destroy() }
+})
+
+test('embeds get the interface size, and report their height again when it changes', async () => {
+  const seen = [], sent = [], old = globalThis.ResizeObserver
+  let watch
+  globalThis.ResizeObserver = class { constructor(fn) { watch = fn } observe(el) { queueMicrotask(() => watch([{ target: el, borderBoxSize: [{ blockSize: 300 }] }])) } unobserve() {} disconnect() {} }
+  try {
+    const host = em.createEmbedHost({
+      container: new Element('div'), onEvent() {}, onMeasured: (slot, h16) => sent.push(h16 / 16),
+      renderers: { table: async () => ({ mount: (root, ctx) => ({ resize: () => seen.push(ctx.uiScale) }) }) },
+    })
+    // The same pixels each time: 900 / s window points across
+    for (const s of SIZES) { host.sync({ surfaces: [surface(S1, [0, 0, 900 / s, 400 / s])] }, s, { descriptors: [desc(S1, 'table', {})] }); await settle() }
+    assert.deepEqual(seen, SIZES.slice(1))
+    assert.deepEqual(sent.map(v => Math.round(v)), SIZES.map(s => Math.round(300 / s)))
+    host.destroy?.()
+  } finally { globalThis.ResizeObserver = old }
+})
+
+test('a chart draws in window points, and its picture grows', () => {
+  for (const s of SIZES) {
+    const { root } = mountIn(R.chart, { type: 'line', height: 200, series: [{ name: 'a', values: [1, 2, 3] }] }, { width: 600 * s, uiScale: s })
+    const svg = root.querySelector('.fch-svg')
+    assert.equal(svg.getAttribute('viewBox'), '0 0 600 200')
+    assert.deepEqual([svg.getAttribute('width'), svg.getAttribute('height')].map(Number), [600 * s, 200 * s])
+  }
+})
+
+test('a terminal fits as many cells at every interface size, in larger letters', async () => {
+  for (const s of SIZES) {
+    const cell = { w: 8 * s, h: 18 * s }
+    assert.deepEqual(R.terminal.gridSize(816 * s, 376 * s, cell, 8 * s), { rows: 20, cols: 100 })
+  }
+  assert.doesNotMatch(read('embeds/terminal.js').replace(/^const FONT_PX.*$/m, ''), /FONT_PX(?! \* (ctx\.uiScale|LINE))/)
+})
+
+test('an HTML preview keeps its own sizes', () => {
+  const style = { getPropertyValue: k => (k === '--cite-shadow' ? '0 calc(4px * 1.5) 0 calc(2px * 1.5) rgba(0, 0, 0, 0.42)' : '') }
+  assert.match(R.html.themeCss(style, false), /--cite-shadow:0 4px 0 2px rgba\(0, 0, 0, 0\.42\)/)
 })
