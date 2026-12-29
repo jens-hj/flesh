@@ -46,7 +46,7 @@ for (const [w, h] of [[1300, 860], [400, 820]]) for (const [name, own, subagents
   if (phone) page.press('Open menu')
   f = page.draw()
   const said = f.controls.map(c => c.value || c.name)
-  for (const text of [row, card]) say(said.some(x => x === text), `${what}: no row says "${text}" but ${JSON.stringify(said.filter(x => /^(main|alpha),/i.test(x)))}`)
+  for (const text of [row, card + ", chat open"]) say(said.some(x => x === text), `${what}: no row says "${text}" but ${JSON.stringify(said.filter(x => /^(main|alpha),/i.test(x)))}`)
   // The number stands for the agents that work, and there is none without any
   const at = control(f, row)?.rect, n = subagents.filter(a => a.status === 'running' && !user_prompts.some(q => q.agent_id === a.id)).length + (subagents[0].below?.working ?? 0)
   const numbers = at ? f.runs.filter(r => /^\d+$/.test(r.text) && r.y > at[1] && r.y < at[1] + at[3]).map(r => r.text) : []
