@@ -337,9 +337,10 @@ test('a change by the app replaces only the part of the text that differs', () =
 
 test('the composer is found under every text it can show while empty', () => {
   const app = readFileSync(new URL('../pkg/ui/app.blood', import.meta.url), 'utf8')
-  const block = /let ph = if s\.queue_edit\.id[\s\S]*?\n {24}}\n/.exec(app)?.[0]
-  const labels = [...(block ?? '').matchAll(/^\s+"(.+)"$/gm)].map(m => m[1])
-  assert.equal(labels.length, 3)
+  const phone = readFileSync(new URL('../pkg/ui/phone.blood', import.meta.url), 'utf8')
+  const block = /let ph = if is_mobile[\s\S]*?\n {24}}\n/.exec(app)?.[0], hints = /fn phone_hint\([\s\S]*?\n}\n/.exec(phone)?.[0]
+  const labels = [...(block ?? '').matchAll(/^\s+"(.+)"$/gm), ...(hints ?? '').matchAll(/(?:return|long =|else {) "(.+?)"(?= }|$)/gm)].map(m => m[1])
+  assert.equal(labels.length, 7)
   for (const label of labels) assert.ok(isPromptLabel(label), label)
   assert.ok(!isPromptLabel('Search projects...') && !isPromptLabel(undefined))
 })
