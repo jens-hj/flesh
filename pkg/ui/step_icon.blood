@@ -13,9 +13,9 @@ const STEP_SLOT_W: f32 = 22.0
 pub struct StepNews {
     pub agent: str
     /// What it does now
-    pub now: flesh.agents.StepNow
-    /// What its row shows. Without a step until the first change was let through.
-    pub shown: flesh.agents.StepNow = flesh.agents.StepNow {}
+    pub step: str
+    /// What its icon shows. Empty until the first change was let through.
+    pub shown: str = ""
     /// The page's state showed the agent running, so that its end can be noticed
     pub seen: bool = false
 }
@@ -23,82 +23,58 @@ pub struct StepNews {
 priv fn agent_runs(s: FleshState, id: str) -> bool { s.orch.subagents.any { a => a.id == id && a.status == "running" } }
 
 /// The step as the last whole state had it.
-priv fn step_of(ag: flesh.agents.AgentNode) -> flesh.agents.StepNow {
-    flesh.agents.StepNow { step: flesh.agents.agent_step(ag.live_activities, ag.active_phase, ag.is_thinking, ag.finishing), tool: ag.active_tool.clone(), since: ag.step_since }
-}
+priv fn step_of(ag: flesh.agents.AgentNode) -> str { flesh.agents.agent_step(ag.live_activities, ag.active_phase, ag.is_thinking, ag.finishing) }
 
-priv fn shown_step(s: FleshState, ag: flesh.agents.AgentNode) -> flesh.agents.StepNow {
-    for n in s.steps { if n.agent == ag.id && !n.shown.step.is_empty() { return n.shown.clone() } }
+priv fn shown_step(s: FleshState, ag: flesh.agents.AgentNode) -> str {
+    for n in s.steps { if n.agent == ag.id && !n.shown.is_empty() { return n.shown.clone() } }
     // The sidebar has slim copies without the steps
     for a in s.orch.subagents { if a.id == ag.id { return step_of(a) } }
     step_of(ag)
 }
 
-priv fn step_text(now: flesh.agents.StepNow) -> str {
-    let tool = flesh.agents.tool_label(now.tool)
-    if tool.is_empty() { flesh.agents.agent_step_text(now.step) } else { tool }
-}
-
-/// The status line of an agent, `(words, start)`. The start is 0 without one. `open`: on its own page, which also says
-/// what the step is about.
-fn agent_line(s: FleshState, ag: flesh.agents.AgentNode, open: bool) -> (str, u64) {
-    if ag.finishing { return ("Finishing up", 0u64) }
-    let now = shown_step(s, ag)
-    if now.step == "reply" { return ("Responding", 0u64) }
-    if open && now.since > 0u64 {
-        // The page has the steps from its last whole state, and by now the agent can be at another one
-        if flesh.agents.running_step(ag.live_activities) is .Some(a) {
-            if a.started_unix == now.since && a.tool == now.tool && flesh.agents.agent_step([a.clone()], "", false, false) == now.step {
-                return (flesh.agents.step_words(a, agent_handles(s)), now.since)
-            }
-        }
-    }
-    (step_text(now), now.since)
-}
-
-/// Icon, words and start for the row of an agent, all empty unless it is running.
-fn sidebar_step(s: FleshState, ag: flesh.agents.AgentNode) -> (str, str, u64) {
+/// Icon and words for the row of an agent, both empty unless it is running.
+fn sidebar_step(s: FleshState, ag: flesh.agents.AgentNode) -> (str, str) {
     let build = build_phase(s, ag.id)
-    if ag.status != "running" { return ("", build, 0u64) }
+    if ag.status != "running" { return ("", build) }
     if !build.is_empty() {
         let turn = s.builds.any({ b => b.thread == ag.id && b.since > 0u64 })
-        return (if turn { "command" } else { "clock" }, build, 0u64)
+        return (if turn { "command" } else { "clock" }, build)
     }
-    let now = shown_step(s, ag)
-    (now.step.clone(), step_text(now), now.since)
+    let step = shown_step(s, ag)
+    let words = flesh.agents.agent_step_text(step)
+    (step, words)
 }
 
 /// Lets the icons catch up. True when one of them looks different now.
 priv fn steps_show(mut s: FleshState) -> bool {
     let changed = false
     for i in 0..s.steps.len() {
-        if s.steps[i].shown == s.steps[i].now { continue }
-        s.steps[i].shown = s.steps[i].now.clone()
+        if s.steps[i].shown == s.steps[i].step { continue }
+        s.steps[i].shown = s.steps[i].step.clone()
         if agent_runs(s, s.steps[i].agent) { changed = true }
     }
     changed
 }
 
 /// An agent does something else since `at` ms on the page's clock, or nothing any more. True when the page has to be drawn.
-pub fn step_arrived(mut s: FleshState, agent: str, step: str, at: f32, tool: str = "", since: u64 = 0) -> bool {
+pub fn step_arrived(mut s: FleshState, agent: str, step: str, at: f32) -> bool {
     if agent.is_empty() { return false }
     if step.is_empty() { s.steps = s.steps.filter { n => n.agent != agent }; return false }
-    let now = flesh.agents.StepNow { step: step.clone(), tool: tool.clone(), since }
     let idx: Option<u64> = .None
     for i in 0..s.steps.len() { if s.steps[i].agent == agent { idx = .Some(i) } }
     if idx is .Some(i) {
-        s.steps[i].now = now
+        s.steps[i].step = step.clone()
     } else {
         // Until the change is let through, the icon stays as the page had it
-        let was = flesh.agents.StepNow {}
+        let was = ""
         for a in s.orch.subagents { if a.id == agent && a.status == "running" { was = step_of(a) } }
-        s.steps.push(StepNews { agent: agent.clone(), now, shown: was.clone(), seen: !was.step.is_empty() })
+        s.steps.push(StepNews { agent: agent.clone(), step: step.clone(), shown: was.clone(), seen: !was.is_empty() })
     }
-    let waits = s.steps.any({ n => n.shown != n.now })
+    let waits = s.steps.any({ n => n.shown != n.step })
     if !waits { s.steps_wait_ms = 0.0f32; return false }
-    let passed = at - s.steps_at_ms
-    if s.steps_at_ms > 0.0f32 && passed >= 0.0f32 && passed < STEP_CALM_MS {
-        s.steps_wait_ms = STEP_CALM_MS - passed
+    let since = at - s.steps_at_ms
+    if s.steps_at_ms > 0.0f32 && since >= 0.0f32 && since < STEP_CALM_MS {
+        s.steps_wait_ms = STEP_CALM_MS - since
         return false
     }
     s.steps_at_ms = at
@@ -123,7 +99,7 @@ pub fn steps_sync(mut s: FleshState) {
     for n in s.steps {
         let runs = agent_runs(s, n.agent)
         if n.seen && !runs { continue }
-        kept.push(StepNews { agent: n.agent.clone(), now: n.now.clone(), shown: n.shown.clone(), seen: runs })
+        kept.push(StepNews { agent: n.agent.clone(), step: n.step.clone(), shown: n.shown.clone(), seen: runs })
     }
     s.steps = move kept
 }

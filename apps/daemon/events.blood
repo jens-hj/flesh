@@ -1,12 +1,21 @@
 namespace flesh.daemon
 
+struct LiveChat {
+    run: str
+    /// The data of `stream_delta` and `activity_patch`, "" when they are too long to keep
+    text: str = ""
+    steps: str = ""
+    /// The data of `live_step`
+    live: str
+}
+
 struct CursorState {
     pids: Map<str,u32> = Map.new()
-    /// What each running agent did when the pages last heard of it, by run: its thread and the data of `agent_step`
-    steps: Map<str,(str,str)> = Map.new()
-    /// The last frame of each running chat, by thread: `(run, stream_delta, activity_patch)`. Nothing repeats it for a page
-    /// that opens the chat after it, and the next one can be minutes away.
-    live: Map<str,(str,str,str)> = Map.new()
+    /// What each running agent did when the pages last heard of it, by run
+    steps: Map<str,str> = Map.new()
+    /// What the open pages of each running chat last got, by thread. Nothing repeats it for a page that opens the chat
+    /// later, and the next frame can be minutes away.
+    live: Map<str,LiveChat> = Map.new()
     epoch: str = ""
     head: i64 = 0
     clients: Vec<Subscription> = []
@@ -166,6 +175,43 @@ fn bootstrap(c: DbCommand, state: std.sync.Shared<std.sync.Mutex<flesh.agents.Or
     DbReply { json: "{\"epoch\":${std.json.encode(epoch)},\"head_seq\":$head,\"thread_id\":${std.json.encode(id)},\"claimed\":${std.json.encode(claimed)},\"snapshot\":${std.json.encode(snap)}}" }
 }
 
+/// A page of the user with `thread` as its open chat: no other machine, no list of topics.
+fn has_chat_open(sub: Subscription, thread: str) -> bool {
+    !thread.is_empty() && sub.thread == thread && sub.peer.is_empty() && sub.topics.is_empty() && sub.terminal.is_empty()
+}
+
+/// Remembers the frame of a running chat and tells the pages that have it open what its step is about. This and
+/// `subscribe_client` are the only ways out for a `LiveStep`.
+fn keep_live(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>, epoch: str, seq: i64, thread: str, run: str, live: flesh.agents.LiveStep, text: str, steps: str) needs { http.SseHub, flesh.mesh.Crypto } {
+    // Someone stopped this run, and what it still does is about to be over
+    if std.sync.Shared.with_mutex(cursor,{ h => h.stopping || h.cancelled.contains(run) }) { return end_live(cursor,epoch,seq,thread,run) }
+    let data = std.json.encode(live)
+    let fits = text.len()+steps.len() <= 120_000
+    let (is_new,open) = std.sync.Shared.with_mutex(cursor,{ mut h =>
+        let known = h.live.lookup(thread)
+        let is_new = if known is .Some(l) { l.run!=run || l.live!=data } else { !live.id.is_empty() }
+        h.live.insert(thread.clone(),LiveChat { run: run.clone(), text: if fits { text.clone() } else { "" }, steps: if fits { steps.clone() } else { "" }, live: data.clone() })
+        (is_new,h.clients.filter { c => has_chat_open(c,thread) })
+    })
+    if is_new { push_live(open,epoch,seq,thread,run,data) }
+}
+
+fn push_live(open: Vec<Subscription>, epoch: str, seq: i64, thread: str, run: str, data: str) needs { http.SseHub, flesh.mesh.Crypto } {
+    for c in open { let _ = http.SseHub.push_to(c.conn,http.SseFrame { event: "live_step", data: frame_data(epoch,seq,"live_step",thread,run,db_now(),true,data) }) }
+}
+
+/// For a run that ended, was stopped or handed over its reply. True if there was something to forget.
+fn forget_live(mut h: CursorState, run: str) -> bool {
+    for thread in h.live.keys() { if h.live.lookup(thread) is .Some(l) { if l.run==run { let _ = h.live.remove(thread); return true } } }
+    false
+}
+
+/// `forget_live`, and the open pages hear it.
+fn end_live(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>, epoch: str, seq: i64, thread: str, run: str) needs { http.SseHub, flesh.mesh.Crypto } {
+    let (had,open) = std.sync.Shared.with_mutex(cursor,{ mut h => (forget_live(mut h,run),h.clients.filter { c => has_chat_open(c,thread) }) })
+    if had { push_live(open,epoch,seq,thread,run,std.json.encode(flesh.agents.LiveStep {})) }
+}
+
 fn subscribe_client(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>, conn: http.ConnId) needs { http.SseHub, flesh.mesh.Crypto, flesh.terminal.Sessions } {
     let clients = std.sync.Shared.with_mutex(cursor,{ h => h.clients.clone() })
     for sub in clients {
@@ -194,16 +240,12 @@ fn subscribe_client(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>, conn: 
         let (epoch,seq) = std.sync.Shared.with_mutex(cursor,{ h => (h.epoch.clone(),h.head) })
         let d = "{\"head_seq\":$seq,\"daemon_version\":${std.json.encode(flesh.agents.DAEMON_VERSION)},\"caps\":[\"sse\",\"query_sig\",\"threads\",\"replay\"]}"
         let _ = http.SseHub.push_to(conn,http.SseFrame { event: "hello", data: frame_data(epoch,seq,"hello",sub.thread,"",db_now(),true,d) })
-        if sub.topics.is_empty() && sub.peer.is_empty() && !sub.thread.is_empty() {
-            let (steps,live) = std.sync.Shared.with_mutex(cursor,{ h => (h.steps.clone(),h.live.lookup(sub.thread)) })
-            let missed: Vec<(str,str,str,str)> = []
-            for run in steps.keys() { if steps.lookup(run) is .Some((thread,data)) { missed.push(("agent_step",thread,run.clone(),data)) } }
-            if live is .Some((run,text,acts)) {
-                missed.push(("stream_delta",sub.thread.clone(),run.clone(),text))
-                missed.push(("activity_patch",sub.thread.clone(),run,acts))
-            }
-            for (kind,thread,run,data) in missed {
-                let _ = http.SseHub.push_to(conn,http.SseFrame { event: kind.clone(), data: frame_data(epoch,seq,kind,thread,run,db_now(),true,data) })
+        if has_chat_open(sub,sub.thread) {
+            let held = std.sync.Shared.with_mutex(cursor,{ h => h.live.lookup(sub.thread).filter { l => !h.stopping && !h.cancelled.contains(l.run) } })
+            if held is .Some(l) {
+                for (kind,data) in [("live_step",l.live.clone()),("stream_delta",l.text.clone()),("activity_patch",l.steps.clone())] {
+                    if !data.is_empty() { let _ = http.SseHub.push_to(conn,http.SseFrame { event: kind.clone(), data: frame_data(epoch,seq,kind,sub.thread,l.run,db_now(),true,data) }) }
+                }
             }
         }
         break
@@ -253,41 +295,34 @@ layer RunEvents(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>): flesh.age
                 delta.event = "activity_patch"
                 delta.data = "{\"pid\":$pid}"
             }
-            .Frame { text, activities, phase, thinking, final_frame, settled } => {
+            .Frame { text, activities, phase, thinking, final_frame, settled, live } => {
                 if final_frame { std.sync.Shared.with_mutex(cursor,{ mut h => let _ = h.pids.remove(req.run_id) }) }
-                // Pages show what every agent does, not only the one they have open. They hear the kind of step, which tool and since when, never its text.
-                let is_chat = req.agent_id.is_empty() || req.agent_id == "workspace"
-                if !is_chat {
-                    let now = flesh.agents.current_step(activities,phase,thinking,settled)
-                    let data = if final_frame { "{\"agent\":${std.json.encode(req.agent_id)},\"step\":\"\"}" }
-                        else { "{\"agent\":${std.json.encode(req.agent_id)},\"step\":\"${now.step}\",\"tool\":${std.json.encode(now.tool)},\"since\":${now.since}}" }
+                // Pages show what every agent does, not only the one they have open. They hear the kind of step, never its text.
+                if !req.agent_id.is_empty() {
+                    let step = if final_frame { "" } else { flesh.agents.agent_step(activities,phase,thinking,settled) }
                     let is_new = std.sync.Shared.with_mutex(cursor,{ mut h =>
-                        let known = h.steps.lookup(req.run_id) ?? ("","")
-                        if final_frame { let _ = h.steps.remove(req.run_id); return !known.1.is_empty() }
-                        h.steps.insert(req.run_id.clone(),(req.thread_id.clone(),data.clone()))
-                        known.1 != data
+                        let known = h.steps.lookup(req.run_id) ?? ""
+                        if step.is_empty() { let _ = h.steps.remove(req.run_id) } else { h.steps.insert(req.run_id.clone(),step.clone()) }
+                        known != step
                     })
                     if is_new {
-                        let news = DbReply { seq, thread: req.thread_id.clone(), run: req.run_id.clone(), event: "agent_step", data }
+                        let news = DbReply { seq, thread: req.thread_id.clone(), run: req.run_id.clone(), event: "agent_step" }
+                        news.data = "{\"agent\":${std.json.encode(req.agent_id)},\"step\":\"$step\"}"
                         publish_delta(epoch,news,db_now(),true)
                     }
                 }
                 delta.event = "stream_delta"
                 delta.data = "{\"text\":${std.json.encode(text)},\"replace\":true,\"phase\":${std.json.encode(phase)},\"thinking\":$thinking,\"finishing\":$settled}"
+                let steps = "{\"activities\":${std.json.encode(activities)}}"
+                if final_frame { end_live(cursor,epoch,seq,req.thread_id,req.run_id) }
+                // Before the steps, so that a page never has a new step with the words of the last
+                else if req.agent_id.is_empty() || req.agent_id=="workspace" { keep_live(cursor,epoch,seq,req.thread_id,req.run_id,live,delta.data,steps) }
                 publish_delta(epoch,delta,db_now(),true)
                 delta.event = "activity_patch"
-                let text_data = delta.data.clone()
-                delta.data = "{\"activities\":${std.json.encode(activities)}}"
-                if is_chat && !req.thread_id.is_empty() {
-                    std.sync.Shared.with_mutex(cursor,{ mut h =>
-                        if final_frame || text_data.len()+delta.data.len()>120_000 { let _ = h.live.remove(req.thread_id) }
-                        else { h.live.insert(req.thread_id.clone(),(req.run_id.clone(),text_data,delta.data.clone())) }
-                    })
-                }
+                delta.data = steps
             }
             .HandedOver { text, work, logs } => {
-                // The chat shows it from now on
-                std.sync.Shared.with_mutex(cursor,{ mut h => let _ = h.live.remove(req.thread_id) })
+                end_live(cursor,epoch,seq,req.thread_id,req.run_id)
                 // The page shows it from this event. Saving it comes second, since a busy disk can take seconds.
                 if !logs.is_empty() {
                     delta.event = "reply"

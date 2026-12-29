@@ -3,9 +3,8 @@ namespace flesh.agents
 // What the status line says while a step runs: "Message Agent · @ship", "Measure · draftbench", "Loading tools",
 // "Running command · Build the site".
 //
-// Everyone who sees an agent gets its phase, which only knows the general kinds ("Using tool"), and beside it at most a
-// `tool_id`: the checked name of a tool and its server, never a title or an argument. What a step is about stays with the
-// steps of the chat (`live_activities`), which only its readers get.
+// Everyone who sees an agent gets its phase, which only knows the general kinds ("Using tool"). The name of a tool, what a
+// command is for and since when it runs are a `LiveStep`, and only a page that has the chat open gets that.
 
 const NAME_MAX: u64 = 40
 
@@ -47,34 +46,45 @@ priv fn server_words(raw: str) -> str {
     cut_name(n.replace("_", " ").trim())
 }
 
-/// `(server, tool)` of a tool from another MCP server, for the ways harnesses write it:
-///   mcp__github__create_issue      Tool: github/create_issue      create_issue (github MCP Server)
+/// `(server, tool)` for the name of a tool from another MCP server: mcp__github__create_issue.
 priv fn mcp_tool(raw: str) -> Option<(str, str)> {
     let n = raw.trim()
-    // Without this, "src/app.blood" would be a tool as well
-    let slash = n.starts_with("Tool: ")
-    for lead in ["Tool: ", "functions."] { if n.starts_with(lead) { n = n[lead.len()..n.len()].clone() } }
-    if n.ends_with(" MCP Server)") {
-        let (tool, server) = split_first(n[0u64..n.len() - 12u64].clone(), " (") ?? ("", "")
-        if is_ident(tool) && is_ident(server) { return .Some((server, tool)) }
-        return .None
-    }
+    if n.starts_with("functions.") { n = n[10u64..n.len()].clone() }
     for sep in ["__", "--", "/"] {
-        let lead = "mcp$sep"
-        let rest = if n.lower().starts_with(lead) { n[lead.len()..n.len()].clone() } else if sep == "/" && slash { n.clone() } else { continue }
-        if split_first(rest, sep) is .Some((server, tool)) { if is_ident(server) && is_ident(tool) { return .Some((server, tool)) } }
+        if !n.lower().starts_with("mcp$sep") { continue }
+        if split_first(n[3u64 + sep.len()..n.len()].clone(), sep) is .Some((server, tool)) { if is_ident(server) && is_ident(tool) { return .Some((server, tool)) } }
     }
     .None
 }
 
-/// Some harnesses call all MCP tools through one tool of theirs, which gets the real name as an argument.
-priv fn wrapped_tool(name: str, input: flesh.a2ui.JsonVal) -> Option<(str, str)> {
-    if !name.lower().contains("mcp") { return .None }
-    let tool = ""
-    let server = ""
-    for key in ["ToolName", "toolName", "tool_name", "tool"] { if tool.is_empty() { tool = jv_obj_str(input, key) } }
-    for key in ["ServerName", "serverName", "server_name", "server"] { if server.is_empty() { server = jv_obj_str(input, key) } }
-    if is_ident(tool) && is_ident(server) { .Some((server, tool)) } else { .None }
+/// Every tool of FLESH's own server. `apps/daemon/agent_step_tests.blood` compares it with what the server offers.
+pub const FLESH_TOOLS: Vec<str> = [
+    "add_project_link", "ask_user", "ask_user_async", "cancel_agent", "cancel_agent_queue", "cancel_schedule", "capabilities"
+    "check_question", "ci_logs", "ci_rerun", "complete_goal", "control", "environment_links", "environment_read"
+    "force_send_agent_queue", "get_agent_queue", "get_usage", "html_preview", "html_render", "issue_create", "issue_link"
+    "issue_list", "issue_read", "list_agents", "list_project_links", "list_schedules", "mcp_server_update", "mcp_servers_read"
+    "merge_agent_queue", "message_agent", "notify_user", "pr_create", "pr_link", "pr_list", "pr_merge", "pr_read", "pr_review"
+    "pr_unlink", "pr_unwatch", "pr_watch", "preview_click", "preview_close", "preview_evaluate", "preview_navigate", "preview_open"
+    "preview_screenshot", "preview_snapshot", "preview_status", "preview_type", "read_agent", "remove_project_link"
+    "reorder_agent_queue", "request_approval", "request_secret", "return_result", "schedule_task", "spawn_agent", "thread_create"
+    "thread_fork", "thread_handoff", "thread_list", "thread_organize", "thread_read", "ui_inject", "unarchive_agent"
+    "update_project_link"
+]
+
+/// "message_agent" for any spelling of a tool that FLESH's server really has, "" for everything else.
+priv fn known_flesh_tool(raw: str) -> str {
+    let id = flesh_tool_id(raw)
+    if FLESH_TOOLS.contains(id) { id } else { "" }
+}
+
+/// Two harnesses call all MCP tools through one tool of theirs, which gets the real name as an argument.
+priv fn wrapped_flesh_tool(name: str, input: flesh.a2ui.JsonVal) -> str {
+    let (server, tool) = match name.trim() {
+        "call_mcp_tool" => (jv_obj_str(input, "ServerName"), jv_obj_str(input, "ToolName"))
+        "use_mcp_tool" => (jv_obj_str(input, "server_name"), jv_obj_str(input, "tool_name"))
+        _ => ("", "")
+    }
+    if server.lower() == "flesh" { known_flesh_tool(tool) } else { "" }
 }
 
 /// The harnesses' own tools that are neither a command nor a file nor a search in the project. "" for all others.
@@ -92,24 +102,38 @@ priv fn own_tool_label(raw: str) -> str {
 }
 
 
-/// "server/tool", or the tool alone. "" when the general words for its kind say as much, and for anything that is not
-/// plainly a name.
-fn tool_id(name: str, input: flesh.a2ui.JsonVal) -> str {
-    let ours = flesh_tool_id(name)
-    if ours.is_empty() { if wrapped_tool(name, input) is .Some((_, tool)) { ours = flesh_tool_id(tool) } }
-    if !ours.is_empty() { return checked_id("flesh/$ours") }
-    if mcp_tool(name) is .Some((server, tool)) { return checked_id("$server/$tool") }
-    if wrapped_tool(name, input) is .Some((server, tool)) { return checked_id("$server/$tool") }
+/// "server/tool", or the tool alone, from the name a harness gives the tool of a call. "" when the general words for its
+/// kind say as much, for anything that is not plainly a name, and for a name that holds one of the run's `secrets`.
+fn tool_id(name: str, input: flesh.a2ui.JsonVal, secrets: Vec<str>) -> str {
+    if hide_values(name, secrets) != name { return "" }
+    let ours = known_flesh_tool(name)
+    if ours.is_empty() { ours = wrapped_flesh_tool(name, input) }
+    if !ours.is_empty() { return "flesh/$ours" }
+    if !flesh_tool_id(name).is_empty() { return "" }
+    if mcp_tool(name) is .Some((server, tool)) { return if server.lower() == "flesh" { "" } else { safe_id("$server/$tool", secrets) } }
     let n = name.trim()
+    if n == "call_mcp_tool" || n == "use_mcp_tool" { return "" }
     if own_tool_label(n).is_empty() && phase_for_tool_kind(classify_tool_kind(n)) != "Using tool" { return "" }
-    checked_id(n)
+    safe_id(n, secrets)
 }
 
-/// `tool_id` for a call that comes with a title instead of a name. A title counts only where it spells out a tool and its
-/// server, because all others can hold anything.
-fn titled_tool_id(title: str) -> str {
-    if !flesh_tool_id(title).is_empty() || mcp_tool(title).is_some() { tool_id(title, flesh.a2ui.JsonVal.Null) } else { "" }
+/// For a harness that names the server and the tool each in a field of its own.
+fn server_tool_id(server: str, tool: str, input: flesh.a2ui.JsonVal, secrets: Vec<str>) -> str {
+    if server.is_empty() { return tool_id(tool, input, secrets) }
+    if server.lower() == "flesh" {
+        let ours = known_flesh_tool(if tool.lower().starts_with("flesh_") { tool.clone() } else { "flesh_$tool" })
+        return if ours.is_empty() || hide_values(tool, secrets) != tool { "" } else { "flesh/$ours" }
+    }
+    safe_id("$server/$tool", secrets)
 }
+
+/// For a call that only has a title, which can hold anything. The registered name of one of FLESH's tools is safe.
+fn titled_tool_id(title: str, secrets: Vec<str>) -> str {
+    let ours = known_flesh_tool(title)
+    if ours.is_empty() || hide_values(title, secrets) != title { "" } else { "flesh/$ours" }
+}
+
+priv fn safe_id(id: str, secrets: Vec<str>) -> str { if hide_values(id, secrets) == id { checked_id(id) } else { "" } }
 
 /// `raw` if it is the id of a tool, "" otherwise.
 fn checked_id(raw: str) -> str {
@@ -129,16 +153,15 @@ pub fn tool_label(raw: str) -> str {
         // "mcp_github_create_issue" does not say where the server's name ends
         return if own.is_empty() { ident_words(if id.starts_with("mcp_") { id[4u64..id.len()].clone() } else { id }) } else { own }
     }
-    if server == "flesh" { return tool_words(tool) }
+    if server.lower() == "flesh" { return if FLESH_TOOLS.contains(tool) { tool_words(tool) } else { "" } }
     let lead = "${server.lower()}_"
     let name = if tool.lower().starts_with(lead) && tool.len() > lead.len() { tool[lead.len()..tool.len()].clone() } else { tool }
     "${ident_words(name)} · ${server_words(server)}"
 }
 
-/// What a command is for: what the agent says about it, or else the name of the program it starts. Never its arguments.
+/// What a command is for: the description its call has, or else the name of the program it starts. Never its arguments.
 fn command_about(input: flesh.a2ui.JsonVal, command: str) -> str {
     let said = jv_obj_str(input, "description").replace("\n", " ").trim()
-    if said.is_empty() { said = jv_obj_str(input, "toolSummary").replace("\n", " ").trim() }
     if said.is_empty() { program_name(command) } else { truncate_str_safe(said, 80u64) }
 }
 
@@ -179,6 +202,8 @@ fn program_name(command: str, depth: u64 = 0) -> str {
         rest = after
         if word.is_empty() { skipping = false; timed = false; continue }
         if skipping { continue }
+        // What follows an option can be its value, and an option can hold a path itself
+        if word.starts_with("-") { return "" }
         if word.starts_with("#") {
             let .Some((_, next)) = split_first(rest, "\n") else { return "" }
             rest = next
@@ -201,22 +226,10 @@ fn program_name(command: str, depth: u64 = 0) -> str {
                 if t.len() < 2u64 || (!t.starts_with("'") && !t.starts_with("\"")) || !t.ends_with(t[0u64..1u64]) { return "" }
                 return program_name(t[1u64..t.len() - 1u64].clone(), 1u64)
             }
-            // The option of a word above can take a value, which would then pass for the program
-            _ => return if is_ident(name) && name.len() <= NAME_MAX && !name.starts_with("-") { name } else { "" }
+            _ => return if is_ident(name) && name.len() <= NAME_MAX { name } else { "" }
         }
     }
     ""
-}
-
-/// The end of what a running command has printed so far. The finished step has the beginning.
-fn output_tail(out: str) -> str {
-    let t = out.trim()
-    if t.len() > 1600u64 { t = t[t.floor_char_boundary(t.len() - 1600u64)..t.len()].clone() }
-    let lines = t.lines()
-    if lines.len() <= 20u64 { return t }
-    let last: Vec<str> = []
-    for i in lines.len() - 20u64..lines.len() { last.push(lines[i].clone()) }
-    std.text.join(last, "\n")
 }
 
 // ---- What runs now ----
@@ -234,54 +247,89 @@ priv fn newest_running(activities: Vec<ActivityItem>, thought: bool) -> Option<A
     .None
 }
 
-/// What an agent does, for those who do not have its chat open. All of it is about the same step.
-@derive(Eq)
-pub struct StepNow {
-    /// As in `agent_step`
-    pub step: str = ""
-    /// `tool_id` of the running step
+/// The general words for what runs, the only ones that leave the open chat.
+fn general_phase(activities: Vec<ActivityItem>, phase: str) -> str {
+    if running_step(activities) is .Some(a) { agent_step_text(agent_step([a], "", false, false)) } else { phase.clone() }
+}
+
+/// What a harness said about the tool of one step
+pub struct StepNote {
+    pub id: str
     pub tool: str = ""
-    /// When it began on the daemon's clock, 0 when no step runs
+    pub about: str = ""
+}
+
+/// Everything about the running step that only its own chat may show. It goes nowhere else: `ActivityItem`, `AgentNode`,
+/// snapshots and saved chats have no place for it, and the daemon sends it only to pages with that chat open.
+@derive(std.Json, Eq)
+pub struct LiveStep {
+    /// The `ActivityItem` it is about, "" when nothing runs
+    pub id: str = ""
+    /// Counts the steps of a run in the order they began
+    pub step: u64 = 0
+    pub tool: str = ""
+    pub about: str = ""
+    /// When it began, on the daemon's clock
     pub since: u64 = 0
 }
 
-pub fn current_step(activities: Vec<ActivityItem>, phase: str, thinking: bool, finishing: bool) -> StepNow {
-    let now = StepNow { step: agent_step(activities, phase, thinking, finishing) }
-    if finishing { return now }
-    if running_step(activities) is .Some(a) {
-        now.tool = checked_id(a.tool)
-        now.since = a.started_unix
-    } else if now.step == "thinking" {
-        if newest_running(activities, true) is .Some(t) { now.since = t.started_unix }
+/// Must stay the only place that fills a `LiveStep` with words.
+fn live_step(activities: Vec<ActivityItem>, notes: Vec<StepNote>, secrets: Vec<str>) -> LiveStep {
+    let step = running_step(activities)
+    if step.is_none() { step = newest_running(activities, true) }
+    let .Some(a) = step else { return LiveStep {} }
+    let live = LiveStep { id: hide_values(a.id, secrets) }
+    for n in notes {
+        if n.id != a.id { continue }
+        live.tool = safe_id(n.tool, secrets)
+        if a.kind == "command" { live.about = hide_values(n.about, secrets) }
     }
-    now
+    live
 }
 
-/// The words for one step of an open chat, with what it is about.
-pub fn step_words(a: ActivityItem, handles: Vec<(str, str)>) -> str {
-    if flesh_tool(name_agent(a.title, handles)) is .Some(t) { return if t.about.is_empty() { t.name } else { "${t.name} · ${t.about}" } }
-    let label = tool_label(a.tool)
-    if !label.is_empty() { return label }
-    let kind = agent_step_text(agent_step([a.clone()], "", false, false))
-    if a.kind == "command" && !a.about.is_empty() { "$kind · ${a.about}" } else { kind }
+/// The steps of one run that run now, with their numbers and starts
+struct StepClock {
+    ran: Map<str, (u64, u64)> = Map.new()
+    count: u64 = 0
 }
 
-/// What the line of an open chat says: `(words, icon, start)`. The start is 0 when no step runs.
-pub fn chat_step(activities: Vec<ActivityItem>, phase: str, thinking: bool, handles: Vec<(str, str)>) -> (str, str, u64) {
-    let now = current_step(activities, phase, thinking, false)
-    if running_step(activities) is .Some(a) { return (step_words(a, handles), now.step, now.since) }
-    if now.since > 0u64 { return ("Thinking", "thinking", now.since) }
+/// Call for every frame, also one that is not sent. A step that begins again under its old id is a new one.
+fn count_steps(mut c: StepClock, activities: Vec<ActivityItem>, now: u64) {
+    for a in activities {
+        if a.status != "running" { let _ = c.ran.remove(a.id); continue }
+        if c.ran.contains(a.id) { continue }
+        c.count += 1u64
+        c.ran.insert(a.id.clone(), (c.count, now))
+    }
+}
+
+/// `live` with its number and start, or nothing if it is not one of the steps that are shown.
+fn timed_step(c: StepClock, live: LiveStep, shown: Vec<ActivityItem>) -> LiveStep {
+    let .Some((step, since)) = c.ran.lookup(live.id) else { return LiveStep {} }
+    if !shown.any({ a => a.id == live.id && a.status == "running" }) { return LiveStep {} }
+    LiveStep { id: live.id.clone(), step, tool: live.tool.clone(), about: live.about.clone(), since }
+}
+
+/// What the line of an open chat says: `(words, icon, start)`. Without the right `live` it has the general words and no start.
+pub fn chat_step(activities: Vec<ActivityItem>, phase: str, thinking: bool, live: LiveStep, handles: Vec<(str, str)>) -> (str, str, u64) {
+    let icon = agent_step(activities, phase, thinking, false)
+    if running_step(activities) is .Some(a) {
+        let words = agent_step_text(agent_step([a.clone()], "", false, false))
+        return if live.id == a.id { (live_words(live, a, words, handles), icon, live.since) } else { (words, icon, 0u64) }
+    }
+    if newest_running(activities, true) is .Some(t) { return ("Thinking", "thinking", if live.id == t.id { live.since } else { 0u64 }) }
     // A phase keeps its last value when its step ends, but from then on the model has its turn
     let general = match phase { "Running command" | "Reading files" | "Editing files" | "Searching" | "Using tool" => true, _ => false }
     if general && activities.any({ a => a.kind != "thinking" && a.kind != "task" }) { return ("Thinking", "thinking", 0u64) }
-    (phase.clone(), if phase == "Responding" || phase == "Updating tasks" { "thinking" } else { now.step }, 0u64)
+    (phase.clone(), if phase == "Responding" || phase == "Updating tasks" { "thinking" } else { icon }, 0u64)
 }
 
-/// Gives each running step the time it was first seen running.
-fn stamp_steps(mut starts: Map<str, u64>, mut activities: Vec<ActivityItem>, now: u64) {
-    for a in mut activities {
-        if a.status != "running" { continue }
-        if starts.lookup(a.id).is_none() { starts.insert(a.id.clone(), now) }
-        a.started_unix = starts.lookup(a.id) ?? now
+priv fn live_words(live: LiveStep, a: ActivityItem, general: str, handles: Vec<(str, str)>) -> str {
+    let label = tool_label(live.tool)
+    if live.tool.starts_with("flesh/") {
+        // Its step says what it is about
+        if flesh_tool(name_agent(a.title, handles)) is .Some(t) { if !t.about.is_empty() { return "$label · ${t.about}" } }
     }
+    if !label.is_empty() { return label }
+    if live.about.is_empty() { general.clone() } else { "$general · ${live.about}" }
 }

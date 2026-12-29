@@ -148,12 +148,63 @@ fn live_phase(s: FleshState) -> str { live_line(s).0 }
 fn live_line(s: FleshState) -> (str, str, u64) {
     let general = live_general(s)
     if !general.is_empty() { return (general, "thinking", 0u64) }
-    let line = flesh.agents.chat_step(s.orch.live_activities, s.orch.active_phase, s.orch.is_thinking, agent_handles(s))
+    let line = flesh.agents.chat_step(s.orch.live_activities, s.orch.active_phase, s.orch.is_thinking, live_now(s), agent_handles(s))
     if !line.0.is_empty() { return line }
     (if s.orch.is_thinking { "Thinking" } else if s.orch.is_running { "Working" } else { "" }, "thinking", 0u64)
 }
 
 pub fn live_since(s: FleshState) -> u64 { live_line(s).2 }
+
+/// What the daemon said about the running step of a chat, and which run it is about
+pub struct LiveNews {
+    pub thread: str = ""
+    pub run: str = ""
+    /// The run of the turn the page shows. Another `run` belongs to a turn it has not heard of yet.
+    pub turn_run: str = ""
+    pub step: flesh.agents.LiveStep = flesh.agents.LiveStep {}
+}
+
+priv fn live_now(s: FleshState) -> flesh.agents.LiveStep {
+    if s.live_news.thread == active_thread_id(s) && s.orch.is_running { s.live_news.step.clone() } else { flesh.agents.LiveStep {} }
+}
+
+/// Call for every event of a run in the open chat. The first one of another run takes away what the last one left.
+pub fn live_heard(mut s: FleshState, thread: str, run: str) {
+    if run.is_empty() || (s.live_news.thread == thread && s.live_news.run == run) { return }
+    let known = s.live_news.thread == thread && !s.live_news.run.is_empty()
+    if s.live_news.thread != thread { s.live_news = LiveNews { thread: thread.clone() } }
+    if known {
+        s.orch.live_activities = []
+        s.orch.live_stream_text = ""
+    }
+    s.live_news.run = run.clone()
+    s.live_news.step = flesh.agents.LiveStep {}
+    if s.live_news.turn_run.is_empty() && s.orch.is_running { s.live_news.turn_run = run.clone() }
+}
+
+pub fn live_step_arrived(mut s: FleshState, step: flesh.agents.LiveStep) -> bool {
+    if s.live_news.step == step { return false }
+    s.live_news.step = step.clone()
+    true
+}
+
+/// The page hears the run of a turn that its state does not know yet.
+priv fn live_ahead(s: FleshState) -> bool { s.live_news.thread == active_thread_id(s) && !s.live_news.run.is_empty() && s.live_news.run != s.live_news.turn_run }
+
+/// The page learned of another turn. True when it has heard of its run already, so that what is on the page belongs to it.
+pub fn live_turn(mut s: FleshState) -> bool {
+    let ahead = live_ahead(s)
+    if ahead { s.live_news.turn_run = s.live_news.run.clone() } else { s.live_news = LiveNews {} }
+    ahead
+}
+
+/// No turn runs any more, so none of its steps does. A state from before the run on the page says nothing about it.
+pub fn live_over(mut s: FleshState) {
+    if live_ahead(s) { return }
+    s.live_news.step = flesh.agents.LiveStep {}
+    s.live_news.turn_run = s.live_news.run.clone()
+    for a in mut s.orch.live_activities { if a.status == "running" { a.status = "done" } }
+}
 
 /// What goes before the step: a turn that begins or ends, or a wait for the build queue. "" when there is no such thing.
 priv fn live_general(s: FleshState) -> str {
@@ -181,6 +232,7 @@ pub fn reply_arrived(mut s: FleshState, logs: Vec<str>) -> bool {
     }
     s.orch.live_stream_text = ""
     s.orch.live_activities = []
+    s.live_news.step = flesh.agents.LiveStep {}
     s.orch.is_thinking = false
     s.orch.active_phase = ""
     s.orch.finishing = true
@@ -215,8 +267,6 @@ pub fn flesh_activity_pill_summary(s: FleshState) -> (str, str) {
         if k != "thinking" && k != "task" {
             if acts[i].status == "running" {
                 running_title = flesh.agents.step_title(flesh.agents.name_agent(acts[i].title, agent_handles(s)))
-                // The raw name of another server's tool
-                if !running_title.contains(" ") && !acts[i].tool.is_empty() { running_title = flesh.agents.step_words(acts[i], []) }
                 running_kind = k.clone()
             }
             tools.push(acts[i].clone())
@@ -360,24 +410,16 @@ fn render_single_activity_row(
                         flesh_render_markdown(mut v, th, "adm", item.detail.clone(), max_w - 46.0f32)
                     } else {
                         let dlines = item.detail.lines()
-                        // The end of the output counts more than the end of a long command
-                        let most = if item.output.is_empty() { 28u64 } else { 8u64 }
-                        let lim = if dlines.len() > most { most } else { dlines.len() }
+                        let lim = if dlines.len() > 28u64 { 28u64 } else { dlines.len() }
                         for di in 0..lim {
                             let wrapped = md_wrap_mono_line(mut v, dlines[di].clone(), max_w - 50.0f32)
                             for wi in 0..wrapped.len() {
                                 v.text("dl_${di}_${wi}", wrapped[wi].clone(), det_txt_st)
                             }
                         }
-                        if dlines.len() > most {
-                            v.text("dmore", "... (${dlines.len() - most} more lines)", style_muted(mut v, th))
+                        if dlines.len() > 28u64 {
+                            v.text("dmore", "... (${dlines.len() - 28u64} more lines)", style_muted(mut v, th))
                         }
-                        let olines = item.output.lines()
-                        for oi in 0..olines.len() {
-                            let wrapped = md_wrap_mono_line(mut v, olines[oi].clone(), max_w - 50.0f32)
-                            for wi in 0..wrapped.len() { v.text("ol_${oi}_${wi}", wrapped[wi].clone(), det_txt_st) }
-                        }
-                        if is_run && item.no_output { v.text("dnone", "No output yet", style_muted(mut v, th)) }
                     }
                 }
             }

@@ -156,7 +156,7 @@ for (const [w, h] of [[1300, 860], [400, 820]]) {
   const long = f.runs.find(r => r.text.startsWith('@a-handle')), box = row(f, 'a-handle').rect, end = box[0] + box[2] - (phone ? 52 : 25)
   say((long.bounds?.[2] ? long.bounds[0] + long.bounds[2] : long.x + long.w) <= end + 1, `${what}: a long name runs into the icon`)
   // The daemon says what agents do that are not open
-  const news = (id, step, at, more) => page.send('flesh_apply_event', { type: 'agent_step', thread_id: id, d: { agent: id, step, ...more }, at })
+  const news = (id, step, at) => page.send('flesh_apply_event', { type: 'agent_step', thread_id: id, d: { agent: id, step }, at })
   const places = f => JSON.stringify([f.controls.filter(c => (c.name || c.value).startsWith('@')).map(c => c.rect), f.runs.filter(r => r.text.startsWith('@')).map(r => [r.x, r.y])])
   const before = places(f)
   say(news('ag-1', 'read', 5000) === 1 && text(row(page.frame(), 'runs')).includes('Reading files'), `${what}: the first change does not show at once`)
@@ -167,11 +167,6 @@ for (const [w, h] of [[1300, 860], [400, 820]]) {
   f = page.draw()
   say(!text(row(f, 'runs')).includes('Reading files'), `${what}: the last change never shows`)
   say(places(f) === before, `${what}: a new icon moved the rows`)
-  news('ag-8', 'tool', 9000, { tool: 'draftbench/measure', since: 1799999900 }); page.frame(1200); f = page.draw()
-  say(text(row(f, 'tells')).includes('Measure · draftbench'), `${what}: @tells does not name its tool: "${text(row(f, 'tells'))}"`)
-  say(places(f) === before, `${what}: the time moved the rows`)
-  news('ag-8', 'tool', 11000, { tool: 'a private title' }); page.frame(1200); f = page.draw()
-  say(text(row(f, 'tells')).includes('Using tool') && !JSON.stringify(f.runs).includes('private'), `${what}: a title shows as the name of a tool`)
   page.close()
 }
 
