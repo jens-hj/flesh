@@ -3,7 +3,7 @@
 // Only the stand-in CLI sees its own run credential. All commands are tiny.
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { unlinkSync, utimesSync, readdirSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { rmdirSync, unlinkSync, utimesSync, readdirSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -108,6 +108,14 @@ async function failures(a, b, c) {
     if (!ok) failed.push(name)
   }
   const done = tag => until('exit ' + tag, () => seen('exit-' + tag))
+  // PID 2 here belongs to a different process on the host. A conflicting
+  // lock must be held locally, without any daemon-side queue entries.
+  const locked = 'flock -n "$HOME/.cache/flesh/agent-bin/offline.lock" true; test "$?" = 1'
+  await run(a, 'namespace', ['unshare', '--user', '--pid', '--mount-proc', '--fork',
+    'sh', '-c', '"$@" & wait $!', '_', ...heavy(1, 'sh', '-c', locked)])
+  await done('namespace')
+  expect('namespace uses private lock', read('exit-namespace') === '0' && seen('err-namespace') &&
+    read('err-namespace').includes('queue unavailable') && !(await queue()).length)
   const cli = resolve('scripts/flesh')
   await run(a, 'cli', ['env', '-u', 'FLESH_HEAVY', cli, 'heavy', '--', 'bash', '-c', 'test -n "$FLESH_HEAVY_TURN"'])
   await done('cli')
@@ -209,6 +217,14 @@ async function failures(a, b, c) {
   }
   await start()
   expect('C stale PID and previous boot rejected', !(await queue()).length)
+  // No queued request survives for this old provider. The new daemon must
+  // refuse the credential and the launcher must still run under its lock.
+  const localDir = file(local)
+  rmdirSync(localDir)
+  await run(a, 'expired', heavy(1, 'sh', '-c', locked))
+  await done('expired')
+  expect('expired credential falls back', read('exit-expired') === '0' &&
+    read('err-expired').includes('queue unavailable') && !(await queue()).length)
   assert.deepEqual(failed, [])
 }
 
@@ -302,11 +318,16 @@ async function review(a, b, c) {
   release('next-up')
   await empty()
   await stop()
+  save('bin/openssl', '#!/bin/sh\nexit 127\n')
   await hold(a, 'alone', 1)
   await running('alone')
-  await hold(c, 'also', 1)
-  await sleep(1300)
+  const other = await hold(c, 'also', 1)
+  await waiting('also')
+  await sleep(4100)
   expect('1 offline serialization', !seen('on-also'))
+  const ticket = readdirSync(file('.cache/flesh/agent-bin')).find(s => s.startsWith('wait-' + port + '-' + other + '-'))
+  expect('wait ticket without openssl', ticket && /\n[a-f0-9]{64}$/.test(read('.cache/flesh/agent-bin/' + ticket)))
+  expect('one warning across lock retries', read('err-also').split('queue unavailable').length === 2)
   release('alone')
   await running('also')
   release('also')
@@ -343,7 +364,8 @@ PATH=\${PATH#*"$HOME/bin:"} exec curl "$@"
 
 async function scenarios(a, b, c) {
   await run(a, 'bad', heavy(1, 'true'), true)
-  await exited('bad', 77)
+  await exited('bad')
+  assert.match(read('err-bad'), /queue unavailable/)
   await empty()
   await run(a, 'exit', heavy(1, 'bash', '-c', 'printf "%s" "$1"; exit 42', '_', '-n --dry-run'))
   await exited('exit', 42)

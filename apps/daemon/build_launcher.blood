@@ -49,7 +49,7 @@ fi
 request() {
   printf 'Authorization: Bearer %s\n' "$FLESH_RUN_TOKEN" |
     curl -q --noproxy '*' -s --max-time 3 -H @- -H 'Content-Type: application/json' \
-      -d "{\"op\":\"$1\",\"pid\":$leader,\"key\":$key,\"gb\":$gb,\"ancestors\":[$parents]}" \
+      -d "{\"op\":\"$1\",\"pid\":$leader,\"born\":\"$born\",\"key\":$key,\"gb\":$gb,\"ancestors\":[$parents]}" \
       -w ' %{http_code}' "$FLESH_DAEMON_URL/heavy"
 }
 leader=$$
@@ -75,7 +75,20 @@ birth() {
     set -- ${stat##*) }
     [[ $1 != Z && $1 != X ]] && printf '%s' "${20}"
   else
-    LC_ALL=C ps -p "$1" -o stat=,lstart= | awk '!/^ *Z/{sub(/^ *[^ ]+ +/,"");print}'
+    local rows
+    rows=$(LC_ALL=C /bin/ps -p "1,$1" -o pid=,stat=,lstart=) || { echo '?'; return; }
+    awk -v pid="$1" '
+      $1 == 1 { complete=1 }
+      $1 == pid {
+        found=1
+        if ($2 !~ /^Z/) {
+          sub(/^[[:space:]]*[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "")
+          sub(/[[:space:]]+$/, "")
+          print length ? $0 : "?"
+        }
+      }
+      END { if (!found && !complete) print "?" }
+    ' <<<"$rows"
   fi
 }
 born=$(birth "$$")
@@ -86,7 +99,12 @@ ticket="$dir/wait-$port-$$-$key-$gb"
 monitor() {
   trap '' INT TERM HUP
   unset FLESH_HEAVY_TURN
-  while [[ -n $born && $(birth "$$") == "$born" ]]; do sleep 0.5; done
+  local stamp
+  while kill -0 "$$" 2>/dev/null; do
+    stamp=$(birth "$$")
+    [[ $stamp == '?' || ( -n $stamp && ( $born == '?' || $stamp == "$born" ) ) ]] || break
+    sleep 0.5
+  done
   # The offline lock belongs only to the foreground job. Online, also
   # account for surviving workers that did not start a separate session.
   if [[ $1 == online && -n $session ]]; then
@@ -99,9 +117,11 @@ monitor() {
 watch() {
   local guard pulse stamp
   guard=$(monitor "$1" </dev/null >/dev/null 2>&1 & echo "$!")
+  # A private fallback must not put a foreign PID in the daemon's queue.
+  if [[ $port == 0 || ! -w $dir ]]; then return; fi
   pulse="$dir/turn-$port-$$-$key-$gb-$guard"
   stamp=$(birth "$guard")
-  if [[ -n $stamp ]] && (umask 077; set -C; printf '%s\n%s' "$born" "$stamp" > "$pulse.tmp"); then
+  if [[ -n $stamp && $stamp != '?' ]] && (umask 077; set -C; printf '%s\n%s' "$born" "$stamp" > "$pulse.tmp"); then
     mv -f "$pulse.tmp" "$pulse" && rm -f -- "$ticket"
   fi
 }
@@ -121,12 +141,19 @@ offline() {
 }
 
 trap 'if [[ $port != 0 ]]; then request done >/dev/null; fi' EXIT
+warn_at=0
 next=0
 waiting=0
 unavailable=-1
 while :; do
   reply=; status=7
   if [[ $port != 0 ]]; then reply=$(request ask); status=$?; fi
+  case $reply in
+    'different process 200'|*' 401'|*' 403'|'gone 200')
+      # A replaced daemon can reject an old credential. The build remains
+      # local. Do not retry that credential or publish a recovery record.
+      port=0; status=7; waiting=0 ;;
+  esac
   case $reply in
     'go 200')
       session=$(ps -p "$$" -o sid= 2>/dev/null | tr -d ' ')
@@ -136,23 +163,32 @@ while :; do
     Waiting*' 200')
       waiting=1; unavailable=-1
       message="${reply% 200}" ;;
-    *' 401'|*' 403'|'gone 200')
-      echo 'FLESH denied this build request. The agent run may have ended.' >&2
-      exit 77 ;;
     *)
       if (( unavailable < 0 )); then unavailable=$SECONDS; fi
       message='Waiting for the FLESH build queue to reconnect'
       if (( (status == 7 && !waiting) || SECONDS - unavailable >= 180 )); then
-        echo 'FLESH build queue unavailable. Waiting for the local build lock.' >&2
+        if (( SECONDS >= warn_at )); then
+          echo 'FLESH build queue unavailable. Waiting for the local build lock.' >&2
+          warn_at=$((SECONDS+60))
+        fi
         # A fresh offline waiter may outlive this daemon. Save the same
         # request-specific verifier a daemon would have made for it.
-        if [[ $port != 0 ]] && [[ ! -e $ticket ]]; then
-          digest=$(printf '%s' "$ticket:$FLESH_RUN_TOKEN" | openssl dgst -sha256 -r 2>/dev/null)
+        if [[ $port != 0 && -w $dir && ! -e $ticket ]]; then
+          digest=$(printf '%s' "$ticket:$FLESH_RUN_TOKEN" | {
+            if command -v sha256sum >/dev/null; then sha256sum
+            elif command -v shasum >/dev/null; then shasum -a 256
+            else openssl dgst -sha256 -r; fi
+          } 2>/dev/null)
           if [[ $digest =~ ^([a-f0-9]{64}) ]]; then
             (umask 077; set -C; printf '%s\n%s' "$born" "${BASH_REMATCH[1]}" > "$ticket")
           fi
         fi
-        offline 9>>"$dir/offline.lock"
+        # Linux flock works on a read-only descriptor in a workspace sandbox.
+        if [[ -d /proc/self && -f $dir/offline.lock ]]; then
+          offline 9<"$dir/offline.lock"
+        else
+          offline 9>>"$dir/offline.lock"
+        fi
         case $? in
           0) break ;;
           75) continue ;;
@@ -179,13 +215,24 @@ fn save_launcher(dir: str,name: str) needs { std.sys.Fs } fails { std.sys.IoErro
     std.sys.Fs.rename(tmp,"$dir/$name")?
 }
 
+// Prepare the lock before a sandbox makes this directory read-only.
+// Never replace a file another launcher might still hold.
+fn prepare_build_lock(dir: str) needs { std.sys.Fs } {
+    let path = std.path.OsPath.from_str("$dir/offline.lock")
+    let fd = std.sys.Fs.open_mode_os(path,.ReadWriteCreateNew,384u32) ?? return
+    std.sys.Fs.close_quiet(move fd)
+}
+
 fn build_environment(env: Vec<(str,str)>,home: str) -> Vec<(str,str)> needs { std.sys.Fs, std.sys.Stdio } {
     if std.os.windows() || home.is_empty() { return env.clone() }
     let dir = std.path.join(home,".cache/flesh/agent-bin")
     try {
         std.sys.Fs.make_dir_all(dir)?
         save_launcher(dir,"flesh")?
-        if std.os.linux() { save_launcher(dir,"flock")? }
+        if std.os.linux() {
+            save_launcher(dir,"flock")?
+            prepare_build_lock(dir)
+        }
     } catch { std.sys.IoError { .. } => {
         std.sys.Stdio.eprintln("Could not prepare flesh heavy")
         return env.clone()
