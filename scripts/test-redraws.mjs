@@ -122,6 +122,19 @@ async function exercise() {
   await count('anotherThread')
   run(true)
   await count('workspace')
+  // Four agents whose steps change with every frame, for less than a second: their icons change once
+  const agent = n => ({ id: 'ag-' + n, handle: 'a' + n, title: 'a', project_id: 'alpha', project_path: '/home/me/alpha', parent_id: '', workspace_thread_id: 'main/alpha', status: 'running', task: 'x', active_phase: 'Thinking' })
+  send('flesh_apply_snapshot', { ...snap, queue: [], is_running: true, is_thinking: true, subagents: [1, 2, 3, 4].map(agent) })
+  await wait(650)
+  frames = 0
+  for (let i = 0; i < 24; i++) {
+    send('flesh_apply_event', { type: 'agent_step', d: { agent: 'ag-' + (1 + i % 4), step: ['command', 'read', 'edit'][i % 3] }, at: 5000 + i * 16 }, i === 0)
+    window.__fleshCheckFx()
+    await frame()
+  }
+  counts.fourAgents = frames
+  await wait(1100)
+  if (frames !== 2) throw Error('The last steps took ' + (frames - 1) + ' more frames')
   send('flesh_resume', { project_id: 'alpha', raw_chat: true })
   send('flesh_set_clock', { now: 1800000000, offset_min: 0 })
   const moving = await count('chat')
@@ -203,7 +216,7 @@ try {
   const report = JSON.parse(await Promise.race([result.promise, closed.then(() => { throw Error('Firefox exited early') })]))
   console.log(report)
   assert.ifError(report.error)
-  assert.deepEqual(report.counts, { idle: 0, anotherThread: 0, workspace: 0, chat: 0, streaming: 5, hidden: 0, reducedMotion: 0 })
+  assert.deepEqual(report.counts, { idle: 0, anotherThread: 0, workspace: 0, fourAgents: 1, chat: 0, streaming: 5, hidden: 0, reducedMotion: 0 })
   assert.ok(report.moving > 1, 'Visible phase label did not animate')
   assert.equal(report.still, 0)
 } finally {

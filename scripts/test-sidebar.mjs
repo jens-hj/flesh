@@ -3,6 +3,7 @@
 //   node scripts/test-sidebar.mjs [surface.wasm]
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { EV } from '../apps/web/ui-web/abi.js'
 import { STATUS_MARK_SLOT } from '../apps/web/ui-web/embeds.js'
 import { boxes, control, openPage } from './page.mjs'
 
@@ -132,5 +133,42 @@ for (const [w, h] of [[1300, 860], [1067, 720], [390, 844]]) for (const settings
   say(boxes(frame).some(b => b.x === selected.x && b.y === selected.y && b.h === selected.height), `${what} selection does not fit the row`)
   page.close()
 }
+// What each running agent does: one icon in one column, which moves nothing and changes at most once a second
+for (const [w, h] of [[1300, 860], [400, 820]]) {
+  const page = await openPage(wasm, w, h), what = `agents, ${w} px`, phone = w < 780
+  const act = (kind, title = 'x') => ({ live_activities: [{ id: 'a', kind, title, detail: '', status: 'running' }] })
+  const agent = (id, handle, more) => ({ id, handle, title: handle, project_id: 'alpha', project_path: '/home/me/alpha', parent_id: '', workspace_thread_id: 'main/alpha', status: 'running', task: 'x', active_phase: 'Thinking', logs: [], ...more })
+  const agents = [
+    agent('ag-1', 'runs', act('command')), agent('ag-2', 'reads', act('read')), agent('ag-3', 'child', { parent_id: 'ag-2', ...act('search') }),
+    agent('ag-4', 'writes', { active_phase: 'Responding' }), agent('ag-5', 'a-handle-that-is-far-too-long-for-this-row', act('edit')),
+    agent('ag-6', 'builds'), agent('ag-7', 'thinks'), agent('ag-8', 'tells', act('command', 'mcp__flesh__flesh_message_agent')), agent('ag-9', 'idles', { status: 'idle' }), agent('ag-10', 'failed', { status: 'failed' }),
+  ]
+  const says = { runs: 'Running command', reads: 'Reading files', writes: 'Writing an answer', 'a-handle': 'Editing files', builds: 'Waiting for', thinks: 'Thinking', tells: 'Using tool' }
+  page.send('flesh_apply_snapshot', { ...snapshot, queue: [], schedules: [], is_running: false, projects: projects('alpha'), project_configs: configs(projects('alpha')), subagents: agents, builds: [{ thread: 'ag-6', project: 'x', owner: '@builds', gb: 3, since: 0, ahead: 1, blocker: '@other' }] })
+  page.send('flesh_apply_threads', { threads })
+  if (phone) page.press('Open menu')
+  page.press('Expand subagents')
+  if (!phone) page.event(EV.move, 0, 900, 400)
+  const row = (f, name) => f.controls.find(c => (c.name || c.value).startsWith(`@${name}`)), text = c => `${c?.name} ${c?.value}`
+  let f = page.draw()
+  for (const [name, words] of Object.entries(says)) say(text(row(f, name)).includes(words), `${what}: @${name} says "${text(row(f, name))}"`)
+  for (const name of ['idles', 'failed']) say(!Object.values(says).some(t => text(row(f, name)).includes(t)), `${what}: @${name} says "${text(row(f, name))}"`)
+  const long = f.runs.find(r => r.text.startsWith('@a-handle')), box = row(f, 'a-handle').rect, end = box[0] + box[2] - (phone ? 52 : 25)
+  say((long.bounds?.[2] ? long.bounds[0] + long.bounds[2] : long.x + long.w) <= end + 1, `${what}: a long name runs into the icon`)
+  // The daemon says what agents do that are not open
+  const news = (id, step, at) => page.send('flesh_apply_event', { type: 'agent_step', thread_id: id, d: { agent: id, step }, at })
+  const places = f => JSON.stringify([f.controls.filter(c => (c.name || c.value).startsWith('@')).map(c => c.rect), f.runs.filter(r => r.text.startsWith('@')).map(r => [r.x, r.y])])
+  const before = places(f)
+  say(news('ag-1', 'read', 5000) === 1 && text(row(page.frame(), 'runs')).includes('Reading files'), `${what}: the first change does not show at once`)
+  let drawn = 0
+  for (let i = 0; i < 40; i++) drawn += news(`ag-${[1, 2, 4, 7][i % 4]}`, ['command', 'search', 'edit'][i % 3], 5010 + i * 20)
+  say(drawn === 0, `${what}: ${drawn} of 40 quick changes drew the page`)
+  say(text(row(page.frame(), 'runs')).includes('Reading files'), `${what}: an icon changed twice within a second`)
+  f = page.draw()
+  say(!text(row(f, 'runs')).includes('Reading files'), `${what}: the last change never shows`)
+  say(places(f) === before, `${what}: a new icon moved the rows`)
+  page.close()
+}
+
 console.log(bad ? `${bad} of ${checked} checks failed` : `ok: ${checked} checks, threads follow their project's card`)
 process.exit(bad ? 1 : 0)
