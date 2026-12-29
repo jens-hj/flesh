@@ -898,6 +898,36 @@
       try { window.ipc?.postMessage(JSON.stringify({ type: 'theme', light, no_gore: noGore })); } catch (_) {}
     }
 
+    // Per browser profile and origin, including the Linux app's WebKit profile.
+    // The old first-paint theme cache alone is not evidence of a user's choice.
+    const deviceKey = 'flesh.device.v1';
+    const windowId = crypto.getRandomValues(new Uint32Array(4)).join('-');
+    const deviceNews = typeof BroadcastChannel === 'function' ? new BroadcastChannel('flesh-device') : null;
+    let lastDisplay = 0;
+    function windowFocus(closed = false) {
+      if (!closed && (document.hidden || !document.hasFocus())) return;
+      apiFetch('/api/ui/device', {
+        method: 'POST', keepalive: closed,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ window_id: windowId, closed }),
+      }).catch(() => {}); // An older daemon has no focus route.
+    }
+    function receiveDisplay(change) {
+      if (change?.window_id === windowId) pushJsonToWasm('flesh_device_change', JSON.stringify(change));
+    }
+    if (deviceNews) deviceNews.onmessage = e => receiveDisplay(e.data);
+    function startDisplay() {
+      let values;
+      try { values = JSON.parse(localStorage.getItem(deviceKey)); } catch {}
+      if (!(values?.ui_scale_pct >= 75 && values.ui_scale_pct <= 150 &&
+            ['light', 'dark'].includes(values.theme_mode))) values = {};
+      pushJsonToWasm('flesh_set_device', JSON.stringify({ window_id: windowId, narrow: innerWidth < 780, values }));
+      addEventListener('focus', () => windowFocus());
+      addEventListener('pagehide', () => windowFocus(true));
+      addEventListener('pageshow', () => windowFocus());
+      windowFocus();
+    }
+
     /** Hands the cached theme to WASM so its first frames match the page before settings load. */
     function seedTheme() {
       const bridge = window.__fleshWasm;
@@ -917,6 +947,15 @@
       if (!themeReady || typeof bridge?.exports?.flesh_get_theme_flags !== 'function') return;
       const flags = bridge.exports.flesh_get_theme_flags(bridge.handle) >>> 0;
       applyTheme((flags & 1) !== 0, (flags & 2) !== 0);
+      // A zero scale means we are still waiting for the first snapshot.
+      const ui_scale_pct = flags >>> 8;
+      const display = flags & ~2; // Business mode is shared.
+      if (ui_scale_pct && display !== lastDisplay && window.__fleshSetUiScale) {
+        lastDisplay = display;
+        const theme_mode = flags & 1 ? 'light' : 'dark';
+        try { localStorage.setItem(deviceKey, JSON.stringify({ ui_scale_pct, theme_mode })); } catch {}
+        window.__fleshSetUiScale(ui_scale_pct);
+      }
     }
 
     let lastWorkspaceSnapText = '';
@@ -1083,9 +1122,6 @@
         const snap = JSON.parse(jsonText);
         if (!settingsHeld && snap.settings && typeof window.__fleshSetFonts === 'function') {
           window.__fleshSetFonts(snap.settings.body_font || 'ibm-plex-sans', snap.settings.mono_font || 'jetbrains-mono');
-        }
-        if (!settingsHeld && snap.settings && typeof window.__fleshSetUiScale === 'function') {
-          window.__fleshSetUiScale(snap.settings.ui_scale_pct || 100);
         }
         syncNotificationsFromSnap(snap);
         const hasPending = Array.isArray(snap.user_prompts) && snap.user_prompts.some(p => p.status === 'pending');
@@ -1594,6 +1630,7 @@
               refreshThreadsList();
               sseStream?.reload('unknown-thread');
             } else if (st?.state === 'live') {
+              windowFocus();
               if (!bootstrapped) { refreshThreadState(); drafts.refresh(); }
               bootstrapped = false;
             } else if (st?.state === 'reconnecting') {
@@ -1625,12 +1662,13 @@
       alertStream = createEventStream({
         apiFetch,
         keepHidden: true,
-        topics: ['notify', 'prompt_event', 'thread_update', 'draft_update', 'build_update', 'components'],
+        topics: ['notify', 'prompt_event', 'thread_update', 'draft_update', 'build_update', 'device_update', 'components'],
         onSnapshot: boot => {
           if (boot?.snapshot) alertTracker.seed(boot.snapshot);
         },
         onEvent: ev => {
           if (ev.type === 'components' && !remotePeerActive) refreshComponents();
+          if (ev.type === 'device_update') { deviceNews?.postMessage(ev.d); receiveDisplay(ev.d); return; }
           if (ev.type === 'build_update') { buildNews?.postMessage(null); refreshBuilds(); return; }
           if (ev.type === 'draft_update') {
             const news = { thread: ev.thread_id, d: ev.d };
@@ -2062,14 +2100,6 @@
           }
           return;
         }
-        if (rpc.endpoint === '__local__:set_ui_scale') {
-          // Nothing to save: keep the last snapshot applied so a poll cannot undo the live preview
-          saved = true;
-          if (typeof window.__fleshSetUiScale === 'function') {
-            window.__fleshSetUiScale(Number(rpc.body_json) || 100);
-          }
-          return;
-        }
         if (rpc.endpoint === '__local__:open_external_url') {
           saved = true;
           const url = String(rpc.body_json || '').trim();
@@ -2401,6 +2431,7 @@
     });
 
     window.__fleshOnReady = () => {
+      startDisplay();
       seedTheme();
       const canPickFolder = Boolean(
         window.__fleshIpcNonce

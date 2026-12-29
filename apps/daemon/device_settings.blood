@@ -1,0 +1,58 @@
+namespace flesh.daemon
+
+const ROUTE_DEVICE: u32 = 202
+
+@derive(std.Json)
+struct WindowFocus {
+    window_id: str
+    closed: bool = false
+}
+
+fn register_window(mut o: flesh.agents.Orchestrator, focus: WindowFocus) {
+    if focus.closed {
+        if o.focused_window == focus.window_id { o.focused_window = "" }
+    } else {
+        o.focused_window = focus.window_id.clone()
+    }
+}
+
+fn send_device_change(
+    state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
+    cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,
+    target: str, args: flesh.a2ui.JsonVal,
+) needs { http.SseHub, flesh.mesh.Crypto } {
+    let patch = std.json.decode<flesh.agents.DeviceSettings>(flesh.a2ui.json_encode_val(args)) ?? return
+    let (epoch,seq) = std.sync.Shared.with_mutex(cursor,{ h => (h.epoch.clone(),h.head) })
+    let change = std.sync.Shared.with_mutex(state,{ mut o =>
+        let rev = std.num.max(o.device_change.scale_rev, o.device_change.theme_rev) + 1u64
+        if o.device_change.window_id != target {
+            o.device_change = flesh.agents.DeviceChange { window_id: target.clone(), epoch: epoch.clone() }
+        }
+        if patch.ui_scale_pct > 0 {
+            o.device_change.values.ui_scale_pct = patch.ui_scale_pct
+            o.device_change.scale_rev = rev
+        }
+        if !patch.theme_mode.is_empty() {
+            o.device_change.values.theme_mode = patch.theme_mode.clone()
+            o.device_change.theme_rev = rev
+        }
+        o.device_change.clone()
+    })
+    publish_delta(epoch,DbReply { seq, event: "device_update", data: std.json.encode(change) },db_now(),true)
+}
+
+// 0.2 replaces a whole settings record and defaults missing fields. Echo the
+// recipient's own values to those daemons, or skip the write if unreadable.
+fn settings_for_peer(
+    state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
+    mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
+    sp: flesh.mesh.StoredPeer, raw: str,
+) -> Option<str> needs { std.sys.Fs, flesh.mesh.Crypto, http.Client } {
+    if sp.caps.contains("device_settings1") { return .Some(flesh.agents.shared_settings_json(raw)) }
+    let view = fetch_peer_settings(state, mesh, sp.peer.machine_id)
+    if !view.ok { return .None }
+    let current = std.json.decode<flesh.agents.HarnessSettings>(view.settings_json) ?? return .None
+    let next = std.json.decode<flesh.agents.HarnessSettings>(raw) ?? return .None
+    flesh.agents.preserve_device(mut next, current)
+    .Some(std.json.encode(next))
+}

@@ -58,6 +58,7 @@ fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_post_route(mut b, "/api/workspace/reset", ROUTE_WORKSPACE_RESET)?
         add_post_route(mut b, "/api/agent/select", ROUTE_SELECT_AGENT)?
         add_post_route(mut b, "/api/model/select", ROUTE_SELECT_MODEL)?
+        add_post_route(mut b, "/api/ui/device", ROUTE_DEVICE)?
         add_post_route(mut b, "/api/settings", ROUTE_SETTINGS)?
         add_post_route(mut b, "/api/agent/prompt", ROUTE_PROMPT)?
         add_post_route(mut b, "/api/agent/cancel", ROUTE_CANCEL)?
@@ -311,6 +312,15 @@ fn dispatch(
                 }
                 caller = move scope
             }
+        }
+        if rid == ROUTE_DEVICE {
+            if is_peer { return protected_response(http.Response.error_json(403u16, "owner_required", "Local windows only")) }
+            let focus = req.json<WindowFocus>() ?? return protected_response(http.Response.error_json(400u16, "bad_json", "Expected window_id"))
+            if focus.window_id.is_empty() || focus.window_id.len() > 80 {
+                return protected_response(http.Response.error_json(400u16, "bad_id", "Invalid window_id"))
+            }
+            std.sync.Shared.with_mutex(state,{ mut o => register_window(mut o,focus) })
+            return json_ok(true)
         }
         if rid==ROUTE_HEAVY { return heavy_route(state,cursor,base_env,caller,req,auth.port) }
         if rid==ROUTE_MCP && is_control_call(req) {
@@ -990,6 +1000,7 @@ fn legacy(
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid settings payload"))
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
+                if is_peer { flesh.agents.preserve_device(mut body, o.settings) }
                 flesh.agents.orchestrator_update_settings(mut o, body.clone())
                 flesh.agents.orchestrator_snapshot(o)
             })
@@ -1358,7 +1369,7 @@ fn legacy(
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid pair handshake"))
             }
             let cur_settings_json = std.sync.Shared.with_mutex(state, { o =>
-                std.json.encode(o.settings.clone())
+                flesh.agents.shared_settings_json(std.json.encode(o.settings.clone()))
             })
             let resp = std.sync.Shared.with_mutex(mesh, { mut m =>
                 flesh.mesh.mesh_accept_pair_with_settings(mut m, body.clone(), cur_settings_json.clone())
@@ -1388,7 +1399,7 @@ fn legacy(
                     update_restricted: flesh.mesh.mesh_access_rank(access)<5
                     install: m.local_install.clone()
                     agents_busy: busy
-                    caps: ["query_sig","sse","tasks1","handoff1","self_update1","task_files1","projects1"]
+                    caps: ["query_sig","sse","tasks1","handoff1","self_update1","task_files1","projects1","device_settings1"]
                     version: flesh.agents.DAEMON_VERSION
                     ok: true
                     machine_id: m.local.machine_id.clone()
@@ -1506,6 +1517,7 @@ fn legacy(
             }
             std.sync.Shared.with_mutex(state, { mut o =>
                 let next_s = incoming.clone()
+                flesh.agents.preserve_device(mut next_s, o.settings)
                 if sync_req.scope == "cluster" {
                     // Preserve machine-local projects_base_dir on cluster-wide sync
                     next_s.projects_base_dir = o.settings.projects_base_dir.clone()

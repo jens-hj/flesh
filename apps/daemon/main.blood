@@ -142,7 +142,7 @@ fn is_proxyable_workspace_route(rid: u32) -> bool {
         || rid == ROUTE_MESH_REVOKE_NOTIFY || rid == ROUTE_MESH_LOCAL || rid == ROUTE_MESH_SETTINGS_GET
         || rid == ROUTE_MESH_SETTINGS_SYNC || rid == ROUTE_MESH_SETTINGS_FETCH || rid == ROUTE_MESH_SETTINGS_PUSH
         || rid == ROUTE_MESH_SETTINGS_ALL || rid == ROUTE_MESH_SETTINGS_SYNC_FIELD || rid == ROUTE_MESH_SETTINGS_SYNC_FIELD_PEER
-        || rid == ROUTE_MESH_COMPONENT {
+        || rid == ROUTE_DEVICE || rid == ROUTE_MESH_COMPONENT {
         return false
     }
     true
@@ -326,7 +326,11 @@ fn fanout_cluster_settings(
     let failed: Vec<str> = []
     for i in 0..peers.len() {
         let sp = peers[i].clone()
-        let settings_json = std.sync.Shared.with_mutex(state, { o => std.json.encode(o.settings.clone()) })
+        let raw = std.sync.Shared.with_mutex(state, { o => std.json.encode(o.settings.clone()) })
+        let .Some(settings_json) = settings_for_peer(state, mesh, sp, raw) else {
+            failed.push(sp.peer.hostname.clone())
+            continue
+        }
         let body_s = std.json.encode(flesh.mesh.SettingsSyncReq {
             scope: "cluster"
             settings_json: move settings_json
@@ -439,6 +443,7 @@ fn push_peer_settings(
             std.json.Bad { .. } => return flesh.mesh.SettingsPushResp { ok: false, error: "Invalid HarnessSettings JSON" }
         }
         std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.preserve_device(mut parsed, o.settings)
             flesh.agents.orchestrator_update_settings(mut o, parsed)
         })
         std.sync.Shared.with_mutex(mesh, { mut m => m.local_settings_override = false })
@@ -455,6 +460,7 @@ fn push_peer_settings(
             std.json.Bad { .. } => return flesh.mesh.SettingsPushResp { ok: false, error: "Invalid HarnessSettings JSON" }
         }
         std.sync.Shared.with_mutex(state, { mut o =>
+            flesh.agents.preserve_device(mut parsed, o.settings)
             flesh.agents.orchestrator_update_settings(mut o, parsed)
         })
         std.sync.Shared.with_mutex(mesh, { mut m => m.local_settings_override = !req.reset_to_cluster })
@@ -469,9 +475,12 @@ fn push_peer_settings(
     let .Some(sp) = move sp_opt else {
         return flesh.mesh.SettingsPushResp { ok: false, error: "Unknown machine_id: $target" }
     }
+    let .Some(outgoing) = settings_for_peer(state, mesh, sp, req.settings_json) else {
+        return flesh.mesh.SettingsPushResp { ok: false, error: "Could not read the machine's display defaults" }
+    }
     let sync_req = flesh.mesh.SettingsSyncReq {
         scope: if req.reset_to_cluster { "cluster" } else { "machine" }
-        settings_json: req.settings_json.clone()
+        settings_json: move outgoing
         rev: rev_now + 1u64
         origin_id: local_id.clone()
         reset_to_cluster: req.reset_to_cluster
@@ -556,10 +565,6 @@ pub fn apply_single_setting_field(
             dst.inject_a2ui_prompt = src.inject_a2ui_prompt
             true
         }
-        "ui_scale_pct" => {
-            dst.ui_scale_pct = src.ui_scale_pct
-            true
-        }
         "body_font" => {
             dst.body_font = src.body_font.clone()
             true
@@ -582,10 +587,6 @@ pub fn apply_single_setting_field(
         }
         "blood_fade_reach_pct" => {
             dst.blood_fade_reach_pct = src.blood_fade_reach_pct
-            true
-        }
-        "theme_mode" => {
-            dst.theme_mode = src.theme_mode.clone()
             true
         }
         "no_gore" => {
@@ -646,7 +647,10 @@ fn sync_single_setting_across_cluster(
         m.settings_rev += 1u64
         (m.local.machine_id.clone(), m.stored_peers.clone(), m.settings_rev)
     })
-    let body_s = std.json.encode(req)
+    let body_s = std.json.encode(flesh.mesh.SyncFieldReq {
+        field: req.field.clone()
+        settings_json: flesh.agents.shared_settings_json(req.settings_json)
+    })
     let ok_cnt: u64 = 0u64
     let failed: Vec<str> = []
     for i in 0..peers.len() {

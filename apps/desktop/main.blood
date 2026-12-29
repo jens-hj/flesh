@@ -2,6 +2,7 @@ namespace flesh.desktop
 
 @derive(std.Json)
 struct DesktopConfig {
+    device: flesh.agents.DeviceSettings = flesh.agents.DeviceSettings {}
     server_url: str = "http://127.0.0.1:8787"
 }
 
@@ -284,6 +285,7 @@ fn dispatch_rpc_on_worker(
     }
 
     let reply = http_post_json(credential, url, rpc.body_json, timeout_ms)
+    if ep == "/api/ui/device" { return } // A 0.2 daemon has no focus route
     // Sent before the reply so the UI knows which of its edits the reply includes
     if rpc.settings_seq > 0u64 {
         send_event(host, ev_sink, SyncEvent.SettingsDone(rpc.settings_seq))
@@ -586,7 +588,7 @@ fn desktop_turn(
                         min: .Some(ui.app.Size.new(640.0f32, 480.0f32))
                         toolbar: ui.app.Toolbar.None
                     }
-                    theme: if a.client.state.orch.settings.theme_mode == "light" { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+                    theme: if flesh.ui.device_light(a.client.state) { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
                     motion: ui.MotionPref.Full
                     capacity: 2048u64
                 },
@@ -638,7 +640,7 @@ pub fn main() -> u8 {
     } {
         let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
         let cfg = load_desktop_config(home)
-        let server_url = std.sys.Env.var("FLESH_SERVER_URL") ?? cfg.server_url
+        let server_url = std.sys.Env.var("FLESH_SERVER_URL") ?? cfg.server_url.clone()
         let save_server = false
 
         let args = std.os.args()
@@ -675,7 +677,8 @@ pub fn main() -> u8 {
             server_url = "http://127.0.0.1:8787"
         }
         if save_server {
-            save_desktop_config(home, DesktopConfig { server_url: server_url.clone() })
+            cfg.server_url = server_url.clone()
+            save_desktop_config(home, cfg)
         }
 
         let rpc_ch = std.sync.Channel.new<flesh.ui.RemoteRpc>(128u64)
@@ -699,6 +702,9 @@ pub fn main() -> u8 {
         let worker_rpcs = startup_rpcs.clone()
 
         let init_state = flesh.ui.state_empty()
+        let (pid,nonce) = std.sys.Fs.temp_seed(home)
+        let window_id = "desktop-$pid-$nonce"
+        init_state.device = flesh.ui.Device { window_id: window_id.clone(), values: cfg.device.clone() }
         init_state.native_mode = true
         init_state.desktop_endpoint = server_url.clone()
         init_state.transport_label = "Native GPU (Blood) · $server_url"
@@ -730,6 +736,7 @@ pub fn main() -> u8 {
             run_sync_worker(credential, worker_url, worker_rpcs, rpc_ch, w_ev_sink, host)
         }
 
+        let registered = false
         let frame_clock = std.time.Timer.start()
         loop {
             let input = app.client.dirty
@@ -749,7 +756,19 @@ pub fn main() -> u8 {
             }
             let want_upload = focused && !fluid_off && !app.fluid_uploaded
             let want_cursor = active_desktop_cursor(app.client.state)
-            let raw_scale = app.client.state.orch.settings.ui_scale_pct
+            if focused && app.connected && !registered {
+                let _ = std.sync.Sink.try_send(rpc_sink, flesh.ui.RemoteRpc {
+                    endpoint: "/api/ui/device"
+                    body_json: r#"{"window_id":"ID"}"#.replace("ID",window_id)
+                })
+            }
+            registered = focused && app.connected
+            let values = app.client.state.device.values.clone()
+            if values.ui_scale_pct != 0 && values != cfg.device {
+                cfg.device = move values
+                save_desktop_config(home, cfg)
+            }
+            let raw_scale = flesh.ui.device_scale(app.client.state)
             let want_scale = if raw_scale < 75u64 { 100u64 } else if raw_scale > 150u64 { 150u64 } else { raw_scale }
             let copy_opt = std.mem.take(mut app.pending_copy)
             let do_haptic = app.pending_haptic
@@ -795,9 +814,26 @@ pub fn main() -> u8 {
             if !desktop_turn(mut r, mut app, rpc_sink) { break }
         }
 
+        let _ = std.sync.Sink.try_send(rpc_sink, flesh.ui.RemoteRpc {
+            endpoint: "/api/ui/device"
+            body_json: r#"{"window_id":"ID","closed":true}"#.replace("ID",window_id)
+        })
         std.sync.Sink.close(rpc_sink)
         std.tasks.Task.join_ok(move worker)
         0u8
         }
+    }
+}
+
+test "desktop display choices survive reopening an old configuration" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/desk/.config/flesh")?
+        std.sys.write_text(desktop_config_path("/home/desk"), r#"{"server_url":"http://127.0.0.1:19021"}"#)?
+        let cfg = load_desktop_config("/home/desk")
+        assert cfg.device.ui_scale_pct == 0
+        cfg.device = flesh.agents.DeviceSettings { ui_scale_pct: 125, theme_mode: "light" }
+        save_desktop_config("/home/desk",cfg)
+        let again = load_desktop_config("/home/desk")
+        assert again.device==cfg.device && again.server_url=="http://127.0.0.1:19021"
     }
 }
