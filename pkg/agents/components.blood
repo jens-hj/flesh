@@ -17,6 +17,8 @@ pub struct CustomComponent {
     /// The project it belongs to, or "" for all projects
     pub project_id: str = ""
     pub name: str = ""
+    /// Stays the same through all versions and copies, so two components of one name can be told apart
+    pub id: str = ""
     pub version: u64 = 1
     pub description: str = ""
     pub inputs: Vec<ComponentInput> = []
@@ -36,9 +38,24 @@ pub struct ComponentInfo {
     pub inputs: Vec<ComponentInput> = []
     pub height: u64 = 240
     pub hash: str = ""
+    /// Why it does not run: "drawing" | "running" | "again" (see `ComponentStop`), or ""
+    pub paused: str = ""
 }
 
-/// `action`: save | delete | restore | promote | demote. When saving, empty fields keep what is there.
+/// A version that was running when a page of FLESH froze or crashed. It waits until someone starts it again.
+@derive(std.Json, Eq)
+pub struct ComponentStop {
+    pub hash: str = ""
+    pub name: str = ""
+    /// "drawing": it was. "running": it may have been this one. "again": earlier versions did it too often
+    pub why: str = ""
+    pub paused: bool = true
+    /// Unix time of every time it happened
+    pub at: Vec<u64> = []
+}
+
+/// `action`: save | delete | take_out | restore | promote | demote | start | pause. When saving, empty fields keep what
+/// is there. `take_out` removes a component that is gone from the templates too. `pause` comes from the page after a crash.
 @derive(std.Json, Eq)
 pub struct ComponentReq {
     pub action: str = ""
@@ -53,6 +70,19 @@ pub struct ComponentReq {
     pub height: u64 = 0
     pub script: str = ""
     pub style: str = ""
+    /// Which version to start or pause, and why it is paused
+    pub hash: str = ""
+    pub why: str = ""
+    /// When deleting: out of the templates as well
+    pub templates: bool = false
+}
+
+/// Who asks: the user and agents with full access may do everything.
+pub struct ComponentCaller {
+    /// An agent, whatever its access: it may not start what keeps stopping FLESH
+    pub agent: bool = false
+    pub full: bool = true
+    pub now_unix: u64 = 0
 }
 
 /// One place that shows a component.
@@ -64,6 +94,8 @@ pub struct ComponentUse {
     /// workspace | thread | template
     pub place: str = ""
     pub title: str = ""
+    /// The user locked it there, or something around it
+    pub locked: bool = false
 }
 
 /// A thread with its own panels. They are in the database, so the daemon has to bring them.
@@ -71,6 +103,7 @@ pub struct ThreadPanels {
     pub project_id: str
     pub title: str
     pub a2ui_jsonl: str
+    pub ui_prefs: Vec<flesh.a2ui.UiElementPref> = []
 }
 
 pub struct ComponentDone {
@@ -87,6 +120,9 @@ const COMPONENT_DEFAULT_BYTES: u64 = 4096
 const COMPONENTS_PER_PROJECT: u64 = 40
 const COMPONENTS_KEPT: u64 = 400
 const COMPONENTS_REMOVED_KEPT: u64 = 20
+const COMPONENT_STOPS_KEPT: u64 = 100
+/// An agent may start a component again, but not one that stopped FLESH this often within an hour
+const COMPONENT_STOPS_MAX: u64 = 3
 
 // ---- Format -----------------------------------------------------------------------------------------------------
 
@@ -160,7 +196,7 @@ fn component_checked(v: flesh.a2ui.JsonVal, script: str, style: str) -> Result<C
     if !format.is_empty() && format != "1" { return .Err("This component needs a newer FLESH") }
     let inputs = match read_component_inputs(flesh.a2ui.json_get_path(v, "/inputs") ?? .Arr([])) { .Ok(list) => list, .Err(why) => return .Err(why) }
     let c = CustomComponent {
-        project_id: live_text(v, "project"), name: live_text(v, "name")
+        project_id: live_text(v, "project"), name: live_text(v, "name"), id: live_short(live_text(v, "id"), 32)
         version: std.num.clamp(std.num.parse_u64(live_text(v, "version")) ?? 1u64, 1u64, 1_000_000_000u64)
         description: live_short(live_text(v, "description").trim(), 300), inputs
         height: component_height(std.num.parse_u64(live_text(v, "height")) ?? 0u64)
@@ -187,6 +223,7 @@ fn component_manifest(c: CustomComponent) -> flesh.a2ui.JsonVal {
     v = flesh.a2ui.json_obj_set(move v, "description", .Str(c.description.clone()))
     v = flesh.a2ui.json_obj_set(move v, "height", .Int(c.height.to_i64()))
     v = flesh.a2ui.json_obj_set(move v, "inputs", .Arr(move rows))
+    if !c.id.is_empty() { v = flesh.a2ui.json_obj_set(move v, "id", .Str(c.id.clone())) }
     if !c.project_id.is_empty() { v = flesh.a2ui.json_obj_set(move v, "project", .Str(c.project_id.clone())) }
     v
 }
@@ -229,15 +266,30 @@ pub fn component_wanted(c: flesh.a2ui.Component) -> str {
     live_text(flesh.a2ui.parse_json_val(c.props_json) ?? flesh.a2ui.json_empty_obj(), "name")
 }
 
-fn components_in(jsonl: str) -> Vec<str> {
-    let out: Vec<str> = []
+/// The names in a layout, and whether one of the places with that name is locked.
+fn components_in(jsonl: str, prefs: Vec<flesh.a2ui.UiElementPref>) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
     if !jsonl.contains("\"Custom\"") { return out }
     let st = flesh.a2ui.store_new()
     let _ = flesh.a2ui.store_apply_jsonl(mut st, jsonl)
-    for surf in st.surfaces { for c in surf.components {
-        let name = component_wanted(c)
-        if !name.is_empty() && !out.contains(name) { out.push(name) }
-    } }
+    for surf in st.surfaces {
+        // A lock also holds for everything inside
+        let locked: Vec<str> = []
+        for p in prefs { if p.surface_id == surf.id && p.status == "locked" { locked.push(p.component_id.clone()) } }
+        let at = 0u64
+        while at < locked.len() {
+            if flesh.a2ui.surface_find_component(surf, locked[at]) is .Some(c) { for kid in c.children { if !locked.contains(kid) { locked.push(kid.clone()) } } }
+            at += 1u64
+        }
+        for c in surf.components {
+            let name = component_wanted(c)
+            if name.is_empty() { continue }
+            let held = locked.contains(c.id)
+            let known = false
+            for i in 0..out.len() { if out[i].0 == name { known = true; if held { out[i] = (name.clone(), true) } } }
+            if !known { out.push((name, held)) }
+        }
+    }
     out
 }
 
@@ -300,6 +352,13 @@ pub fn load_removed_components(home_dir: str) -> Vec<str> needs { std.sys.Fs } {
     std.json.decode<Vec<str>>(raw) ?? []
 }
 
+pub fn load_component_stops(home_dir: str) -> Vec<ComponentStop> needs { std.sys.Fs } {
+    let base = components_dir(home_dir)
+    if base.is_empty() { return [] }
+    let raw = try_read_text(std.path.join(base, "stopped.json")) ?? return []
+    std.json.decode<Vec<ComponentStop>>(raw) ?? []
+}
+
 fn write_component(home_dir: str, c: CustomComponent) -> bool needs { std.sys.Fs } {
     let dir = component_dir(home_dir, c.project_id, c.name)
     // Without a home folder (tests, remote pages) components live in memory only
@@ -338,25 +397,79 @@ pub fn component_infos(o: Orchestrator) -> Vec<ComponentInfo> {
     let out: Vec<ComponentInfo> = []
     for c in o.components { out.push(component_info(c.project_id, c)) }
     for t in o.templates { for part in t.parts { if component_from_json(part) is .Ok(c) { out.push(component_info("template:${t.id}", c)) } } }
+    for i in mut out { i.paused = component_paused(o, i.hash) }
     out
+}
+
+// ---- Paused after a crash ---------------------------------------------------------------------------------------
+
+/// Why this version does not run, or "".
+pub fn component_paused(o: Orchestrator, hash: str) -> str {
+    for x in o.component_stops { if x.hash == hash && x.paused { return x.why.clone() } }
+    ""
+}
+
+/// How often any version of this name stopped FLESH within the last hour, and when the first of those was.
+fn component_stops_lately(o: Orchestrator, name: str, now_unix: u64) -> (u64, u64) {
+    let (n, first) = (0u64, now_unix)
+    for x in o.component_stops { if x.name == name { for t in x.at { if t + 3600u64 > now_unix { n += 1u64; first = std.num.min(first, t) } } } }
+    (n, first)
+}
+
+fn save_component_stops(mut o: Orchestrator) needs { std.sys.Fs } {
+    while o.component_stops.len() > COMPONENT_STOPS_KEPT { let _ = o.component_stops.remove(0u64) ?? break }
+    let base = components_dir(o.home_dir)
+    if base.is_empty() { return }
+    let ok = try_make_dir_all(base) && try_write_text(std.path.join(base, "stopped.json"), std.json.encode(o.component_stops))
+    record_save(mut o.logs, "paused components", ok)
+}
+
+fn pause_component(mut o: Orchestrator, name: str, hash: str, why: str, at: Option<u64>) needs { std.sys.Fs } {
+    let times: Vec<u64> = []
+    for x in o.component_stops { if x.hash == hash { times = x.at.clone() } }
+    if at is .Some(t) { times.push(t) }
+    if times.len() > 10u64 { times = times[(times.len() - 10u64)..times.len()].to_vec() }
+    o.component_stops = o.component_stops.filter { x => x.hash != hash }
+    o.component_stops.push(ComponentStop { hash: hash.clone(), name: name.clone(), why: why.clone(), at: times })
+    save_component_stops(mut o)
+}
+
+fn start_component(mut o: Orchestrator, name: str, hash: str, who: ComponentCaller) -> Result<ComponentDone, str> needs { std.sys.Fs } {
+    if component_paused(o, hash).is_empty() { return .Ok(ComponentDone { text: "$name is not paused" }) }
+    if who.agent {
+        let (n, first) = component_stops_lately(o, name, who.now_unix)
+        if n >= COMPONENT_STOPS_MAX {
+            let left = (first + 3600u64 - who.now_unix + 59u64) / 60u64
+            return .Err("$name stopped FLESH $n times within an hour. Make its drawing simpler, and start it again in $left minutes. The user can start it at any time with the button in its place")
+        }
+    }
+    for x in mut o.component_stops { if x.hash == hash { x.paused = false } }
+    save_component_stops(mut o)
+    .Ok(ComponentDone { text: "$name runs again" })
+}
+
+fn same_component(a: CustomComponent, b: CustomComponent) -> bool {
+    a.name == b.name && (if a.id.is_empty() && b.id.is_empty() { a.project_id == b.project_id } else { a.id == b.id })
 }
 
 /// Every place that shows a component, with the definition it means.
 pub fn component_uses(o: Orchestrator, threads: Vec<ThreadPanels>) -> Vec<ComponentUse> needs { std.sys.Fs } {
     let out: Vec<ComponentUse> = []
     for p in o.projects {
-        let jsonl = if p.id == orchestrator_active_profile(o).id { flesh.a2ui.store_export_jsonl(o.store) }
-            else if lookup_project_workspace_mem(o.project_workspaces, p.id) is .Some(ws) { ws.a2ui_jsonl.clone() }
-            else if load_project_workspace_disk(o.home_dir, p.id) is .Some(ws) { ws.a2ui_jsonl.clone() } else { "" }
-        for name in components_in(jsonl) {
-            if find_component(o.components, p.id, name) is .Some(c) { out.push(ComponentUse { owner: c.project_id, name: name.clone(), project_id: p.id.clone(), place: "workspace", title: p.name.clone() }) }
+        let found: Vec<(str, bool)> = if p.id == orchestrator_active_profile(o).id { components_in(flesh.a2ui.store_export_jsonl(o.store), o.ui_prefs) }
+            else if lookup_project_workspace_mem(o.project_workspaces, p.id) is .Some(ws) { components_in(ws.a2ui_jsonl, ws.ui_prefs) }
+            else if load_project_workspace_disk(o.home_dir, p.id) is .Some(ws) { components_in(ws.a2ui_jsonl, ws.ui_prefs) } else { [] }
+        for place in found {
+            if find_component(o.components, p.id, place.0) is .Some(c) { out.push(ComponentUse { owner: c.project_id, name: c.name, project_id: p.id.clone(), place: "workspace", title: p.name.clone(), locked: place.1 }) }
         }
     }
-    for t in threads { for name in components_in(t.a2ui_jsonl) {
-        if find_component(o.components, t.project_id, name) is .Some(c) { out.push(ComponentUse { owner: c.project_id, name: name.clone(), project_id: t.project_id.clone(), place: "thread", title: t.title.clone() }) }
+    for t in threads { for place in components_in(t.a2ui_jsonl, t.ui_prefs) {
+        if find_component(o.components, t.project_id, place.0) is .Some(c) { out.push(ComponentUse { owner: c.project_id, name: c.name, project_id: t.project_id.clone(), place: "thread", title: t.title.clone(), locked: place.1 }) }
     } }
+    // A template has a copy. It belongs to the component it was made from, wherever that is now
     for t in o.templates { for part in t.parts {
-        if component_from_json(part) is .Ok(c) { out.push(ComponentUse { owner: c.project_id, name: c.name, place: "template", title: t.name.clone() }) }
+        let .Ok(c) = component_from_json(part) else { continue }
+        for x in o.components { if same_component(x, c) { out.push(ComponentUse { owner: x.project_id.clone(), name: x.name.clone(), place: "template", title: t.name.clone() }) } }
     } }
     out
 }
@@ -376,14 +489,28 @@ fn put_component(mut o: Orchestrator, c: CustomComponent) -> Result<(), str> nee
 /// Takes it out of the library. `keep` makes it possible to undo that.
 fn drop_component(mut o: Orchestrator, project_id: str, name: str, keep: bool) needs { std.sys.Fs } {
     let i = owned_component(o.components, project_id, name) ?? return
-    if keep {
-        o.removed_components.push(component_to_json(o.components[i]))
-        while o.removed_components.len() > COMPONENTS_REMOVED_KEPT { let _ = o.removed_components.remove(0u64) ?? break }
-        save_removed_components(mut o)
-    }
+    if keep { keep_removed(mut o, o.components[i].clone()) }
     o.components = o.components.filter { c => !(c.project_id == project_id && c.name == name) }
     let dir = component_dir(o.home_dir, project_id, name)
     if !dir.is_empty() { record_save(mut o.logs, "components", (try std.sys.Fs.remove_tree(dir)).is_ok()) }
+}
+
+fn keep_removed(mut o: Orchestrator, c: CustomComponent) needs { std.sys.Fs } {
+    o.removed_components.push(component_to_json(c))
+    while o.removed_components.len() > COMPONENTS_REMOVED_KEPT { let _ = o.removed_components.remove(0u64) ?? break }
+    save_removed_components(mut o)
+}
+
+/// Makes this the component for all projects. Another one in its place is kept for `restore`; says its version then.
+fn replace_shared(mut o: Orchestrator, c: CustomComponent) -> Result<Option<u64>, str> needs { std.sys.Fs } {
+    let old: Option<CustomComponent> = if owned_component(o.components, "", c.name) is .Some(i) { .Some(o.components[i].clone()) } else { .None }
+    if put_component(mut o, c) is .Err(why) { return .Err(why) }
+    if old is .Some(x) { if component_info("", x).hash != component_info("", c).hash {
+        let version = x.version
+        keep_removed(mut o, x)
+        return .Ok(.Some(version))
+    } }
+    .Ok(.None)
 }
 
 fn save_removed_components(mut o: Orchestrator) needs { std.sys.Fs } {
@@ -400,7 +527,7 @@ fn refresh_parts(mut o: Orchestrator, was_in: str, c: CustomComponent) needs { s
     for t in mut o.templates {
         for i in 0..t.parts.len() {
             let .Ok(old) = component_from_json(t.parts[i]) else { continue }
-            if old.name != c.name || (old.project_id != was_in && old.project_id != c.project_id) || t.parts[i] == raw { continue }
+            if !same_component(old, c) || (old.project_id != was_in && old.project_id != c.project_id) || t.parts[i] == raw { continue }
             t.parts[i] = raw.clone()
             changed = true
         }
@@ -411,11 +538,81 @@ fn refresh_parts(mut o: Orchestrator, was_in: str, c: CustomComponent) needs { s
 /// The components a layout needs, as this project knows them. `old` helps out with those the project does not have.
 fn parts_for(o: Orchestrator, project_id: str, jsonl: str, old: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
-    for name in components_in(jsonl) {
-        if find_component(o.components, project_id, name) is .Some(c) { out.push(component_to_json(c)); continue }
-        for part in old { if component_from_json(part) is .Ok(c) { if c.name == name { out.push(part.clone()) } } }
+    for place in components_in(jsonl, []) {
+        if find_component(o.components, project_id, place.0) is .Some(c) { out.push(component_to_json(c)); continue }
+        for part in old { if component_from_json(part) is .Ok(c) { if c.name == place.0 { out.push(part.clone()) } } }
     }
     out
+}
+
+/// The custom components that using this template would add to a project.
+pub fn template_adds(o: Orchestrator, project_id: str, template_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in o.templates { if t.id == template_id { for part in t.parts {
+        if component_from_json(part) is .Ok(c) { if find_component(o.components, project_id, c.name).is_none() { out.push(c.name) } }
+    } } }
+    out
+}
+
+/// What a template looked like before a component was taken out of it, for undo.
+@derive(std.Json)
+struct TakenOut {
+    template: str = ""
+    before: str = ""
+    after: str = ""
+    part: str = ""
+}
+
+@derive(std.Json)
+struct TakenOuts { templates: Vec<TakenOut> = [] }
+
+/// Takes the last removed component of this name out of the templates that still carry it.
+fn take_out(mut o: Orchestrator, owner: str, name: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let at = o.removed_components.len()
+    while at > 0u64 {
+        at -= 1u64
+        let .Ok(gone) = component_from_json(o.removed_components[at]) else { continue }
+        if gone.name != name || gone.project_id != owner { continue }
+        let titles: Vec<str> = []
+        let undo: Vec<TakenOut> = []
+        for t in mut o.templates {
+            for i in 0..t.parts.len() {
+                let .Ok(c) = component_from_json(t.parts[i]) else { continue }
+                if !same_component(c, gone) { continue }
+                let surf = surface_of_jsonl(t.a2ui_jsonl) ?? break
+                let kept = surf.clone()
+                for x in surf.components.clone() { if component_wanted(x) == name { let _ = flesh.a2ui.surface_remove_component(mut surf, x.id) } }
+                // A template cannot be empty. Then the place stays, with a note in it
+                let hollow = if flesh.a2ui.surface_find_component(surf, surf.root_id) is .Some(root) { root.children.is_empty() } else { true }
+                let after = flesh.a2ui.encode_surface_jsonl(if hollow { kept } else { surf })
+                undo.push(TakenOut { template: t.id.clone(), before: t.a2ui_jsonl.clone(), after: after.clone(), part: t.parts[i].clone() })
+                titles.push(t.name.clone())
+                t.a2ui_jsonl = after
+                let _ = t.parts.remove(i) ?? ""
+                break
+            }
+        }
+        if titles.is_empty() { return .Ok(titles) }
+        let raw = component_to_json(gone)
+        o.removed_components[at] = "${raw[0u64..(raw.len() - 1u64)]},\"templates\":${std.json.encode(undo)}}"
+        save_removed_components(mut o)
+        save_templates(mut o)
+        return .Ok(titles)
+    }
+    .Err("Nothing called $name was removed")
+}
+
+/// Puts it back into the templates it was taken out of, unless they changed since.
+fn put_back(mut o: Orchestrator, raw: str) needs { std.sys.Fs } {
+    // Not through the A2UI parser, which drops line breaks
+    let undo = std.json.decode<TakenOuts>(raw) ?? return
+    if undo.templates.is_empty() { return }
+    for u in undo.templates { for t in mut o.templates {
+        if t.id != u.template || t.a2ui_jsonl != u.after { continue }
+        t.a2ui_jsonl = u.before.clone()
+        t.parts.push(u.part.clone())
+    } }
+    save_templates(mut o)
 }
 
 /// Gives a project the components a template brings along. What the project already has stays as it is.
@@ -447,13 +644,17 @@ fn unshare_component(mut o: Orchestrator, name: str, uses: Vec<ComponentUse>, al
     .Ok(copies)
 }
 
-fn save_component(mut o: Orchestrator, project_id: str, req: ComponentReq) -> Result<ComponentDone, str> needs { std.sys.Fs } {
+const COMPONENT_LOCKED: str = "NAME is locked where it is placed, so changing it needs full access. Ask the user to unlock it, or save it under another name"
+
+fn save_component(mut o: Orchestrator, project_id: str, req: ComponentReq, uses: Vec<ComponentUse>, who: ComponentCaller) -> Result<ComponentDone, str> needs { std.sys.Fs } {
     if !component_name_ok(req.name) { return .Err(component_problem(CustomComponent { name: req.name.clone() })) }
+    if !who.full && (uses.any { u => u.locked && u.name == req.name && u.project_id == project_id }) { return .Err(COMPONENT_LOCKED.replace("NAME", req.name)) }
     let known = find_component(o.components, project_id, req.name)
     let over_shared = if known is .Some(k) { k.project_id.is_empty() } else { false }
     let next = known ?? CustomComponent { name: req.name.clone(), version: 0 }
     next.project_id = project_id.clone()
     next.version += 1u64
+    if next.id.is_empty() { next.id = std.enc.hex_32(std.hash.blake3("${who.now_unix}|$project_id|${req.name}|${req.script}"))[0u64..16u64].clone() }
     if !req.description.trim().is_empty() { next.description = live_short(req.description.trim(), 300) }
     if req.height > 0u64 { next.height = component_height(req.height) }
     if !req.script.trim().is_empty() { next.script = req.script.clone() }
@@ -467,51 +668,89 @@ fn save_component(mut o: Orchestrator, project_id: str, req: ComponentReq) -> Re
     if put_component(mut o, next) is .Err(e) { return .Err(e) }
     refresh_parts(mut o, project_id, next)
     let how = if over_shared { ". The one for all projects is unchanged; components.promote replaces it" } else { "" }
+    let hash = component_info(project_id, next).hash
+    let (n, _first) = component_stops_lately(o, next.name, who.now_unix)
+    if n >= COMPONENT_STOPS_MAX && !(o.component_stops.any { x => x.hash == hash }) { pause_component(mut o, next.name, hash, "again", .None) }
+    if !component_paused(o, hash).is_empty() { how.push(". It is paused, because it stopped FLESH; components.start runs it again") }
     .Ok(ComponentDone { text: "Saved ${next.name} version ${next.version}$how" })
 }
 
 /// Everything the library can do. `uses` comes from `component_uses`.
-pub fn orchestrator_component_request(mut o: Orchestrator, req: ComponentReq, uses: Vec<ComponentUse>) -> Result<ComponentDone, str> needs { std.sys.Fs } {
+pub fn orchestrator_component_request(mut o: Orchestrator, req: ComponentReq, uses: Vec<ComponentUse>, who: ComponentCaller) -> Result<ComponentDone, str> needs { std.sys.Fs } {
     let idx = project_index(o, req.project_id) ?? return .Err("Unknown project")
     if idx >= o.projects.len() { return .Err("Open a project first") }
     let pid = o.projects[idx].id.clone()
     let own: Option<u64> = if req.shared { .None } else { owned_component(o.components, pid, req.name) }
     let shared = owned_component(o.components, "", req.name)
     match req.action {
-        "save" => save_component(mut o, pid, req)
+        "save" => save_component(mut o, pid, req, uses, who)
+        "pause" => {
+            // Only what is here, and never code: the page knows the version by its hash
+            for i in component_infos(o) { if i.hash == req.hash {
+                let known = false
+                for x in o.component_stops { if x.hash == i.hash && x.paused && (x.at.any { t => t + 5u64 > who.now_unix }) { known = true } }
+                if !known { pause_component(mut o, i.name, i.hash, if req.why == "drawing" { "drawing" } else { "running" }, .Some(who.now_unix)) }
+                return .Ok(ComponentDone { text: "${i.name} is paused" })
+            } }
+            .Err("Unknown component")
+        }
+        "start" => {
+            for i in component_infos(o) { if !req.hash.is_empty() && i.hash == req.hash { return start_component(mut o, i.name, i.hash, who) } }
+            let c = find_component(o.components, pid, req.name) ?? return .Err("Unknown component")
+            start_component(mut o, c.name, component_info(c.project_id, c).hash, who)
+        }
+        "take_out" => {
+            let titles = match take_out(mut o, if req.shared { "" } else { pid }, req.name) { .Ok(list) => list, .Err(why) => return .Err(why) }
+            .Ok(ComponentDone { text: if titles.is_empty() { "No template has ${req.name}" } else { "Took ${req.name} out of the template${if titles.len() == 1u64 { "" } else { "s" }} ${std.text.join(titles, ", ")}" } })
+        }
         "delete" => {
             if own.is_none() && shared.is_none() { return .Err("Unknown component") }
             let owner = if own.is_some() { pid } else { "" }
             let places: Vec<str> = []
-            for u in uses { if u.owner == owner && u.name == req.name && u.place != "template" { places.push("${u.title} (${u.place})") } }
+            let carried: Vec<str> = []
+            for u in uses { if u.owner == owner && u.name == req.name { if u.place == "template" { carried.push(u.title.clone()) } else { places.push("${u.title} (${u.place})") } } }
             let gone = if own.is_some() { "" } else if shared is .Some(i) { component_to_json(o.components[i]) } else { "" }
             drop_component(mut o, owner, req.name, true)
             let left = if places.is_empty() { "" } else if owner != "" && shared.is_some() { ". Its places now show the one for all projects" } else { ". Still placed in ${std.text.join(places, ", ")}, which now shows a note instead" }
+            if !carried.is_empty() {
+                if req.templates { let _ = take_out(mut o, owner, req.name) }
+                left.push(if req.templates { ". It is out of the templates too: ${std.text.join(carried, ", ")}" } else { ". These templates still have it, and using one adds it again: ${std.text.join(carried, ", ")}. components.take_out removes it there" })
+            }
             .Ok(ComponentDone { text: "Removed ${req.name}$left. components.restore brings it back", send: gone, gone: true })
         }
         "restore" => {
             let at = o.removed_components.len()
+            let shared_only = false
             while at > 0u64 {
                 at -= 1u64
-                let .Ok(c) = component_from_json(o.removed_components[at]) else { continue }
+                let raw = o.removed_components[at].clone()
+                let .Ok(c) = component_from_json(raw) else { continue }
                 if c.name != req.name || !(c.project_id.is_empty() || (c.project_id == pid && !req.shared)) { continue }
-                if owned_component(o.components, c.project_id, c.name).is_some() { return .Err("There is a component called ${c.name} again. Remove or rename that one first") }
+                // It would come back in every project, here and on the paired machines
+                if c.project_id.is_empty() && !who.full { shared_only = true; continue }
+                if !who.full && (uses.any { u => u.locked && u.name == c.name && u.project_id == pid }) { return .Err(COMPONENT_LOCKED.replace("NAME", c.name)) }
+                // What took its place can come back the same way
+                let now: Option<CustomComponent> = if owned_component(o.components, c.project_id, c.name) is .Some(i) { .Some(o.components[i].clone()) } else { .None }
+                if now is .Some(x) { c.version = std.num.max(c.version, x.version + 1u64) }
                 if put_component(mut o, c) is .Err(why) { return .Err(why) }
                 let _ = o.removed_components.remove(at) ?? ""
-                save_removed_components(mut o)
-                return .Ok(ComponentDone { text: "${c.name} is back", send: if c.project_id.is_empty() { component_to_json(c) } else { "" } })
+                if now is .Some(x) { keep_removed(mut o, x) } else { save_removed_components(mut o) }
+                put_back(mut o, raw)
+                let instead = if now is .Some(x) { ", in the place of version ${x.version}, which components.restore brings back" } else { "" }
+                return .Ok(ComponentDone { text: "${c.name} is back$instead", send: if c.project_id.is_empty() { component_to_json(c) } else { "" } })
             }
-            .Err("Nothing called ${req.name} was removed")
+            .Err(if shared_only { "${req.name} was for all projects, so bringing it back needs full access" } else { "Nothing called ${req.name} was removed" })
         }
         "promote" => {
             let from = if own is .Some(i) { i } else if shared is .Some(i) { i } else { return .Err("Unknown component") }
             let next = o.components[from].clone()
             if own.is_some() && shared is .Some(i) { next.version = std.num.max(next.version, o.components[i].version + 1u64) }
             next.project_id = ""
-            if put_component(mut o, next) is .Err(why) { return .Err(why) }
+            let replaced = match replace_shared(mut o, next) { .Ok(v) => v, .Err(why) => return .Err(why) }
             if own.is_some() { drop_component(mut o, pid, req.name, false) }
             refresh_parts(mut o, pid, next)
-            .Ok(ComponentDone { text: "${next.name} version ${next.version} works in all projects on this machine", send: component_to_json(next) })
+            let instead = if replaced is .Some(v) { ". It replaced version $v, which components.restore brings back" } else { "" }
+            .Ok(ComponentDone { text: "${next.name} version ${next.version} works in all projects on this machine$instead", send: component_to_json(next) })
         }
         "demote" => {
             let i = shared ?? return .Err("${req.name} is not shared")
@@ -521,7 +760,7 @@ pub fn orchestrator_component_request(mut o: Orchestrator, req: ComponentReq, us
                 .Err(why) => .Err(why)
             }
         }
-        _ => .Err("action must be save, delete, restore, promote or demote")
+        _ => .Err("action must be save, delete, take_out, restore, promote, demote or start")
     }
 }
 
@@ -529,11 +768,18 @@ pub fn orchestrator_component_request(mut o: Orchestrator, req: ComponentReq, us
 pub fn orchestrator_component_received(mut o: Orchestrator, raw: str, gone: bool, uses: Vec<ComponentUse>) -> Result<(), str> needs { std.sys.Fs } {
     let c = match component_from_json(raw) { .Ok(c) => c, .Err(why) => return .Err(why) }
     c.project_id = ""
+    let have: Option<CustomComponent> = if owned_component(o.components, "", c.name) is .Some(i) { .Some(o.components[i].clone()) } else { .None }
+    if have is .Some(x) {
+        // Only what it already is, or a later version of it, may take its place without a word
+        if !same_component(x, c) { return .Err("there is another component called ${c.name}") }
+        if !gone && x.version > c.version { return .Err("there is a newer ${c.name}, version ${x.version}") }
+        if !gone && x.version == c.version && component_info("", x).hash != component_info("", c).hash { return .Err("${c.name} was changed there too, as version ${x.version}") }
+    }
     if gone {
-        if owned_component(o.components, "", c.name).is_none() { return .Ok(()) }
+        if have.is_none() { return .Ok(()) }
         return match unshare_component(mut o, c.name, uses, "") { .Ok(_) => .Ok(()), .Err(why) => .Err(why) }
     }
-    if put_component(mut o, c) is .Err(why) { return .Err(why) }
+    if replace_shared(mut o, c) is .Err(why) { return .Err(why) }
     refresh_parts(mut o, "", c)
     .Ok(())
 }
