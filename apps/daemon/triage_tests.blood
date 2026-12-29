@@ -97,10 +97,12 @@ layer FixForge: flesh.gitops.ForgeRunner {
     }
 }
 
-fn sh(root: str,line: str) -> bool needs { std.sys.Process } {
+fn sh(root: str,line: str) -> bool needs { std.sys.Process,std.sys.Env } {
     let cmd = std.sys.command("sh")
     cmd.cwd = root.clone()
     cmd.args = ["-ec",line.clone()]
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    cmd.env = .Some(["PATH=$path","HOME=$root","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null"])
     let out = std.sys.run_bytes(cmd,65536) ?? return false
     out.status==(std.sys.Exit.Code { code: 0 })
 }
@@ -109,14 +111,32 @@ fn sh(root: str,line: str) -> bool needs { std.sys.Process } {
 test "a fix is pushed as a draft only when nothing private or self-running is in it" {
     assert required_rank(ROUTE_FEEDBACK_AUTO)==6 && !is_proxyable_workspace_route(ROUTE_FEEDBACK_AUTO) && !public_route(ROUTE_FEEDBACK_AUTO)
     provide { std.sys.Host,FixForge } {
+        // The local SSH stand-in needs a POSIX shell. Git for Windows need not expose sh on PATH.
+        if std.os.windows() { return }
         let dir = std.r#test.TempDir.with_prefix("triage-git")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let top = dir.path()
-        // GitHub's address, answered by a folder on this disk instead of ssh
-        assert sh(top,"git init -q --bare hub/jens-hj/flesh.git && printf '#!/bin/sh\\nfor last; do :; done\\ncd $top/hub && eval \"$$last\"\\n' > ssh && chmod +x ssh && git init -q -b main work && cd work && git config user.name t && git config user.email t@t && git config ssh.variant simple && git config core.sshCommand $top/ssh && git remote add origin git@github.com:jens-hj/flesh.git && echo a > a && git add . && git commit -qm base && git push -q origin main && git checkout -qb feedback/issue-7")
+        let top = dir.join("test checkout")?
+        std.sys.Fs.make_dir_all(top)?
+        // Git invokes this from work. Keep temporary paths out of the shell source.
+        std.sys.write_text("$top/ssh",r#"for last; do :; done
+cd ../hub || exit 1
+exec sh -c "$last"
+"#)?
+        assert sh(top,r#"git init -q --bare hub/jens-hj/flesh.git
+git init -q -b main work
+cd work
+git config user.name t
+git config user.email t@t
+git config ssh.variant simple
+git config core.sshCommand 'sh ../ssh'
+git remote add origin git@github.com:jens-hj/flesh.git
+echo a > a
+git add .
+git commit -qm base
+git push -q origin main
+git checkout -qb feedback/issue-7"#)
         let repo = flesh.gitops.Repo { root: "$top/work" }
-        let env: Vec<(str,str)> = []
-        for key in ["PATH","HOME"] { if std.sys.Env.var(key) is .Some(v) { env.push((key.clone(),v)) } }
+        let env: Vec<(str,str)> = [("HOME",top.clone()),("PATH",std.sys.Env.var("PATH") ?? "/usr/bin:/bin")]
         repo.env = env.clone()
         assert flesh.gitops.github_origin(repo)=="jens-hj/flesh"
         assert flesh.gitops.fetch_branch(repo,"main")
