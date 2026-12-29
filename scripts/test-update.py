@@ -102,7 +102,8 @@ class Update(unittest.TestCase):
         self.cli.write_text(CLI)
         self.cli.chmod(0o755)
         # Even a writable /Applications must never be selected on a Mac.
-        (home / "install.sh").write_text(INSTALLER.replace('"/Applications', '"$HOME/absent/Applications'))
+        installer = INSTALLER.replace('"/Applications', '"$HOME/absent/Applications')
+        (home / "install.sh").write_text(installer.replace('/etc/NIXOS', '"$HOME/NIXOS"'))
         (home / "server.py").write_text(SERVER)
         shutil.copy(sys.executable, home / "flesh-daemon")
         (home / ".config/flesh/mesh").mkdir(parents=True)
@@ -129,6 +130,12 @@ class Update(unittest.TestCase):
             binary = root / ("FLESH.app/Contents/MacOS" if mac else "bin")
             binary.mkdir(parents=True)
             script(binary / "flesh-daemon", 'exec "$HOME/flesh-daemon" "$HOME/server.py" "$REPLY"')
+            if not mac:
+                script(binary / "flesh-desktop", """
+                    if [ -f "$HOME/NIXOS" ]; then
+                        case "${NIX_LD_LIBRARY_PATH:-}" in *desktop-libs/lib-1/lib*) ;; *) exit 1 ;; esac
+                    fi
+                    echo "flesh-desktop 2.0.0" """)
             shutil.copy(self.cli, (root if mac else binary) / "flesh")
             (root / "web").mkdir()
             (root / "icon.svg").touch()
@@ -244,6 +251,14 @@ class Update(unittest.TestCase):
         script(self.home / "mock/install", "exit 32")
         self.check_restored(unit, original)
         self.assertFalse((self.home / "terminated").exists())
+
+    def test_nix_desktop(self):
+        (self.home / "NIXOS").touch()
+        (self.marker.parent / "desktop-libs/lib-1/lib").mkdir(parents=True)
+        self.assertIn("existing Nix desktop libraries", self.invoke("update"))
+        app = self.cli.parent / "flesh-desktop"
+        self.assertEqual(subprocess.check_output([app, "--version"], env=self.env, text=True).strip(),
+                         "flesh-desktop 2.0.0")
 
     def test_first_direct(self):
         self.cli.unlink()

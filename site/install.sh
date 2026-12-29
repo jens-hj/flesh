@@ -1075,7 +1075,7 @@ stop_local() {
 # Save only the release files we replace. Projects and user data stay live.
 systemd_files() {
   _mode="$1"
-  for _file in web icon.svg bin/flesh-daemon bin/flesh-desktop .version.pending .version \
+  for _file in web icon.svg bin/flesh-daemon bin/flesh-desktop bin/nix/flesh-desktop .version.pending .version \
       cli/flesh cli/flesh-daemon cli/flesh-desktop flesh-daemon.service; do
     case "$_file" in
       cli/*) _dest="$BIN_DIR/${_file#cli/}" ;;
@@ -1103,6 +1103,26 @@ restore_systemd() {
   fi
   wait_release "$RUNNING_VER" || return 1
   warn "Restored FLESH v$RUNNING_VER and verified it is running."
+}
+
+# The checkout launcher pins its GTK and WebKit closure in desktop-libs.
+# Let nix-ld use it for the downloaded app only, including via the CLI link.
+nix_desktop() {
+  [ -d "$FLESH_HOME/desktop-libs" ] && [ -e /etc/NIXOS ] || return 1
+  mkdir -p "$TMP_DIR/test/bin/nix" || return 1
+  ln -s "$FLESH_HOME/desktop-libs" "$TMP_DIR/test/desktop-libs" || return 1
+  ln -s "$TMP_DIR/extract/bin/flesh-desktop" "$TMP_DIR/test/bin/nix/flesh-desktop" || return 1
+  cat > "$TMP_DIR/test/bin/flesh-desktop" <<'EOF'
+#!/bin/sh
+set -eu
+bin=$(dirname "$(readlink -f "$0")")
+for lib in "$bin"/../desktop-libs/lib*/lib; do
+  if [ -d "$lib" ]; then NIX_LD_LIBRARY_PATH="$lib${NIX_LD_LIBRARY_PATH:+:$NIX_LD_LIBRARY_PATH}"; fi
+done
+export NIX_LD_LIBRARY_PATH
+exec "$bin/nix/flesh-desktop" "$@"
+EOF
+  sh "$TMP_DIR/test/bin/flesh-desktop" --version >/dev/null 2>&1
 }
 
 start_failed() {
@@ -1445,7 +1465,7 @@ else
     UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     UNIT="$UNIT_DIR/flesh-daemon.service"
     if [ -f "$UNIT" ] && [ -n "$RUNNING_VER" ] && systemctl --user is-active --quiet flesh-daemon.service; then
-      mkdir -p "$TMP_DIR/previous/bin" "$TMP_DIR/previous/cli"
+      mkdir -p "$TMP_DIR/previous/bin/nix" "$TMP_DIR/previous/cli"
       systemd_files save || die "Could not save the previous release. Nothing was replaced."
       ROLLBACK=files
     fi
@@ -1461,6 +1481,12 @@ else
     if "$TMP_DIR/extract/bin/flesh-desktop" --version >/dev/null 2>&1; then
       install -m 755 "$TMP_DIR/extract/bin/flesh-desktop" "$FLESH_HOME/bin/flesh-desktop"
       ln -sfn "$FLESH_HOME/bin/flesh-desktop" "$BIN_DIR/flesh-desktop"
+    elif nix_desktop; then
+      mkdir -p "$FLESH_HOME/bin/nix"
+      install -m 755 "$TMP_DIR/extract/bin/flesh-desktop" "$FLESH_HOME/bin/nix/flesh-desktop"
+      install -m 755 "$TMP_DIR/test/bin/flesh-desktop" "$FLESH_HOME/bin/flesh-desktop"
+      ln -sfn "$FLESH_HOME/bin/flesh-desktop" "$BIN_DIR/flesh-desktop"
+      good "Using the existing Nix desktop libraries."
     elif [ -x "$FLESH_HOME/bin/flesh-desktop" ] && "$FLESH_HOME/bin/flesh-desktop" --version >/dev/null 2>&1; then
       warn "Downloaded flesh-desktop requires system GTK4/WebKitGTK6 (missing here); keeping your existing working flesh-desktop."
       ln -sfn "$FLESH_HOME/bin/flesh-desktop" "$BIN_DIR/flesh-desktop"
