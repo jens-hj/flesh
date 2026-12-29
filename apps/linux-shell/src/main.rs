@@ -265,21 +265,29 @@ fn open_window(app: &gio::Application, home: &Path, url: &Url) -> Result<gtk4::W
         .settings(&settings)
         .build();
     install_navigation_policy(&view, url.origin());
+    let content = view
+        .user_content_manager()
+        .ok_or("Missing WebKit content manager")?;
+    content.add_script(&webkit6::UserScript::new(
+        "window.__fleshSaysGoodbye = true;",
+        webkit6::UserContentInjectedFrames::TopFrame,
+        webkit6::UserScriptInjectionTime::Start,
+        &[],
+        &[],
+    ));
     if let Some(token) = server::owner_token(home, url) {
         let script = format!(
             "if (location.origin === {}) window.__fleshOwner = '{}';",
             serde_json::to_string(&origin)?,
             token
         );
-        view.user_content_manager()
-            .ok_or("Missing WebKit content manager")?
-            .add_script(&webkit6::UserScript::new(
-                &script,
-                webkit6::UserContentInjectedFrames::TopFrame,
-                webkit6::UserScriptInjectionTime::Start,
-                &[],
-                &[],
-            ));
+        content.add_script(&webkit6::UserScript::new(
+            &script,
+            webkit6::UserContentInjectedFrames::TopFrame,
+            webkit6::UserScriptInjectionTime::Start,
+            &[],
+            &[],
+        ));
     }
 
     // A standalone GTK window uses the GLib program name for its Wayland app_id.
@@ -319,16 +327,55 @@ fn open_window(app: &gio::Application, home: &Path, url: &Url) -> Result<gtk4::W
     };
     let hold = app.hold();
     let app = app.clone();
+    quit_on_signals(&app, &view);
     window.connect_close_request(move |window| {
         let _hold = &hold;
-        if tray.as_ref().is_some_and(|tray| tray.can_hide()) {
-            window.set_visible(false);
-            return glib::Propagation::Stop;
+        window.set_visible(false);
+        if !tray.as_ref().is_some_and(|tray| tray.can_hide()) {
+            quit(&app, &view);
         }
-        app.quit();
-        glib::Propagation::Proceed
+        glib::Propagation::Stop
     });
     Ok(window)
+}
+
+/// Ends the program after telling the page. A page that ends without this counts as crashed, and then
+/// the workspace part to blame starts paused (`ui-web/embeds/component.js`). WebKit writes what the page
+/// keeps to disk about every half a second, so this waits a little longer. A page that hangs hears nothing.
+pub(crate) fn quit(app: &gio::Application, view: &WebView) {
+    view.evaluate_javascript(
+        "window.__fleshLeaving?.()",
+        None,
+        None,
+        gio::Cancellable::NONE,
+        |_| {},
+    );
+    let app = app.clone();
+    glib::timeout_add_local_once(std::time::Duration::from_millis(900), move || app.quit());
+}
+
+/// Logging out ends programs with a signal. That is a normal end too.
+fn quit_on_signals(app: &gio::Application, view: &WebView) {
+    use std::ffi::{c_int, c_uint, c_void};
+    unsafe extern "C" {
+        // Part of GLib, but the bindings keep it in a crate of its own.
+        fn g_unix_signal_add(
+            signal: c_int,
+            handler: unsafe extern "C" fn(*mut c_void) -> c_int,
+            data: *mut c_void,
+        ) -> c_uint;
+    }
+    unsafe extern "C" fn handler(data: *mut c_void) -> c_int {
+        // SAFETY: `data` is the pair below, which is never freed.
+        let (app, view) = unsafe { &*data.cast::<(gio::Application, WebView)>() };
+        quit(app, view);
+        1
+    }
+    for signal in [1, 2, 15] {
+        let data = Box::into_raw(Box::new((app.clone(), view.clone())));
+        // SAFETY: GLib calls the handler on this thread, from its main loop.
+        unsafe { g_unix_signal_add(signal, handler, data.cast()) };
+    }
 }
 
 fn same_origin(origin: &Origin, uri: &str) -> bool {
