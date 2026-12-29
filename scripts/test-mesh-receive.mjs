@@ -27,7 +27,9 @@ async function post(from,id,to,path,data) {
   const r = await fetch(to.url+path,{method:'POST',body,headers:{
     'Content-Type':'application/json','X-Flesh-Peer':id,'X-Flesh-Ts':ts,'X-Flesh-Sig':sig
   }})
-  await r.arrayBuffer()
+  const text = await r.text()
+  if (data.project_id==='large') assert.match(text,/512 MiB/)
+  if (data.project_id==='crowded') assert.match(text,/50,000 files/)
   return r.status
 }
 
@@ -73,6 +75,13 @@ try {
     }
   }
   const first = await running(pair[0]), second = await running(pair[1])
+  const report = await tasks(pair[0].task_id)
+  const bigReport = {task_id:report.id,seq:report.seq+1,status:'running',summary:'z'.repeat(11*1024*1024)}
+  assert.equal(await post(b,there,a,'/api/mesh/task/event',bigReport),413)
+  assert.equal(await post(b,there,a,'/api/mesh/task/event',{...bigReport,commits:{}}),413)
+  assert.equal((await tasks(report.id)).seq,report.seq)
+  assert.ok(JSON.stringify(await a.api('/api/workspace')).length<1048576)
+  console.log('ok: rejected 11 MiB reports with and without a Git field')
   const agents = async () => (await b.api('/api/workspace')).subagents
   assert.ok((await agents()).some(n=>n.remote_origin===here && n.model==='demo' && n.effort==='medium'))
   await settings('plan')

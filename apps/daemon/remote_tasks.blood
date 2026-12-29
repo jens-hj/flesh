@@ -52,7 +52,7 @@ fn task_event_status(prev: i64,next: i64) -> u16 {
 fn task_snapshot(o: flesh.agents.Orchestrator,row: RemoteTask) -> Option<TaskWire> {
     let i = flesh.agents.find_agent_idx(o.subagents,row.agent) ?? return .None
     let n = o.subagents[i]
-    let w = TaskWire { task_id: row.id.clone(),status: n.status.clone(),summary: n.result_summary.clone(),details: flesh.agents.truncate_str_safe(n.result_details,131072) }
+    let w = TaskWire { task_id: row.id.clone(),status: n.status.clone(),summary: flesh.agents.truncate_str_safe(n.result_summary,16384),details: flesh.agents.truncate_str_safe(n.result_details,131072) }
     if n.status!="running" && !n.message_queue.is_empty() { w.status = "queued" }
     w.below = flesh.agents.work_below_agent(o.subagents,o.user_prompts,n.id)
     for p in o.user_prompts {
@@ -358,12 +358,21 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
     let op = if rid==173 { "remote_submit" } else if rid==174 { "remote_control" } else { "remote_event" }
     if rid==175 {
         let w = std.json.decode<TaskWire>(raw) ?? return db_error(400,"Invalid event")
+        // The extra request budget is exclusively for the Git attachment.
+        // Count unknown fields too, before either importing or touching state.
+        if raw.len()>1048576 {
+            if w.commits.is_none() || flesh.a2ui.json_encode_val(flesh.a2ui.json_obj_set(args.clone(),"commits",.Null)).len()>1048576 {
+                return db_error(413,"Task report exceeds 1 MiB without commits")
+            }
+        }
+        w.summary = flesh.agents.truncate_str_safe(w.summary,16384)
+        w.details = flesh.agents.truncate_str_safe(w.details,131072)
         if w.commits.is_some() {
             let full = std.sync.Shared.with_mutex(mesh,{ m =>
                 flesh.mesh.mesh_access_rank(flesh.mesh.mesh_link_access(m,local,peer))>=5 })
             if full { receive_commits(peer,env,mut w) } else { w.commits = .None }
-            raw = std.json.encode(w)
         }
+        raw = std.json.encode(w)
     }
     let out = Store.call(DbCommand { op,scope_id: peer.clone(),payload: raw })
     if out.status==200 { let _ = wakeup.try_send(if rid==175 { 1u64 } else { 2u64 }) }
