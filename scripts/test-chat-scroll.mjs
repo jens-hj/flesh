@@ -73,7 +73,7 @@ async function exercise() {
         send('flesh_radial_commit', 'chat_ws')
         await wait(240)
         // The Chat segment of the phone's pane bar, not the Raw Chat shortcut.
-        const x = 95 * scale, y = 69 * scale, tab = document.elementFromPoint(x, y)
+        const x = 82 * scale, y = 73 * scale, tab = document.elementFromPoint(x, y)
         touch(tab, 'down', x, y)
         touch(tab, 'up', x, y)
       }
