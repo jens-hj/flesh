@@ -130,7 +130,7 @@ character that did not come through there. What is not on a list is left out wit
 
 What is allowed is counted (`LIMITS` in `component_frame.js`):
 
-- **Before it is built:** 100 KB, 1200 elements and texts, 12 levels, 20 000 characters, 1000 different ones outside Latin
+- **Before it is built:** 100 KB, 1200 elements and texts, 12 levels, 20 000 characters, 400 different ones outside Latin
   letters (each is looked for in all fonts), 20 000 characters of paths, 2000 table cells including what they span, 60 fields.
 - **Grid and flex** double the work with every level inside each other. They work in the first six levels; further in, every
   element has its usual display.
@@ -149,7 +149,26 @@ What is allowed is counted (`LIMITS` in `component_frame.js`):
 Longest pause of the page and the memory it cost: with the limits of the round before, and now. A browser was ended at 3 GB.
 `scripts/fixtures/component-attacks.mjs` has the components.
 
-NUMBERS
+| Component | WebKitGTK before | now | Firefox before | now |
+|---|---|---|---|---|
+| Long `quotes` on 900 elements (`quotes`) | page ended | 15 ms | page ended | 12 ms |
+| 800 cells that span 1000 columns and 60 000 rows (`colspan`) | stands still | 15 ms | 12 ms | 11 ms |
+| `shape-outside` with a gradient on huge floats (`shape`) | page ended | 17 ms | 17523 ms, 326 MB | 13 ms |
+| Shadows from variables that double (`varshadow`) | stands still | 13 ms | 12 ms | 13 ms |
+| Grids from variables that double (`vargrid`) | page ended | 15 ms | 11 ms | 14 ms |
+| Text shadows from variables that double (`vartext`) | 4898 ms | 14 ms | 11 ms | 15 ms |
+| Backgrounds from variables that double (`varbg`) | 2441 ms, 974 MB | 14 ms | 193 ms, 673 MB | 14 ms |
+| 600 lines with dashes of 0.004 px (`dash2`) | stands still | 15 ms | 17 ms, 217 MB | 13 ms |
+| Long text as the mark of 900 list items (`marks`) | 1682 ms | 14 ms | 536 ms | 14 ms |
+| A grid of 9000 columns (`gridbig`) | 1843 ms, 826 MB | 15 ms | 12 ms | 13 ms |
+| 1190 small dotted, turned, see-through boxes (`boxes`) | 583 ms | 36 ms | 12 ms | 17 ms |
+| 19 000 characters that no font has (`glyphs`) | 297 ms | 16 ms | 13 ms | 11 ms |
+| A GIF whose frame is 9000 times its size (`gifbig`) | 429 ms, 310 MB | 14 ms | 11 ms | 12 ms |
+| A drawing of 500 MB (`bigpost`) | 161 ms, 1.9 GB | 18 ms | 11 ms, 491 MB | 14 ms |
+
+An idle page shows 10 to 25 ms as well. In Firefox a page can go on while the browser's own window stands still, which this does
+not show. The other attacks, those of the first round included, stay below 60 ms now, and as much as the limits allow
+(`FULL` in the same file) below 100 ms, also when it is drawn again all the time.
 
 ## After an end without a goodbye
 
@@ -168,8 +187,8 @@ happens once, and FLESH does not guess which one it was:
    until the hour is over. The user always can.
 
 A desktop window from before this version closes without a word, so nothing could tell a crash in it. No component runs there:
-the card says that the window has to be updated. In Chromium the frame has a process of its own, so there the page ends a
-frame that is silent for eight seconds, and nothing has to wait.
+the card says that the window has to be updated. In Chromium the frames have a process of their own, all of them the same one.
+So there a hang does not reach the page: it ends the frames that are silent for eight seconds, and each has **Start again**.
 
 Firefox writes `localStorage` to the disk every five seconds, so a computer that loses its power can lose the note.
 

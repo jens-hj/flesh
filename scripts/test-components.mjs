@@ -546,9 +546,12 @@ const crashes = {
       const { handle } = await wd('/window/new', { type: 'window' })
       await wd('/window', { handle })
     } else if (!gecko) {
-      // Chromium gives the frame a process of its own, so this page never hangs and can end it
-      assert.match(await until('the end', () => js('note("b")'), 15000), /did not answer/)
-      assert.equal(await js('note("a") + note("c")'), '')
+      // Chromium gives the frames a process of their own, all of them the same one. So this page never hangs and can end
+      // them, and those that did nothing wrong run again when they are started
+      for (const id of ['b', 'a', 'c']) assert.match(await until('the end', () => js(`note("${id}")`), 15000), /did not answer/)
+      assert.equal(await js('frames_()'), 0)
+      await js(`(document.querySelector('[data-slot="' + slots.get('c').d.slot + '"] .fcu-again').click(),1)`)
+      await until('it runs again', async () => (await text('c', '.t')) === 'fresh')
       assert.deepEqual(ends, [])
       return
     } else {

@@ -129,7 +129,7 @@ const many = (n, f) => Array.from({ length: n }, (_, i) => f(i)).join(''), svg =
 export const FULL = {
   text: { script: raw(`<p>${WORDS.repeat(990)}</p>`) },
   anywhere: { script: raw(`<p style="overflow-wrap:anywhere;width:200px;font-size:6px">${'x'.repeat(19_900)}</p>`) },
-  letters: { script: 'flesh.render(() => html`<p>${Array.from({ length: 19000 }, (_, i) => String.fromCodePoint(0x100 + i % 990 * 17)).join("")}</p>`)' },
+  letters: { script: 'flesh.render(() => html`<p>${Array.from({ length: 19000 }, (_, i) => String.fromCodePoint(0x100 + i % 390 * 43)).join("")}</p>`)' },
   bidi: { script: raw(`<p dir="rtl">${'a אב 1 \u202eb\u2066'.repeat(1700)}</p>`) },
   words: { script: raw(many(300, i => `<b style="font-size:${7 + i % 40}px;font-weight:${100 + i % 800}">${WORDS}</b> `)) },
   grids: { ...bush(5, GRID, 6, 1190) },

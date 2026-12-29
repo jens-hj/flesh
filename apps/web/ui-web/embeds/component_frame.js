@@ -13,7 +13,7 @@ import { rulebook } from './component_rules.js'
 
 export const LIMITS = Object.freeze({
   text: 100_000, // one drawing, as the worker sends it
-  nodes: 1200, depth: 12, chars: 20_000, letters: 1000, path: 20_000, // elements and texts, how deep, characters to read, how many different ones, characters of paths
+  nodes: 1200, depth: 12, chars: 20_000, letters: 400, path: 20_000, // elements and texts, how deep, characters to read, how many different ones, characters of paths
   cells: 2000, columns: 100, span: 20, fields: 60, // tables count what their cells span
   pictures: 20, pixels: 1_000_000, // all its pictures together, unpacked
   cover: 120, area: 40_000_000, far: 20_000, // how many times the drawing may fill the card, or how many pixels, and how large one element may be
