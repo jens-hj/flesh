@@ -97,6 +97,34 @@ for (const [w, h] of [[1300, 860], [1300, 560], [400, 820]]) for (const [name, [
   say(!before.pinned && Math.abs(after.start - before.start) < 1, `scrolled up: adding quotes moves the chat by ${Math.round(after.start - before.start)} px`)
   page.close()
 }
+// When the latest 80 lines roll forward, the same message stays under the reader's eyes.
+for (const agentView of [false, true]) {
+  const page = await openPage(wasm, 1440, 900)
+  const logs = Array.from({ length: 100 }, (_, i) => `message-${i}`)
+  const long = lines.split('\n').map(line => {
+    const m = JSON.parse(line), agent = m.updateDataModel?.surfaceId === 'agent-console' && m.updateDataModel.value.agent
+    if (agent) agent.logs = logs
+    return JSON.stringify(m)
+  }).join('\n')
+  const view = agentView ? 'agent' : 'main'
+  const extra = 'An extra reply'
+  const agent = { id: 'ag-1', handle: 'helper', title: 'helper', project_id: 'alpha', project_path: '/home/me/alpha',
+    workspace_thread_id: 'main/alpha', status: 'running', task: 'example', logs }
+  const snap = { ...snapshot, a2ui_jsonl: long, queue: [], is_running: true, subagents: agentView ? [agent] : [] }
+  page.send('flesh_apply_snapshot', snap)
+  if (agentView) { page.press('Expand subagents'); page.press(/helper/) }
+  else page.send('flesh_radial_commit', 'glob_raw')
+  page.draw()
+  page.event(EV.move, 0, 810, 260); page.event(EV.scroll, 0, 0, 510)
+  const anchor = page.draw().runs.find(r => r.text.startsWith('message-') && r.y > 140 && r.y < 470)
+  if (agentView) { logs.push(extra); page.send('flesh_apply_snapshot', snap) }
+  else page.send('flesh_apply_event', { type: 'reply', d: { logs: [extra] } })
+  const after = page.draw().runs.find(r => r.text === anchor.text)
+  say(after && Math.abs(after.y - anchor.y) < 1, `a completed reply preserves the visible message in a long ${view} chat`)
+  page.send('flesh_radial_commit', 'chat_scroll_bot')
+  say(look(page).pinned, `return to the end of a long ${view} chat after a reply`)
+  page.close()
+}
 if (bad) console.log(`${bad} of ${checked} checks failed`)
 else console.log(`ok: ${checked} checks, the end of the chat stays in view`)
 process.exit(bad ? 1 : 0)
