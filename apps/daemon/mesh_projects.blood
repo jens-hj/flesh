@@ -22,6 +22,8 @@ struct ProjectCopy {
     root: str
     path: str
     top: str
+    returned: Vec<str> = []
+    claimed_seq: i64 = 0
 }
 
 fn project_key(peer: str,id: str) -> str { "mesh-copy/$peer/$id" }
@@ -42,20 +44,24 @@ fn project_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.
     needs { sql.Db,std.sys.Fs,std.sys.Random } fails { sql.Error } {
     let peer = c.scope_id
     let id = c.thread
-    if c.op=="copy_result" {
+    if c.op=="copy_result" || c.op=="copy_record" {
         let .Some(copy) = project_copy(peer,id)? else { return DbReply {} }
         let .Some(r) = sql"SELECT * FROM remote_tasks WHERE id=$id AND peer=$peer".query_opt<RemoteTask>()? else { return DbReply {} }
-        if r.project!=copy.project || r.direction!=c.run || (c.run=="out" && (withdrawn(r) || task_event_status(r.seq,c.revision)!=202)) { return DbReply {} }
-        // The store actor serializes claims. Outbox retries may resend the
-        // same sequence, but no later report can create another branch.
-        let key = "mesh-final/$peer/$id/${c.run}"
-        let seq = "${c.revision}"
-        if sql"SELECT value FROM kv WHERE key=$key".scalar_opt<str>()? is .Some(prior) {
-            if c.run=="out" || prior!=seq { return DbReply {} }
-        } else {
-            let _ = sql"INSERT INTO kv(key,value) VALUES($key,$seq)".exec()?
-        }
-        return DbReply { json: std.json.encode(copy) }
+        if r.project!=copy.project || r.direction!=c.run { return DbReply {} }
+        if c.op=="copy_record" {
+            if copy.returned.len()>=20 || copy.returned.contains(c.session) || !std.enc.is_lower_hex(c.session)
+                || (c.session.len()!=40 && c.session.len()!=64) { return DbReply {} }
+            copy.returned.push(c.session.clone())
+        } else if c.run=="out" {
+            // Reserve a single import per report before leaving the store
+            // actor. Only a verified head counts against the branch limit.
+            if withdrawn(r) || task_event_status(r.seq,c.revision)!=202 || copy.claimed_seq>=c.revision { return DbReply {} }
+            copy.claimed_seq = c.revision
+        } else { return DbReply { json: std.json.encode(copy) } }
+        let key = project_key(peer,id)
+        let value = std.json.encode(copy)
+        let _ = sql"UPDATE kv SET value=$value WHERE key=$key".exec()?
+        return DbReply { json: value }
     }
     let h = std.json.decode<ProjectPacket>(c.payload) ?? return db_error(400,"Invalid project")
     let pid = h.project_id

@@ -69,8 +69,8 @@ try {
       return t?.state==='running' && t
     })
     assert.ok(row,'expected running test agent')
-    return async (commits,status='archived') => {
-      const r = await post(b,there,a,'/api/mesh/task/event',{task_id:row.id,status,seq:++row.seq,summary:'finished',commits})
+    return async (commits,status='archived',extra={}) => {
+      const r = await post(b,there,a,'/api/mesh/task/event',{task_id:row.id,status,seq:++row.seq,summary:'finished',commits,...extra})
       assert.equal(r,200)
     }
   }
@@ -122,6 +122,8 @@ try {
   assert.equal(await send({...replay,name:'different'}),409)
   assert.equal(folders(),before+1)
   assert.equal(await send({action:'blob',data:'a'.repeat(1048576)}),413)
+  await first(undefined,'running',{summary:'s'.repeat(24000),details:'d'.repeat(170000)})
+  assert.ok((await tasks(report.id)).detail.length<=16387)
   await first(broken)
   const branches = () => git(root,'branch','--list','flesh/mesh-*').split('\n').filter(Boolean)
   assert.equal(branches().length,0)
@@ -137,17 +139,24 @@ try {
   }
   await second(good(1),'running')
   assert.equal(branches().length,0)
-  await second(good(2))
-  await second(good(3))
+  await second(undefined,'failed')
+  assert.equal((await tasks(pair[1].task_id)).state,'failed')
+  const same = good(2)
+  await second(same)
+  assert.equal((await tasks(pair[1].task_id)).state,'archived')
+  await second(same)
   assert.equal(branches().length,1)
+  for (let i=3;i<=22;i++) await second(good(i))
+  assert.equal(branches().length,20)
+  assert.match((await tasks(pair[1].task_id)).detail,/20 branches/)
   const third = await running(await delegate())
   await access(a,'Read-only')
   await third(good(4))
-  assert.equal(branches().length,1)
+  assert.equal(branches().length,20)
   for (const m of [a,b]) await access(m,'Full access')
   await a.api('/api/mesh/check',{machine_id:there})
   writeFileSync(join(b.home,'go'),'')
-  console.log('ok: only final results once, link downgrade blocks import')
+  console.log('ok: one branch per new final head up to 20, link downgrade blocks import')
 
   writeFileSync(join(root,'README.md'),'next')
   git(root,'commit','-qam','next')

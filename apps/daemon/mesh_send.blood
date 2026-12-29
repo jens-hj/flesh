@@ -109,29 +109,56 @@ fn final_report(status: str) -> bool {
 
 // The signed event travels in the normal durable outbox. Attach only committed
 // descendants of the launch commit, never the agent's dirty files or config.
-fn attach_commits(row: Delivery,env: Vec<(str,str)>) -> str needs { Store,std.sys.Process,std.sys.Fs } {
+fn attach_commits(row: Delivery,env: Vec<(str,str)>,share: bool) -> str needs { Store,std.sys.Process,std.sys.Fs } {
     if row.path!="/api/mesh/task/event" { return row.payload.clone() }
     let w = std.json.decode<TaskWire>(row.payload) ?? return row.payload.clone()
     if !final_report(w.status) { return row.payload.clone() }
     let out = Store.call(DbCommand { op: "copy_result",thread: row.task.clone(),scope_id: row.peer.clone(),run: "in",revision: w.seq })
     let copy = std.json.decode<ProjectCopy>(out.json) ?? return row.payload.clone()
     let repo = flesh.gitops.Repo { root: copy.path.clone(),env: env.clone() }
-    if flesh.gitops.head(repo)==copy.top { return row.payload.clone() }
-    match flesh.gitops.mesh_export(repo,copy.top,false) {
+    let top = flesh.gitops.head(repo)
+    if top==copy.top || copy.returned.contains(top) { return row.payload.clone() }
+    if !share || copy.returned.len()>=20 {
+        w.summary.push(if !share { "\nCommits stayed on this machine. A secure full-access link is required." }
+            else { "\nCommits stayed on this machine. This task already returned 20 branches." })
+        return std.json.encode(w)
+    }
+    let base = copy.top.clone()
+    if !copy.returned.is_empty() {
+        let last = copy.returned[copy.returned.len()-1]
+        if flesh.gitops.mesh_base(repo,last)==last { base = last.clone() }
+    }
+    match flesh.gitops.mesh_export(repo,base,false) {
         .Ok(x) => w.commits = .Some(x)
         .Err(reason) => w.summary.push("\nCommits stayed on this machine. $reason")
     }
     std.json.encode(w)
 }
 
-fn receive_commits(peer: str,env: Vec<(str,str)>,mut w: TaskWire) needs { Store,std.sys.Process,std.sys.Fs } {
-    let .Some(x) = w.commits.clone() else { return }
+// An acknowledgement names only a successfully imported head. Failed
+// deliveries, including a retry without the bundle, do not advance the base.
+fn record_return(peer: str,id: str,direction: str,head: str) needs { Store } {
+    let _ = Store.call(DbCommand { op: "copy_record",thread: id.clone(),scope_id: peer.clone(),run: direction.clone(),session: head.clone() })
+}
+
+fn receive_commits(peer: str,env: Vec<(str,str)>,mut w: TaskWire) -> str needs { Store,std.sys.Process,std.sys.Fs } {
+    let .Some(x) = w.commits.clone() else { return "" }
     w.commits = .None
-    if !final_report(w.status) { return }
+    if !final_report(w.status) { return "" }
     let out = Store.call(DbCommand { op: "copy_result",thread: w.task_id.clone(),scope_id: peer.clone(),run: "out",revision: w.seq })
-    let copy = std.json.decode<ProjectCopy>(out.json) ?? return
+    let copy = std.json.decode<ProjectCopy>(out.json) catch { _ => {
+        w.summary.push("\nCould not match the commits to this report.")
+        return ""
+    } }
     let repo = flesh.gitops.Repo { root: copy.root.clone(),env: env.clone() }
-    if x.base==copy.top && flesh.gitops.mesh_return(repo,x,w.task_id) is .Some(branch) {
+    if copy.returned.contains(x.head_oid) || copy.top==x.head_oid {
+        w.summary.push("\nThis commit is already here.")
+    } else if copy.returned.len()>=20 {
+        w.summary.push("\nCommits stayed on the other machine. This task already returned 20 branches.")
+    } else if (x.base==copy.top || copy.returned.contains(x.base)) && flesh.gitops.mesh_return(repo,x,w.task_id) is .Some(branch) {
+        record_return(peer,w.task_id,"out",x.head_oid)
         w.summary.push("\nCommits returned on $branch")
+        return x.head_oid.clone()
     } else { w.summary.push("\nCould not import commits. The remote branch is intact.") }
+    ""
 }
