@@ -11,7 +11,13 @@ const snapshot = JSON.parse(readFileSync(here('fixtures/corners.json'), 'utf8'))
 let bad = 0, checked = 0
 const say = (ok, text) => { checked++; if (!ok) { bad++; console.log('✖', text) } }
 
-const project = (id, name) => ({ ...snapshot.projects[0], id, name, path: `/home/me/${id}`, managed_root: `/home/me/.flesh/projects/${id}`, links: [] })
+const link = { ...snapshot.projects[0].links[0], owner_root: false }
+const project = (id, name, links = 2) => {
+  const path = `/home/me/${id}`, all = Array.from({ length: links }, (_, i) => ({ ...link, id: `lnk-${i}`, label: `folder ${i}`, target: `${path}/${i}` }))
+  return { ...snapshot.projects[0], id, name, path, managed_root: `/home/me/.flesh/projects/${id}`, links: all }
+}
+const projects = name => [project('alpha', name), project('beta', 'beta', 1), project('bare', 'bare', 0)]
+const configs = list => list.map(p => ({ ...snapshot.project_configs[0], project_id: p.id, name: p.name, links: p.links }))
 const thread = (id, project_id, title, more) => ({ id, project_id, title, status: 'idle', created_at: 1, last_activity_at: 1, ...more })
 const LONG = 'A project whose name is far too long to fit beside the button'
 const threads = [thread('p1', 'alpha', 'Pinned', { pinned: true }), thread('main/alpha', 'alpha', 'Main'), thread('t1', 'alpha', 'Deploy')]
@@ -19,7 +25,7 @@ const threads = [thread('p1', 'alpha', 'Pinned', { pinned: true }), thread('main
 for (const [w, h] of [[1300, 860], [400, 820]]) for (const name of ['alpha', LONG]) {
   const page = await openPage(wasm, w, h), what = `${w}×${h}, ${name.slice(0, 9)}`, phone = w < 780
   const show = status => {
-    page.send('flesh_apply_snapshot', { ...snapshot, queue: [], schedules: [], is_running: false, projects: [project('alpha', name), project('beta', 'beta')] })
+    page.send('flesh_apply_snapshot', { ...snapshot, queue: [], schedules: [], is_running: false, projects: projects(name), project_configs: configs(projects(name)) })
     page.send('flesh_apply_threads', { threads: threads.map((t, i) => i === 1 ? { ...t, status } : t) })
   }
   const sent = () => { const out = []; for (let k = 0; k < 40; k++) { const m = page.read('flesh_pop_outbound'); if (!m) break; out.push(m) } return out }
@@ -36,6 +42,12 @@ for (const [w, h] of [[1300, 860], [400, 820]]) for (const name of ['alpha', LON
   const label = f.runs.find(r => r.y > card.rect[1] && r.y < middle(card) && name.startsWith(r.text.slice(0, 5)))
   say(label && Math.min(label.x + label.w, label.clip?.[0] + label.clip?.[2] || Infinity) <= add.rect[0], `${what}: the name runs under the button`)
 
+  // One line, except where links are missing
+  const beta = control(f, /^beta, /i), bare = control(f, /^bare, /i), lines = c => new Set(f.runs.filter(r => r.x < c.rect[0] + c.rect[2] && r.y > c.rect[1] && r.y < c.rect[1] + c.rect[3]).map(r => Math.round(r.y))).size
+  say(!f.runs.some(r => /^\d+ links?/.test(r.text)) && !/link/i.test(card.name + card.value + beta.name + beta.value), `${what}: a card names its links`)
+  say(card.rect[3] === (phone ? 40 : 36) && beta.rect[3] === card.rect[3], `${what}: the cards are ${card.rect[3]} and ${beta.rect[3]} px high`)
+  say(lines(card) === 1 && lines(bare) === 2 && /No links/.test(bare.name + bare.value), `${what}: ${lines(card)} lines with links, ${lines(bare)} without`)
+
   // The threads belong to the card above them, not to the next one
   const first = row('Pinned'), last = row('Deploy'), next = control(f, /^beta, /i)
   const above = first.rect[1] - card.rect[1] - card.rect[3], below = next.rect[1] - last.rect[1] - last.rect[3]
@@ -50,7 +62,7 @@ for (const [w, h] of [[1300, 860], [400, 820]]) for (const name of ['alpha', LON
   // Another project shows its button to the pointer, a phone always
   const other = () => control(page.draw(), 'New thread in beta')
   say(!!other() === phone, `${what}: the closed project ${phone ? 'has no' : 'has a'} button`)
-  if (!phone) { page.hover(/^beta, /i); say(other(), `${what}: no button on the project under the pointer`) }
+  if (!phone) { page.hover(/^beta, /i); say(other() && control(page.draw(), /^beta, /i).rect[3] === beta.rect[3], `${what}: no button on the project under the pointer`) }
 
   // Only the button: the form opens where the thread will be, and the card is not pressed
   sent(); page.press(`New thread in ${name}`)
