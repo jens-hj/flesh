@@ -91,6 +91,7 @@ pub enum Msg {
     CloseSettings
     /// Unfolds the feedback form out of its button in the sidebar, or folds it back in
     ToggleFeedback
+    ToggleFeedbackAuto
     OpenUsage
     CloseUsage
     SelectUsageTab(u64)
@@ -116,6 +117,7 @@ pub enum Msg {
     SetBodyFont(str)
     SetMonoFont(str)
     SetThemeMode(str)
+    SetShowEventLogs(bool)
     SetNoGore(bool)
     SetUiScale { pct: u64, dragging: bool, commit: bool }
     SetBloodSeepSpeed { pct: u64, dragging: bool, commit: bool }
@@ -184,6 +186,7 @@ pub enum Msg {
     InsertAttachmentRef(str)
     ToggleAttachmentZoom(str)
     AddCitation(flesh.agents.CitationRef)
+    InsertCitationRef(str)
     RemoveCitation(str)
     ClearCitations
     AutocompleteNext
@@ -257,6 +260,8 @@ pub enum Msg {
     CancelSchedule(str)
     ToggleSchedule(str)
     ToggleSchedules
+    /// Swap the text in the composer for the one from another device
+    SwapDraft
     DismissNotification(str)
     // Phase 1B-UI & Phase 2: Links, Chat History, Threads, Split Panes, Command Palette, Fleet
     OpenExternalUrl(str)
@@ -376,6 +381,8 @@ pub struct FleshState {
     pub usage_provider_filter: str = "all"
     pub usage_provider_menu: bool = false
     pub show_project_settings: bool = false
+    pub feedback_auto_project: str = ""
+    pub feedback_auto_on: bool = false
     pub proj_settings_idx: u64 = 0
     pub proj_settings_show_adv: bool = false
     pub proj_name_field: ui.TextField = ui.TextField {}
@@ -405,7 +412,8 @@ pub struct FleshState {
     pub expanded_agent_msgs: Vec<str> = []
     pub queue_edit: QueueEdit = QueueEdit {}
     /// The last change sent to the daemon, kept until it is known to have arrived
-    pub queue_edit_sent: ComposerDraft = ComposerDraft {}
+    pub queue_edit_sent: flesh.agents.ComposerDraft = flesh.agents.ComposerDraft {}
+    pub drafts: DraftsView = DraftsView {}
     pub show_schedules: bool = false
     pub schedules_t: f32 = 0.0
     pub sched_open_id: str = ""
@@ -461,6 +469,12 @@ pub struct FleshState {
     /// Reference tokens the web composer should insert at its caret on the next frame
     pub pending_inline_insert: str = ""
     pub pending_citations: Vec<flesh.agents.CitationRef> = []
+    /// Quotes of this message whose tag was deleted
+    pub dropped_quotes: Vec<flesh.agents.CitationRef> = []
+    /// The last number given to a quote of this message
+    pub quote_seq: u64 = 0
+    /// The last change to the text by the app is one that undo in the web page takes back
+    pub prompt_keep_undo: bool = false
     pub ac_selected: u64 = 0
     pub ac_dismissed: bool = false
     pub submit_morph_t: f32 = 0.0
@@ -487,6 +501,12 @@ pub struct FleshState {
     pub seg_no_gore_pos: f32 = 0.0
     pub activity_pill_hover: bool = false
     pub activity_pill_t: f32 = 0.0
+    /// How far the activity bar is open, its last text, and whether the live card is on screen (see `activity_bar.blood`)
+    pub activity_bar_t: f32 = 0.0
+    pub bar_last: str = ""
+    pub live_seen: bool = true
+    pub live_seen_now: bool = true
+    pub live_seen_ms: f32 = 0.0
     pub show_feedback: bool = false
     pub feedback_t: f32 = 0.0
     /// Height of the form, following `feedback_goal_h`, which the form reports itself
@@ -517,6 +537,12 @@ pub struct FleshState {
     pub active_die_t: f32 = 0.0
     pub dying_prompt: str = ""
     pub thinking_phase: f32 = 0.0
+    pub finishing_ms: f32 = 0.0
+    pub sent: Vec<SentMessage> = []
+    pub arriving_ms: f32 = 0.0
+    /// A message arrived while a run was going on: its last line and Stop stay until the next one has them
+    pub arriving_held: bool = false
+    pub started_ms: f32 = 0.0
     pub expanded_activity_ids: Vec<str> = []
     pub activity_group_expanded: bool = false
     pub show_mobile_drawer: bool = false
@@ -598,14 +624,14 @@ pub struct FleshState {
     pub native_blood_tex: ui.ImageId = ui.ImageId.none()
     /// Connected FLESH daemon base URL (local `http://127.0.0.1:8787` or remote Tailscale HTTPS).
     pub desktop_endpoint: str = "http://127.0.0.1:8787"
-    // Chat history expansion & rich citation metadata
     pub chat_show_all_history: bool = false
-    pub citation_metas: Vec<UiCitationMeta> = []
-    pub next_citation_seq: u64 = 1
     // Multi-thread sidebar state (Phase 1B /api/threads)
     pub threads: Vec<ThreadSummary> = []
     pub active_thread_id: str = ""
     pub show_new_thread_for: str = ""
+    /// The form for a new thread: how far it is open, and the project it was open for while it folds away
+    pub new_thread_t: f32 = 0.0
+    pub new_thread_last: str = ""
     pub new_thread_title_field: ui.TextField = ui.TextField {}
     pub new_thread_worktree: bool = false
     // Split panes (Workspace | Chat | Diff | File | Terminal)
@@ -691,7 +717,7 @@ fn anim_ease_panel(t: f32, opening: bool) -> f32 {
 /// - `from_bottom = true` rises upward from the composer and slides back down on close.
 /// - `from_bottom = false` unfolds downward from a top bar / search bar.
 /// At rest (`opening && t >= 0.994`), renders unclipped at natural `.Hug` height.
-priv fn flesh_anim_reveal(
+fn flesh_anim_reveal(
     mut v: ui.View<Msg>,
     key: str,
     anim_t: f32,
@@ -839,6 +865,7 @@ pub fn prompt_set_programmatic(mut s: FleshState, text: str) {
     s.prompt_text = text.clone()
     s.prompt_field.set(text)
     s.prompt_rev += 1u64
+    s.prompt_keep_undo = false
     if text.is_empty() {
         s.prompt_height = 38.0f32
     }
@@ -1053,6 +1080,7 @@ fn setting_field_display(hs: flesh.agents.HarnessSettings, field: str) -> str {
         "blood_cursor_response_pct" => "${hs.blood_cursor_response_pct}%"
         "theme_mode" => if hs.theme_mode == "light" { "Light" } else { "Dark" }
         "no_gore" => if hs.no_gore { "Business" } else { "Flesh" }
+        "show_event_logs" => if hs.show_event_logs { "On" } else { "Off" }
         _ => ""
     }
 }
@@ -1091,6 +1119,7 @@ fn setting_field_equal(a: flesh.agents.HarnessSettings, b: flesh.agents.HarnessS
         "blood_cursor_response_pct" => a.blood_cursor_response_pct == b.blood_cursor_response_pct
         "theme_mode" => (a.theme_mode == "light") == (b.theme_mode == "light")
         "no_gore" => a.no_gore == b.no_gore
+        "show_event_logs" => a.show_event_logs == b.show_event_logs
         _ => true
     }
 }
@@ -1135,6 +1164,7 @@ pub fn setting_apply_field_local(
         "blood_cursor_response_pct" => { dst.blood_cursor_response_pct = src.blood_cursor_response_pct; true }
         "theme_mode" => { dst.theme_mode = src.theme_mode.clone(); true }
         "no_gore" => { dst.no_gore = src.no_gore; true }
+        "show_event_logs" => { dst.show_event_logs = src.show_event_logs; true }
         _ => false
     }
 }
@@ -1202,6 +1232,7 @@ fn list_setting_differences(s: FleshState, act: flesh.agents.HarnessSettings) ->
         ("inject_a2ui_prompt", "A2UI prompt"),
         ("theme_mode", "Theme mode"),
         ("no_gore", "Visual style"),
+        ("show_event_logs", "Show event logs"),
         ("ui_scale_pct", "Interface scale"),
         ("body_font", "Body font"),
         ("mono_font", "Monospace font"),
@@ -1966,6 +1997,12 @@ fn draw_theme_card(s: FleshState, mut v: ui.View<Msg>, th: Theme, act: flesh.age
                 false,
                 { idx => Msg.SetNoGore(idx == 1u64) },
             )
+        }
+        v.col("el_row", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            flesh_switch(mut v, th, "el_sw", "Show event logs", act.show_event_logs, Msg.SetShowEventLogs(!act.show_event_logs))
+            let w = if is_mobile { v.width() - 60.0f32 } else { v.width() * 0.55f32 }
+            flesh_wrapped_text(mut v, "el_d", "Shows in the chat when agents start, finish and message each other.", w, ui.Font.sized(12.0, FACE_BODY_REG), th.fg_muted, .Start)
+            flesh_setting_drift_pill(mut v, th, "dr_el", "show_event_logs", setting_drift_for(s, act, "show_event_logs"))
         }
     }
 }
@@ -3205,7 +3242,7 @@ fn queue_rows_height(s: FleshState, window_h: f32) -> f32 {
     let waiting = !flesh.agents.orchestrator_pending_prompts(s.orch).is_empty() || s.show_schedules
     let shared = if waiting { 0.22f32 } else { 0.3f32 }
     let room = std.f32.min(window_h * 0.2f32, window_h * shared - quote_rows_height(s, window_h))
-    rows_height(s.orch.message_queue.len(), 28.0f32, 6.0f32, room)
+    rows_height(flesh.agents.main_waiting(s.orch), 28.0f32, 6.0f32, room)
 }
 
 /// Layout probes in the footer, read by `sync_footer_height` in `apps/web`: its top, and the size of the two popups, which
@@ -3239,6 +3276,7 @@ pub fn feedback_progress(s: FleshState) -> u32 {
 }
 
 fn subagent_phase(ag: flesh.agents.AgentNode) -> str {
+    if ag.finishing { return "Finishing up" }
     if !ag.active_phase.is_empty() { return ag.active_phase.clone() }
     if ag.is_thinking { "Thinking" } else { "Working" }
 }
@@ -3251,7 +3289,14 @@ fn draw_subagent_activity(
     show_all: bool,
     max_w: f32,
     moves: bool,
+    coming: bool,
+    coming_text: str,
 ) {
+    // A message on its way stands in the transcript, below what the last turn did. Only the last line is left here.
+    if coming {
+        if !coming_text.is_empty() { draw_subagent_phase(mut v, th, ag, coming_text, moves) }
+        return
+    }
     let running = ag.status == "running"
     // The transcript above keeps the steps of a finished turn
     if !running && ag.live_stream_text.trim().is_empty() { return }
@@ -3263,7 +3308,8 @@ fn draw_subagent_activity(
             for i in 0..items.len() {
                 if items[i].kind == "task" { render_single_activity_row(mut v, th, "sub_task_$i", items[i].clone(), act_is_expanded(expanded_ids, items[i].id), max_w) }
             }
-            render_step_list(mut v, th, "sub_steps", flesh.agents.turn_steps(items), STEPS_SHOWN, show_all, Msg.ToggleActivityGroup, expanded_ids, max_w)
+            let steps = flesh.agents.turn_steps(items)
+            if !steps.is_empty() { render_step_list(mut v, th, "sub_steps", steps, STEPS_SHOWN, show_all, Msg.ToggleActivityGroup, expanded_ids, max_w) }
         }
         let (md, saw_a2ui) = clean_live_stream_markdown(ag.live_stream_text)
         if !md.is_empty() {
@@ -3271,11 +3317,16 @@ fn draw_subagent_activity(
         }
         if running {
             let phase = if saw_a2ui && md.is_empty() { "Updating workspace" } else { subagent_phase(ag) }
-            v.row("sub_phase", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                flesh_status_mark(mut v, th, "mark", .Running, moves)
-                flesh_cut_line(mut v, "t", phase, 18.0f32, style_muted(mut v, th))
-            }
+            draw_subagent_phase(mut v, th, ag, phase, moves)
         }
+    }
+}
+
+fn draw_subagent_phase(mut v: ui.View<Msg>, th: Theme, ag: flesh.agents.AgentNode, phase: str, moves: bool) {
+    v.row("sub_phase", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+        flesh_status_mark(mut v, th, "mark", .Running, moves)
+        flesh_cut_line(mut v, "t", phase, 18.0f32, style_muted(mut v, th))
+        live_stop_button(mut v, th, "Stop @${ag.handle}", Msg.SubagentCancel(ag.id.clone()))
     }
 }
 
@@ -3350,10 +3401,12 @@ fn draw_agent_tree(
                 v.row("item", ui.Box { w: .Fill, h: .Fixed(row_h - 2.0f32), align: .Center, gap: 5.0, style: row_st }) { mut v =>
                     v.on_click(Msg.SelectSubagent(ag_id.clone()))
                     let mark = status_mark_for(ag.status)
-                    v.describe(0u8, status_described("@${ag.handle}", mark))
+                    let draft = has_draft(s, ag.id)
+                    v.describe(0u8, draft_described(status_described("@${ag.handle}", mark), draft))
                     let row_id = v.scope_id()
                     flesh_status_mark(mut v, th, "mark", mark, s.marks_move)
                     flesh_cut_line(mut v, "hdl", "@${ag.handle}", 18.0f32, if is_sel || is_run { body_st } else { quiet_st })
+                    if draft && (is_mobile || !v.hover_within(row_id)) { flesh_inline_icon(mut v, "adr", "pen", th.fg_dim) }
                     if ag.status == "archived" { flesh_inline_icon(mut v, "arc", "archive", th.fg_dim) }
                     if !is_mobile && !is_run && ag.status != "archived" && v.hover_within(row_id) {
                         flesh_icon_button(mut v, th, "sar", "archive", "Archive @${ag.handle}", false, "ghost", 20.0, Msg.SubagentArchive(ag_id.clone()))
@@ -3537,25 +3590,23 @@ fn draw_project_browser(s: FleshState, mut v: ui.View<Msg>, th: Theme, prefix: s
                 let (sub_total, sub_run) = flesh.agents.project_subagent_counts(agents, p.path)
                 let mark = project_status_mark(s, p.id)
                 // The mark stands as far from the edge as in the thread rows below, so the tree lines meet it
-                let card_st = v.style(ui.Style { pad: ui.Insets { left: 7.0, right: 10.0, top: 8.0, bottom: 8.0 }, ..v.lookup_style(item_st) })
+                let card_st = v.style(ui.Style { pad: ui.Insets { left: 7.0, right: 7.0, top: 7.0, bottom: 7.0 }, ..v.lookup_style(item_st) })
                 v.col_ix(i, ui.Box { gap: 4.0 }) { mut v =>
-                    let pcfg = flesh.agents.orchestrator_project_config_for(s.orch, p.clone())
-                    let lcnt = pcfg.links.len()
-                    let link_sub = if lcnt == 0u64 {
-                        "No links · Manage -> Settings"
-                    } else if lcnt == 1u64 {
-                        "1 link · ${pcfg.links[0].label}"
-                    } else {
-                        "$lcnt links"
-                    }
-                    v.row("pcard", ui.Box { align: .Center, gap: 5.0, style: card_st }) { mut v =>
+                    // Only a project without links says so, because then its agents miss something
+                    let hint = if flesh.agents.orchestrator_project_config_for(s.orch, p.clone()).links.is_empty() { "No links · Manage -> Settings" } else { "" }
+                    let spoken = status_described(p.name, mark)
+                    // As high as with its buttons, so that nothing moves when they come. A little higher than the threads below it.
+                    v.row("pcard", ui.Box { align: .Center, gap: 5.0, min_h: if is_mobile { 40.0f32 } else { 36.0f32 }, style: card_st }) { mut v =>
                         v.on_click(Msg.SelectProject(idx_copy))
-                        v.describe(0u8, "${status_described(p.name, mark)}, $link_sub")
+                        let draft = !is_open && project_has_draft(s, p)
+                        v.describe(0u8, if hint.is_empty() { draft_described(spoken, draft) } else { "${draft_described(spoken, draft)}, $hint" })
+                        let card_id = v.scope_id()
                         flesh_status_mark(mut v, th, "mark", mark, s.marks_move)
-                        v.col("info", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        v.col("info", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
                             v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
-                                v.text_box("name", p.name, .Fill, .Hug, body_st)
+                                flesh_cut_line(mut v, "name", p.name, 18.0f32, body_st)
                                 v.row("badges", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                                    if draft { flesh_inline_icon(mut v, "pdr", "pen", th.fg_dim) }
                                     if is_arch {
                                         flesh_badge(mut v, th, "arch", "ARCH", "muted")
                                     } else if is_sel && s.raw_chat_mode {
@@ -3575,22 +3626,29 @@ fn draw_project_browser(s: FleshState, mut v: ui.View<Msg>, th: Theme, prefix: s
                                             Msg.ToggleTreeExpand(proj_key.clone()),
                                         )
                                     }
-                                    if is_mobile {
-                                        flesh_icon_button(
-                                            mut v,
-                                            th,
-                                            "pmore",
-                                            "more",
-                                            "Project menu",
-                                            s.ctx_menu_open && s.ctx_menu_idx == idx_copy,
-                                            "ghost",
-                                            24.0,
-                                            Msg.OpenProjectMenu { idx: idx_copy, x: 195i64, y: 300i64 },
-                                        )
-                                    }
                                 }
                             }
-                            v.text_box("path", link_sub, .Fill, .Hug, muted_st)
+                            if !hint.is_empty() { flesh_cut_line(mut v, "hint", hint, 15.0f32, muted_st) }
+                        }
+                        if is_mobile {
+                            flesh_icon_button(
+                                mut v,
+                                th,
+                                "pmore",
+                                "more",
+                                "Project menu",
+                                s.ctx_menu_open && s.ctx_menu_idx == idx_copy,
+                                "ghost",
+                                24.0,
+                                Msg.OpenProjectMenu { idx: idx_copy, x: 195i64, y: 300i64 },
+                            )
+                        }
+                        // The only way to add a thread, so the open project always shows it
+                        if is_open || (!is_arch && (is_mobile || v.hover_within(card_id))) {
+                            new_thread_button(mut v, th, s, p)
+                        } else if has_subs {
+                            // Keeps the chevron where it is when the button comes
+                            v.rect("th_add_room", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0) })
                         }
                     }
                     let proj_rad_open = s.ctx_menu_open || s.sub_ctx_open
@@ -3628,6 +3686,8 @@ fn draw_project_browser(s: FleshState, mut v: ui.View<Msg>, th: Theme, prefix: s
                     })
                     if is_open && !s.show_settings && !s.show_fleet {
                         draw_project_threads(s, mut v, th, agents, p.clone(), prefix.clone(), is_mobile)
+                    } else {
+                        draw_new_thread(s, mut v, th, p)
                     }
                     if has_subs && is_exp {
                         let roots = flesh.agents.project_agent_ids(agents, p.path)
@@ -4312,6 +4372,13 @@ fn draw_project_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
         v.rect("ps_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
 
         v.scroll("ps_scroll", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets.all(if is_mobile { 12.0 } else { 22.0 }) }) { mut v =>
+            if !prof.id.is_empty() && s.feedback_auto_project == prof.id {
+                v.col("feedback_setting", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    flesh_switch(mut v, th, "auto", "Let agents work on feedback", s.feedback_auto_on, Msg.ToggleFeedbackAuto)
+                    let hint_w = v.width() - (if is_mobile { 32.0f32 } else { s.sidebar_anim_w + 56.0f32 })
+                    flesh_wrapped_text(mut v, "help", "They plan a fix for every report. Yours are also fixed, as a draft for you to check. For others, you decide first.", hint_w, ui.Font.sized(12.0, FACE_BODY_REG), th.fg_muted, .Start)
+                }
+            }
             // 1. Hero section: Project Links (external sources the agent autonomously chooses from)
             flesh_card(
                 mut v,
@@ -4411,7 +4478,7 @@ fn draw_project_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
                 }
                 v.row("ps_add_r2", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                     flesh_field(mut v, th, "ps_lnk_nt", "Notes for agents (optional, e.g. 'Backend API')", s.proj_link_notes_field, { move ch => Msg.ProjLinkNotesInput(move ch) })
-                    flesh_button(mut v, th, "ps_lnk_add", "Add Link", "primary", Msg.AddProjectLink)
+                    flesh_button_tall(mut v, th, "ps_lnk_add", "Add Link", "primary", 34.0f32, Msg.AddProjectLink)
                 }
             }
 
@@ -4419,7 +4486,7 @@ fn draw_project_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
             flesh_card(mut v, th, "ps_id_card", "Project Name", "Rename how this project appears in the sidebar") { mut v =>
                 v.row("ps_nm_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                     flesh_field(mut v, th, "ps_nm_inp", prof.name.clone(), s.proj_name_field, { move ch => Msg.ProjNameInput(move ch) })
-                    flesh_button(mut v, th, "ps_nm_save", "Save Name", "secondary", Msg.SaveProjectConfig)
+                    flesh_button_tall(mut v, th, "ps_nm_save", "Save Name", "secondary", 34.0f32, Msg.SaveProjectConfig)
                 }
             }
 
@@ -4708,7 +4775,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     if !found_lbl.is_empty() {
                         found_lbl
                     } else if s.orch.is_running {
-                        "Running ${active_provider_name(s.orch)} (${s.orch.message_queue.len()} queued)"
+                        "Running ${active_provider_name(s.orch)} (${flesh.agents.main_waiting(s.orch)} queued)"
                     } else {
                         "${active_provider_name(s.orch)} · Ready"
                     }
@@ -4726,11 +4793,11 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             let pname = flesh.agents.orchestrator_active_profile(s.orch).name
                             if s.raw_chat_mode {
                                 v.col("m_rc_t", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
-                                    v.text("mpname", "$pname · Raw Chat", body_st)
-                                    v.text("mpstat", raw_status_txt.clone(), muted_st)
+                                    flesh_cut_line(mut v, "mpname", "$pname · Raw Chat", 17.0f32, body_st)
+                                    flesh_cut_line(mut v, "mpstat", raw_status_txt.clone(), 15.0f32, muted_st)
                                 }
                             } else {
-                                v.text("mpname", pname, body_st)
+                                flesh_cut_line(mut v, "mpname", pname, 17.0f32, body_st)
                             }
                         }
                         v.row("top_actions", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
@@ -4824,9 +4891,13 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 // Full-height scrollable canvas underneath floating composer & popups
                 v.stack("ws_float_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 let is_chat_viewport = !s.active_subagent_id.is_empty() || s.raw_chat_mode || (is_mobile && s.pane_layout.left == PaneKind.Chat)
-                let pad_is_dying = s.active_die_t > 0.001f32 && s.active_die_t < 1.0f32
-                let pad_has_live_act = !is_chat_viewport && (s.orch.is_running || !s.orch.live_activities.is_empty() || !s.orch.live_stream_text.trim().is_empty())
-                let pad_has_tray = s.orch.is_running || pad_is_dying || pad_has_live_act || !s.orch.message_queue.is_empty()
+                let has_queue = flesh.agents.main_waiting(s.orch) > 0u64
+                let subject = bar_subject(s)
+                let is_dying = s.active_die_t > 0.001f32 && s.active_die_t < 1.0f32
+                let want_bar = match subject { .None => is_dying, _ => true }
+                // How much of the bar is there. A page that has not ticked yet shows it at once.
+                let bar_e = anim_ease_panel(s.activity_bar_t, want_bar)
+                let has_bar = s.activity_bar_t > 0.006f32
                 let pad_has_goal = flesh.agents.orchestrator_active_goal(s.orch).is_some()
                 let vp_h = if v.height() > 1.0f32 { v.height() } else { 820.0f32 }
                 let quotes_h = quote_rows_height(s, vp_h)
@@ -4836,12 +4907,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 if !s.pending_citations.is_empty() {
                     dyn_bottom += quotes_h + 6.0f32
                 }
-                if pad_has_tray {
-                    dyn_bottom += 62.0f32
-                    if !s.orch.message_queue.is_empty() {
-                        dyn_bottom += 44.0f32 + queue_h
-                    }
-                }
+                if has_bar { dyn_bottom += 42.0f32 * bar_e }
+                if has_bar || has_queue { dyn_bottom += 20.0f32 }
+                if has_queue { dyn_bottom += 44.0f32 + queue_h }
                 if pad_has_goal {
                     dyn_bottom += 50.0f32
                 }
@@ -4853,7 +4921,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 }
                 // The height above is only a first guess: the page measures the real one. The end of the chat stays clear of the
                 // fade behind the composer too.
-                let scrim_h = if pad_has_tray { 210.0f32 } else { 155.0f32 }
+                let scrim_h = if has_queue { 210.0f32 } else { 155.0f32 + 55.0f32 * bar_e }
                 if s.footer_h > 0.0f32 {
                     dyn_bottom = std.f32.max(s.footer_h + 16.0f32, scrim_h + 29.0f32)
                 }
@@ -4868,10 +4936,10 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     - (if s.prompt_height > 38.0f32 { s.prompt_height } else { 38.0f32 }) - 56.0f32
                     - attachment_strip_height(s) - 4.0f32
                     - (if quotes_h > 0.0f32 { quotes_h + 6.0f32 } else { 0.0f32 })
-                    - (if s.show_goal_editor { 94.0f32 } else { 0.0f32 })
+                    - (if s.show_goal_editor { 94.0f32 } else { 0.0f32 }) - other_draft_height(s)
                 if !hide_trays {
-                    if pad_has_tray { popup_h -= 50.0f32 }
-                    if !s.orch.message_queue.is_empty() {
+                    if want_bar || has_bar { popup_h -= 50.0f32 } else if has_queue { popup_h -= 20.0f32 }
+                    if has_queue {
                         popup_h -= 44.0f32 + queue_h
                     }
                     if pad_has_goal { popup_h -= 42.0f32 }
@@ -4955,7 +5023,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                 let w = if v.width() > 1.0f32 { v.width() } else { 1280.0f32 }
                                                 w - s.sidebar_width - 104.0f32
                                             }
-                                            flesh_card(mut v, th, "sub_task_card", "Task · ${ag.title}", "Project: ${ag.project_path}") { mut v =>
+                                            flesh_card(mut v, th, "sub_task_card", "Task · ${ag.title}", if ag.worktree_path.is_empty() { "Project: ${ag.project_path}" } else { "Worktree: ${ag.worktree_path}" }) { mut v =>
                                                 flesh_render_markdown(mut v, th, "stask", ag.task, sub_w)
                                             }
                                             if !ag.result_summary.is_empty() {
@@ -4965,12 +5033,13 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                     }
                                                 }
                                             }
-                                            if !ag.message_queue.is_empty() {
+                                            let sq_first = flesh.agents.agent_arriving(ag)
+                                            if ag.message_queue.len() > sq_first {
                                                 let ag_id_q = ag.id.clone()
-                                                flesh_card(mut v, th, "sub_q_card", "Queued Messages (${ag.message_queue.len()})", "Select messages in order to merge them or steer with them now, or drag ⋮⋮ to reorder") { mut v =>
+                                                flesh_card(mut v, th, "sub_q_card", "Queued Messages (${ag.message_queue.len() - sq_first})", "Select messages in order to merge them or steer with them now, or drag ⋮⋮ to reorder") { mut v =>
                                                     let sqclip_st = v.style(ui.Style { clip_children: true })
-                                                    for sqi in 0..ag.message_queue.len() {
-                                                        let sm = ag.message_queue[sqi].clone()
+                                                    for sqi in 0..ag.message_queue.len() - sq_first {
+                                                        let sm = ag.message_queue[sq_first + sqi].clone()
                                                         let smid = sm.id
                                                         let menu_row = QueueRow { id: smid, place: sqi + 1u64, agent: ag_id_q.clone() }
                                                         let wheel_chat = chat_wheel_active(s)
@@ -5052,9 +5121,10 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                 let wheel_card = chat_wheel_active(s)
                                                 v.on_input({ move ev => queue_edge_input(ev, wheel_card) })
                                             }
-                                            flesh_card(mut v, th, "sub_log_card", "Agent Transcript (${ag.logs.len()})", "Sending a message below routes directly to @${ag.handle} and auto-unarchives if archived") { mut v =>
-                                                flesh_render_chat_stream_ex(mut v, th, "sl_md", ag.logs.clone(), sub_w, s.expanded_agent_msgs.clone())
-                                                draw_subagent_activity(mut v, th, ag, s.expanded_activity_ids, s.activity_group_expanded, sub_w, marks_move)
+                                            let sub_lines = agent_chat_lines(s, ag)
+                                            flesh_card(mut v, th, "sub_log_card", "Agent Transcript (${sub_lines.len()})", "Sending a message below routes directly to @${ag.handle} and auto-unarchives if archived") { mut v =>
+                                                flesh_render_chat_stream_ex(mut v, th, "sl_md", sub_lines, sub_w, s.expanded_agent_msgs.clone())
+                                                draw_subagent_activity(mut v, th, ag, s.expanded_activity_ids, s.activity_group_expanded, sub_w, marks_move, arriving_any(s), if starting_shows(s) { starting_text(s) } else if page_runs(s) || s.arriving_held { "Thinking" } else { "" })
                                             }
                                         } else {
                                             flesh_card(mut v, th, "sub_gone", "Agent not found", "") { mut v =>
@@ -5132,6 +5202,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                         }
                         if !rendered_any && !s.orch.store.surfaces.is_empty() {
                             render_a2ui_surface(mut v, th, s, s.orch.store.surfaces[0].clone(), split_left_w - pane_pad_x)
+                            if !show_split_right || s.pane_layout.right != .Some(PaneKind.Chat) { flesh_render_live_activity(mut v, th, s, "ws_live_act", split_left_w - 40.0f32) }
                         } else if !rendered_any && s.orch.projects.is_empty() {
                             let title_empty_st = style_title(mut v, th)
                             let card_empty_st = v.style(ui.Style {
@@ -5246,11 +5317,12 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     // - In Workspace mode: combines ACTIVE + live activity/stream into a compact floating pill
                     //   so the workspace never shifts down! Hovering smoothly expands the live activity card upward;
                     //   clicking expands into Raw Chat.
-                    let is_dying = s.active_die_t > 0.001f32 && s.active_die_t < 1.0f32
-                    let has_live_act = !is_chat_viewport && (s.orch.is_running || !s.orch.live_activities.is_empty() || !s.orch.live_stream_text.trim().is_empty())
-                    let show_tray = !hide_trays && (s.orch.is_running || is_dying || has_live_act || !s.orch.message_queue.is_empty())
-                    // From the tray to the composer, with the gaps between them and the space beside them
-                    let lower = v.open_col("footer_lower", ui.Box { w: .Fill, h: .Hug, pad: footer_side, gap: FOOTER_GAP })
+                    let bar_shows = has_bar || is_dying
+                    // On a page without the live card, the bar can show it
+                    let has_live_act = bar_shows && !is_chat_viewport && s.orch.is_running
+                    let show_tray = !hide_trays && (bar_shows || has_queue)
+                    // From the tray to the composer. The tray brings its own space below, so that it can fold away completely.
+                    let lower = v.open_col("footer_lower", ui.Box { w: .Fill, h: .Hug, pad: footer_side })
                     if show_tray {
                         let die_fade = if is_dying {
                             let d = 1.0f32 - s.active_die_t
@@ -5258,9 +5330,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                         } else {
                             1.0f32
                         }
-                        let tray_bg = if is_dying && th.no_gore && s.orch.message_queue.is_empty() {
+                        let tray_bg = if is_dying && th.no_gore && !has_queue {
                             ui.Color.with_alpha(th.bg_overlay, 0.96f32 * die_fade)
-                        } else if is_dying && s.orch.message_queue.is_empty() {
+                        } else if is_dying && !has_queue {
                             ui.Color.with_alpha(
                                 ui.Color.over_srgb(th.bg_panel, th.accent_deep, 0.42f32 * die_fade),
                                 0.96f32 * die_fade,
@@ -5270,7 +5342,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                         } else {
                             th.bg_overlay
                         }
-                        let tray_border = if is_dying && s.orch.message_queue.is_empty() {
+                        let tray_border = if is_dying && !has_queue {
                             ui.Color.with_alpha(if th.no_gore { th.border } else { th.accent_bright }, 0.85f32 * die_fade)
                         } else if s.orch.is_running || s.activity_pill_hover {
                             th.border_accent
@@ -5295,72 +5367,92 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             pad: ui.Insets { top: 6.0, bottom: 6.0, left: 6.0, right: 6.0 }
                         })
                         let act_idx_open = s.orch.active_idx
-                        v.col("queue_tray", ui.Box { gap: 6.0, style: tray_st }) { mut v =>
-                            // Hover-expanded live activity & stream preview (smoothly unfolds upward, snug height, zero double border!)
-                            if has_live_act && (s.activity_pill_hover || s.activity_pill_t > 0.004f32) {
-                                let est_h = flesh_estimate_live_activity_height(s, pill_w - 16.0f32)
-                                flesh_anim_reveal(mut v, "act_pill_exp", s.activity_pill_t, s.activity_pill_hover, est_h + 10.0f32, true) { mut v, _e =>
-                                    if est_h >= 216.0f32 {
-                                        v.scroll("act_pill_sc", ui.Box { w: .Fill, h: .Fixed(220.0), gap: 4.0 }) { mut v =>
+                        // Alone, the bar folds away with the tray around it. Over queued messages it folds inside the tray.
+                        let alone = !has_queue
+                        let folding = has_bar && bar_e < 0.994f32
+                        let fold_st = v.style(ui.Style { clip_children: true })
+                        let still_st = v.style(ui.Style {})
+                        let tray_size = v.open_stack("tray_size", ui.Box { w: .Fill, h: .Hug })
+                        if alone { v.surface("size", BAR_SLOT, .Fill, .Fill) }
+                        let tray_fold = v.open_col("tray_fold", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            max_h: if alone && folding { std.f32.max(48.0f32 * bar_e, 1.0f32) } else { 0.0f32 }
+                            pad: ui.Insets { top: 0.0, bottom: FOOTER_GAP, left: 0.0, right: 0.0 }
+                            style: if alone && folding { fold_st } else { still_st }
+                        })
+                        v.col("queue_tray", ui.Box { style: tray_st }) { mut v =>
+                            if bar_shows {
+                                let bar_size = v.open_stack("bar_size", ui.Box { w: .Fill, h: .Hug })
+                                if !alone { v.surface("size", BAR_SLOT, .Fill, .Fill) }
+                                let bar_fold = v.open_col("bar_fold", ui.Box {
+                                    w: .Fill
+                                    h: .Hug
+                                    gap: 6.0
+                                    max_h: if !alone && folding { std.f32.max(41.0f32 * bar_e, 1.0f32) } else { 0.0f32 }
+                                    pad: ui.Insets { top: 0.0, bottom: if alone { 0.0f32 } else { 6.0f32 }, left: 0.0, right: 0.0 }
+                                    style: if !alone && folding { fold_st } else { still_st }
+                                })
+                                // Hover-expanded live activity & stream preview (smoothly unfolds upward, snug height, zero double border!)
+                                if has_live_act && (s.activity_pill_hover || s.activity_pill_t > 0.004f32) {
+                                    let est_h = flesh_estimate_live_activity_height(s, pill_w - 16.0f32)
+                                    flesh_anim_reveal(mut v, "act_pill_exp", s.activity_pill_t, s.activity_pill_hover, est_h + 10.0f32, true) { mut v, _e =>
+                                        if est_h >= 216.0f32 {
+                                            v.scroll("act_pill_sc", ui.Box { w: .Fill, h: .Fixed(220.0), gap: 4.0 }) { mut v =>
+                                                flesh_render_live_activity(mut v, th, s, "ws_pill_live", pill_w - 16.0f32, true)
+                                            }
+                                        } else {
                                             flesh_render_live_activity(mut v, th, s, "ws_pill_live", pill_w - 16.0f32, true)
                                         }
-                                    } else {
-                                        flesh_render_live_activity(mut v, th, s, "ws_pill_live", pill_w - 16.0f32, true)
+                                        v.rect("act_pill_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
                                     }
-                                    v.rect("act_pill_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
                                 }
-                            }
-                            if s.orch.is_running || has_live_act {
-                                let ar_clip_st = v.style(ui.Style { clip_children: true })
-                                let ar_row_st = v.style(ui.Style {
-                                    bg: .None
-                                    hover_bg: if !is_chat_viewport { .Some(ui.Color.with_alpha(th.fg_primary, 0.05f32)) } else { .None }
-                                    pressed_bg: if !is_chat_viewport { .Some(ui.Color.with_alpha(th.fg_primary, 0.09f32)) } else { .None }
-                                    radius: 7.0
-                                    pad: ui.Insets { top: 0.0, bottom: 0.0, left: 4.0, right: 0.0 }
-                                })
-                                let (_p_icon, p_sum) = flesh_activity_pill_summary(s)
-                                let raw_ap = if !p_sum.is_empty() {
-                                    p_sum
-                                } else if !s.orch.active_prompt.is_empty() {
-                                    s.orch.active_prompt.clone()
+                                if is_dying && (match subject { .None => true, _ => false }) {
+                                    flesh_dying_active_bar(mut v, th, "dying_run", s.dying_prompt.clone(), s.active_die_t)
                                 } else {
-                                    "Running turn..."
-                                }
-                                let one_line_ap = cut_line_text(raw_ap)
-                                v.row("active_run_row", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, justify: .SpaceBetween, gap: 10.0, style: ar_row_st }) { mut v =>
-                                    if !is_chat_viewport {
-                                        v.on_click(Msg.ProjectOpenRawChat(act_idx_open))
-                                    }
-                                    v.row("ar_l", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 8.0, style: ar_clip_st }) { mut v =>
-                                        if s.orch.is_running {
-                                            flesh_status_mark(mut v, th, "ar_mark", open_thread_mark(s), marks_move)
-                                        } else {
-                                            flesh_badge(mut v, th, "ar_b_done", "STREAM", "muted")
-                                        }
-                                        v.text("ar_txt", one_line_ap, body_st)
-                                    }
-                                    v.row("ar_r", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+                                    let ar_clip_st = v.style(ui.Style { clip_children: true })
+                                    let ar_row_st = v.style(ui.Style {
+                                        bg: .None
+                                        hover_bg: if !is_chat_viewport { .Some(ui.Color.with_alpha(th.fg_primary, 0.05f32)) } else { .None }
+                                        pressed_bg: if !is_chat_viewport { .Some(ui.Color.with_alpha(th.fg_primary, 0.09f32)) } else { .None }
+                                        radius: 7.0
+                                        pad: ui.Insets { top: 0.0, bottom: 0.0, left: 4.0, right: 0.0 }
+                                    })
+                                    // While it folds away its run may be over, or on screen
+                                    let now_txt = bar_text(s, subject)
+                                    let bar_txt = if now_txt.is_empty() { s.bar_last.clone() } else { now_txt }
+                                    v.row("active_run_row", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, justify: .SpaceBetween, gap: 10.0, style: ar_row_st }) { mut v =>
                                         if !is_chat_viewport {
-                                            v.text("ar_hint", if s.activity_pill_hover { "Click for chat" } else { "Hover" }, muted_st)
+                                            v.on_click(Msg.ProjectOpenRawChat(act_idx_open))
                                         }
-                                        if s.orch.is_running {
-                                            flesh_icon_button(mut v, th, "stop_btn", "stop", "Stop active run", false, "danger", 28.0, Msg.CancelActiveRun)
+                                        v.row("ar_l", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 8.0, style: ar_clip_st }) { mut v =>
+                                            let ar_mark = match subject { .Agent(_) => StatusMark.Running, _ => open_thread_mark(s) }
+                                            flesh_status_mark(mut v, th, "ar_mark", ar_mark, marks_move)
+                                            v.text("ar_txt", bar_txt, body_st)
+                                        }
+                                        v.row("ar_r", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+                                            if !is_chat_viewport {
+                                                v.text("ar_hint", if s.activity_pill_hover { "Click for chat" } else { "Hover" }, muted_st)
+                                            }
+                                            match subject {
+                                                .Main => flesh_icon_button(mut v, th, "stop_btn", "stop", "Stop active run", false, "danger", 28.0, Msg.CancelActiveRun)
+                                                .Agent(ag) => flesh_icon_button(mut v, th, "stop_btn", "stop", "Stop @${ag.handle}", false, "danger", 28.0, Msg.SubagentCancel(ag.id.clone()))
+                                                .None => {}
+                                            }
                                         }
                                     }
                                 }
-                            } else if is_dying {
-                                flesh_dying_active_bar(mut v, th, "dying_run", s.dying_prompt.clone(), s.active_die_t)
+                                if !alone { flesh_divider(mut v, th, "q_div") }
+                                v.end(move bar_fold)
+                                v.end(move bar_size)
                             }
-                            if !s.orch.message_queue.is_empty() {
-                                if s.orch.is_running || is_dying {
-                                    flesh_divider(mut v, th, "q_div")
-                                }
+                            if has_queue {
+                                let queue_box = v.open_col("queue_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0 })
                                 v.row("q_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                                     let q_title = if s.orch.queue_paused {
-                                        "QUEUED (${s.orch.message_queue.len()}) · PAUSED"
+                                        "QUEUED (${flesh.agents.main_waiting(s.orch)}) · PAUSED"
                                     } else {
-                                        "QUEUED FOLLOW-UPS (${s.orch.message_queue.len()})"
+                                        "QUEUED FOLLOW-UPS (${flesh.agents.main_waiting(s.orch)})"
                                     }
                                     v.text("q_lbl", q_title, sec_st)
                                     v.row("q_hdr_r", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
@@ -5380,8 +5472,10 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                 let qclip_st = v.style(ui.Style { clip_children: true })
                                 // Opened by hand: the rows below keep their indentation, and `v.scroll` would add a level
                                 let q_rows = v.open_scroll("q_rows", ui.Box { w: .Fill, h: .Hug, gap: 6.0, max_h: queue_h })
-                                for qi in 0..s.orch.message_queue.len() {
-                                    let qm = s.orch.message_queue[qi].clone()
+                                // Messages on their way stand in the chat
+                                let q_first = flesh.agents.main_arriving(s.orch)
+                                for qi in 0..s.orch.message_queue.len() - q_first {
+                                    let qm = s.orch.message_queue[q_first + qi].clone()
                                     let qid = qm.id
                                     let menu_row = QueueRow { id: qid, place: qi + 1u64 }
                                     let sel_ord = queue_selection_order(s.selected_queue_ids, qid)
@@ -5459,8 +5553,11 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                     })
                                 }
                                 v.end(move q_rows)
+                                v.end(move queue_box)
                             }
                         }
+                        v.end(move tray_fold)
+                        v.end(move tray_size)
                         // Block pointer hover/click pass-through to scrolled canvas behind queue_tray while keeping hover expansion
                         let pill_hov_now = s.activity_pill_hover
                         let can_pill_hov = has_live_act && !is_mobile
@@ -5486,6 +5583,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                         })
                     }
 
+                    let rest = v.open_col("footer_rest", ui.Box { w: .Fill, h: .Hug, gap: FOOTER_GAP })
                     // Singular unified atomic dialog (Harness + Model + Effort + Permission) — smooth animated rise/collapse
                     if s.show_model_picker || s.model_picker_t > 0.006f32 {
                         let mp_t = if s.show_model_picker && s.model_picker_t < 0.04f32 { 0.04f32 } else { s.model_picker_t }
@@ -5671,6 +5769,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     })
                     v.col("composer_box", ui.Box { gap: 6.0, style: minimal_comp_st }) { mut v =>
                         draw_queue_edit_strip(s, mut v, th, is_mobile)
+                        draw_other_draft(s, mut v, th)
                         if !s.pending_citations.is_empty() {
                             let n_cit = s.pending_citations.len()
                             // When they do not all fit, the newest is on top: a list opens at its start
@@ -5680,8 +5779,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                     let ci = if newest_first { n_cit - 1u64 - i } else { i }
                                     let cit = s.pending_citations[ci].clone()
                                     let cid = cit.id.clone()
-                                    let ref_tok = "[${cit.id}] "
-                                    flesh_citation_chip(mut v, th, "cit_${ci}", cit, Msg.InsertPromptText(ref_tok), Msg.RemoveCitation(cid))
+                                    flesh_citation_chip(mut v, th, "cit_${ci}", cit, Msg.InsertCitationRef(cid.clone()), Msg.RemoveCitation(cid))
                                 }
                             }
                         }
@@ -5852,6 +5950,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             _ => ui.Reply.Take
                         }
                     })
+                    v.end(move rest)
                     v.end(move lower)
                     if show_tray {
                         let wheel_chat = chat_wheel_active(s)
@@ -7257,6 +7356,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.show_settings_project_menu = false
             s.show_settings_machine_menu = false
         }
+        Msg.ToggleFeedbackAuto => {} // The web host waits for the daemon to confirm the setting
         Msg.ToggleFeedback => {
             s.show_feedback = !s.show_feedback
             s.tip_text = ""
@@ -7474,6 +7574,12 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.settings_tab = settings_tab_shown(s)
             s.status_banner = if on { "Visual style -> Business" } else { "Visual style -> Flesh" }
         }
+        Msg.SetShowEventLogs(on) => {
+            let next = settings_read_active(s)
+            next.show_event_logs = on
+            settings_write_active(mut s, move next)
+            s.status_banner = if on { "Event logs shown" } else { "Event logs hidden" }
+        }
         Msg.SetUiScale { pct, dragging, commit } => {
             let clamped = if pct < 75u64 { 75u64 } else if pct > 150u64 { 150u64 } else { pct }
             s.dragging_ui_scale = dragging
@@ -7566,8 +7672,10 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.show_all_surfaces = !s.show_all_surfaces
         }
         Msg.PromptChange(ch) => {
+            let before = prompt_current_text(s)
             let _ = s.prompt_field.apply_change(ch)
             s.prompt_text = s.prompt_field.value.clone()
+            quotes_follow_text(mut s, before)
             s.ac_dismissed = false
             s.ac_selected = 0u64
         }
@@ -7583,9 +7691,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             if !prompt.is_empty() || !s.pending_attachments.is_empty() || !s.pending_citations.is_empty() {
                 let atts = s.pending_attachments.clone()
                 let cits = s.pending_citations.clone()
-                prompt_set_programmatic(mut s, "")
-                s.pending_attachments = []
-                s.pending_citations = []
+                composer_clear(mut s)
                 s.show_agent_picker = false
                 s.show_model_picker = false
                 if prompt == "/settings" && atts.is_empty() && cits.is_empty() {
@@ -7629,9 +7735,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             if !prompt.is_empty() || !s.pending_attachments.is_empty() || !s.pending_citations.is_empty() {
                 let atts = s.pending_attachments.clone()
                 let cits = s.pending_citations.clone()
-                prompt_set_programmatic(mut s, "")
-                s.pending_attachments = []
-                s.pending_citations = []
+                composer_clear(mut s)
                 s.show_agent_picker = false
                 s.show_model_picker = false
                 if prompt == "/settings" && atts.is_empty() && cits.is_empty() {
@@ -7656,8 +7760,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             }
         }
         Msg.CancelActiveRun => {
-            s.dying_prompt = if s.orch.active_prompt.is_empty() { "Active turn" } else { s.orch.active_prompt.clone() }
-            s.active_die_t = 0.001f32
+            bar_dies(mut s, s.orch.active_prompt.clone())
             trigger_blood_swell(mut s, 1.45f32, -0.35f32)
             let _ = flesh.agents.orchestrator_cancel_active(mut s.orch)
             s.orch.is_running = false
@@ -7817,7 +7920,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                         }
                     }
                     if pos_opt is .Some(pos) {
-                        if dy <= -24i64 && pos > 0u64 {
+                        if dy <= -24i64 && pos > flesh.agents.agent_arriving(s.orch.subagents[aidx]) {
                             let tmp = s.orch.subagents[aidx].message_queue[pos - 1u64].clone()
                             s.orch.subagents[aidx].message_queue[pos - 1u64] = s.orch.subagents[aidx].message_queue[pos].clone()
                             s.orch.subagents[aidx].message_queue[pos] = move tmp
@@ -8035,23 +8138,14 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                 }
             }
         }
-        Msg.AddCitation(cit) => {
-            let cid = cit.id.clone()
-            s.pending_citations.push(move cit)
-            s.status_banner = "Cited [$cid] — write your reply or click chip to reference inline"
-        }
+        Msg.AddCitation(cit) => quote_add(mut s, cit)
+        Msg.InsertCitationRef(id) => insert_inline_token(mut s, flesh.agents.quote_tag(id))
         Msg.RemoveCitation(id) => {
-            let next: Vec<flesh.agents.CitationRef> = []
-            for i in 0..s.pending_citations.len() {
-                if s.pending_citations[i].id != id {
-                    next.push(s.pending_citations[i].clone())
-                }
-            }
-            s.pending_citations = move next
-            s.status_banner = "Removed citation [$id]"
+            quote_remove(mut s, id)
+            s.status_banner = "Removed $id"
         }
         Msg.ClearCitations => {
-            s.pending_citations = []
+            for q in s.pending_citations.clone() { quote_remove(mut s, q.id) }
             s.status_banner = "Cleared citations"
         }
         Msg.AutocompleteNext => {
@@ -8158,7 +8252,10 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.orch.settings = snap.settings
             s.orch.skills = snap.skills
             s.orch.is_running = snap.is_running
+            s.orch.finishing = snap.finishing
             s.orch.active_run_id = snap.active_run_id
+            s.orch.turn_id = snap.turn_id
+            s.orch.waits_for = snap.waits_for
             s.orch.active_prompt = snap.active_prompt
             s.orch.queue_paused = snap.queue_paused
             if s.drag_queue_id == 0u64 {
@@ -8713,6 +8810,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             schedules_changed(mut s)
             s.status_banner = "Cancelled schedule"
         }
+        Msg.SwapDraft => { s.drafts.swap = true }
         Msg.ToggleSchedules => {
             s.show_schedules = !s.show_schedules
             if s.show_schedules {
@@ -8789,9 +8887,12 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         }
         Msg.ToggleNewThread(pid) => {
             if s.show_new_thread_for == pid || pid.is_empty() {
+                s.new_thread_last = s.show_new_thread_for.clone()
                 s.show_new_thread_for = ""
                 s.new_thread_title_field.set("")
             } else {
+                if s.new_thread_last != pid { s.new_thread_t = 0.0f32 }
+                s.new_thread_last = pid.clone()
                 s.show_new_thread_for = pid
                 s.new_thread_title_field.set("")
             }
@@ -8805,6 +8906,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         Msg.SubmitNewThread(pid) => {
             let ttl = s.new_thread_title_field.value.trim()
             let iso = if s.new_thread_worktree { "worktree" } else { "shared" }
+            s.new_thread_last = pid.clone()
             s.show_new_thread_for = ""
             s.new_thread_title_field.set("")
             s.status_banner = "Creating $iso thread${if !ttl.is_empty() { " '$ttl'" } else { "" }} in $pid..."

@@ -1,0 +1,106 @@
+namespace flesh.ui
+
+fn words(text: str) -> flesh.agents.ComposerDraft { flesh.agents.ComposerDraft { text: text.clone() } }
+
+fn image(id: str) -> flesh.agents.AttachmentRef { flesh.agents.AttachmentRef { id: "att-$id", name: "a.png", is_image: true } }
+
+/// A page with a main chat.
+fn draft_page() -> FleshState needs { std.sys.Fs, flesh.agents.AgentRunner } {
+    let s = state_demo()
+    s.drafts.ready = true
+    drafts_follow(mut s)
+    drafts_reported(mut s, drafts_changed(s))
+    s
+}
+
+fn go(mut s: FleshState, agent: str) {
+    s.active_subagent_id = agent.clone()
+    drafts_follow(mut s)
+}
+
+test "each chat has its own text, and the page hears about every change once" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let s = draft_page()
+        let main = s.drafts.open.clone()
+        assert main.starts_with("|") && drafts_changed(s).changed.is_empty()
+        composer_put(mut s, words("for main"))
+        go(mut s, "ag-1")
+        assert s.drafts.open == "|ag-1" && composer_take(s) == words("")
+        composer_put(mut s, words("for the helper"))
+        let r = drafts_changed(s)
+        assert r.open == "|ag-1" && r.changed.len() == 2
+        drafts_reported(mut s, r)
+        assert drafts_changed(s).changed.is_empty()
+        assert has_draft(s, main[1..main.len()]) && !has_draft(s, "ag-1")
+        go(mut s, "")
+        assert composer_take(s) == words("for main") && has_draft(s, "ag-1")
+        // A mark for a chat this page has not opened comes from its machine
+        s.drafts.marks = ["ag-7"]
+        assert has_draft(s, "ag-7") && !has_draft(s, "ag-8")
+    }
+}
+
+test "a queued message that is being changed never becomes the draft" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let s = draft_page()
+        composer_put(mut s, words("my draft"))
+        drafts_reported(mut s, drafts_changed(s))
+        s.orch.message_queue = [flesh.agents.QueuedMessage { id: 5, agent: "claude", prompt: "queued", typed_by: "owner" }]
+        queue_edit_start(mut s, 5, "")
+        composer_put(mut s, words("queued, changed"))
+        assert drafts_changed(s).changed.is_empty()
+        // It waits while another chat is open, and what arrives meanwhile goes into the draft behind it
+        go(mut s, "ag-1")
+        assert composer_take(s) == words("") && s.queue_edit.id == 0
+        drafts_arrive(mut s, DraftArrival { key: "|${active_thread_id(s)}", draft: words("newer draft") })
+        go(mut s, "")
+        assert composer_take(s) == words("queued, changed") && s.queue_edit.id == 5
+        queue_edit_stop(mut s)
+        assert composer_take(s) == words("newer draft") && drafts_changed(s).changed.is_empty()
+    }
+}
+
+test "a draft from elsewhere brings its quotes and files, and no tag without a file" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let s = draft_page()
+        let full = flesh.agents.ComposerDraft { text: "see [IMG #1] and [IMG #2] [QTE #1]", attachments: [image("1"), image("2")], citations: [quote("QTE #1", "A")] }
+        let key = s.drafts.open.clone()
+        drafts_arrive(mut s, DraftArrival { key: key.clone(), draft: full.clone(), others: [words("x")] })
+        assert composer_take(s) == full && drafts_changed(s).changed.is_empty() && s.drafts.quiet_rev == s.prompt_rev
+        drafts_arrive(mut s, DraftArrival { key: key.clone(), keep: true, others: [] })
+        assert composer_take(s) == full && other_drafts(s).is_empty()
+        drafts_arrive(mut s, DraftArrival { key: key.clone(), draft: full.clone(), missing: ["att-1"] })
+        let left = composer_take(s)
+        assert left.attachments == [image("2")] && !left.text.contains("[IMG #1]") && left.text.contains("[IMG #2]")
+        // The machine hears about the tag that was taken out
+        assert drafts_changed(s).changed.len() == 1
+        // An upload that ends after the user went to another chat
+        go(mut s, "ag-1")
+        draft_attach(mut s, key, image("3"))
+        assert composer_take(s) == words("")
+        go(mut s, "")
+        assert composer_take(s).attachments.len() == 2 && composer_take(s).text.contains("[IMG #3]")
+    }
+}
+
+test "a message that was not sent comes back, beside what was typed since" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let s = draft_page()
+        composer_put(mut s, words("one"))
+        draft_send(mut s)
+        assert composer_take(s) == words("") && draft_sent_with(mut s, "/api/settings") == 0
+        let id = draft_sent_with(mut s, "/api/agent/prompt?thread=x")
+        assert id != 0 && draft_sent_with(mut s, "/api/agent/prompt") == 0
+        assert drafts_changed(s).changed.is_empty()
+        assert draft_settled(mut s, id, false) == 1 && composer_take(s) == words("one")
+        draft_send(mut s)
+        let again = draft_sent_with(mut s, "/api/agents/message")
+        composer_put(mut s, words("two"))
+        assert draft_settled(mut s, again, false) == 2 && composer_take(s) == words("two") && other_drafts(s) == [words("one")]
+        // Sending makes room for the text that waited
+        draft_send(mut s)
+        let last = draft_sent_with(mut s, "/api/agent/prompt")
+        assert composer_take(s) == words("one") && other_drafts(s).is_empty()
+        assert draft_settled(mut s, last, true) == 0 && draft_sent(s, last).is_none() && drafts_changed(s).changed.is_empty()
+    }
+}

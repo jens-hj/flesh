@@ -419,8 +419,87 @@ test "a chat line names whoever wrote it" {
 
     assert is_page_note("+ QUEUED (#1 · Claude Code · Opus 5.6) later") && is_page_note("+ QUEUED [from @bob] later")
     assert is_page_note("+ Attached image.png (93 KB) -> /tmp/att-29-image.png") && is_page_note("⏰ Cancelled schedule: Check") && is_page_note("Merged 2 queued messages into #9")
-    assert !is_page_note("Merged the two branches") && !is_page_note("[Claude Code] Claude finished") && !is_page_note("✕ No such provider")
+    assert !is_page_note("Merged the two branches") && !is_page_note("✕ No such provider")
     assert !is_page_note("+ [QUEUED] [Message from @bob]: later") && !is_page_note("+ Attached a.png")
+}
+
+test "lines that only report an event are told apart from what a chat has to show" {
+    let events: Vec<str> = [
+        "[Claude Code] Claude finished", "[Claude Code] Claude (Opus 5.6) finished (0 A2UI updates)", "[Codex] Codex (GPT-6) finished (2 A2UI updates)"
+        "[OpenCode] OpenCode (x) finished (0 A2UI updates, 1 skipped)", "[Codex] Interrupted (steered)", "[interrupted for steering]"
+        "[subagent] Spawned @helper (ag-1) in flesh: Look", "[subagent] Messaged @helper [queued]: Look", "[subagent] @helper (ag-1) completed: Fixed the failed test"
+        "[worktree] /tmp/x (branch flesh/x)", "[auto-unarchived by message from @bob]", "[unarchived]", "[archived]", "[- cancelled 2 queued message(s)]"
+        "[merged 2 queued messages into #4]", "[returned result & auto-archived] Done", "!! STOP requested — cancelling active turn"
+        "+ Linked [dir] a -> /a", "- Unlinked lnk-3", "Unarchived @helper", "Archived project: /a", "Restored project: /a", "Reset workspace layout for a"
+        "◎ Pursuing persistent goal: x", "◎ Cleared persistent goal", "◎ Goal not yet achieved — continuing automatically (Round #2)"
+        ">> STEER [Claude Code · Opus 5.6] interrupting active turn -> hi", ">> STEER (promoted #3) interrupting active turn -> hi", ">> PROMOTED #3 -> hi"
+        ">> DISPATCH [Claude Code · Opus 5.6] hi", ">> STEER [from @bob] interrupting active turn -> hi", "+ QUEUED (#1 · Claude Code · Opus 5.6) later"
+        "Active vessel -> Codex (x)", "⏰ Cancelled schedule: Check"
+    ]
+    let missed = events.filter { l => !is_event_line(l) }
+    assert missed.is_empty()
+    let kept: Vec<str> = [
+        "[Claude Code] Claude failed", "[Codex] Codex (x) failed: no quota", "[Codex] Codex (x) exited with code 1", "[Codex] Codex (x) timed out", "[Codex] Codex failed to launch"
+        "[Claude Code] Interrupted (stopped)", "[stopped]", "[message not applied] x", "[FLESH] The run broke off", "[subagent] @helper (ag-1) failed: no quota"
+        "[subagent] @helper (ag-1) completed: Isolation failed: no repository", "[subagent] @helper (ag-1) completed: Claude failed", "stderr: no such file", "✕ No such provider"
+        "⚠ Approval requested [high]: x", "🔔 [info] Done", "◎ GOAL ACHIEVED: x", "◎ Goal reached safety limit (50 rounds) — steer or re-set /goal to continue"
+        "> [Claude Code · Opus 5.6] hi", "[Result from subagent @a (ag-1)]: ok", "[work] Worked for 5s · Used 1 other tool", "The run finished (see above)", "Merged the two branches"
+        "FLESH could not save chat state. Check storage and directory permissions."
+    ]
+    let wrong = kept.filter { l => is_event_line(l) }
+    assert wrong.is_empty()
+}
+
+const TEST_STEER: str = ">> STEER [Claude Code · Opus 5.6] interrupting active turn -> stop, do B [+1 attached: a.png]"
+
+test "a chat leaves the event logs out, whole and without a gap, and the setting brings them back" {
+    let none: Vec<str> = []
+    // The user steered: the picture of the report
+    let log: Vec<str> = [
+        "> [Claude Code · Opus 5.6] do A", TEST_STEER, "[work] Worked for 5s · Used 1 other tool", "I began with", "[Claude Code] Interrupted (steered)"
+        "> [STEER] [Claude Code · Opus 5.6] stop, do B", "[work] Worked for 9s", "[Claude Code] Claude finished", "First answer", "[Claude Code] Claude finished", "Second answer"
+        "[subagent] Messaged @helper [queued]: Look", "Created project: x"
+    ]
+    let quiet = chat_lines(log, false, none)
+    assert quiet == ["> [Claude Code · Opus 5.6] do A", "[work] Worked for 5s · Used 1 other tool", "I began with", "> [STEER] [Claude Code · Opus 5.6] stop, do B", "[work] Worked for 9s", "First answer", "", "Second answer"]
+    assert chat_lines(log, true, none) == log
+    // An agent may answer in the words of an event
+    assert chat_lines(["[Claude Code] Claude finished", "Created project: x"], false, none) == ["Created project: x"]
+    // What a page did by itself is noise even there
+    assert chat_lines(["Settings updated (mode=plan, slash_pipe=on)"], true, none).is_empty()
+}
+
+test "a message whose turn never started shows as a message" {
+    let none: Vec<str> = []
+    let first: Vec<str> = ["> [Claude Code · Opus 5.6] do A", TEST_STEER]
+    let sent = chat_lines(first, false, none)
+    assert sent == [first[0].clone(), "> [STEER] [Claude Code · Opus 5.6] stop, do B [+1 attached: a.png]"]
+    assert chat_lines(first, true, none).len() == 3
+    // Held in the queue it shows there
+    assert chat_lines(first, false, ["stop, do B"]).len() == 1
+    // Another turn started instead
+    let lost: Vec<str> = [first[0].clone(), first[1].clone(), "> [Claude Code · Opus 5.6] do C"]
+    assert chat_lines(lost, false, none).len() == 3 && chat_lines(lost, false, none)[1].starts_with("> [STEER] ")
+    // Every way in which a message is handed over
+    for (line, shown) in [
+        (">> DISPATCH [Codex · x] hi", "> [Codex · x] hi"), (">> STEER (promoted #3) interrupting active turn -> hi", "> [STEER] hi"), (">> PROMOTED #3 -> hi", "> [QUEUED] hi")
+        (">> STEER [from @bob] interrupting active turn -> hi", "> [STEER] [Message from @bob]: hi"), (">> DISPATCH [from @bob] hi", "> [Message from @bob]: hi")
+    ] {
+        assert chat_lines([line.clone()], false, none) == [shown.clone()]
+        assert chat_lines([line.clone(), "> [QUEUED] [Codex · x] hi"], false, none).len() == 1
+    }
+}
+
+test "a stopped run says so, also in logs that called it a steer" {
+    let none: Vec<str> = []
+    let old: Vec<str> = ["> [Codex · x] go", "!! STOP requested — cancelling active turn", "[Codex] Interrupted (steered)"]
+    assert chat_lines(old, false, none) == ["> [Codex · x] go", "[Codex] Interrupted (stopped)"]
+}
+
+test "an agent's log shows the user's messages as theirs and keeps queued ones in the queue" {
+    let log: Vec<str> = [">> [STEER] [Message from @user]: go", "[work] Worked for 5s", "[interrupted for steering]", "+ [QUEUED] [Message from @bob]: later", ">> [STEER] [Message from @workspace]: hi", "[worktree] /x (branch y)"]
+    assert chat_lines(log, false, ["[Message from @bob]: later"]) == ["> [STEER] go", "[work] Worked for 5s", ">> [STEER] [Message from @workspace]: hi"]
+    assert chat_lines(log, false, []).len() == 4
 }
 
 fn tree_agent(id: str, parent: str, thread: str, status: str) -> AgentNode {
@@ -2204,8 +2283,10 @@ test "acp runner drives a real stdio agent: approval, probe, steering, timeout a
                 assert res.stdout == "picked \"yes-1\" for perm-1 key=12 path=True len=262144"
             }
             std.sync.Shared.with_mutex(state, { o =>
-                assert o.live_activities.len() == 2 && o.live_activities[1].status == "done" && o.message_queue.is_empty()
-                assert o.live_stream_text.contains("picked")
+                // The complete reply and its steps are in the chat, no longer in the live card
+                assert o.live_activities.is_empty() && o.live_stream_text.is_empty() && o.message_queue.is_empty()
+                assert o.logs.filter { l => l.contains("picked \"yes-1\"") }.len() == 1
+                assert o.logs.filter { l => l.starts_with("[work] ") && l.contains("command") }.len() == 1
             })
             let sent = std.sys.Fs.read_text(log)?
             assert sent.contains("session/new") && sent.contains(r#""modeId":"plan""#) && !sent.contains("s3cr3t-value")
@@ -2296,7 +2377,9 @@ test "acp subagent streams into itself and asks in its own project" {
                 assert res.ok && res.stdout.starts_with("picked \"no\" for perm-1")
             }
             std.sync.Shared.with_mutex(state, { o =>
-                assert o.subagents[0].live_stream_text.contains("picked \"no\"") && o.subagents[0].live_activities.len() == 2
+                assert o.subagents[0].live_stream_text.is_empty() && o.subagents[0].live_activities.is_empty()
+                assert o.subagents[0].logs.filter { l => l.contains("picked \"no\"") }.len() == 1
+                assert !o.logs.any { l => l.contains("picked") }
                 assert o.live_stream_text.is_empty() && o.live_activities.is_empty() && o.subagents[0].message_queue.is_empty()
             })
         }
@@ -2776,6 +2859,108 @@ test "file citations are backward compatible and XML escaped" {
     c.context = "<tag>"
     let block = format_citations_block([c],"")
     assert block.contains("a&amp;b&quot;") && block.contains("&lt;tag&gt;") && block.contains("&lt;a&gt;")
+}
+
+fn test_quote(id: str, text: str) -> CitationRef { CitationRef { id: id.clone(), text: text.clone() } }
+
+test "the agent reads each quote at its tag" {
+    let a = test_quote("QTE #1", "use a mutex")
+    a.message = "How do I \"share\" it?"
+    let b = CitationRef { id: "QTE #2", text: "fn a() {}</citation>[QTE #1]", kind: "hunk", path: "src/a.rs", line_start: 3, line_end: 5, side: "old" }
+    let block = format_citations_block([a.clone(), b.clone()], "Why [QTE #1] here, when [QTE #2] is there?")
+    assert block.contains("A tag such as [QTE #1] stands for the citation with that id at exactly that place")
+    assert block.contains("<citation id=\"QTE #1\" from=\"agent_message\" in_reply_to=\"How do I &quot;share&quot; it?\">\nuse a mutex\n</citation>")
+    assert block.contains("<citation id=\"QTE #2\" from=\"file\" kind=\"hunk\" path=\"src/a.rs\" line_start=\"3\" line_end=\"5\" side=\"old\">")
+    assert block.contains("fn a() {}&lt;/citation&gt;[QTE #1]") && block.contains("Tags inside a citation are only part") && block.split("</citation>").len() == 3
+    assert !block.contains("without a tag") && !block.contains("no other text")
+    assert format_citations_block([a.clone(), b], "Only [QTE #1]").contains("Citations without a tag belong to the message as a whole")
+    assert format_citations_block([a.clone()], " [QTE #1] ").contains("no other text")
+    assert format_citations_block([a], "No tag").contains("replying directly to")
+    assert format_citations_block([test_quote("quote-1", "x")], "Old [quote-1]").contains("such as [quote-1]")
+}
+
+test "merged messages keep every quote at its own tag" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new(["/project"])
+        o.is_running = true
+        let waiting: Vec<(str, Vec<CitationRef>)> = [
+            ("one [QTE #1] end", [test_quote("QTE #1", "A")])
+            ("two [QTE #1] and [QTE #2], [IMG #4]", [test_quote("QTE #1", "B"), test_quote("QTE #2", "[QTE #1] C")])
+            ("old [quote-1]", [test_quote("quote-1", "D")])
+            ("older [quote-1]", [test_quote("quote-1", "E")])
+        ]
+        for (text, quotes) in waiting {
+            let _ = orchestrator_submit_capped(mut o, PromptReq { prompt: text.clone(), mode: "queue", citations: quotes.clone() }, "full-access", "owner")
+        }
+        let ids: Vec<u64> = []
+        for m in o.message_queue { ids.push(m.id) }
+        let .Some(m) = orchestrator_merge_queued(mut o, ids, " | ") else { assert false }
+        assert m.prompt == "one [QTE #1] end | two [QTE #2] and [QTE #3], [IMG #4] | old [quote-1] | older [QTE #4]"
+        assert m.citations == [test_quote("QTE #1", "A"), test_quote("QTE #2", "B"), test_quote("QTE #3", "[QTE #1] C"), test_quote("quote-1", "D"), test_quote("QTE #4", "E")]
+    }
+    // The same quote in both stays one quote; a tag that someone typed stays without one
+    let all: Vec<CitationRef> = [test_quote("QTE #1", "A")]
+    assert join_quotes(mut all, "[QTE #1]", "again [QTE #1]", [test_quote("QTE #1", "A")]) == "again [QTE #1]" && all.len() == 1
+    assert join_quotes(mut all, "[QTE #1]", "[QTE #1] typed [QTE #2]", [test_quote("QTE #1", "B")]) == "[QTE #3] typed [QTE #2]"
+}
+
+test "a subagent gets the quotes of a message and its chat shows them" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new(["/project"])
+        let .Ok(node) = orchestrator_spawn_agent(mut o, SpawnAgentReq { task: "worker" }) else { assert false }
+        o.subagents[0].message_queue = []
+        for (text, quote) in [("first [QTE #1]", "A"), ("second [QTE #1]", "B")] {
+            let req = MessageAgentReq { target: node.id.clone(), message: text.clone(), from_handle: "user", mode: "queue", citations: [test_quote("QTE #1", quote)] }
+            assert orchestrator_message_agent(mut o, req, "owner").is_ok()
+        }
+        assert o.subagents[0].logs.any { l => l == "+ [QUEUED] [Message from @user]: first [QTE #1]\n> [QTE #1] agent: A" }
+        let ids: Vec<u64> = [o.subagents[0].message_queue[0].id, o.subagents[0].message_queue[1].id]
+        let edit = QueueEditReq { id: ids[1], target: node.id.clone(), prompt: "changed [QTE #1]", citations: [test_quote("QTE #1", "C")] }
+        assert orchestrator_edit_agent_queued(mut o, edit, "owner").is_ok()
+        let .Ok(m) = orchestrator_merge_agent_queue(mut o, node.id, ids, "") else { assert false }
+        assert m.body.contains("first [QTE #1]") && m.body.contains("changed [QTE #2]")
+        assert m.citations == [test_quote("QTE #1", "A"), test_quote("QTE #2", "C")]
+        o.subagents[0].message_queue[0].mode = "steer"
+        o.subagents[0].message_queue[0].prev_prompt = "before [QTE #1]"
+        let .Some((_, req, _)) = orchestrator_begin_next_subagent_job(mut o, "") else { assert false }
+        assert req.prompt.starts_with("<citations>") && req.prompt.contains("<citation id=\"QTE #2\" from=\"agent_message\">\nC\n</citation>")
+        assert req.prompt.contains("before [earlier QTE #1]") && !o.subagents[0].active_prompt.contains("<citations>")
+        assert o.subagents[0].active_quotes.len() == 2
+    }
+}
+
+test "a sent message shows what it quotes in the chat and the history" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new(["/project"])
+        let quotes: Vec<CitationRef> = [test_quote("QTE #1", "A\nB"), CitationRef { id: "QTE #2", text: "C", kind: "file", path: "a.rs", line_start: 2, line_end: 2 }]
+        let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "why [QTE #1] not [QTE #2]", agent: "claude", citations: quotes })
+        let .Some(prep) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert prep.req.prompt.starts_with("<citations>") && prep.req.prompt.ends_with("why [QTE #1] not [QTE #2]")
+        let shown = "> [QTE #1] agent: A B\n> [QTE #2] a.rs:2: C\nwhy [QTE #1] not [QTE #2]"
+        assert o.logs[o.logs.len() - 1].ends_with("] $shown")
+        let .Some(turn) = read_turn_line(o.logs[o.logs.len() - 1]) else { assert false }
+        assert turn.body == shown
+        orchestrator_finish_job(mut o, prep.job, AgentRunner.run(prep.req))
+        assert o.chat_history[0].text == shown
+    }
+}
+
+test "a chat quote names the message it comes from" {
+    let log: Vec<str> = [
+        "> [Claude Code · Opus] How do I share it?"
+        "Use a **mutex** for writes.\nAn atomic is enough for a counter."
+        "> [Claude Code · Opus] > [QTE #1] agent: An atomic is enough\nReally? [QTE #1]"
+        "Yes, really. Share it."
+        "> [Claude Code · Opus] Fine, share it then"
+    ]
+    let c = quote_with_origin(test_quote("QTE #1", "An atomic is enough"), log)
+    assert c.source == "agent" && c.message == "How do I share it?" && c.context == "An atomic is enough for a counter."
+    let mine = quote_with_origin(test_quote("QTE #1", "Really?"), log)
+    assert mine.source == "user" && mine.message == "Really? [QTE #1]"
+    // In two messages: no guess
+    assert quote_with_origin(test_quote("QTE #1", "hare it"), log) == test_quote("QTE #1", "hare it")
+    let sub = quote_with_origin(test_quote("QTE #1", "Done"), [">> [STEER] [Message from @user]: Go", "Done"])
+    assert sub.message == "Go" && sub.context.is_empty()
 }
 
 test "triage reads one decision and hands on only the plan" {

@@ -706,7 +706,7 @@ fn run_io_turn(
         run_acp_streaming(req, base_env, io)
     } else {
         let driver = request_driver(req)
-        let use_stream = driver==.ClaudeCli && (req.session_epoch!=0 || !req.thread_id.is_empty())
+        let use_stream = warm_claude(req)
         if (driver==.ClaudeCli || driver==.AgyCli) && (mcp_enabled(req) || !req.mcp_servers.is_empty()) {
             let path = claude_config(req, base_env)
             if path.is_empty() { return acp_failed_result(req, "Could not create private MCP config") }
@@ -858,7 +858,7 @@ fn run_cli_streaming(
     let model_tag = request_model_label(req)
     if interrupted {
         std.sys.ReadPipeChild.abort(move child)
-        let partial = if !final_txt_live.is_empty() { final_txt_live } else { redact_run(req,raw_acc.into_str_lossy()) }
+        let partial = if !final_txt_live.is_empty() || !cli_raw_fallback(parser) { final_txt_live } else { redact_run(req,raw_acc.into_str_lossy()) }
         return AgentRunResult {
             ok: false
             exit_code: -2i32
@@ -871,7 +871,7 @@ fn run_cli_streaming(
     }
     if timed_out {
         std.sys.ReadPipeChild.abort(move child)
-        let partial = if !final_txt_live.is_empty() { final_txt_live } else { redact_run(req,raw_acc.into_str_lossy()) }
+        let partial = if !final_txt_live.is_empty() || !cli_raw_fallback(parser) { final_txt_live } else { redact_run(req,raw_acc.into_str_lossy()) }
         return AgentRunResult {
             ok: false
             exit_code: -1i32
@@ -889,21 +889,19 @@ fn run_cli_streaming(
         std.sys.IoError { .. } => std.sys.Exit.Unknown
     }
     let code = exit_code_of(exit_st)
-    let stdout_s = if !final_txt_live.is_empty() { final_txt_live } else { redact_run(req,raw_acc.into_str_lossy()) }
+    let stdout_s = if !final_txt_live.is_empty() || !cli_raw_fallback(parser) { final_txt_live } else { redact_run(req,raw_acc.into_str_lossy()) }
     let ok = code == 0i32 && parser.run_error.is_empty()
     let a2ui_lines = flesh.a2ui.extract_a2ui_lines(stdout_s)
     let summary = if ok {
         "${request_label(req)} ($model_tag) finished (${a2ui_lines.len()} A2UI updates)"
-    } else if code == 0i32 {
-        "${request_label(req)} ($model_tag) failed: ${truncate_str_safe(parser.run_error, 160u64)}"
     } else {
-        "${request_label(req)} ($model_tag) exited with code $code"
+        cli_failure(req,parser,code)
     }
     AgentRunResult {
         ok
         exit_code: code
         stdout: move stdout_s
-        stderr: parser.run_error.clone()
+        stderr: ""
         extracted_a2ui: move a2ui_lines
         summary
         interrupted: false
@@ -957,8 +955,12 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
         }
         redact_display(req,mut parser)
         let parsed_txt = stream_parser_final_text(parser)
-        let stdout_s = redact_run(req,if parsed_txt.is_empty() { raw_stdout } else { parsed_txt })
+        let stdout_s = redact_run(req,if parsed_txt.is_empty() && cli_raw_fallback(parser) { raw_stdout } else { parsed_txt })
         let stderr_s = redact_run(req,std.text.from_utf8(out.stderr) ?? "")
+        if parser.driver == .CodexCli {
+            for line in stderr_s.lines() { codex_diagnostic(mut parser,line.trim()) }
+            stderr_s = ""
+        }
         let code = exit_code_of(out.status)
         let ok = code == 0i32 && parser.run_error.is_empty() && !out.timed_out
         let a2ui_lines = flesh.a2ui.extract_a2ui_lines(stdout_s)
@@ -967,10 +969,8 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
             "${request_label(req)} ($model_tag) timed out after ${out.elapsed_ms} ms"
         } else if ok {
             "${request_label(req)} ($model_tag) finished in ${out.elapsed_ms} ms (${a2ui_lines.len()} A2UI updates)"
-        } else if code == 0i32 {
-            "${request_label(req)} ($model_tag) failed: ${truncate_str_safe(parser.run_error, 160u64)}"
         } else {
-            "${request_label(req)} ($model_tag) exited with code $code"
+            cli_failure(req,parser,code)
         }
         AgentRunResult {
             ok
@@ -1116,21 +1116,19 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
         }
         redact_display(req,mut parser)
         let parsed_txt = stream_parser_final_text(parser)
-        let stdout_s = redact_run(req,if parsed_txt.is_empty() { raw_stdout } else { parsed_txt })
+        let stdout_s = redact_run(req,if parsed_txt.is_empty() && cli_raw_fallback(parser) { raw_stdout } else { parsed_txt })
         let ok = code == 0i32 && parser.run_error.is_empty()
         let a2ui_lines = flesh.a2ui.extract_a2ui_lines(stdout_s)
         let summary = if ok {
             "${request_label(req)} ($model_tag) finished (${a2ui_lines.len()} A2UI updates)"
-        } else if code == 0i32 {
-            "${request_label(req)} ($model_tag) failed: ${truncate_str_safe(parser.run_error, 160u64)}"
         } else {
-            "${request_label(req)} ($model_tag) exited with code $code"
+            cli_failure(req,parser,code)
         }
         AgentRunResult {
             ok
             exit_code: code
             stdout: move stdout_s
-            stderr: parser.run_error.clone()
+            stderr: ""
             extracted_a2ui: move a2ui_lines
             summary
             interrupted: false
@@ -1359,6 +1357,31 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
     }
 }
 
+/// The reply as chat entries, without the workspace changes in it.
+fn reply_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() && !t.starts_with("{") && t != "```a2ui" && t != "```" { out.push(t) }
+    }
+    out
+}
+
+/// Whether the request goes to a Claude process that stays open between turns.
+fn warm_claude(req: AgentRequest) -> bool {
+    request_driver(req) == .ClaudeCli && (req.session_epoch != 0 || !req.thread_id.is_empty())
+}
+
+fn finished_summary(req: AgentRequest, updates: u64) -> str {
+    if warm_claude(req) { return "Claude finished" }
+    "${request_label(req)} (${request_model_label(req)}) finished ($updates A2UI updates)"
+}
+
+/// The part of a result that `hand_over` has not put into the chat yet.
+fn unseen_text(res: AgentRunResult) -> str { res.stdout[res.handed..res.stdout.len()].clone() }
+
+fn unseen_work(res: AgentRunResult) -> str { if res.handed == 0 { res.work.clone() } else { res.rest_work.clone() } }
+
 pub fn apply_agent_result_with_curation(
     mut store: flesh.a2ui.SurfaceStore,
     agent_name: str,
@@ -1367,15 +1390,11 @@ pub fn apply_agent_result_with_curation(
     locked_keys: Vec<str>,
     liked_keys: Vec<str>,
 ) -> u64 {
-    if !res.work.is_empty() { logs.push(res.work.clone()) }
-    logs.push("[$agent_name] ${res.summary}")
-    let out_lines = res.stdout.lines()
-    for i in 0..out_lines.len() {
-        let trimmed = out_lines[i].trim()
-        if !trimmed.is_empty() && !trimmed.starts_with("{") && trimmed != "```a2ui" && trimmed != "```" {
-            logs.push(trimmed)
-        }
-    }
+    let work = unseen_work(res)
+    let reply = reply_lines(unseen_text(res))
+    if !work.is_empty() { logs.push(work.clone()) }
+    if res.handed == 0 || !res.ok || !work.is_empty() || !reply.is_empty() { logs.push("[$agent_name] ${res.summary}") }
+    for line in reply { logs.push(line.clone()) }
     if !res.stderr.trim().is_empty() {
         let err_lines = res.stderr.lines()
         for i in 0..err_lines.len() {

@@ -64,10 +64,10 @@ function renderInlineMarkdown(raw) {
         }
       }
     }
-    // Inline attachment reference: [IMG #1] / [FILE #2]. The brackets stay in the text (the overlay must line
+    // Inline reference: [IMG #1] / [FILE #2] / [QTE #3]. The brackets stay in the text (the overlay must line
     // up with it) but are not painted.
     if (raw[i] === '[') {
-      const attMatch = raw.slice(i).match(/^\[((?:IMG|FILE) #[^\]\s]+)\]/)
+      const attMatch = raw.slice(i).match(/^\[((?:IMG|FILE|QTE) #[^\]\s]+)\]/)
       if (attMatch) {
         out += `<span class="fmd-tok-rose"><span class="fmd-hide">[</span>${escapeHtml(attMatch[1])}<span class="fmd-hide">]</span></span>`
         i += attMatch[0].length
@@ -207,12 +207,21 @@ function replaceRangePreserveUndo(ta, start, end, text) {
   ta.focus({ preventScroll: true })
   ta.setSelectionRange(start, end)
   try {
-    if (typeof document.execCommand === 'function' && document.execCommand('insertText', false, text)) {
+    if (typeof document.execCommand === 'function' && (text ? document.execCommand('insertText', false, text) : document.execCommand('delete'))) {
       return
     }
   } catch {}
   ta.setRangeText(text, start, end, 'end')
   ta.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
+/** The part of `from` to replace, and with what, to get `to`. */
+export function changedRange(from, to) {
+  let start = 0, tail = 0
+  const max = Math.min(from.length, to.length)
+  while (start < max && from[start] === to[start]) start++
+  while (tail < max - start && from[from.length - 1 - tail] === to[to.length - 1 - tail]) tail++
+  return [start, from.length - tail, to.slice(start, to.length - tail)]
 }
 
 export function handleMarkdownNewline(ta) {
@@ -388,19 +397,25 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
     const rev = br.exports.flesh_get_prompt_rev(br.handle) >>> 0
     if (rev === lastPromptRev) return
     lastPromptRev = rev
-    const cap = 65536
-    const ptr = br.exports.blood_alloc(cap, 16) >>> 0
-    if (!ptr) return
     let nextText = ''
-    try {
-      const len = br.exports.flesh_get_prompt(br.handle, ptr, cap) >>> 0
-      if (len > 0 && len <= cap) {
-        nextText = decoder.decode(new Uint8Array(br.exports.memory.buffer, ptr, len))
+    for (let cap = 65536; ; cap *= 4) {
+      const ptr = br.exports.blood_alloc(cap, 16) >>> 0
+      if (!ptr) return
+      let len = 0
+      try {
+        len = br.exports.flesh_get_prompt(br.handle, ptr, cap) >>> 0
+        if (len < cap) nextText = decoder.decode(new Uint8Array(br.exports.memory.buffer, ptr, len))
+      } finally {
+        br.exports.blood_free(ptr, cap)
       }
-    } finally {
-      br.exports.blood_free(ptr, cap)
+      if (len < cap) break // a full buffer may hold only the start
     }
-    if (ta.value !== nextText) {
+    const how = br.exports.flesh_prompt_keeps_undo?.(br.handle)
+    if (ta.value !== nextText && how === 1) {
+      const [start, end, text] = changedRange(ta.value, nextText)
+      replaceRangePreserveUndo(ta, start, end, text)
+      pushToWasm()
+    } else if (ta.value !== nextText) {
       ta.value = nextText
       updateBackdrop()
       const h = visible ? measureHeight() : 38
@@ -419,7 +434,8 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
           onSyncToWasm?.()
         }
       }
-      if (nextText.length > 0 && visible) {
+      // A draft that came with its chat or from another device does not ask for the keyboard
+      if (nextText.length > 0 && visible && how !== 2) {
         ta.focus({ preventScroll: true })
         ta.setSelectionRange(nextText.length, nextText.length)
       }

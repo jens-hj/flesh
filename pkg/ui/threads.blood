@@ -248,7 +248,15 @@ pub fn threads_upsert(mut s: FleshState, move item: ThreadSummary) {
             return
         }
     }
-    s.threads.push(move item)
+    // The daemon lists pinned threads first, then the latest
+    let out: Vec<ThreadSummary> = []
+    let placed = false
+    for t in s.threads {
+        if !placed && !t.pinned && t.project_id == item.project_id { out.push(item.clone()); placed = true }
+        out.push(t.clone())
+    }
+    if !placed { out.push(move item) }
+    s.threads = move out
 }
 
 /// Finds the previous (`delta < 0`) or next (`delta > 0`) thread in the active project.
@@ -272,7 +280,68 @@ pub fn threads_adjacent_id(s: FleshState, delta: i32) -> Option<str> {
     .Some(list[next_idx].id.clone())
 }
 
-/// Renders a project's threads underneath its sidebar row. A thread with subagents expands to show their tree.
+/// Where the form for a new thread stands, and where the thread then appears: after the pinned ones.
+fn new_thread_place(list: Vec<ThreadSummary>) -> u64 {
+    let n: u64 = 0
+    while n < list.len() && list[n].pinned { n += 1u64 }
+    n
+}
+
+/// The "+" at the right end of a project's card.
+fn new_thread_button(mut v: ui.View<Msg>, th: Theme, s: FleshState, proj: flesh.project.Profile) {
+    flesh_icon_button(mut v, th, "th_add", "plus", "New thread in ${proj.name}", s.show_new_thread_for == proj.id, "ghost", 22.0, Msg.ToggleNewThread(proj.id.clone()))
+}
+
+const NEW_THREAD_H: f32 = 80.0
+
+/// The form for a new thread. It unfolds in the list of threads, or under the card of a project that is not open.
+fn draw_new_thread(s: FleshState, mut v: ui.View<Msg>, th: Theme, proj: flesh.project.Profile) {
+    let open = s.show_new_thread_for == proj.id
+    if !open && (s.new_thread_t <= 0.006f32 || s.new_thread_last != proj.id) { return }
+    let t = if open && s.new_thread_t < 0.04f32 { 0.04f32 } else { s.new_thread_t }
+    flesh_anim_reveal(mut v, "th_new_rev", t, open, NEW_THREAD_H, false) { mut v, alpha =>
+        // Around the field and the button (8px radius)
+        let box_st = v.style(ui.Style {
+            bg: .Some(ui.Color.with_alpha(th.bg_panel, alpha))
+            border: .Some(ui.Color.with_alpha(th.border_strong, alpha))
+            border_w: 1.0
+            radius: radius_around(8.0, 6.0)
+            pad: ui.Insets.all(6.0)
+        })
+        v.col("th_new_box", ui.Box { w: .Fill, gap: 6.0, style: box_st }) { mut v =>
+            flesh_field(
+                mut v,
+                th,
+                "th_new_title",
+                "Thread title (optional)...",
+                s.new_thread_title_field,
+                { move ch => Msg.NewThreadTitleInput(move ch) },
+            )
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.SubmitNewThread(proj.id.clone()))
+            v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.ToggleNewThread(""))
+            // The pill is rounder than the corner, so it starts beside it, in line with the text of the field
+            let row_st = v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 0.0, top: 0.0, bottom: 0.0 } })
+            v.row("th_new_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0, style: row_st }) { mut v =>
+                let iso_idx = if s.new_thread_worktree { 1u64 } else { 0u64 }
+                flesh_sliding_pill(
+                    mut v,
+                    th,
+                    "th_iso",
+                    ["Shared", "Worktree"],
+                    iso_idx,
+                    iso_idx.to_f32(),
+                    62.0f32,
+                    22.0f32,
+                    false,
+                    { idx => Msg.SetNewThreadWorktree(idx == 1u64) },
+                )
+                flesh_button(mut v, th, "th_go", "Create", "primary", Msg.SubmitNewThread(proj.id.clone()))
+            }
+        }
+    }
+}
+
+/// Renders a project's threads right underneath its card. A thread with subagents expands to show their tree.
 pub fn draw_project_threads(
     s: FleshState,
     mut v: ui.View<Msg>,
@@ -287,72 +356,17 @@ pub fn draw_project_threads(
     let thread_ids = list.map { t => t.id.clone() }
     let body_st = style_body(mut v, th)
     let muted_st = style_muted(mut v, th)
-    let sec_st = style_section_label(mut v, th)
-    let creating_here = s.show_new_thread_for == proj.id
+    let form_at = new_thread_place(list)
 
+    // Close to the card they belong to, and further from the next project
     v.col("${prefix}_th_wrap_${proj.id}", ui.Box {
         w: .Fill
         gap: 4.0
-        pad: ui.Insets { top: 2.0, bottom: 2.0, left: 10.0, right: 0.0 }
+        pad: ui.Insets { top: 0.0, bottom: 10.0, left: 10.0, right: 0.0 }
     }) { mut v =>
-        // Compact threads header row with quick `+` new-thread icon button
-        v.row("th_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
-            v.text("th_lbl", "THREADS (${list.len()})", sec_st)
-            flesh_icon_button(
-                mut v,
-                th,
-                "th_add",
-                "plus",
-                "New thread",
-                creating_here,
-                "ghost",
-                22.0,
-                Msg.ToggleNewThread(proj.id.clone()),
-            )
-        }
-
-        // Inline quick-create thread card (Shared | Worktree segmented pill + optional title)
-        // Concentric outer radius: 22px pill radius (11) + 6px pad = 17px
-        if creating_here {
-            let box_st = v.style(ui.Style {
-                bg: .Some(th.bg_panel)
-                border: .Some(th.border_strong)
-                border_w: 1.0
-                radius: 17.0
-                pad: ui.Insets.all(6.0)
-            })
-            v.col("th_new_box", ui.Box { w: .Fill, gap: 6.0, style: box_st }) { mut v =>
-                flesh_field(
-                    mut v,
-                    th,
-                    "th_new_title",
-                    "Thread title (optional)...",
-                    s.new_thread_title_field,
-                    { move ch => Msg.NewThreadTitleInput(move ch) },
-                )
-                v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.SubmitNewThread(proj.id.clone()))
-                v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.ToggleNewThread(""))
-                v.row("th_new_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
-                    let iso_idx = if s.new_thread_worktree { 1u64 } else { 0u64 }
-                    flesh_sliding_pill(
-                        mut v,
-                        th,
-                        "th_iso",
-                        ["Shared", "Worktree"],
-                        iso_idx,
-                        iso_idx.to_f32(),
-                        66.0f32,
-                        22.0f32,
-                        false,
-                        { idx => Msg.SetNewThreadWorktree(idx == 1u64) },
-                    )
-                    flesh_button(mut v, th, "th_go", "Create", "primary", Msg.SubmitNewThread(proj.id.clone()))
-                }
-            }
-        }
-
         // Thread rows
         for ti in 0..list.len() {
+            if ti == form_at { draw_new_thread(s, mut v, th, proj) }
             let item = list[ti].clone()
             let tid = item.id.clone()
             let is_sel = !s.show_settings && !s.show_fleet && !s.show_usage && s.active_subagent_id.is_empty() && tid == cur_tid
@@ -381,7 +395,9 @@ pub fn draw_project_threads(
             v.col_ix(ti, ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
                 v.col("tr_card", ui.Box { w: .Fill, gap: 3.0, style: row_st }) { mut v =>
                     v.on_click(Msg.SelectThread { project_id: proj.id.clone(), thread_id: tid.clone() })
-                    v.describe(0u8, status_described(title_lbl, mark))
+                    // A folded thread speaks for its agents too
+                    let draft = has_draft(s, tid) || !is_exp && (agents.any { a => has_draft(s, a) })
+                    v.describe(0u8, draft_described(status_described(title_lbl, mark), draft))
                     // Buttons only on the row under the pointer. A phone has no pointer, so it always shows them.
                     let row_id = v.scope_id()
                     let show_actions = is_mobile || v.hover_within(row_id)
@@ -392,6 +408,7 @@ pub fn draw_project_threads(
                         }
                         v.row("tr_r", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
                             // On the right, so that names stay in line. Its button shows the same while it is there.
+                            if draft && (is_mobile || !show_actions) { flesh_inline_icon(mut v, "tdr", "pen", th.fg_dim) }
                             if item.pinned && !show_actions { flesh_inline_icon(mut v, "tpin", "pin", th.fg_primary) }
                             if show_actions {
                                 flesh_icon_button(
@@ -472,5 +489,6 @@ pub fn draw_project_threads(
                 }
             }
         }
+        if form_at == list.len() { draw_new_thread(s, mut v, th, proj) }
     }
 }

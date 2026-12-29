@@ -1,0 +1,311 @@
+namespace flesh.ui
+
+// One draft per chat: the composer changes with the open chat. The page (`ui-web/drafts.js`) reads what changed with
+// `drafts_changed`, saves it on the machine that runs the chat, and brings back what other devices wrote.
+
+/// The composer of one chat.
+@derive(Eq)
+pub struct ChatDraft {
+    /// `<machine>|<chat>`. The machine is empty for the one this page belongs to.
+    pub key: str = ""
+    /// What the composer held when the chat was left. The open chat's text is in the composer itself.
+    pub kept: flesh.agents.ComposerDraft = flesh.agents.ComposerDraft {}
+    pub edit: QueueEdit = QueueEdit {}
+    /// What the page knows
+    pub known: flesh.agents.ComposerDraft = flesh.agents.ComposerDraft {}
+    /// Texts from other devices that lost against this one
+    pub others: Vec<flesh.agents.ComposerDraft> = []
+}
+
+@derive(Eq)
+pub struct SentDraft {
+    /// 0 when there is none
+    pub id: u64 = 0
+    pub key: str = ""
+    pub draft: flesh.agents.ComposerDraft = flesh.agents.ComposerDraft {}
+}
+
+@derive(Eq)
+pub struct DraftsView {
+    /// The key of the open chat, empty before there is one
+    pub open: str = ""
+    /// Set when the page knows which machine's chats it shows. Before that, a text could go to the wrong one.
+    pub ready: bool = false
+    pub chats: Vec<ChatDraft> = []
+    /// Chats with unsent text, as the machine that runs them says
+    pub marks: Vec<str> = []
+    pub sending: SentDraft = SentDraft {}
+    /// Messages on their way, in case one does not arrive
+    pub sent: Vec<SentDraft> = []
+    pub next_id: u64 = 1
+    pub swap: bool = false
+    /// The `prompt_rev` of a text that came by itself, so that the page does not move the keyboard focus for it
+    pub quiet_rev: u64 = 0
+    /// How far the button for the other text is open, and what it says while it closes
+    pub other_t: f32 = 0.0
+    pub other_text: str = ""
+}
+
+@derive(std.Json)
+pub struct DraftChange { pub key: str, pub draft: flesh.agents.ComposerDraft }
+
+@derive(std.Json)
+pub struct DraftsReport {
+    pub open: str
+    /// This page's own machine, empty until it is known, and the one whose chats it shows
+    pub local: str
+    pub active: str
+    pub swap: bool
+    pub changed: Vec<DraftChange>
+}
+
+@derive(std.Json)
+pub struct DraftArrival {
+    pub key: str
+    pub draft: flesh.agents.ComposerDraft = flesh.agents.ComposerDraft {}
+    pub others: Vec<flesh.agents.ComposerDraft> = []
+    /// Leave the text alone, only the others are new
+    pub keep: bool = false
+    /// Attachments whose file is gone
+    pub missing: Vec<str> = []
+}
+
+fn draft_machine(s: FleshState) -> str {
+    let id = s.mesh.active_machine_id
+    if id == s.mesh.local.machine_id { "" } else { id.clone() }
+}
+
+fn open_draft_key(s: FleshState) -> str {
+    let chat = if !s.active_subagent_id.is_empty() { s.active_subagent_id.clone() } else if s.orch.projects.is_empty() { "" } else { active_thread_id(s) }
+    if chat.is_empty() { "" } else { "${draft_machine(s)}|$chat" }
+}
+
+fn chat_draft_idx(s: FleshState, key: str) -> Option<u64> {
+    for i in 0..s.drafts.chats.len() { if s.drafts.chats[i].key == key { return .Some(i) } }
+    .None
+}
+
+fn chat_draft_at(mut s: FleshState, key: str) -> u64 {
+    if chat_draft_idx(s, key) is .Some(i) { return i }
+    s.drafts.chats.push(ChatDraft { key: key.clone() })
+    s.drafts.chats.len() - 1u64
+}
+
+/// The draft of a chat. While a queued message is being changed, that is the text which was set aside.
+fn draft_text_of(s: FleshState, i: u64) -> flesh.agents.ComposerDraft {
+    let c = s.drafts.chats[i]
+    if c.key == s.drafts.open { return if s.queue_edit.id != 0u64 { s.queue_edit.draft.clone() } else { composer_take(s) } }
+    if c.edit.id != 0u64 { c.edit.draft.clone() } else { c.kept.clone() }
+}
+
+fn draft_text_set(mut s: FleshState, i: u64, d: flesh.agents.ComposerDraft) {
+    if s.drafts.chats[i].key == s.drafts.open {
+        if s.queue_edit.id != 0u64 { s.queue_edit.draft = d.clone() }
+        else if composer_take(s) != d {
+            composer_put(mut s, d)
+            s.drafts.quiet_rev = s.prompt_rev
+            s.ac_dismissed = true
+        }
+    } else if s.drafts.chats[i].edit.id != 0u64 { s.drafts.chats[i].edit.draft = d.clone() }
+    else { s.drafts.chats[i].kept = d.clone() }
+}
+
+/// Gives the composer the text of the chat that is open now. Cheap while that is still the same one.
+pub fn drafts_follow(mut s: FleshState) {
+    if !s.drafts.ready { return }
+    let key = open_draft_key(s)
+    if key == s.drafts.open || key.is_empty() { return }
+    let first = s.drafts.open.is_empty()
+    if !first {
+        // A tag that waits for the caret belongs to the text it was meant for
+        if !s.pending_inline_insert.is_empty() {
+            let tok = std.mem.replace(mut s.pending_inline_insert, "")
+            prompt_append_inline_token(mut s, tok)
+        }
+        let at = chat_draft_at(mut s, s.drafts.open.clone())
+        s.drafts.chats[at].kept = composer_take(s)
+        s.drafts.chats[at].edit = s.queue_edit.clone()
+    }
+    s.drafts.open = key.clone()
+    let at = chat_draft_at(mut s, key)
+    // What was typed before the first chat was known belongs to it
+    if first && !flesh.agents.draft_is_empty(composer_take(s)) { return }
+    let next = s.drafts.chats[at].clone()
+    s.queue_edit = next.edit.clone()
+    if composer_take(s) != next.kept {
+        composer_put(mut s, next.kept)
+        s.drafts.quiet_rev = s.prompt_rev
+    }
+    s.ac_dismissed = true
+    s.drafts.other_t = if next.others.is_empty() { 0.0f32 } else { 1.0f32 }
+}
+
+pub fn drafts_changed(s: FleshState) -> DraftsReport {
+    let out = DraftsReport { open: s.drafts.open.clone(), local: if s.drafts.ready { s.mesh.local.machine_id.clone() } else { "" }, active: draft_machine(s), swap: s.drafts.swap, changed: [] }
+    for i in 0..s.drafts.chats.len() {
+        let now = draft_text_of(s, i)
+        if now != s.drafts.chats[i].known { out.changed.push(DraftChange { key: s.drafts.chats[i].key.clone(), draft: now }) }
+    }
+    out
+}
+
+/// Call when the page has the report.
+pub fn drafts_reported(mut s: FleshState, r: DraftsReport) {
+    s.drafts.swap = false
+    for c in r.changed { if chat_draft_idx(s, c.key) is .Some(i) { s.drafts.chats[i].known = c.draft.clone() } }
+}
+
+/// Takes out attachments that no longer exist, with their tags: a tag must have something behind it.
+fn draft_without(d: flesh.agents.ComposerDraft, missing: Vec<str>) -> flesh.agents.ComposerDraft {
+    let out = d.clone()
+    for a in d.attachments { if missing.contains(a.id) { out.text = strip_inline_token(out.text, attachment_inline_token(a)) } }
+    out.attachments = d.attachments.filter { a => !missing.contains(a.id) }
+    out
+}
+
+pub fn drafts_arrive(mut s: FleshState, a: DraftArrival) {
+    let i = chat_draft_at(mut s, a.key)
+    s.drafts.chats[i].others = a.others.map { o => draft_without(o, a.missing) }
+    if a.keep { return }
+    let d = draft_without(a.draft, a.missing)
+    draft_text_set(mut s, i, d)
+    s.drafts.chats[i].known = a.draft.clone()
+    if d.attachments.len() < a.draft.attachments.len() && a.key == s.drafts.open {
+        s.status_banner = "An attachment of this draft no longer exists"
+    }
+}
+
+/// Empties the composer for a message that is about to be sent. A text from another device takes its place.
+pub fn draft_send(mut s: FleshState) {
+    drafts_follow(mut s)
+    s.drafts.sending = SentDraft { id: s.drafts.next_id, key: s.drafts.open.clone(), draft: composer_take(s) }
+    s.drafts.next_id += 1u64
+    composer_clear(mut s)
+    if s.drafts.open.is_empty() { s.drafts.sending = SentDraft {} }
+    let .Some(i) = chat_draft_idx(s, s.drafts.open) else { return }
+    if s.drafts.chats[i].others.is_empty() { return }
+    composer_put(mut s, s.drafts.chats[i].others[0])
+    s.drafts.chats[i].others = s.drafts.chats[i].others.slice(1u64, s.drafts.chats[i].others.len())
+}
+
+/// The number of the draft that this request sends, or 0.
+pub fn draft_sent_with(mut s: FleshState, endpoint: str) -> u64 {
+    if s.drafts.sending.id == 0u64 || !(endpoint.starts_with("/api/agent/prompt") || endpoint == "/api/agents/message") { return 0u64 }
+    let d = std.mem.replace(mut s.drafts.sending, SentDraft {})
+    let id = d.id
+    if chat_draft_idx(s, d.key) is .Some(i) { s.drafts.chats[i].known = draft_text_of(s, i) }
+    s.drafts.sent.push(move d)
+    id
+}
+
+pub fn draft_sent(s: FleshState, id: u64) -> Option<SentDraft> {
+    for d in s.drafts.sent { if d.id == id { return .Some(d.clone()) } }
+    .None
+}
+
+/// The message arrived, or not: then its text comes back. 1 when it is in the composer again, 2 when something else was
+/// typed there by now and it waits as the other draft.
+pub fn draft_settled(mut s: FleshState, id: u64, ok: bool) -> u32 {
+    let .Some(d) = draft_sent(s, id) else { return 0u32 }
+    s.drafts.sent = s.drafts.sent.filter { x => x.id != id }
+    if ok { return 0u32 }
+    s.status_banner = "The message was not sent. Its text is still here"
+    let i = chat_draft_at(mut s, d.key)
+    if flesh.agents.draft_is_empty(draft_text_of(s, i)) {
+        draft_text_set(mut s, i, d.draft)
+        s.drafts.chats[i].known = d.draft.clone()
+        return 1u32
+    }
+    let others: Vec<flesh.agents.ComposerDraft> = [d.draft.clone()]
+    for o in s.drafts.chats[i].others { others.push(o.clone()) }
+    s.drafts.chats[i].others = move others
+    2u32
+}
+
+/// An upload that ends after the user went to another chat.
+pub fn draft_attach(mut s: FleshState, key: str, att: flesh.agents.AttachmentRef) {
+    let tok = attachment_inline_token(att)
+    s.status_banner = "Attached ${att.name} inline"
+    let away = !key.is_empty() && key != s.drafts.open
+    if away && chat_draft_idx(s, key) is .Some(i) {
+        let d = draft_text_of(s, i)
+        d.attachments.push(att.clone())
+        d.text = "${d.text}${if d.text.is_empty() || d.text.ends_with(" ") { "" } else { " " }}$tok "
+        draft_text_set(mut s, i, d)
+        return
+    }
+    s.pending_attachments.push(att.clone())
+    insert_inline_token(mut s, tok)
+}
+
+/// Whether a chat that is not open has unsent text.
+pub fn has_draft(s: FleshState, chat: str) -> bool {
+    let key = "${draft_machine(s)}|$chat"
+    if key == s.drafts.open { return false }
+    if s.drafts.marks.contains(chat) { return true }
+    if chat_draft_idx(s, key) is .Some(i) { !flesh.agents.draft_is_empty(draft_text_of(s, i)) } else { false }
+}
+
+/// The same for a project that is not open, whose threads are not listed.
+fn project_has_draft(s: FleshState, p: flesh.project.Profile) -> bool {
+    has_draft(s, default_thread_id_for_project(p.id))
+        || (s.threads.any { t => t.project_id == p.id && !t.archived && has_draft(s, t.id) })
+        || (s.orch.subagents.any { a => a.project_path == p.path && a.status != "archived" && has_draft(s, a.id) })
+}
+
+fn draft_described(label: str, draft: bool) -> str { if draft { "$label, unsent text" } else { label.clone() } }
+
+const OTHER_DRAFT_H: f32 = 32.0
+
+fn other_drafts(s: FleshState) -> Vec<flesh.agents.ComposerDraft> {
+    if s.queue_edit.id != 0u64 { return [] }
+    if chat_draft_idx(s, s.drafts.open) is .Some(i) { s.drafts.chats[i].others.clone() } else { [] }
+}
+
+/// Advances the button for the other text by `dt` ms. True while it moves.
+pub fn drafts_step(mut s: FleshState, dt: f32) -> bool {
+    let list = other_drafts(s)
+    if !list.is_empty() {
+        let d = list[0]
+        let start = d.text.trim_start()
+        s.drafts.other_text = if !start.is_empty() { one_line_text(start[0..start.floor_char_boundary(if start.len() < 200u64 { start.len() } else { 200u64 })]).trim().clone() } else if !d.attachments.is_empty() { d.attachments[0].name.clone() } else { "" }
+    }
+    let (t, moving) = remote_step_panel(s.drafts.other_t, !list.is_empty(), dt, 190.0f32, 140.0f32)
+    s.drafts.other_t = t
+    moving
+}
+
+fn other_draft_height(s: FleshState) -> f32 { if s.drafts.other_t > 0.006f32 || !other_drafts(s).is_empty() { OTHER_DRAFT_H + 6.0f32 } else { 0.0f32 } }
+
+/// The button that swaps the text in the composer for one from another device. It unfolds above the text.
+fn draw_other_draft(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
+    let list = other_drafts(s)
+    let open = !list.is_empty()
+    if !open && s.drafts.other_t <= 0.006f32 { return }
+    let st = v.style(ui.Style {
+        bg: .Some(th.bg_elevated)
+        hover_bg: .Some(th.bg_selected)
+        border: .Some(th.border_strong)
+        border_w: 1.0
+        radius: COMPOSER_INNER_R
+        pad: ui.Insets.xy(11.0, 0.0)
+    })
+    let name_st = v.style(ui.Style { color: .Some(th.fg_primary), font: ui.Font.sized(12.5, FACE_BODY_MED) })
+    let muted_st = v.style(ui.Style { color: .Some(th.fg_muted), font: ui.Font.sized(12.5, FACE_BODY_REG) })
+    let label = if list.len() > 1u64 { "Other draft · ${list.len()}" } else { "Other draft" }
+    let preview = settings_truncate_label(s.drafts.other_text, 80u64)
+    let name_w = md_text_width(th, label, FACE_BODY_MED, 12.5) + 1.0f32
+    // As wide as its text by the page's own widths, but never wider than the composer: then the page cuts the preview
+    let pill_w = 22.0f32 + 14.0f32 + 14.0f32 + name_w + md_text_width(th, preview, FACE_BODY_REG, 12.5) + 4.0f32
+    flesh_anim_reveal(mut v, "od_rev", if open && s.drafts.other_t < 0.04f32 { 0.04f32 } else { s.drafts.other_t }, open, OTHER_DRAFT_H, true) { mut v, _e =>
+        v.row("od_line", ui.Box { w: .Fill, h: .Fixed(OTHER_DRAFT_H), align: .Center }) { mut v =>
+            v.row("od", ui.Box { w: .Fill, max_w: pill_w, h: .Fixed(OTHER_DRAFT_H), align: .Center, gap: 7.0, style: st }) { mut v =>
+                v.on_click(Msg.SwapDraft)
+                v.describe(0u8, "Other draft: ${s.drafts.other_text}. Swap it with this text")
+                flesh_inline_icon(mut v, "ic", "pen", th.fg_muted)
+                v.row("nb", ui.Box { w: .Fixed(name_w), h: .Hug }) { mut v => v.text("n", label, name_st) }
+                flesh_cut_line(mut v, "p", preview, 18.0f32, muted_st)
+            }
+        }
+    }
+}

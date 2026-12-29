@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 
 const DIR = new URL('../apps/web/ui-web/', import.meta.url)
 const RENDERERS = ['diff', 'file', 'html', 'chart', 'table', 'image', 'terminal', 'component']
-const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', 'fresh.js', 'tooltip.js', ...RENDERERS.map(x => `embeds/${x}.js`), 'embeds/component_frame.js']
+const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', 'fresh.js', 'tooltip.js', 'drafts.js', ...RENDERERS.map(x => `embeds/${x}.js`), 'embeds/component_frame.js']
 const CSS = ['embeds.css', 'fleet.css', 'feedback.css']
 const read = file => readFileSync(new URL(file, DIR), 'utf8')
 /** The stylesheet as it is at this interface size, with plain lengths. */
@@ -151,7 +151,7 @@ const ev = await import(new URL('events.js', DIR))
 const at = await import(new URL('attention.js', DIR))
 const em = await import(new URL('embeds.js', DIR))
 const fl = await import(new URL('fleet.js', DIR))
-const { renderLiveMarkdown, isPromptLabel } = await import(new URL('md_editor.js', DIR))
+const { changedRange, renderLiveMarkdown, isPromptLabel } = await import(new URL('md_editor.js', DIR))
 const { createModifierTracker } = await import(new URL('modifiers.js', DIR))
 const R = Object.fromEntries(await Promise.all(RENDERERS.map(async x => [x, await import(new URL(`embeds/${x}.js`, DIR))])))
 
@@ -316,13 +316,23 @@ test('a started message leaves the queue whether the event or the send reply lan
 
 test('the composer shows an attachment reference as a short label', () => {
   const plain = html => html.replace(/<span class="fmd-hide">.*?<\/span>/g, '').replace(/<[^>]+>/g, '')
-  for (const [text, label] of [['[IMG #8] look', 'IMG #8 look'], ['see [FILE #12]', 'see FILE #12']]) {
+  for (const [text, label] of [['[IMG #8] look', 'IMG #8 look'], ['see [FILE #12]', 'see FILE #12'], ['why [QTE #3]?', 'why QTE #3?']]) {
     const html = renderLiveMarkdown(text)
     assert.ok(html.includes('fmd-tok-rose'))
     assert.ok(plain(html).startsWith(label), plain(html))
     assert.ok(html.replace(/<[^>]+>/g, '').startsWith(text), 'the overlay keeps every character of the text')
   }
   assert.ok(!renderLiveMarkdown('[IMG 8] [x]').includes('fmd-tok-rose'))
+})
+
+test('a change by the app replaces only the part of the text that differs', () => {
+  for (const [from, to] of [['why [QTE #1] now', 'why now'], ['[QTE #1] a [QTE #1]', 'a'], ['same', 'same'], ['', 'x'], ['aaa', 'aa']]) {
+    const [start, end, text] = changedRange(from, to)
+    assert.equal(from.slice(0, start) + text + from.slice(end), to)
+    assert.ok(start <= end && end <= from.length)
+  }
+  const [start, end, text] = changedRange('why [QTE #1] now', 'why now')
+  assert.deepEqual([end - start, text], [9, ''])
 })
 
 test('the composer is found under every text it can show while empty', () => {
@@ -384,6 +394,20 @@ test('refresher retries a failed or hung fetch without a new request', async () 
   down()
   await settle()
   assert.equal(seen.at(-1), 2)
+})
+
+test('a nudge from the daemon is no event, and a reply passes in order', async () => {
+  const dm = daemon({ '/api/bootstrap': boot(10) })
+  dm.make().start()
+  await settle()
+  const [st] = dm.streams
+  st.send('hello', 10, { head_seq: 10 })
+  st.send('reply', 10, { logs: ['All done.'] }, { eph: true, run_id: 'r1' })
+  st.raw(new TextEncoder().encode('event: nudge\ndata: \n\n'))
+  st.send('a2ui_delta', 11)
+  await settle()
+  assert.deepEqual(dm.log.events.map(e => e.type), ['hello', 'reply', 'a2ui_delta'])
+  assert.equal(dm.log.resyncs.length, 0)
 })
 
 test('late text of a finished run is dropped, text of the next run is not', async () => {

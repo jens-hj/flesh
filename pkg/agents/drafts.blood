@@ -1,0 +1,184 @@
+namespace flesh.agents
+
+// Text that was typed but not sent. Each chat has one draft, kept on the machine that runs the chat, and every page of
+// the user's shows it. This file decides which text wins when pages disagree. It never compares the clocks of two
+// machines: pages say how long ago they were edited, not when.
+
+/// What the composer holds.
+@derive(std.Json, Eq)
+pub struct ComposerDraft {
+    pub text: str = ""
+    pub attachments: Vec<AttachmentRef> = []
+    pub citations: Vec<CitationRef> = []
+}
+
+pub fn draft_is_empty(d: ComposerDraft) -> bool { d.text.trim().is_empty() && d.attachments.is_empty() && d.citations.is_empty() }
+
+/// One text. `line` names the page that writes it: a page starts a new line for each message, and when it takes over a
+/// text that another page wrote.
+@derive(std.Json, Eq)
+pub struct DraftEntry {
+    pub line: str = ""
+    /// When it was last edited, by the clock of the machine that keeps it
+    pub at: i64 = 0
+    pub draft: ComposerDraft = ComposerDraft {}
+}
+
+@derive(std.Json, Eq)
+pub struct DraftLine {
+    pub line: str
+    /// The last save that counted. A save with this number or a lower one arrived late or twice.
+    pub n: u64
+}
+
+@derive(std.Json, Eq)
+pub struct ChatDrafts {
+    /// Goes up with every change and never back, also when the draft is gone
+    pub rev: u64 = 0
+    /// The text a page shows. Empty when there is none.
+    pub shown: DraftEntry = DraftEntry {}
+    /// Texts that lost against `shown`, newest first
+    pub others: Vec<DraftEntry> = []
+    pub seen: Vec<DraftLine> = []
+}
+
+/// What a page sends when the user pauses.
+@derive(std.Json, Eq)
+pub struct DraftSave {
+    pub thread_id: str = ""
+    /// The machine the page means. Another one must not take the text.
+    pub machine: str = ""
+    pub line: str = ""
+    pub n: u64 = 0
+    /// The revision the text was based on
+    pub base: u64 = 0
+    /// Milliseconds since the last edit
+    pub age: i64 = 0
+    pub draft: ComposerDraft = ComposerDraft {}
+    /// Show this other text instead; the shown one takes its place among the others
+    pub show: str = ""
+}
+
+/// What a page gets back.
+@derive(std.Json, Eq)
+pub struct DraftView {
+    pub rev: u64 = 0
+    pub shown: DraftEntry = DraftEntry {}
+    pub others: Vec<DraftEntry> = []
+    /// The save came after its message was sent, so it was ignored
+    pub late: bool = false
+    /// Attachments whose file is gone
+    pub missing: Vec<str> = []
+    /// Chats with unsent text
+    pub marks: Vec<str> = []
+}
+
+const SENT: u64 = std.u64.MAX
+const LINES_KEPT: u64 = 64
+
+fn line_seen(c: ChatDrafts, line: str) -> u64 {
+    for l in c.seen { if l.line == line { return l.n } }
+    0u64
+}
+
+fn line_mark(mut c: ChatDrafts, line: str, n: u64) {
+    c.seen = c.seen.filter { l => l.line != line }
+    c.seen.push(DraftLine { line: line.clone(), n })
+    if c.seen.len() > LINES_KEPT { c.seen = c.seen.slice(c.seen.len() - LINES_KEPT, c.seen.len()) }
+}
+
+/// No text twice, none empty, and with nothing shown the next one takes the place.
+fn drafts_tidy(mut c: ChatDrafts) {
+    if draft_is_empty(c.shown.draft) { c.shown = DraftEntry {} }
+    let kept: Vec<DraftEntry> = []
+    for e in c.others {
+        if !draft_is_empty(e.draft) && e.draft != c.shown.draft && !(kept.any { x => x.draft == e.draft }) { kept.push(e.clone()) }
+    }
+    if draft_is_empty(c.shown.draft) && !kept.is_empty() {
+        c.shown = kept[0].clone()
+        kept = kept.slice(1u64, kept.len())
+    }
+    c.others = move kept
+}
+
+fn draft_first(e: DraftEntry, rest: Vec<DraftEntry>) -> Vec<DraftEntry> {
+    let out: Vec<DraftEntry> = [e.clone()]
+    for x in rest { out.push(x.clone()) }
+    out
+}
+
+fn drafts_place(mut c: ChatDrafts, q: DraftSave, now: i64) {
+    let entry = DraftEntry { line: q.line.clone(), at: now - std.num.clamp(q.age, 0i64, now), draft: q.draft.clone() }
+    let gone = draft_is_empty(q.draft)
+    if c.shown.draft == q.draft {
+        c.others = c.others.filter { e => e.line != q.line }
+        return
+    }
+    // Written on top of what is shown, or nothing in the way
+    if c.shown.line == q.line || q.base >= c.rev || draft_is_empty(c.shown.draft) {
+        c.shown = if gone { DraftEntry {} } else { entry }
+        return
+    }
+    // Someone else changed it in the meantime: keep both, the newest on top
+    c.others = c.others.filter { e => e.line != q.line }
+    if gone { return }
+    if entry.at >= c.shown.at {
+        c.others = draft_first(c.shown, c.others)
+        c.shown = entry
+    } else { c.others = draft_first(entry, c.others) }
+}
+
+fn drafts_bump(mut c: ChatDrafts, before: ChatDrafts) -> bool {
+    drafts_tidy(mut c)
+    let same = c.shown == before.shown && c.others == before.others
+    if !same { c.rev += 1u64 }
+    !same
+}
+
+/// Takes a save. True when what pages show changed.
+pub fn drafts_save(mut c: ChatDrafts, q: DraftSave, now: i64) -> bool {
+    let before = c.clone()
+    if !q.line.is_empty() && q.n > line_seen(c, q.line) {
+        line_mark(mut c, q.line, q.n)
+        drafts_place(mut c, q, now)
+        drafts_tidy(mut c)
+    }
+    if !q.show.is_empty() {
+        for e in c.others {
+            if e.line != q.show { continue }
+            let next = e.clone()
+            next.at = now
+            c.others = c.others.filter { x => x.line != q.show }
+            if !draft_is_empty(c.shown.draft) { c.others.push(c.shown.clone()) }
+            c.shown = next
+            break
+        }
+    }
+    drafts_bump(mut c, before)
+}
+
+fn draft_is_that(e: DraftEntry, line: str, text: str) -> bool {
+    (e.line == line && !line.is_empty()) || (!text.trim().is_empty() && e.draft.text.trim() == text.trim())
+}
+
+/// The message was sent: its text goes, and nothing that is still on its way brings it back.
+pub fn drafts_sent(mut c: ChatDrafts, line: str, base: u64, text: str) -> bool {
+    let before = c.clone()
+    if !line.is_empty() { line_mark(mut c, line, SENT) }
+    if draft_is_that(c.shown, line, text) || base >= c.rev { c.shown = DraftEntry {} }
+    c.others = c.others.filter { e => !draft_is_that(e, line, text) }
+    drafts_bump(mut c, before)
+}
+
+pub fn drafts_late(c: ChatDrafts, q: DraftSave) -> bool { !q.line.is_empty() && line_seen(c, q.line) == SENT }
+
+pub fn drafts_none(c: ChatDrafts) -> bool { draft_is_empty(c.shown.draft) && c.others.is_empty() }
+
+/// Puts one text in front of another. The second one's quotes get new numbers where both use the same.
+pub fn drafts_join(front: ComposerDraft, back: ComposerDraft) -> ComposerDraft {
+    let all = front.clone()
+    let more = join_quotes(mut all.citations, front.text, back.text, back.citations)
+    if !more.trim().is_empty() { all.text = "${front.text.trim()}\n\n$more" }
+    for a in back.attachments { if !(all.attachments.any { x => x.id == a.id }) { all.attachments.push(a.clone()) } }
+    all
+}

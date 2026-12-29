@@ -5,7 +5,9 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { THUMB_RADIUS } from '../apps/web/ui-web/attachments.js'
-import { boxes, openPage } from './page.mjs'
+import { EV } from '../apps/web/ui-web/abi.js'
+import { boxes, MESH, openPage } from './page.mjs'
+import { openFleet, switchTab } from './fleet-fixture.mjs'
 import { STATUS_MARK_SLOT } from '../apps/web/ui-web/embeds.js'
 
 const here = file => fileURLToPath(new URL(file, import.meta.url))
@@ -62,7 +64,11 @@ const openPart = (name, then = () => {}) => (p, w, h) => {
   p.press(`Show the component ${name}`); then(p)
 }
 const schedules = /scheduled, next|^Scheduled: /
+const fleetTab = tab => p => { openFleet(p, snapshot); switchTab(p, tab) }
 const screens = [
+  ['Fleet map, narrow', 867, 2400, fleetTab('Map')],
+  ['Fleet list, phone', 240, 2800, fleetTab('List')],
+  ['Fleet map, desktop', 1600, 2400, fleetTab('Map')],
   ['workspace, 1300 px', 1300, 860, () => {}],
   ['open schedule, 1300 px', 1300, 860, p => { p.press(schedules); p.press('Cancel', 300) }],
   ['scheduled messages, 1300 px', 1300, 860, p => p.press(schedules)],
@@ -103,6 +109,17 @@ screens.push(['a quote while editing a queued message, 1300 px', 1300, 860, p =>
 for (const [what, button] of [['a quote', 'Remove citation'], ['a file', 'Remove attachment'], ['an image', 'Remove attachment'], ['two files', 'Clear (2)'], ['an image and a file', 'Clear (2)']]) {
   screens.push([`${what} in the composer, pointer on "${button}"`, 1300, 860, p => { for (const item of waiting[what]) p.send(...item); p.hover(button) }])
 }
+for (const width of [400, 1300]) {
+  screens.push(['Feedback project settings ' + width, width, 860, p => {
+    p.send('flesh_radial_commit', 'glob_proj_cfg')
+    const visible = () => p.draw().runs.some(r => r.text.startsWith('Let agents work'))
+    if (visible()) throw Error('Feedback setting visible before access check')
+    for (const [allowed, project_id, expected] of [[true, '', false], [true, 'other', false], [false, 'alpha', false], [true, 'alpha', true]]) {
+      p.send('flesh_apply_feedback_access', { allowed, project_id, on: false })
+      if (visible() !== expected) throw Error('Wrong feedback setting visibility for ' + project_id)
+    }
+  }])
+}
 // Every state of a thread and an agent. No word is drawn, so the rows have to say it.
 const at = { created_at: 1, last_activity_at: 1 }
 const thread = (id, title, status, more) => ({ id, project_id: 'alpha', title, status, ...at, ...more })
@@ -128,15 +145,63 @@ const status = (settings = {}) => (p, w) => {
   p.motion(1)
   if (slots() < 3) throw Error('Running marks have no slot to move in')
   p.motion(0)
+  if (w < 780) return
+  p.press('New thread in alpha')
 }
 screens.push(['every status, 1300 px', 1300, 860, status()], ['every status, Business', 1300, 860, status({ no_gore: true })], ['every status, phone', 400, 820, status()])
+// A text from another device behind its button, and unsent text in other chats. The mark may not move a name.
+const drafts = (p, w) => {
+  const row = () => p.draw().runs.find(r => r.text === 'Notes')
+  const menu = () => { if (w < 780) p.press('Open menu') }
+  p.send('flesh_apply_threads', { threads })
+  p.send('flesh_apply_mesh_snapshot', MESH)
+  menu()
+  const before = row()
+  p.send('flesh_draft_marks', ['t5'])
+  const after = row()
+  if (!before || before.x !== after?.x || before.y !== after.y) throw Error('The mark for unsent text moves the name')
+  if (!p.draw().controls.some(c => c.value.startsWith('Notes, Idle, unsent text'))) throw Error('No row says that it has unsent text')
+  if (w < 780) p.press('Close menu')
+  const draft = text => ({ text, attachments: [], citations: [] })
+  p.send('flesh_draft_arrived', { key: '|main/alpha', draft: draft('Newest text'), others: [draft('A text from the other device that is too long for a narrow window, so that it has to be cut')] })
+  const button = p.draw().controls.find(c => /^Other draft/.test(c.value || c.name))
+  if (!button) throw Error('No button for the other draft')
+  const text = p.draw().runs.find(r => r.text.startsWith('A text from the other')), end = button.rect[0] + button.rect[2]
+  if (end > w - 8 || !text?.bounds[2] || text.bounds[0] + text.bounds[2] > end) throw Error(`The other draft runs out of its button, which ends at ${end}`)
+}
+screens.push(['two drafts, 1300 px', 1300, 860, drafts], ['two drafts, phone', 400, 820, drafts], ['two drafts, phone at 150%', 267, 547, drafts])
+// The live card with Stop on its last line, and the bar in every place it can stand
+const busy = { ...snapshot, schedules: [], is_running: true, live_activities: [{ id: 's1', kind: 'command', title: 'step', detail: '', status: 'done' }] }
+const chat = (w, queue, up) => p => {
+  p.send('flesh_apply_snapshot', { ...busy, queue })
+  p.send('flesh_radial_commit', 'glob_raw')
+  if (up) { p.draw(); p.event(EV.move, 0, w / 2, 300); p.event(EV.scroll, 0, 0, 500); p.draw(); p.draw() }
+}
+const longChat = snapshot.a2ui_jsonl.split('\n').map(line => {
+  const m = JSON.parse(line), agent = m.updateDataModel?.surfaceId === 'agent-console' && m.updateDataModel.value.agent
+  if (agent) agent.logs = Array.from({ length: 60 }, (_, i) => `< line ${i}`)
+  return JSON.stringify(m)
+}).join('\n')
+busy.a2ui_jsonl = longChat
+for (const [w, h] of [[1300, 860], [400, 820]]) for (const queue of [[], snapshot.queue]) for (const up of [false, true]) {
+  screens.push([`a running chat, ${up ? 'scrolled up' : 'at its end'}, ${queue.length} queued, ${w} px`, w, h, chat(w, queue, up)])
+}
+screens.push(['a running chat beside the workspace, 1300 px', 1300, 860, p => { p.send('flesh_apply_snapshot', { ...busy, queue: [] }); p.exports.flesh_dispatch_shortcut(p.handle, 3) }])
+screens.push(["a running subagent's page, 1300 px", 1300, 860, p => {
+  p.send('flesh_apply_snapshot', { ...busy, queue: [], is_running: false, subagents: [{ ...agent('helper', 'running'), logs: ['< text'] }] })
+  p.press('Expand subagents'); p.press(/helper/)
+}])
+for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`a message on its way, ${w} px`, w, h, p => {
+  p.send('flesh_apply_snapshot', { ...busy, queue: [{ ...snapshot.queue[0], mode: 'steer', project_id: snapshot.project_id }, ...snapshot.queue.slice(1)] }); p.send('flesh_radial_commit', 'glob_raw')
+}])
+for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`the settings for looks, ${w} px`, w, h, p => { p.press('Settings'); p.press(w < 780 ? 'Style' : 'Appearance & Layout') }, m => m.inner.w === 38])
 let bad = 0, checked = 0
-for (const [name, w, h, act] of screens) {
+for (const [name, w, h, act, only = () => true] of screens) {
   const page = await openPage(wasm, w, h)
   if (page.send('flesh_apply_snapshot', snapshot) === 0) throw Error('The page refused the test data')
   page.send('flesh_set_clock', { now: 1800000000, offset_min: 60 })
   act(page, w, h)
-  const frame = page.draw(), all = boxes(frame), wrong = mismatches(all)
+  const frame = page.draw(), all = boxes(frame), wrong = mismatches(all).filter(only)
   if (list) for (const b of all) console.log(name, b.i, [b.x, b.y, b.w, b.h].map(Math.round).join(), 'r', b.r.join())
   // The page draws the picture itself, over a box from Blood
   if (/image/.test(name)) for (const r of all.filter(b => b.w === 36 && b.h === 36).map(b => b.r[0]).concat(NaN).slice(0, 1)) {

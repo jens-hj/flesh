@@ -75,9 +75,58 @@ fn render_shimmer_label(mut v: ui.View<Msg>, th: Theme, key: str, label: str, s:
     flesh_cut_line(mut v, key, label, 18.0f32, cst)
 }
 
+/// What the running turn is doing, in one or two words.
+fn live_phase(s: FleshState) -> str {
+    // The next turn begins with a thought, so its line has that word before it begins as well
+    if arriving_any(s) { return if starting_shows(s) { starting_text(s) } else { "Thinking" } }
+    if s.orch.finishing { return if finishing_shows(s) { "Finishing up" } else { "Responding" } }
+    if !s.orch.active_phase.is_empty() { return s.orch.active_phase.clone() }
+    if s.orch.is_thinking { return "Thinking" }
+    if s.orch.is_running { "Working" } else { "" }
+}
+
+/// Moves a complete reply from the live card into the chat, before the daemon has saved it. The saved chat replaces
+/// this copy, and an event that comes after it changes nothing.
+pub fn reply_arrived(mut s: FleshState, logs: Vec<str>) -> bool {
+    let .Some(chat) = flesh.a2ui.store_get_surface(s.orch.store, "agent-console") else { return false }
+    let lines: Vec<flesh.a2ui.JsonVal> = []
+    if flesh.a2ui.json_get_path(chat.data, "/agent/logs") is .Some(flesh.a2ui.JsonVal.Arr(old)) { lines = old.clone() }
+    let at = if lines.len() >= logs.len() { lines.len() - logs.len() } else { 0u64 }
+    let known = lines.len() >= logs.len()
+    for i in 0..logs.len() {
+        if known && flesh.a2ui.json_val_display(lines[at + i]) != logs[i] { known = false }
+    }
+    if !known {
+        for line in logs { lines.push(flesh.a2ui.json_str(line.clone())) }
+        flesh.a2ui.store_set_data_path(mut s.orch.store, "agent-console", "/agent/logs", flesh.a2ui.JsonVal.Arr(move lines))
+    }
+    s.orch.live_stream_text = ""
+    s.orch.live_activities = []
+    s.orch.is_thinking = false
+    s.orch.active_phase = ""
+    s.orch.finishing = true
+    s.orch.is_running = true
+    s.finishing_ms = 0.0f32
+    true
+}
+
+const FINISHING_AFTER_MS: f32 = 700.0
+
+/// Whether a turn has been finishing up for so long that the page says so. The usual few milliseconds do not show.
+pub fn finishing_shows(s: FleshState) -> bool { s.orch.finishing && s.finishing_ms > FINISHING_AFTER_MS }
+
+/// Counts towards `finishing_shows`. Returns whether it is still counting.
+pub fn finishing_tick(mut s: FleshState, dt: f32) -> bool {
+    if !s.orch.finishing { s.finishing_ms = 0.0f32; return false }
+    if finishing_shows(s) { return false }
+    s.finishing_ms += dt
+    true
+}
+
 /// Computes a compact one-line `(icon_kind, summary_text)` pair for the floating
 /// Live Activity Pill above the composer.
 pub fn flesh_activity_pill_summary(s: FleshState) -> (str, str) {
+    if s.orch.finishing || arriving_any(s) { return ("thinking", live_phase(s)) }
     let acts = s.orch.live_activities
     let tools: Vec<flesh.agents.ActivityItem> = []
     let running_title = ""
@@ -92,15 +141,7 @@ pub fn flesh_activity_pill_summary(s: FleshState) -> (str, str) {
             tools.push(acts[i].clone())
         }
     }
-    let phase_lbl = if !s.orch.active_phase.is_empty() {
-        s.orch.active_phase.clone()
-    } else if s.orch.is_thinking {
-        "Thinking"
-    } else if s.orch.is_running {
-        "Working"
-    } else {
-        ""
-    }
+    let phase_lbl = live_phase(s)
     let sum = flesh.agents.step_summary(tools)
     let (clean_md, saw_a2ui) = clean_live_stream_markdown(s.orch.live_stream_text)
     let icon = if !running_kind.is_empty() {
@@ -382,9 +423,16 @@ pub fn flesh_estimate_live_activity_height(s: FleshState, max_w: f32) -> f32 {
 ///   - Animated shimmering "Thinking" indicator
 /// Once a turn is over the chat log keeps its steps (`render_work_entry`), so only the preview still shows them here.
 pub fn flesh_render_live_activity(mut v: ui.View<Msg>, th: Theme, s: FleshState, key: str, max_w: f32, embedded: bool = false) {
-    let is_run = s.orch.is_running
-    let acts: Vec<flesh.agents.ActivityItem> = if is_run || embedded { s.orch.live_activities.clone() } else { [] }
-    let has_stream = !s.orch.live_stream_text.trim().is_empty()
+    // The chat shows the reply already. Only a run that takes long to finish gets a card again, with nothing but its last line.
+    let coming = !embedded && arriving_any(s)
+    if s.orch.finishing && !embedded && !coming && !finishing_shows(s) { return }
+    // A message on its way stands below what the last turn did (`with_arriving`), so only the last line is left here
+    let can_stop = s.orch.is_running || s.arriving_held
+    if coming && !can_stop && !starting_shows(s) { return }
+    let is_run = s.orch.is_running || coming
+    let acts: Vec<flesh.agents.ActivityItem> = if (is_run || embedded) && !coming { s.orch.live_activities.clone() } else { [] }
+    let stream = if coming { "" } else { s.orch.live_stream_text.clone() }
+    let has_stream = !stream.trim().is_empty()
     if !is_run && acts.is_empty() && !has_stream {
         return
     }
@@ -395,7 +443,7 @@ pub fn flesh_render_live_activity(mut v: ui.View<Msg>, th: Theme, s: FleshState,
     }
     let steps = flesh.agents.turn_steps(acts)
     let summary_txt = flesh.agents.step_summary(acts)
-    let (clean_md, saw_a2ui) = clean_live_stream_markdown(s.orch.live_stream_text)
+    let (clean_md, saw_a2ui) = clean_live_stream_markdown(stream)
 
     let feed_st = if embedded {
         v.style(ui.Style {
@@ -410,7 +458,8 @@ pub fn flesh_render_live_activity(mut v: ui.View<Msg>, th: Theme, s: FleshState,
             bg: .Some(ui.Color.with_alpha(th.bg_overlay, 0.92))
             border: .Some(if is_run { th.border_accent } else { th.border_soft })
             border_w: 1.0
-            radius: 13.0
+            // Around the Stop button in its corner
+            radius: radius_around(7.0, 6.0)
             pad: ui.Insets.all(6.0)
         })
     }
@@ -456,15 +505,9 @@ pub fn flesh_render_live_activity(mut v: ui.View<Msg>, th: Theme, s: FleshState,
             }
         }
 
-        // 4. Live shimmering active phase / "Thinking" row, unless the running step above already says it
-        if is_run && !step_is_running(steps) {
-            let phase_lbl = if !s.orch.active_phase.is_empty() {
-                s.orch.active_phase.clone()
-            } else if s.orch.is_thinking {
-                "Thinking"
-            } else {
-                "Working"
-            }
+        // 4. Live shimmering active phase / "Thinking" row with the Stop button. The preview has the bar for that.
+        if is_run && (!embedded || !step_is_running(steps)) {
+            let phase_lbl = live_phase(s)
             let phase_icon = if phase_lbl == "Thinking" {
                 "thinking"
             } else if phase_lbl == "Running command" {
@@ -478,9 +521,11 @@ pub fn flesh_render_live_activity(mut v: ui.View<Msg>, th: Theme, s: FleshState,
             } else {
                 "thinking"
             }
-            v.row("live_shimmer", ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(ACT_ROW_PAD_X, 2.0) }) { mut v =>
+            let line_pad = if embedded { ui.Insets.xy(ACT_ROW_PAD_X, 2.0) } else { ui.Insets { top: 0.0, bottom: 0.0, left: ACT_ROW_PAD_X, right: 0.0 } }
+            v.row("live_shimmer", ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: line_pad }) { mut v =>
                 flesh_activity_icon(mut v, th, "sh_ic", phase_icon, true, false)
                 render_shimmer_label(mut v, th, "sh_lbl", phase_lbl, s)
+                if !embedded && can_stop { live_stop_button(mut v, th, "Stop active run", Msg.CancelActiveRun) }
             }
         }
     }

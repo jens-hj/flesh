@@ -165,13 +165,15 @@ fn sync_state(c: DbCommand, state: std.sync.Shared<std.sync.Mutex<flesh.agents.O
             let raw = if m.private_delivery { "{}" } else { std.json.encode(m) }
             let _ = flesh.store.QueueItem.insert(flesh.store.QueueItem { id: queue.clone(), thread_id: thread.clone(), mode: m.mode.clone(), state: "claimed", message_json: raw, created_at: now })?
             let _ = flesh.store.Run.insert(flesh.store.Run { id: run.clone(), thread_id: thread.clone(), turn_id: run.clone(), queue_item_id: .Some(queue), started_at: now, harness: m.agent.clone(), model: m.model.clone(), permission_mode: m.permission_ceiling.clone() })?
-            let text = if m.private_delivery { "[Private reply]" } else { m.prompt.clone() }
+            let text = if m.private_delivery { "[Private reply]" } else { flesh.agents.message_with_quotes(m.prompt,m.citations) }
             let _ = flesh.store.Message.insert(flesh.store.Message { id: "$run/user", thread_id: thread.clone(), run_id: .Some(run.clone()), role: "user", text, meta_json: if m.private_delivery { "{}" } else { std.json.encode(m.attachments) }, agent: m.agent.clone(), model: m.model.clone(), created_at: now })?
         }
         let _ = sql"UPDATE threads SET status='running',settled_at=NULL,last_activity_at=$now WHERE id=$thread".exec()?
         out.run = run
     }
-    if c.finish is .Some(f) { end_run(thread,c.run,f,now)? }
+    if c.finish is .Some(f) {
+        if c.op=="reply" { save_reply(thread,c.run,f,now)? } else { end_run(thread,c.run,f,now)? }
+    }
     if out.event=="a2ui_delta" { out.event = "" }
     if out.event=="notify" {
         out.data = "{\"notifications\":${std.json.encode(snap.notifications)}}"
@@ -188,9 +190,20 @@ fn end_run(thread: str, run: str, f: flesh.store.RunFinish, now: i64) needs { sq
     let _ = sql"UPDATE runs SET status=${f.status},ended_at=$now,final_text=${f.final_text},activities_json=${f.activities_json},error=${f.error} WHERE id=$run AND thread_id=$thread AND status='running'".exec()?
     let _ = sql"UPDATE threads SET status=$status,last_activity_at=$now WHERE id=$thread".exec()?
     let _ = sql"DELETE FROM queue_items WHERE id=(SELECT queue_item_id FROM runs WHERE id=$run)".exec()?
-    if !f.final_text.is_empty() {
-        let _ = flesh.store.Message.insert(flesh.store.Message { id: "$run/assistant", thread_id: thread.clone(), run_id: .Some(run.clone()), role: "assistant", text: f.final_text.clone(), created_at: now })?
-    }
+    save_answer(thread,run,f.final_text,now)?
+}
+
+/// Keeps a complete reply while its run still goes on. The run and the thread stay busy.
+fn save_reply(thread: str, run: str, f: flesh.store.RunFinish, now: i64) needs { sql.Db } fails { sql.Error } {
+    let n = sql"UPDATE runs SET final_text=${f.final_text},activities_json=${f.activities_json} WHERE id=$run AND thread_id=$thread AND status='running'".exec()?
+    if n>0 { save_answer(thread,run,f.final_text,now)? }
+}
+
+fn save_answer(thread: str, run: str, text: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    if text.is_empty() { return }
+    let id = "$run/assistant"
+    if sql"UPDATE messages SET text=$text WHERE id=$id".exec()?>0 { return }
+    let _ = flesh.store.Message.insert(flesh.store.Message { id, thread_id: thread.clone(), run_id: .Some(run.clone()), role: "assistant", text: text.clone(), created_at: now })?
 }
 
 // Called once before any producers are started. Claimed rows are only ever

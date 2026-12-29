@@ -743,6 +743,7 @@
     import { createEventStream, createRefresher, createTurnWatch } from './ui-web/events.js';
     import { createAttention, createAlertTracker } from './ui-web/attention.js';
     import { createPageRefresh } from './ui-web/fresh.js';
+    import { createDrafts } from './ui-web/drafts.js';
 
     const attention = createAttention({ preferServiceWorker: !window.__fleshIpcNonce });
     window.__fleshAttention = attention;
@@ -1129,6 +1130,40 @@
       return '';
     }
 
+    /** Reads JSON from WASM, however long. The export returns the length it needs and counts as read only when it fits. */
+    let jsonBuf = { exports: null, ptr: 0, cap: 0 };
+    function readWasmJson(name, ...args) {
+      const { exports, handle } = window.__fleshWasm ?? {};
+      if (typeof exports?.[name] !== 'function') return '';
+      let need = 1 << 16;
+      for (let i = 0; i < 2; i++) {
+        if (jsonBuf.exports !== exports || jsonBuf.cap < need) {
+          if (jsonBuf.exports === exports) exports.blood_free(jsonBuf.ptr, jsonBuf.cap);
+          jsonBuf = { exports, ptr: exports.blood_alloc(need, 16) >>> 0, cap: need };
+          if (!jsonBuf.ptr) { jsonBuf = { exports: null, ptr: 0, cap: 0 }; return ''; }
+        }
+        need = exports[name](handle, ...args, jsonBuf.ptr, jsonBuf.cap) >>> 0;
+        if (need <= jsonBuf.cap) return decoder.decode(new Uint8Array(exports.memory.buffer, jsonBuf.ptr, need));
+      }
+      return '';
+    }
+    const drafts = createDrafts({
+      apiFetch,
+      read: readWasmJson,
+      push: pushJsonToWasm,
+      settled: (id, ok) => {
+        const { exports, handle } = window.__fleshWasm;
+        const where = exports.flesh_draft_settled(handle, id, ok ? 1 : 0);
+        if (where) window.__fleshRedraw?.();
+        return where;
+      },
+      field: () => document.querySelector('.flesh-md-area'),
+    });
+    window.__fleshDrafts = drafts;
+    // Only one page of this browser hears about every chat, so it tells the others
+    const draftNews = typeof BroadcastChannel === 'function' ? new BroadcastChannel('flesh-drafts') : null;
+    if (draftNews) draftNews.onmessage = e => drafts.changed(e.data.thread, e.data.d);
+
     async function refreshThreadsList() {
       try {
         const res = await apiFetch('/api/threads');
@@ -1353,8 +1388,21 @@
       }
     }
 
+    let turnsEnded = 0;
+    // The chat of a snapshot, line by line
+    const chatLog = snap => {
+      for (const line of (snap.a2ui_jsonl || '').split('\n')) {
+        if (!line.includes('"agent-console"')) continue;
+        try {
+          const data = JSON.parse(line).updateDataModel;
+          if (data?.surfaceId === 'agent-console' && Array.isArray(data.value?.agent?.logs)) return data.value.agent.logs;
+        } catch (_) { /* not a message */ }
+      }
+      return null;
+    };
     const refreshThreadState = createRefresher({
-      version: () => rpcSeq,
+      // A snapshot asked for before the turn ended would show it as running again
+      version: () => `${rpcSeq}:${turnsEnded}`,
       load: async () => {
         const tid = readActiveThreadIdFromWasm();
         const res = await apiFetch(`/api/bootstrap${tid ? `?thread=${encodeURIComponent(tid)}` : ''}`);
@@ -1367,7 +1415,10 @@
         lastWorkspaceSnapText = '';
         // Mid-turn, a full snapshot could wipe newer streamed text
         if (full || !snap.is_running) applyWorkspaceSnapshotText(JSON.stringify(snap));
-        else pushJsonToWasm('flesh_apply_queue', JSON.stringify({ queue: snap.queue, queue_paused: snap.queue_paused, is_running: snap.is_running }));
+        else {
+          const { queue, queue_paused, is_running, finishing, subagents, turn_id, waits_for, active_prompt, live_stream_text, live_activities, active_phase, is_thinking } = snap;
+          pushJsonToWasm('flesh_apply_queue', JSON.stringify({ queue, queue_paused, is_running, finishing, subagents, turn_id, waits_for, active_prompt, live_stream_text, live_activities, active_phase, is_thinking, logs: chatLog(snap) }));
+        }
       },
     });
 
@@ -1472,11 +1523,15 @@
             }).catch(() => {});
             refreshThreadsList();
             refreshThreadPrs();
+            drafts.refresh();
           },
           onEvent: ev => {
             if (!ev || remotePeerActive) return;
+            if (ev.type === 'draft_update') { drafts.changed(ev.thread_id, ev.d); return; }
             if (ev.type !== 'hello') turnWatch.touch();
             pushJsonToWasm('flesh_apply_event', JSON.stringify(ev));
+            // A state asked for before a reply came does not have it
+            if (ev.type === 'reply') turnsEnded++;
             if (ev.type === 'notify' && Array.isArray(ev.d?.notifications)) {
               syncNotificationsFromSnap({ notifications: ev.d.notifications });
             }
@@ -1489,6 +1544,7 @@
                 refreshThreadPrs(curTid);
               }
               // The event does not carry the queue, so a message that just started would still look queued
+              if (st && st !== 'running' && (!evTid || evTid === curTid)) turnsEnded++;
               if (st && (!evTid || evTid === curTid)) refreshThreadState({ full: st !== 'running' });
             }
           },
@@ -1518,7 +1574,7 @@
               refreshThreadsList();
               sseStream?.reload('unknown-thread');
             } else if (st?.state === 'live') {
-              if (!bootstrapped) refreshThreadState();
+              if (!bootstrapped) { refreshThreadState(); drafts.refresh(); }
               bootstrapped = false;
             } else if (st?.state === 'reconnecting') {
               bootstrapped = false;
@@ -1549,16 +1605,26 @@
       alertStream = createEventStream({
         apiFetch,
         keepHidden: true,
-        topics: ['notify', 'prompt_event', 'thread_update', 'components'],
+        topics: ['notify', 'prompt_event', 'thread_update', 'draft_update', 'components'],
         onSnapshot: boot => {
           if (boot?.snapshot) alertTracker.seed(boot.snapshot);
         },
         onEvent: ev => {
           if (ev.type === 'components' && !remotePeerActive) refreshComponents();
+          if (ev.type === 'draft_update') {
+            const news = { thread: ev.thread_id, d: ev.d };
+            draftNews?.postMessage(news);
+            drafts.changed(news.thread, news.d);
+            return;
+          }
           // While an extra thread is open, the main stream only carries that thread
           const here = readActiveThreadIdFromWasm();
           if (here && !remotePeerActive && ev.thread_id !== here) {
-            if (ev.type === 'thread_update') refreshThreadsList();
+            if (ev.type === 'thread_update') {
+              refreshThreadsList();
+              // Its chat may be open, and only a snapshot carries what an agent wrote
+              if (ev.d?.thread?.kind === 'agent') refreshThreadState();
+            }
             if (ev.type === 'notify') syncNotificationsFromSnap({ notifications: ev.d?.notifications });
           }
           for (const alert of alertTracker.next(ev)) {
@@ -1624,7 +1690,7 @@
       try {
         const now = Date.now();
         const wantMesh = now - lastMeshPollMs >= 3000;
-        if (wantMesh) lastMeshPollMs = now;
+        if (wantMesh) { lastMeshPollMs = now; drafts.refresh(); }
         const [wsText, meshText] = await Promise.all([
           getText('/api/workspace'),
           wantMesh ? getText('/api/mesh/status').catch(() => '') : '',
@@ -1758,10 +1824,6 @@
       clusterBusy = false;
     }
 
-    // Reused for every pop: WASM drops a message larger than the buffer, and an import of a few
-    // hundred projects does not fit in 64 KB.
-    const OUTBOUND_CAP = 1 << 20;
-    let outboundBuf = { exports: null, ptr: 0 };
 
     // A probe returns capabilities, never a workspace. Run it independently
     // of the settings queue so a slow ACP subprocess cannot block sending.
@@ -1874,19 +1936,7 @@
     async function drainOutbound() {
       const bridge = window.__fleshWasm;
       if (!bridge || syncInFlight) return;
-      if (outboundBuf.exports !== bridge.exports) {
-        outboundBuf = { exports: bridge.exports, ptr: bridge.exports.blood_alloc(OUTBOUND_CAP, 16) >>> 0 };
-      }
-      const { ptr } = outboundBuf;
-      if (!ptr) {
-        outboundBuf = { exports: null, ptr: 0 };
-        return;
-      }
-      let msg = '';
-      const len = bridge.exports.flesh_pop_outbound(bridge.handle, ptr, OUTBOUND_CAP) >>> 0;
-      if (len > 0 && len <= OUTBOUND_CAP) {
-        msg = decoder.decode(new Uint8Array(bridge.exports.memory.buffer, ptr, len));
-      }
+      const msg = readWasmJson('flesh_pop_outbound');
       if (!msg) return;
 
       syncInFlight = true;
@@ -1900,9 +1950,38 @@
       let providerEdit = false;
       let mcpEdit = false;
       let rpcEndpoint = '';
+      let sentDraft = null;
+      let sentBody = null;
+      // Tells the page what became of a message it shows already
+      const sentAnswered = error => {
+        const known = sentBody !== null && pushJsonToWasm('flesh_sent_answered', JSON.stringify({ body: sentBody, error })) === 1;
+        sentBody = null;
+        return known;
+      };
       try {
         const rpc = JSON.parse(msg);
         rpcEndpoint = rpc.endpoint || '';
+        if (/^\/api\/(agent\/prompt|agents\/message)(\?|$)/.test(rpcEndpoint)) sentBody = rpc.body_json;
+        if (rpc.sent) {
+          sentDraft = drafts.sending(rpc.sent, rpc.body_json);
+          rpc.body_json = sentDraft.body;
+        }
+        if (rpc.endpoint === '/api/feedback/auto') {
+          // Only the local checkout can work on feedback.
+          let access = '{}';
+          if (!remotePeerActive) {
+            try {
+              const res = await apiFetch(rpc.endpoint, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: rpc.body_json, signal: AbortSignal.timeout(30000),
+              });
+              if (res.ok) access = await res.text();
+            } catch { /* Leave the row hidden until the daemon confirms access. */ }
+          }
+          pushJsonToWasm('flesh_apply_feedback_access', remotePeerActive ? '{}' : access);
+          saved = true;
+          return;
+        }
         if (rpc.endpoint === '/api/providers/probe') {
           runProviderProbe(rpc);
           saved = true;
@@ -2024,9 +2103,13 @@
           signal: ctl.signal,
         });
         if (res.ok) {
+          sentDraft?.done(true);
+          sentDraft = null;
           const text = await res.text();
           saved = true;
           rpcDone();
+          const isMessage = sentBody !== null;
+          sentAnswered('');
           if (mcpEdit) {
             pushJsonToWasm('flesh_mcp_done', JSON.stringify(''));
             runGetRpc('/api/mcp/servers', 'flesh_apply_mcp_config');
@@ -2099,7 +2182,7 @@
             if (rpc.endpoint === '/api/components') { pushJsonToWasm('flesh_components_said', JSON.parse(text).text); refreshComponents(); }
             else applyWorkspaceSnapshotText(text);
             // This reply was made before the worker took the message, and may land after the event saying so
-            try { queueMayBeStale = JSON.parse(text).queue?.length > 0; } catch (_) {}
+            try { queueMayBeStale = isMessage || JSON.parse(text).queue?.length > 0; } catch (_) {}
             if (rpc.endpoint === '/api/projects/open') refreshThreadPrs();
             if (providerEdit) pushJsonToWasm('flesh_provider_done', JSON.stringify(''));
           }
@@ -2113,6 +2196,7 @@
             if (errJson?.message) detail = `${errJson.message} (${res.status})`;
             else if (errJson?.error) detail = `${errJson.error} (${res.status})`;
           } catch (_) {}
+          const shown = sentAnswered(detail.replace(/ \(\d+\)$/, ''));
           if (providerEdit) pushJsonToWasm('flesh_provider_done', JSON.stringify(detail));
           if (mcpEdit) pushJsonToWasm('flesh_mcp_done', JSON.stringify(detail));
           if (rpcEndpoint === '/api/mesh/self-update') {
@@ -2137,9 +2221,12 @@
             if (rpc.endpoint === '/api/components') pushJsonToWasm('flesh_components_said', '!' + why);
             if (rpc.endpoint === '/api/ui/templates') pushJsonToWasm('flesh_templates_failed', why);
             showToast({ id: 'tpl-' + Date.now(), seq: Date.now(), level: 'warning', title: why, body: 'Nothing was changed.' });
-          } else showToast({ id: 'rpc-' + Date.now(), seq: Date.now(), level: 'error', title: `Action failed (${rpc.endpoint})`, body: detail });
+          } else if (sentDraft && !shown) {
+            showToast({ id: 'send-' + Date.now(), seq: Date.now(), level: 'error', title: 'The message was not sent', body: `Its text is still here. ${detail}` });
+          } else if (!shown) showToast({ id: 'rpc-' + Date.now(), seq: Date.now(), level: 'error', title: `Action failed (${rpc.endpoint})`, body: detail });
         }
       } catch (err) {
+        const shown = sentAnswered('FLESH did not answer');
         if (rpcEndpoint === '/api/mesh/select') {
           bridge.exports.flesh_clear_pending_fleet_jump?.(bridge.handle);
         }
@@ -2152,8 +2239,10 @@
           pushJsonToWasm('flesh_apply_self_update_result', JSON.stringify({ ok: false, unsupported: false, message: String(err) }));
         }
         console.error('flesh-daemon RPC failed:', err);
+        if (sentDraft && !shown) showToast({ id: 'send-' + Date.now(), seq: Date.now(), level: 'error', title: 'The message was not sent', body: 'FLESH did not answer. Its text is still here.' });
       } finally {
         clearTimeout(guard);
+        sentDraft?.done(false);
         rpcDone();
         // A failed save or held settings snapshot leaves the UI out of sync; recover in both polling and SSE modes
         if (!saved) {
@@ -2186,6 +2275,7 @@
         showToast({ id: 'upload-' + Date.now(), level: 'error', title: 'Attachment exceeds 8 MB', body: file.name });
         return;
       }
+      const chat = drafts.openKey(); // the user may go to another one before the upload ends
       const name = file.name || `pasted-${Date.now()}.${(file.type || 'image/png').split('/')[1] || 'bin'}`;
       const mime = file.type || 'application/octet-stream';
       try {
@@ -2197,7 +2287,8 @@
           body: JSON.stringify({ name, mime, data_b64 }),
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
-        pushJsonToWasm('flesh_add_attachment', await res.text());
+        pushJsonToWasm('flesh_add_attachment', JSON.stringify({ ...await res.json(), chat }));
+        drafts.touch();
       } catch (err) {
         showToast({ id: 'upload-' + Date.now(), level: 'error', title: 'Attachment upload failed', body: name + ' · ' + err.message });
       }
@@ -2299,6 +2390,7 @@
       syncAttentionPrefsToWasm();
       startLiveTransport();
       startAlertStream();
+      drafts.start();
       ensureFleetPolling();
     };
     window.__fleshOnStep = () => {

@@ -1,0 +1,196 @@
+namespace flesh.agents
+
+// Says its last words and then keeps the run open, like Claude with a slow Stop hook
+const SLOW_CLAUDE: str = r#"#!/usr/bin/env python3
+import json,sys,time
+def send(x): print(json.dumps(x),flush=True)
+def event(e): send({"type":"stream_event","event":e,"parent_tool_use_id":None})
+def words(text,reason="end_turn"):
+    event({"type":"message_start"})
+    event({"type":"content_block_start","content_block":{"type":"text"}})
+    for w in text.split(" "): event({"type":"content_block_delta","delta":{"type":"text_delta","text":w+" "}})
+    event({"type":"content_block_stop"})
+    event({"type":"message_delta","delta":{"stop_reason":reason}})
+    event({"type":"message_stop"})
+def tool():
+    event({"type":"message_start"})
+    event({"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"Bash"}})
+    event({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}})
+    event({"type":"content_block_stop"})
+    event({"type":"message_delta","delta":{"stop_reason":"tool_use"}})
+    event({"type":"message_stop"})
+    send({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"file"}]}})
+for line in sys.stdin:
+    x=json.loads(line)
+    if x.get("type")=="control_request":
+        send({"type":"result","subtype":"interrupted","is_error":False})
+        continue
+    send(x)
+    ask=x["message"]["content"][-1]["text"]
+    done={"type":"result","subtype":"success","session_id":"abc","total_cost_usd":0.5,"usage":{"input_tokens":7,"output_tokens":3}}
+    tool()
+    if ask=="page": words('All done.\n{"deleteSurface":{"surfaceId":"gone"}}\nBye.')
+    else: words("All done.")
+    if ask=="hold": time.sleep(5)
+    if ask=="stop": continue
+    if ask=="carry":
+        time.sleep(0.3)
+        words("One more thing.")
+    if ask=="fail": done={"type":"result","is_error":True,"errors":["quota exceeded"]}
+    send(done)
+"#
+
+struct Watched {
+    replies: Vec<str> = []
+    at: Vec<u64> = []
+    live: Vec<str> = []
+    logs: Vec<str> = []
+    finishing: bool = false
+    busy: bool = false
+}
+
+layer WatchTurn(seen: std.sync.Shared<std.sync.Mutex<Watched>>, orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>): RunObserver needs { std.sys.Clock } {
+    fn event(_req: AgentRequest, msg: RunMsg) {
+        let now = std.sys.Clock.now()
+        match msg {
+            .HandedOver { text, .. } => {
+                let (logs,finishing,busy) = std.sync.Shared.with_mutex(orch, { o => (o.logs.clone(), o.finishing && o.live_stream_text.is_empty() && o.live_activities.is_empty(), o.is_running) })
+                std.sync.Shared.with_mutex(seen, { mut w =>
+                    w.replies.push(text.clone())
+                    w.at.push(now)
+                    w.logs = logs
+                    w.finishing = finishing
+                    w.busy = busy
+                })
+            }
+            .Frame { text, .. } => std.sync.Shared.with_mutex(seen, { mut w => if !w.replies.is_empty() { w.live.push(text.trim()) } })
+            _ => {}
+        }
+    }
+    fn cancelled(req: AgentRequest) -> bool { req.prompt == "stop" && std.sync.Shared.with_mutex(seen, { w => !w.replies.is_empty() }) }
+}
+
+/// One turn of the main chat with `ask`, up to the end of the run. Returns what the observer saw, the result and how long the run
+/// went on after the first reply was in the chat.
+fn slow_turn(ask: str, state: std.sync.Shared<std.sync.Mutex<Orchestrator>>, seen: std.sync.Shared<std.sync.Mutex<Watched>>) -> (Watched, AgentRunResult, u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, RunObserver, SessionCache } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("handover")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let script = "${dir.path()}/agent"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(script), .ReadWriteCreateNew, 448u32)?
+    let saved = (try std.sys.Fs.write_all(fd, SLOW_CLAUDE)).is_ok()
+    std.sys.Fs.close(move fd)?
+    assert saved
+    std.sync.Shared.with_mutex(seen, { mut w => w = Watched {} })
+    let project = std.sync.Shared.with_mutex(state, { mut o =>
+        o.is_running = true
+        o.active_job_project_id = o.projects[0].id.clone()
+        o.projects[0].id.clone()
+    })
+    let req = AgentRequest { kind: .Claude, provider_id: "claude", project_id: project.clone(), thread_id: "main/$project", run_id: "r1", cwd: dir.path(),
+        binary_command: script, prompt: ask.clone(), run_token: "unit-run-private", timeout_ms: 20000 }
+    let res = run_streaming_turn(req, [("PATH", "/run/current-system/sw/bin:/usr/bin:/bin")], state, "", { => false })
+    let end = std.sys.Clock.now()
+    let w = std.sync.Shared.with_mutex(seen, { s => s.clone() })
+    let after = if w.at.is_empty() { 0u64 } else { (end - w.at[0]) / 1000000 }
+    std.sync.Shared.with_mutex(state, { mut o => orchestrator_finish_job(mut o, QueuedMessage { id: 1, project_id: project.clone(), agent: "claude", prompt: ask.clone() }, res) })
+    (w, res, after)
+}
+
+fn count_line(logs: Vec<str>, line: str) -> u64 { logs.filter { l => l.trim() == line }.len() }
+
+@timeout(ms: 60000)
+test "a complete reply is in the chat before the run ends, once and in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, AgentRunner.Stub, SessionCache.Off } {
+        if std.os.windows() { return }
+        let state = std.sync.Shared.new_mutex(orchestrator_new(["/demo"]))
+        defer std.sync.Shared.release_mutex(move state)
+        let seen = std.sync.Shared.new_mutex(Watched {})
+        defer std.sync.Shared.release_mutex(move seen)
+        provide { WatchTurn(seen, state) } {
+            // The harness says nothing for 5 s after its last message
+            let (w, res, after) = slow_turn("hold", state, seen)?
+            assert res.ok && w.replies.len() == 1 && after >= 4500
+            assert w.finishing && w.busy && count_line(w.logs, "All done.") == 1
+            assert w.live.all { t => t.is_empty() }
+            let o = std.sync.Shared.with_mutex(state, { s => s.clone() })
+            assert count_line(o.logs, "All done.") == 1 && count_line(o.logs, "[Claude Code] Claude finished") == 1
+            assert o.logs.filter { l => l.starts_with("[work] ") }.len() == 1
+            assert !o.is_running && !o.finishing && o.live_stream_text.is_empty()
+            assert o.chat_history.len() == 2 && o.chat_history[1].text == "All done."
+            assert o.harness_sessions.len() == 1 && o.usage.providers.any { p => p.provider == "claude" }
+            assert res.work.contains("command") && res.rest_work.is_empty() && res.session_id == "abc"
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a run that goes on after its reply adds a new part, and a late error still counts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, AgentRunner.Stub, SessionCache.Off } {
+        if std.os.windows() { return }
+        let state = std.sync.Shared.new_mutex(orchestrator_new(["/demo"]))
+        defer std.sync.Shared.release_mutex(move state)
+        let seen = std.sync.Shared.new_mutex(Watched {})
+        defer std.sync.Shared.release_mutex(move seen)
+        provide { WatchTurn(seen, state) } {
+            let (w, res, _) = slow_turn("carry", state, seen)?
+            assert res.ok && w.replies.len() == 2 && !w.live.any { t => t.contains("All done.") }
+            let o = std.sync.Shared.with_mutex(state, { s => s.clone() })
+            assert count_line(o.logs, "All done.") == 1 && count_line(o.logs, "One more thing.") == 1
+            assert std.text.join(o.logs, "\n").split("One more thing.")[0].contains("All done.")
+            assert o.chat_history.len() == 2 && o.chat_history[1].text.contains("All done.") && o.chat_history[1].text.contains("One more thing.")
+
+            let (_, failed, _) = slow_turn("fail", state, seen)?
+            let p = std.sync.Shared.with_mutex(state, { s => s.clone() })
+            assert !failed.ok && count_line(p.logs, "All done.") == 2 && count_line(p.logs, "[Claude Code] Claude failed: quota exceeded") == 1
+            assert count_line(p.logs, "stderr: quota exceeded") == 0 && !p.is_running
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a stop after the reply cuts nothing off, and workspace changes are applied once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, AgentRunner.Stub, SessionCache.Off } {
+        if std.os.windows() { return }
+        let state = std.sync.Shared.new_mutex(orchestrator_new(["/demo"]))
+        defer std.sync.Shared.release_mutex(move state)
+        let seen = std.sync.Shared.new_mutex(Watched {})
+        defer std.sync.Shared.release_mutex(move seen)
+        provide { WatchTurn(seen, state) } {
+            let (w, res, _) = slow_turn("stop", state, seen)?
+            assert w.replies.len() == 1 && !res.interrupted && res.ok && res.stopped_late
+            let o = std.sync.Shared.with_mutex(state, { s => s.clone() })
+            assert count_line(o.logs, "All done.") == 1 && !o.logs.any { l => l.contains("nterrupted") }
+            assert o.chat_history.len() == 2 && !o.is_running
+
+            let (_, page, _) = slow_turn("page", state, seen)?
+            assert page.extracted_a2ui.len() == 1
+            let p = std.sync.Shared.with_mutex(state, { s => s.clone() })
+            assert count_line(p.logs, "Bye.") == 1 && !p.logs.any { l => l.contains("deleteSurface") }
+        }
+    }
+}
+
+fn ends_reply(stop: str, parent: str, open: bool) -> bool {
+    let p = stream_parser_new(.Claude)
+    if open { stream_parser_feed_line(mut p, r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t","name":"Task"}}}"#) }
+    stream_parser_feed_line(mut p, r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}}"#)
+    stream_parser_feed_line(mut p, "{\"type\":\"stream_event\",\"parent_tool_use_id\":$parent,\"event\":{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$stop\"}}}")
+    p.reply_done
+}
+
+test "only the last message of the agent itself ends a reply" {
+    assert ends_reply("end_turn", "null", false)
+    assert !ends_reply("tool_use", "null", false) && !ends_reply("max_tokens", "null", false)
+    assert !ends_reply("end_turn", "\"task-1\"", false) && !ends_reply("end_turn", "null", true)
+
+    let codex = stream_parser_new(.Codex)
+    stream_parser_feed_line(mut codex, r#"{"type":"item.completed","item":{"id":"i","type":"agent_message","text":"Hi"}}"#)
+    assert !codex.reply_done
+    stream_parser_feed_line(mut codex, r#"{"type":"turn.completed","usage":{"input_tokens":1}}"#)
+    assert codex.reply_done
+    let agy = stream_parser_new(.Antigravity)
+    stream_parser_feed_line(mut agy, r#"{"event":"result","result":{"response":"Hi"}}"#)
+    assert agy.reply_done
+    assert shown_len("héllo", "hé") == 3 && shown_len("hé", "hè") == 1 && shown_len("", "x") == 0
+}

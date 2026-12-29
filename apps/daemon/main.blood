@@ -589,6 +589,10 @@ pub fn apply_single_setting_field(
             dst.no_gore = src.no_gore
             true
         }
+        "show_event_logs" => {
+            dst.show_event_logs = src.show_event_logs
+            true
+        }
         _ => false
     }
 }
@@ -812,10 +816,11 @@ pub fn run_one_subagent_job(
     })
     let .Some((sub_id, sub_req, sub_gen)) = move sub_picked else { return false }
     sub_req.thread_id = sub_id.clone()
-    let prompt = std.sync.Shared.with_mutex(state,{ o =>
-        if flesh.agents.find_agent_idx(o.subagents,sub_id) is .Some(i) { o.subagents[i].active_prompt.clone() } else { "" }
+    let empty: Vec<flesh.agents.CitationRef> = []
+    let (prompt,citations) = std.sync.Shared.with_mutex(state,{ o =>
+        if flesh.agents.find_agent_idx(o.subagents,sub_id) is .Some(i) { (o.subagents[i].active_prompt.clone(),o.subagents[i].active_quotes.clone()) } else { ("",empty.clone()) }
     })
-    let job = flesh.agents.QueuedMessage { id: 0, prompt, agent: sub_req.provider_id.clone(), model: sub_req.model.clone(), permission_ceiling: sub_req.permission_mode.clone() }
+    let job = flesh.agents.QueuedMessage { id: 0, prompt, citations, agent: sub_req.provider_id.clone(), model: sub_req.model.clone(), permission_ceiling: sub_req.permission_mode.clone() }
     let start = Store.call(DbCommand { op: "start", thread: sub_id.clone(), event: "thread_update", job: .Some(job) })
     sub_req.run_id = start.run
     let sub_res = if start.status==200 && start_run(state, mut sub_req) {
@@ -835,7 +840,7 @@ pub fn run_one_subagent_job(
 fn run_finish(res: flesh.agents.AgentRunResult) -> flesh.store.RunFinish {
     flesh.store.RunFinish {
         status: if res.interrupted { "canceled" } else if res.ok { "ok" } else { "failed" },
-        final_text: if res.stdout.is_empty() { res.summary.clone() } else { res.stdout.clone() },
+        final_text: if res.interrupted { res.stdout.clone() } else { flesh.agents.run_reply(res) },
         activities_json: if res.work.is_empty() { "[]" } else { res.work.clone() },
         error: if res.ok { "" } else { res.summary.clone() }, ended_at: 0
     }
@@ -1006,7 +1011,10 @@ fn serve() -> u8 needs { pty.PtySys, std.os.Libc, std.tasks.Tasks, std.sys.Signa
         defer std.sync.Shared.release_mutex(move cursor)
         let shared = std.sync.Shared.new_mutex(flesh.agents.Orchestrator { projects: [] })
         defer std.sync.Shared.release_mutex(move shared)
-        scope {
+        let bell = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move bell)
+        provide { Nudged(bell) } { scope {
+            let nudging = fork { nudge_loop(cursor,bell) }
             let owner = fork {
                 try {
                     serve_store(home_dir,export_dir,shared,inbox,ready,cursor)?
@@ -1034,8 +1042,11 @@ fn serve() -> u8 needs { pty.PtySys, std.os.Libc, std.tasks.Tasks, std.sys.Signa
                 }
             }
             std.sync.Channel.close(inbox)
-            if owner.join_ok() { status } else { 1u8 }
-        }
+            let stored = owner.join_ok()
+            std.sync.Channel.close(bell)
+            nudging.join_ok()
+            if stored { status } else { 1u8 }
+        } }
     }
 }
 

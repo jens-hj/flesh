@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // node scripts/test-redraws.mjs [surface.wasm]  (Firefox, no daemon or accounts)
 // Exercise the actual browser host, including the frame scheduler and Canvas2D text.
-import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { readFileSync, mkdtempSync } from 'node:fs'
+import { guard } from './guard.mjs'
 import { tmpdir } from 'node:os'
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
@@ -194,8 +195,8 @@ const server = createServer(async (req, res) => {
 })
 server.listen(0, '127.0.0.1')
 await once(server, 'listening')
-const profile = mkdtempSync(tmpdir() + '/flesh-redraw-')
-const ff = spawn('firefox', ['--headless', '--no-remote', '--profile', profile, 'http://127.0.0.1:' + server.address().port], { stdio: 'ignore' })
+const profile = mkdtempSync(tmpdir() + '/flesh-redraw-'), end = guard(profile)
+const ff = spawn('firefox', ['--headless', '--no-remote', '--profile', profile, 'http://127.0.0.1:' + server.address().port], { stdio: 'ignore', env: { ...process.env, FLESH_TEST_DIR: profile } })
 const closed = once(ff, 'close')
 const timeout = setTimeout(() => result.reject(Error('Timed out waiting for Firefox')), 30000)
 try {
@@ -207,8 +208,6 @@ try {
   assert.equal(report.still, 0)
 } finally {
   clearTimeout(timeout)
-  ff.kill()
-  await closed
+  await end()
   server.close()
-  rmSync(profile, { recursive: true, force: true })
 }

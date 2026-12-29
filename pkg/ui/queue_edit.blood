@@ -3,14 +3,6 @@ namespace flesh.ui
 // Changing a message that still waits in a queue. The text moves into the composer, which has room for several
 // lines, attachments and quotes; what was being typed there comes back afterwards.
 
-/// What the composer holds.
-@derive(Eq)
-pub struct ComposerDraft {
-    pub text: str = ""
-    pub attachments: Vec<flesh.agents.AttachmentRef> = []
-    pub citations: Vec<flesh.agents.CitationRef> = []
-}
-
 @derive(Eq)
 pub struct QueueEdit {
     /// 0 while nothing is being changed
@@ -21,22 +13,25 @@ pub struct QueueEdit {
     /// Where to send the new text, with the thread
     pub endpoint: str = ""
     /// The message as it was
-    pub before: ComposerDraft = ComposerDraft {}
+    pub before: flesh.agents.ComposerDraft = flesh.agents.ComposerDraft {}
     /// What the composer held when editing started
-    pub draft: ComposerDraft = ComposerDraft {}
+    pub draft: flesh.agents.ComposerDraft = flesh.agents.ComposerDraft {}
 }
 
-fn composer_take(s: FleshState) -> ComposerDraft {
-    ComposerDraft { text: prompt_current_text(s), attachments: s.pending_attachments.clone(), citations: s.pending_citations.clone() }
+pub fn composer_take(s: FleshState) -> flesh.agents.ComposerDraft {
+    flesh.agents.ComposerDraft { text: prompt_current_text(s), attachments: s.pending_attachments.clone(), citations: s.pending_citations.clone() }
 }
 
-fn composer_put(mut s: FleshState, d: ComposerDraft) {
+fn composer_put(mut s: FleshState, d: flesh.agents.ComposerDraft) {
     prompt_set_programmatic(mut s, d.text)
     s.pending_attachments = d.attachments.clone()
     s.pending_citations = d.citations.clone()
+    s.dropped_quotes = []
+    s.quote_seq = 0u64
 }
 
-fn draft_is_empty(d: ComposerDraft) -> bool { d.text.trim().is_empty() && d.attachments.is_empty() && d.citations.is_empty() }
+/// Empties the composer after its message was sent.
+pub fn composer_clear(mut s: FleshState) { composer_put(mut s, flesh.agents.ComposerDraft {}) }
 
 /// True when the person at this page typed the message. On another machine's chat they are known by this machine.
 pub fn queue_may_edit(s: FleshState, typed_by: str) -> bool {
@@ -47,17 +42,17 @@ pub fn queue_may_edit(s: FleshState, typed_by: str) -> bool {
 
 pub fn queue_edit_start(mut s: FleshState, id: u64, target: str) {
     if s.queue_edit.id != 0u64 { queue_edit_stop(mut s) }
-    let found: Option<ComposerDraft> = .None
+    let found: Option<flesh.agents.ComposerDraft> = .None
     if target.is_empty() {
         for m in s.orch.message_queue {
             if m.id == id && queue_may_edit(s, m.typed_by) {
-                found = .Some(ComposerDraft { text: m.prompt.clone(), attachments: m.attachments.clone(), citations: m.citations.clone() })
+                found = .Some(flesh.agents.ComposerDraft { text: m.prompt.clone(), attachments: m.attachments.clone(), citations: m.citations.clone() })
             }
         }
     } else if flesh.agents.find_agent_idx(s.orch.subagents, target) is .Some(ai) {
         for m in s.orch.subagents[ai].message_queue {
             if m.id == id && queue_may_edit(s, m.typed_by) {
-                found = .Some(ComposerDraft { text: flesh.agents.strip_msg_sender_prefix(m.body) })
+                found = .Some(flesh.agents.ComposerDraft { text: flesh.agents.strip_msg_sender_prefix(m.body), citations: m.citations.clone() })
             }
         }
     }
@@ -89,7 +84,7 @@ pub fn queue_edit_submit(mut s: FleshState, msg: Msg) -> (bool, Option<RemoteRpc
     if s.queue_edit.id == 0u64 || !(msg is Msg.SubmitSteer || msg is Msg.SubmitQueue) { return (false, .None) }
     let e = s.queue_edit.clone()
     let now = composer_take(s)
-    if draft_is_empty(now) {
+    if flesh.agents.draft_is_empty(now) {
         s.status_banner = "Write something, or remove the message from the queue"
         return (true, .None)
     }
@@ -113,20 +108,16 @@ pub fn queue_edit_submit(mut s: FleshState, msg: Msg) -> (bool, Option<RemoteRpc
 }
 
 /// Puts text that could not be saved back into the composer, in front of what is there by now.
-fn queue_edit_keep(mut s: FleshState, text: ComposerDraft, rest: ComposerDraft, why: str) {
-    let all = text.clone()
-    if !rest.text.trim().is_empty() { all.text = "${text.text.trim()}\n\n${rest.text}" }
-    for a in rest.attachments { if !(all.attachments.any { x => x.id == a.id }) { all.attachments.push(a.clone()) } }
-    for c in rest.citations { if !(all.citations.any { x => x.id == c.id }) { all.citations.push(c.clone()) } }
-    composer_put(mut s, all)
+fn queue_edit_keep(mut s: FleshState, text: flesh.agents.ComposerDraft, rest: flesh.agents.ComposerDraft, why: str) {
+    composer_put(mut s, flesh.agents.drafts_join(text, rest))
     s.status_banner = why.clone()
 }
 
 /// The daemon refused the change, most likely because the message had just been sent.
 pub fn queue_edit_failed(mut s: FleshState, reason: str) {
     let sent = s.queue_edit_sent.clone()
-    s.queue_edit_sent = ComposerDraft {}
-    if draft_is_empty(sent) { return }
+    s.queue_edit_sent = flesh.agents.ComposerDraft {}
+    if flesh.agents.draft_is_empty(sent) { return }
     let now = composer_take(s)
     queue_edit_keep(mut s, sent, now, "$reason. Your text is in the input box")
 }
@@ -174,7 +165,7 @@ pub struct ResumePoint {
 
 /// The open chat as JSON, or "" while something typed or half finished on this page would be lost by loading it again.
 pub fn resume_point(s: FleshState) -> str {
-    if !draft_is_empty(composer_take(s)) || s.queue_edit.id != 0u64 || !s.prompt_q_other_field.value.is_empty() || !s.prompt_q_selections.is_empty()
+    if !flesh.agents.draft_is_empty(composer_take(s)) || s.queue_edit.id != 0u64 || !s.prompt_q_other_field.value.is_empty() || !s.prompt_q_selections.is_empty()
         || s.show_settings || s.show_goal_editor || s.edit_mode || s.show_feedback || s.show_fleet || s.show_usage || !s.active_subagent_id.is_empty() || (s.raw_chat_mode && !s.chat_pinned_bottom) { return "" }
     std.json.encode(ResumePoint { project_id: flesh.agents.orchestrator_active_profile(s.orch).id, thread_id: active_thread_id(s), raw_chat: s.raw_chat_mode })
 }

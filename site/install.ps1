@@ -911,11 +911,11 @@ $fleshInstall = {
         } else {
             Remove-FleshPath 'program files' $binDir
         }
-        foreach ($name in @('lib', 'web', 'fonts', 'icon.svg', '.version')) {
+        foreach ($name in @('lib', 'web', 'fonts', 'icon.svg', '.version', '.version.pending')) {
             Remove-FleshPath 'program files' (Join-Path $full $name)
         }
         if ($isCustom) {
-            foreach ($name in @('bin', 'lib', 'web', 'fonts', 'icon.svg', '.version')) {
+            foreach ($name in @('bin', 'lib', 'web', 'fonts', 'icon.svg', '.version', '.version.pending')) {
                 Remove-FleshPath 'program files' (Join-Path $dataHome $name)
             }
         }
@@ -1011,7 +1011,9 @@ $fleshInstall = {
     $found = @($parts | Where-Object { Test-Path -LiteralPath $_.Path })
     $isPartial = $found.Count -gt 0 -and $found.Count -lt $parts.Count
     $installedVer = ''
-    if (Test-Path -LiteralPath $versionFile) {
+    if (Test-Path -LiteralPath "$versionFile.pending") {
+        $installedVer = [IO.File]::ReadAllText("$versionFile.pending").Trim()
+    } elseif (Test-Path -LiteralPath $versionFile) {
         $installedVer = [IO.File]::ReadAllText($versionFile).Trim() -replace '^v', ''
     }
 
@@ -1089,7 +1091,7 @@ $fleshInstall = {
         } else {
             Write-Item 'INSTALL' "user PATH entry: $binDir"
         }
-        Write-Would "flesh daemon start (port $portNumber), then wait for GET $daemonUrl/api/health"
+        Write-Would "flesh daemon start (port $portNumber), then wait for $daemonUrl/api/health to report daemon_version=$ver"
         Write-Item 'SKIPPED' 'Tailscale Serve: the Windows installer only prints the command'
         if ($pair) {
             Write-Would "POST $daemonUrl/api/mesh/join"
@@ -1242,7 +1244,7 @@ $fleshInstall = {
         # flesh.ps1 goes in lib\, not bin\: PowerShell prefers a .ps1 on PATH over a .cmd, and the default
         # execution policy would then block `flesh`. flesh.cmd runs it with a per-process bypass instead.
         Copy-Item -LiteralPath (Join-Path $extract 'bin\flesh.ps1') -Destination $cli -Force
-        [IO.File]::WriteAllText($versionFile, "$ver`n")
+        [IO.File]::WriteAllText("$versionFile.pending", "$ver`n")
         # Before the daemon first starts, so the app and the flesh command open in Business mode too.
         if ($presetBusiness -and -not (Test-Path -LiteralPath $settingsFile)) {
             [IO.File]::WriteAllText($settingsFile, "{`"no_gore`":true}`n")
@@ -1280,9 +1282,19 @@ $fleshInstall = {
     }
 
     Write-Step (Select-Gore 'Waking the heart (flesh-daemon)...' 'Starting flesh-daemon...')
-    $online = Invoke-FleshCli @('daemon', 'start')
-    if ($online) { Write-Good "flesh-daemon online at $daemonUrl$(Select-Gore ' and beating' '')" }
-    if (-not $online) { Write-Warn "flesh-daemon is not responding at $daemonUrl - check $(Join-Path $cacheDir 'daemon.log')" }
+    $deadline = (Get-Date).AddSeconds(15)
+    $started = Invoke-FleshCli @('daemon', 'start')
+    do {
+        try {
+            $health = Invoke-RestMethod -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 1 -Uri "$daemonUrl/api/health"
+        } catch { $health = $null }
+        $online = $started -and $health.daemon_version -ceq $ver -and $health.ok -ne $false
+        if ($online -or -not $started) { break }
+        Start-Sleep -Milliseconds 250
+    } while ((Get-Date) -lt $deadline)
+    if (-not $online) { throw "FLESH $tag is installed but not running. Run: flesh daemon restart" }
+    Move-Item -LiteralPath "$versionFile.pending" -Destination $versionFile -Force
+    Write-Good "flesh-daemon $tag online at $daemonUrl$(Select-Gore ' and beating' '')"
 
     if ($pair) {
         Write-Step "$(Select-Gore 'Suturing into' 'Joining') FLESH Ed25519 mesh cluster..."

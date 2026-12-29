@@ -4,6 +4,9 @@ fn test_auth() -> OwnerAuth {
     OwnerAuth { port: 8787u16, endpoint: "https://box.ts.net:8787", token: "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef" }
 }
 
+@derive(std.Json)
+struct BootView { snapshot: flesh.agents.WorkspaceSnapshot }
+
 test "daemon routes workspace, model switch, settings, skills, and cryptographic mesh pairing via loopback" {
     provide {
         std.sys.MemFs,
@@ -138,13 +141,13 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
             // Steering MUST bump cancel_gen to abort the active run
             assert std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) }) == gen_before + 1u64
 
-            // Promote queued follow-up to front & remove urgent steer
+            // "Steer now" goes behind the message that is on its way already. Then remove that one
             let q_id = snap_s.queue[1].id
             let s_id = snap_s.queue[0].id
             let prom_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/agent/queue/promote").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.QueueItemReq { id: q_id }))?
             assert prom_resp.status == 200u16
             let snap_p = prom_resp.json<flesh.agents.WorkspaceSnapshot>()?
-            assert snap_p.queue[0].id == q_id
+            assert snap_p.queue[0].id == s_id && snap_p.queue[1].id == q_id && snap_p.queue[1].mode == "steer"
 
             let rem_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/agent/queue/remove").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.QueueItemReq { id: s_id }))?
             assert rem_resp.status == 200u16
@@ -345,6 +348,8 @@ test "single setting field sync and per-project settings override" {
     assert dst.ui_scale_pct == 125u64
     assert dst.body_font == "ibm-plex-sans"
     assert dst.permission_mode == "plan"
+    src.show_event_logs = true
+    assert !dst.show_event_logs && apply_single_setting_field(mut dst, src, "show_event_logs") && dst.show_event_logs
     assert !apply_single_setting_field(mut dst, src, "nonexistent_field")
 
     // 2. Per-project settings override + /api/mesh/settings/all + /api/mesh/settings/sync-field
@@ -894,7 +899,7 @@ test "run MCP grants bind identity project and permissions and support persisten
         let o = flesh.agents.orchestrator_new_with_home(["/first", "/second"], "/h")
         o.daemon_url = "http://127.0.0.1:9881"
         o.settings.permission_mode = "full-access"
-        let .Ok(parent) = flesh.agents.orchestrator_spawn_agent(mut o, flesh.agents.SpawnAgentReq { task: "parent", permission_mode: "auto" }) else { assert false }
+        let .Ok(parent) = flesh.agents.orchestrator_spawn_for_provider(mut o, flesh.agents.SpawnAgentReq { task: "parent", harness: "codex", permission_mode: "auto" }, "claude") else { assert false }
         let .Some((_, req, _)) = flesh.agents.orchestrator_begin_next_subagent_job(mut o, o.daemon_url.clone()) else { assert false }
         let token = flesh.mesh.Crypto.random_hex(32u64)
         let now = flesh.mesh.Crypto.now_unix_sec()
@@ -970,6 +975,8 @@ test "run MCP grants bind identity project and permissions and support persisten
             assert http.Call.execute(run_tool(token, "flesh_message_agent", steer)?)?.text()?.contains("workspace")
             let qid = std.sync.Shared.with_mutex(state, { o =>
                 assert o.message_queue[0].project_id == "first" && o.message_queue[0].prev_prompt.is_empty()
+                assert o.message_queue[0].agent == "claude" && o.subagents[0].harness == "codex"
+                assert o.message_queue[0].permission_ceiling == "auto"
                 o.message_queue[0].id
             })
             let force = r#"{"target":"@workspace","ids":[ID]}"#.replace("ID", "$qid")
@@ -1168,7 +1175,14 @@ test "store actor commits thread CRUD, forks, cursors, idempotency, events and r
                 let started = Store.call(DbCommand { op: "start", thread: "main/demo", job: .Some(flesh.agents.QueuedMessage { id: 1, agent: "claude", prompt: "seed" }) })
                 assert !started.run.is_empty()
                 assert Store.call(DbCommand { op: "lock", thread: created.thread.clone() }).status==409
+                // A complete reply is saved while its run goes on, so it survives a restart, and the end of the run adds no second copy
+                let quick = Store.call(DbCommand { op: "reply", event: "a2ui_delta", run: started.run.clone(), thread: "main/demo", finish: .Some(flesh.store.RunFinish { status: "running", final_text: "ans", ended_at: 0 }) })
+                assert quick.status==200 && quick.event.is_empty()
+                let early = Store.call(DbCommand { route: ROUTE_MESSAGES, args: flesh.a2ui.parse_json_val(r#"{"thread_id":"main/demo"}"#)? }).json
+                assert early.split("\"ans\"").len()==2 && Store.call(DbCommand { op: "busy" }).json=="1"
                 let done = Store.call(DbCommand { op: "finish", run: started.run, thread: "main/demo", finish: .Some(flesh.store.RunFinish { status: "ok", final_text: "answer", ended_at: 1 }) })
+                let late = Store.call(DbCommand { route: ROUTE_MESSAGES, args: flesh.a2ui.parse_json_val(r#"{"thread_id":"main/demo"}"#)? }).json
+                assert late.split("\"answer\"").len()==2 && !late.contains("\"ans\"") && Store.call(DbCommand { op: "busy" }).json=="0"
                 assert done.status==200
                 let child = Store.call(DbCommand { route: ROUTE_THREAD_FORK, args: flesh.a2ui.parse_json_val(r#"{"from_thread_id":"main/demo"}"#)? })
                 let query = flesh.a2ui.json_obj_set(.Obj([]),"thread_id",.Str(child.thread))
@@ -1225,6 +1239,27 @@ test "store actor commits thread CRUD, forks, cursors, idempotency, events and r
                 let page_two = Store.call(DbCommand { route: ROUTE_BOOTSTRAP, args: flesh.a2ui.json_obj_set(.Obj([]),"thread",.Str(second.thread)) })
                 for part in ["turn one","turn two","answer two","Worked for 3s","agent-console","HtmlFrame"] { assert page_two.json.contains(part) }
                 assert !page_two.json.contains("main chat canary") && !page_two.json.contains("\\\"workspace\\\"")
+                // A turn that was cut short before it wrote anything keeps its steps
+                assert Store.call(DbCommand { route: ROUTE_PROMPT, args: flesh.a2ui.parse_json_val("{\"thread_id\":${std.json.encode(saved.thread)},\"prompt\":\"turn cut\"}")? }).status==200
+                let cut = Store.call(DbCommand { op: "claim" })
+                assert Store.call(DbCommand { op: "complete", thread: cut.thread.clone(), run: cut.run, finish: .Some(flesh.store.RunFinish { status: "interrupted", activities_json: "[work] Worked for 4s", ended_at: 1 }) }).status==200
+                let page_cut = Store.call(DbCommand { route: ROUTE_BOOTSTRAP, args: flesh.a2ui.json_obj_set(.Obj([]),"thread",.Str(cut.thread)) }).json
+                assert page_cut.find("turn cut")? < page_cut.find("Worked for 4s")?
+                // Quick steering messages keep their order, start one turn together and stay messages of their own
+                for (text,mode) in [("waits","queue"),("steer A","steer"),("steer B","steer")] {
+                    assert Store.call(DbCommand { route: ROUTE_PROMPT, args: flesh.a2ui.parse_json_val("{\"thread_id\":${std.json.encode(saved.thread)},\"prompt\":\"$text\",\"mode\":\"$mode\"}")? }).status==200
+                }
+                let here = flesh.a2ui.json_obj_set(.Obj([]),"thread",.Str(saved.thread.clone()))
+                let before = std.json.decode<BootView>(Store.call(DbCommand { route: ROUTE_BOOTSTRAP, args: here.clone() }).json)?.snapshot
+                assert before.queue.map { m => m.prompt.clone() } == ["steer A","steer B","waits"] && !before.queue_paused
+                let joined = Store.call(DbCommand { op: "claim" })
+                let .Some(both) = joined.work else { assert false }
+                assert both.job.prompt=="steer A\n\nsteer B"
+                let after = std.json.decode<BootView>(Store.call(DbCommand { route: ROUTE_BOOTSTRAP, args: here.clone() }).json)?.snapshot
+                assert after.queue.map { m => m.prompt.clone() } == ["waits"] && after.turn_id>before.turn_id
+                for text in ["steer A","steer B"] { assert after.a2ui_jsonl.contains("] $text\"") }
+                assert Store.call(DbCommand { op: "complete", thread: joined.thread.clone(), run: joined.run, finish: .Some(flesh.store.RunFinish { status: "ok", final_text: "both", ended_at: 1 }) }).status==200
+                assert Store.call(DbCommand { route: ROUTE_CANCEL, args: flesh.a2ui.json_obj_set(.Obj([]),"thread_id",.Str(saved.thread.clone())) }).status==200
                 // The queue buttons of an extra thread change its own queue and leave the main chat's alone
                 let tid = saved.thread.clone()
                 let _ = std.sync.Shared.with_mutex(state,{ mut o => o.message_queue.push(flesh.agents.QueuedMessage { id: 1, agent: "claude", prompt: "main canary", typed_by: "owner" }) })
@@ -1665,5 +1700,29 @@ test "MCP server tools respect plan, await approval, apply once and keep credent
         let _ = server_tool(state,caller,"flesh_mcp_servers_read",args,"4")
         assert flesh.agents.effective_mcp_servers("/h","first","claude",[]).len()==1
         assert flesh.agents.effective_mcp_servers("/h","other","claude",[]).is_empty()
+    }
+}
+
+@timeout(ms: 20000)
+test "a nudge follows every burst of events on the open streams" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.Memory(.{}) } {
+        let cursor = std.sync.Shared.new_mutex(CursorState {})
+        defer std.sync.Shared.release_mutex(move cursor)
+        let bell = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move bell)
+        let conn = http.ConnId { slot: 1, gen: 1 }
+        std.sync.Shared.with_mutex(cursor,{ mut h => h.clients.push(Subscription { conn, peer: "", thread: "", topics: "" }) })
+        provide { Nudged(bell) } { scope {
+            let nudging = fork { nudge_loop(cursor,bell) }
+            assert http.SseHub.subscribe(conn,"all")
+            for i in 0..3 { assert http.SseHub.publish("all",http.SseFrame { event: "stream_delta", data: "$i" })==1 }
+            std.sys.Clock.sleep(std.time.millis(300))
+            let sent = http.SseHub.drain_pending()
+            assert sent.len()==4 && sent[2].frame.data=="2" && sent[3].frame.event=="nudge" && sent[3].frame.data.is_empty()
+            std.sys.Clock.sleep(std.time.millis(100))
+            assert http.SseHub.drain_pending().is_empty()
+            std.sync.Channel.close(bell)
+            nudging.join_ok()
+        } }
     }
 }
