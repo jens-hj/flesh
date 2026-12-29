@@ -266,8 +266,11 @@ export function createAlertTracker() {
       if (!thread || (thread.kind && thread.kind !== 'main')) return []
       if (thread.status !== 'idle' && thread.status !== 'failed') return []
       const failed = thread.status === 'failed'
+      // The reply is there to read, but the thread is done only when its agents are
+      const n = (thread.agents_working ?? 0) + (thread.agents_queued ?? 0) + (thread.agents_waiting_for_user ?? 0)
+      const more = n ? `, ${n} ${n === 1 ? 'agent is' : 'agents are'} not done yet` : ''
       return [{
-        kind: failed ? 'failed' : 'done', title: thread.title || 'FLESH', body: failed ? 'Run failed' : 'Run finished',
+        kind: failed ? 'failed' : 'done', title: thread.title || 'FLESH', body: (failed ? 'Run failed' : n ? 'New reply' : 'Run finished') + more,
         tag: `run:${ev.thread_id}`, level: failed ? 'error' : 'success',
       }]
     },

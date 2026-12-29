@@ -62,6 +62,10 @@ pub struct AgentNode {
     pub worker_busy: bool = false
     /// The main chat does not hear about its results
     pub no_report: bool = false
+    /// When the current turn began, in Unix seconds
+    pub started_unix: u64 = 0
+    /// For an agent on another machine: what the agents it started there are doing
+    pub below: WorkBelow = WorkBelow {}
 }
 
 @derive(std.Json, Eq)
@@ -252,9 +256,9 @@ pub fn thread_agent_ids(agents: Vec<AgentNode>, project_path: str, thread_id: st
     out
 }
 
-/// The agents the sidebar lists, without their transcripts. Archived ones are left out unless `show_archived`;
+/// The agents the sidebar lists, without their transcripts and with `agent_state` as their status. Archived ones are left out unless `show_archived`;
 /// what they started moves up to the nearest agent still listed, or to the thread itself.
-pub fn sidebar_agents(agents: Vec<AgentNode>, show_archived: bool) -> Vec<AgentNode> {
+pub fn sidebar_agents(agents: Vec<AgentNode>, show_archived: bool, prompts: Vec<UserPromptItem> = []) -> Vec<AgentNode> {
     let out: Vec<AgentNode> = []
     for a in agents {
         if a.status == "archived" && !show_archived { continue }
@@ -276,7 +280,7 @@ pub fn sidebar_agents(agents: Vec<AgentNode>, show_archived: bool) -> Vec<AgentN
         }
         out.push(AgentNode {
             id: a.id.clone(), handle: a.handle.clone(), title: a.title.clone(), project_id: a.project_id.clone()
-            project_path: a.project_path.clone(), parent_id: move parent, workspace_thread_id: move thread, status: a.status.clone()
+            project_path: a.project_path.clone(), parent_id: move parent, workspace_thread_id: move thread, status: agent_state(prompts, a)
         })
     }
     out
@@ -312,36 +316,6 @@ fn push_tree_rows(mut out: Vec<TreeRow>, agents: Vec<AgentNode>, ids: Vec<str>, 
     }
 }
 
-/// `(total, running)` over the agents in `ids` and everything they started.
-pub fn agent_tree_counts(agents: Vec<AgentNode>, ids: Vec<str>) -> (u64, u64) {
-    let seen = ids.clone()
-    let running: u64 = 0u64
-    let at: u64 = 0u64
-    while at < seen.len() {
-        let id = seen[at].clone()
-        at += 1u64
-        for a in agents {
-            if a.id == id && a.status == "running" { running += 1u64 }
-            if a.parent_id == id && !seen.contains(a.id) { seen.push(a.id.clone()) }
-        }
-    }
-    (seen.len(), running)
-}
-
-pub fn project_subagent_counts(agents: Vec<AgentNode>, project_path: str) -> (u64, u64) {
-    let total: u64 = 0u64
-    let running: u64 = 0u64
-    for i in 0..agents.len() {
-        if agents[i].project_path == project_path {
-            total += 1u64
-            if agents[i].status == "running" {
-                running += 1u64
-            }
-        }
-    }
-    (total, running)
-}
-
 fn agents_disk_path(home_dir: str) -> str {
     if home_dir.is_empty() { return "" }
     std.path.join(home_dir, ".config/flesh/agents.json")
@@ -356,6 +330,7 @@ fn finish_subagent_activity(mut node: AgentNode) {
     node.is_thinking = false
     node.active_phase = ""
     node.finishing = false
+    node.started_unix = 0u64
     node.live_stream_text = ""
     for i in 0..node.live_activities.len() {
         if node.live_activities[i].status == "running" {
@@ -1243,6 +1218,7 @@ fn queue_agent_result(mut o: Orchestrator, idx: u64) {
 pub fn orchestrator_fail_remote_agent(mut o: Orchestrator, target: str, reason: str) needs { std.sys.Fs } {
     let .Some(idx) = find_agent_idx(o.subagents, target) else { return }
     finish_subagent_activity(mut o.subagents[idx])
+    o.subagents[idx].below = WorkBelow {}
     o.subagents[idx].status = "failed"
     o.subagents[idx].result_summary = reason.clone()
     o.subagents[idx].result_details = ""

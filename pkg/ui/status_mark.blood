@@ -4,6 +4,7 @@ namespace flesh.ui
 // STATUS MARKS — what a thread or agent is doing, as one 14x14 mark to the left of its name.
 // Every state has its own shape, so it reads without colour or motion: running is three quills leaning
 // the same way, failed is a cross. Lists, cards and headers all draw the mark from here.
+// What the marks stand for comes from `pkg/agents/work.blood`.
 // ============================================================================
 
 pub const STATUS_MARK_SIZE: f32 = 14.0
@@ -13,7 +14,7 @@ pub const STATUS_MARK_SLOT: u32 = 0xF0003u32
 const QUILLS_STILL: [f32; 3] = [0.2f32, 1.0f32, 0.48f32]
 
 @derive(Eq, Copy)
-pub enum StatusMark { Running, Waiting, Failed, Unread, Settled, Idle }
+pub enum StatusMark { Running, Waiting, Failed, Unread, Settled, Idle, AgentsWorking, Queued, Paused }
 
 /// The words for screen readers; the mark itself carries none.
 pub fn status_mark_label(m: StatusMark) -> str {
@@ -24,37 +25,74 @@ pub fn status_mark_label(m: StatusMark) -> str {
         .Unread => "Unread"
         .Settled => "Settled"
         .Idle => "Idle"
+        .AgentsWorking => "Agents working"
+        .Queued => "Queued"
+        .Paused => "Queue paused"
     }
 }
 
 /// What a row reads out: its own text would leave the state out. `v.describe` replaces that text.
-pub fn status_described(name: str, m: StatusMark) -> str { "$name, ${status_mark_label(m)}" }
-
-/// The mark for the status of a thread or agent. An archived agent has finished its work.
-pub fn status_mark_for(status: str, unread: bool = false, settled: bool = false) -> StatusMark {
-    if status == "waiting" { return .Waiting }
-    if status == "running" { return .Running }
-    if unread && status != "failed" { return .Unread }
-    if settled || status == "settled" || status == "archived" { return .Settled }
-    if status == "failed" { return .Failed }
-    .Idle
+pub fn status_described(name: str, m: StatusMark, below: flesh.agents.WorkBelow = flesh.agents.WorkBelow {}) -> str {
+    let work = flesh.agents.work_text(below)
+    if work.is_empty() { return "$name, ${status_mark_label(m)}" }
+    if m == .AgentsWorking { "$name, $work" } else { "$name, ${status_mark_label(m)}, $work" }
 }
 
-/// The mark of a whole project. A thread that waits for the user comes first, also in the open project.
+/// The mark for a thread or agent in `state` (`agent_state`, `thread_state`), with `below` going on below it. Its own
+/// turn comes first, then what needs the user, then the work of others. It counts as done only when they are.
+pub fn status_mark_for(state: str, unread: bool = false, settled: bool = false, below: flesh.agents.WorkBelow = flesh.agents.WorkBelow {}) -> StatusMark {
+    if state == "waiting" { return .Waiting }
+    if state == "running" { return .Running }
+    if state == "queued" { return .Queued }
+    if below.asking > 0u64 { return .Waiting }
+    if unread && state != "failed" { return .Unread }
+    let done = settled || state == "settled" || state == "archived"
+    if state == "failed" && !done { return .Failed }
+    if flesh.agents.work_goes_on(below) { return .AgentsWorking }
+    if state == "paused" { return .Paused }
+    if done { .Settled } else { .Idle }
+}
+
+/// The same for an agent, which is never unread.
+pub fn agent_mark(state: str, below: flesh.agents.WorkBelow) -> StatusMark { status_mark_for(state, false, false, below) }
+
+/// The agents a thread of `project` started, from all agents. The main thread also has those of threads that are gone.
+pub fn thread_roots(s: FleshState, project: flesh.project.Profile, thread_id: str) -> Vec<str> {
+    let threads = threads_for_project(s, project.id).map { t => t.id.clone() }
+    flesh.agents.thread_agent_ids(s.orch.subagents, project.path, thread_id, threads, thread_id == default_thread_id_for_project(project.id))
+}
+
+/// What goes on below a thread.
+pub fn thread_below(s: FleshState, project: flesh.project.Profile, thread_id: str) -> flesh.agents.WorkBelow {
+    flesh.agents.work_below(s.orch.subagents, s.orch.user_prompts, thread_roots(s, project, thread_id))
+}
+
+/// What a thread does itself: see `thread_state`, `main_queue_state`.
+pub fn thread_own_state(s: FleshState, t: ThreadSummary) -> str {
+    let state = flesh.agents.thread_state(s.orch.user_prompts, t.id, t.status)
+    if state == "waiting" || state == "running" || t.id != default_thread_id_for_project(t.project_id) { return state }
+    // While another kind of thread is open, the page has the queue of that thread
+    let waits = if active_thread_id(s).starts_with("main/") { flesh.agents.main_queue_state(s.orch, t.project_id) } else { t.queue_state.clone() }
+    if waits.is_empty() { state } else { waits }
+}
+
+/// The mark of a whole project. A thread or agent that waits for the user comes first, also in the open project.
 /// A failed thread counts until the user has seen it.
-pub fn project_status_mark(s: FleshState, project_id: str) -> StatusMark {
-    let out = StatusMark.Idle
-    let rank = 0u64
+pub fn project_status_mark(s: FleshState, project: flesh.project.Profile) -> StatusMark {
+    let below = flesh.agents.work_in_project(s.orch.subagents, s.orch.user_prompts, project.path)
+    let (out, rank) = if below.asking > 0u64 { (StatusMark.Waiting, 7u64) } else if flesh.agents.work_goes_on(below) { (StatusMark.AgentsWorking, 5u64) } else { (StatusMark.Idle, 0u64) }
     let open_id = active_thread_id(s)
-    for t in threads_for_project(s, project_id) {
+    for t in threads_for_project(s, project.id) {
         if t.archived { continue }
         let unread = t.unread && t.id != open_id
-        let m = status_mark_for(t.status, unread, t.settled)
+        let m = status_mark_for(thread_own_state(s, t), unread, t.settled)
         let r = match m {
-            .Waiting => 4u64
-            .Running => 3u64
-            .Failed => if unread { 2u64 } else { 0u64 }
-            .Unread => 1u64
+            .Waiting => 7u64
+            .Running => 6u64
+            .Queued => 4u64
+            .Failed => if unread { 3u64 } else { 0u64 }
+            .Unread => 2u64
+            .Paused => 1u64
             _ => 0u64
         }
         if r > rank { rank = r; out = m }
@@ -64,10 +102,14 @@ pub fn project_status_mark(s: FleshState, project_id: str) -> StatusMark {
 
 /// The mark of the thread that is open.
 pub fn open_thread_mark(s: FleshState) -> StatusMark {
+    let project = flesh.agents.orchestrator_active_profile(s.orch)
     let id = active_thread_id(s)
-    for t in s.threads { if t.id == id && t.status == "waiting" { return .Waiting } }
-    if s.orch.is_running { .Running } else { .Idle }
+    let t = ThreadSummary { id: id.clone(), project_id: project.id.clone(), status: if s.orch.is_running { "running" } else { "idle" } }
+    agent_mark(thread_own_state(s, t), thread_below(s, project, id))
 }
+
+/// Whether something goes on that a header should show.
+pub fn mark_is_news(m: StatusMark) -> bool { m != .Idle && m != .Settled }
 
 /// Whether marks beside the sidebar move. The phone's menu slides over them, and what the page draws would show through.
 pub fn page_marks_move(s: FleshState) -> bool { s.marks_move && !s.show_mobile_drawer && s.mobile_drawer_t < 0.006f32 }
@@ -75,7 +117,7 @@ pub fn page_marks_move(s: FleshState) -> bool { s.marks_move && !s.show_mobile_d
 /// 0xRRGGBB. The red of a running thread is brighter than the accent, or 1.35 px lines would sink into the sidebar.
 pub fn status_mark_ink(th: Theme, m: StatusMark) -> u32 {
     let (flesh_dark, flesh_light, business_dark, business_light) = match m {
-        .Running => (0xF05467u32, 0xAF1833u32, 0x8FC5FFu32, 0x1D4ED8u32)
+        .Running | .AgentsWorking => (0xF05467u32, 0xAF1833u32, 0x8FC5FFu32, 0x1D4ED8u32)
         .Waiting => (0xE0A86Cu32, 0x884B07u32, 0xFBBF24u32, 0x92400Eu32)
         .Failed => (0xFF7F8Eu32, 0x9B1B30u32, 0xF87171u32, 0xB91C1Cu32)
         .Unread => (0xEFE8DFu32, 0x171314u32, 0xF0F4F8u32, 0x111827u32)
@@ -109,14 +151,16 @@ pub fn quill_level(phase: f32, i: u64) -> f32 {
 /// The strokes of a mark. `phase` moves the quills of a running one; `.None` is the still pose.
 pub fn status_mark_strokes(m: StatusMark, phase: Option<f32>, business: bool) -> Vec<MarkStroke> {
     let out: Vec<MarkStroke> = []
+    let lean = 0.26f32
     match m {
-        .Running => {
+        .Running | .AgentsWorking => {
             for i in 0u64..3u64 {
-                let a = if phase is .Some(p) { quill_level(p, i) } else { QUILLS_STILL[i] }
                 let x = 2.95f32 + i.to_f32() * 3.18f32
                 let (y, h) = if i == 1u64 { (11.1f32, 9.0f32) } else { (10.35f32, 7.25f32) }
-                let lean = 0.26f32
                 out.push(mark_line(x, y, x + lean * h, y - h))
+                // The agent itself does nothing: the same quills, empty and still
+                if m == .AgentsWorking { continue }
+                let a = if phase is .Some(p) { quill_level(p, i) } else { QUILLS_STILL[i] }
                 // The fill rises to a flat edge from a round root, which stays where it is
                 let top = h * (0.16f32 + 0.69f32 * a)
                 let (rx, ry) = (x + lean * 0.2f32, y - 0.2f32)
@@ -159,6 +203,16 @@ pub fn status_mark_strokes(m: StatusMark, phase: Option<f32>, business: bool) ->
             }
         }
         .Idle => out.push(mark_line(4.6f32, 7.0f32, 9.4f32, 7.0f32))
+        .Queued => {
+            // One empty quill, and two beads in line behind it
+            out.push(mark_line(9.1f32, 10.6f32, 9.1f32 + lean * 8.0f32, 2.6f32))
+            out.push(mark_line(6.0f32, 9.6f32, 6.01f32, 9.6f32, 2.3f32))
+            out.push(mark_line(2.4f32, 9.6f32, 2.41f32, 9.6f32, 2.3f32))
+        }
+        .Paused => {
+            out.push(mark_line(5.0f32, 3.6f32, 5.0f32, 10.4f32))
+            out.push(mark_line(9.0f32, 3.6f32, 9.0f32, 10.4f32))
+        }
     }
     out
 }
