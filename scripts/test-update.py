@@ -260,6 +260,21 @@ class Update(unittest.TestCase):
         self.assertEqual(subprocess.check_output([app, "--version"], env=self.env, text=True).strip(),
                          "flesh-desktop 2.0.0")
 
+    def test_legacy_nix_launcher(self):
+        # The public installer copied web and the CLI but kept the old window.
+        desktop = self.marker.parent / "web/.linux/flesh-desktop"
+        desktop.parent.mkdir(parents=True)
+        (self.marker.parent / "desktop-libs/lib-1/lib").mkdir(parents=True)
+        script(desktop, 'case "$NIX_LD_LIBRARY_PATH" in *desktop-libs/lib-1/lib*) exit 0 ;; *) exit 1 ;; esac')
+        previous = self.cli.parent / "flesh-desktop"
+        script(previous, "exit 0")
+        pinned = hashlib.sha256(desktop.read_bytes()).hexdigest()
+        self.cli.write_text(CLI.replace("/etc/NIXOS", '"$HOME"').replace("@LINUX_DESKTOP_SHA256@", pinned))
+        self.assertIn(str(desktop), self.invoke("--dry-run"))
+        script(desktop, 'touch "$HOME/unverified"')
+        self.assertIn(str(previous), self.invoke("--dry-run"))
+        self.assertFalse((self.home / "unverified").exists())
+
     def test_first_direct(self):
         self.cli.unlink()
         self.marker.unlink()
