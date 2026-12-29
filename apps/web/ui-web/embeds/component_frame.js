@@ -3,59 +3,51 @@
 // Both are sent as text, so neither may use anything from outside itself.
 //
 // The worker turns its HTML into a plain tree and sends that as text. The bridge counts what is in it, and only then
-// builds it from lists of allowed tags and attributes. The browser never parses HTML of the component.
+// builds it. The browser never parses HTML or CSS of the component.
 //
 // In Firefox and WebKit this frame shares its thread with the page: what the browser does here holds up all of FLESH.
-// So everything that could make a small drawing expensive has a limit or is left out. Each was measured, see the design.
+// So a drawing is made only of what is on a list (component_rules.js), and there is a limit on how much of it. What is
+// allowed takes well under a tenth of a second, however it is put together. Each was measured, see the design.
+
+import { rulebook } from './component_rules.js'
 
 export const LIMITS = Object.freeze({
-  text: 100_000, nodes: 2000, depth: 16, // one drawing
-  pixels: 4_000_000, // of all its pictures together, unpacked
+  text: 100_000, // one drawing, as the worker sends it
+  nodes: 1200, depth: 12, chars: 20_000, letters: 1000, path: 20_000, // elements and texts, how deep, characters to read, how many different ones, characters of paths
+  cells: 2000, columns: 100, span: 20, fields: 60, // tables count what their cells span
+  pictures: 20, pixels: 1_000_000, // all its pictures together, unpacked
+  cover: 120, area: 40_000_000, far: 20_000, // how many times the drawing may fill the card, or how many pixels, and how large one element may be
+  effects: 800, // see `effects`
+  moving: 40, movingCover: 4, slowFrame: 45, // more motion than this is turned off
   drawMs: 100, slowMs: 400, slowTimes: 3, stuckMs: 1500, // at most ten drawings a second, and drawing takes a tenth of the time
   perSecond: 120, // messages from the worker
-  pingMs: 2000, missed: 2, // no answer to two pings in a row ends it
-  value: 2000, // text from an input field
-  copies: 64, rules: 8, search: 40, content: 200, // the style sheet: see `styleProblem`
+  pingMs: 500, missed: 6, // no answer to that many pings in a row ends it
+  value: 400, inline: 800, attribute: 2000, sheet: 40_000, selectors: 300, compounds: 4, tracks: 24, layers: 3, // see component_rules.js
 })
 
 /** `<meta>` policy of the frame. The worker inherits it. Pictures are blobs, because only the bridge can make those. */
 export const frameCsp = nonce => `default-src 'none'; script-src 'nonce-${nonce}'; worker-src blob:; style-src 'unsafe-inline'; img-src blob:; font-src 'none'; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'`
 
-// Important rules in a layer that comes first win over everything a component can write, except over its own `style`
-// attributes, from which the bridge takes the `!`. The layer has no name, or a component could write into it. Grids measure their content twice or more, so each one inside another
-// multiplies the work: they, and all other boxes with a layout of their own, end some levels down.
+// Important rules in a layer win over everything a component can write. Boxes with a layout of their own measure their
+// content twice or more, so each one inside another multiplies the work: they end some levels down.
 const LAID_OUT = 6
-const FLAT = 'filter:none!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;mask:none!important;-webkit-mask:none!important;-webkit-mask-box-image:none!important;mix-blend-mode:normal!important;background-blend-mode:normal!important;will-change:auto!important;columns:auto!important;-webkit-text-security:none!important'
 const DEEPER = `#root${'>*'.repeat(LAID_OUT + 1)}`
-export const FRAME_CSS = `@layer{${['*', '*::before', '*::after'].map(x => `${x}{${FLAT}}${DEEPER}${x.slice(1)},${DEEPER} ${x}{display:revert!important}`).join('')}}html,body{margin:0;height:100%;background:transparent}body{color:var(--fg);font:14px/1.5 var(--font);overflow:hidden}#root{box-sizing:border-box;height:100%;padding:16px 18px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}h1,h2,h3,h4{margin:0;font-family:var(--display);color:var(--fg);line-height:1.25}p{margin:0}code,pre{font-family:var(--mono)}button,input,textarea{font:inherit;color:inherit}[data-press],[data-on],button{cursor:pointer}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}`
+export const FRAME_CSS = `@layer{${DEEPER},${DEEPER} *{display:revert!important}.still *{animation:none!important;transition:none!important}textarea{resize:none!important}}html,body{margin:0;height:100%;background:transparent}body{color:var(--fg);font:14px/1.5 var(--font);overflow:hidden}#root{box-sizing:border-box;height:100%;padding:16px 18px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}h1,h2,h3,h4{margin:0;font-family:var(--display);color:var(--fg);line-height:1.25}p{margin:0}code,pre{font-family:var(--mono)}button,input,textarea{font:inherit;color:inherit}progress,input{accent-color:var(--accent)}[data-press],[data-on],button{cursor:pointer}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}`
 
 /** The whole document of the frame. It holds nothing of the component. */
 export function frameDocument(nonce) {
-  return `<!doctype html><meta http-equiv="Content-Security-Policy" content="${frameCsp(nonce)}"><meta charset="utf-8"><style>${FRAME_CSS}</style><style id="theme"></style><style id="style"></style><body><div id="root"></div><script nonce="${nonce}">(${bridge})(${JSON.stringify(nonce)},${JSON.stringify(LIMITS)})</script>`
+  return `<!doctype html><meta http-equiv="Content-Security-Policy" content="${frameCsp(nonce)}"><meta charset="utf-8"><style>${FRAME_CSS}</style><style id="theme"></style><style id="style"></style><body><div id="root"></div><script nonce="${nonce}">(${bridge})(${JSON.stringify(nonce)},${JSON.stringify(LIMITS)},${rulebook})</script>`
 }
 
-export function bridge(nonce, L) {
+export function bridge(nonce, L, rulebook) {
   'use strict'
   // Taken before the component draws anything, so that no name or id in it can stand in for them
   const root = document.getElementById('root'), themeTag = document.getElementById('theme'), styleTag = document.getElementById('style')
   const create = document.createElementNS.bind(document), text = document.createTextNode.bind(document), body = document.body, fonts = document.fonts
   const active = Object.getOwnPropertyDescriptor(Document.prototype, 'activeElement').get.bind(document)
   const top = parent, HTML = root.namespaceURI, SVG = 'http://www.w3.org/2000/svg'
-  const words = s => new Set(s.split(' '))
-  // No select, date or colour field: their lists open outside the card
-  const TAGS = words('div span p br hr h1 h2 h3 h4 h5 h6 b strong i em u s small sub sup code pre kbd samp blockquote ul ol li dl dt dd table caption thead tbody tfoot tr th td colgroup col figure figcaption img section article header footer main aside nav button input textarea label progress meter details summary output fieldset legend time mark abbr bdi bdo wbr')
-  // No pattern, mask, clipPath or use: inside each other they multiply
-  const SHAPES = words('svg g path rect circle ellipse line polyline polygon text tspan defs linearGradient radialGradient stop title desc')
-  const ANY = words('class id style role tabindex hidden dir lang')
-  const OWN = {
-    img: words('src alt width height'), td: words('colspan rowspan'), th: words('colspan rowspan scope'), col: words('span'), ol: words('start reversed type'), li: words('value'),
-    input: words('type value checked min max step placeholder name disabled readonly maxlength'), textarea: words('rows cols placeholder name disabled readonly maxlength'),
-    button: words('disabled'), fieldset: words('disabled'), progress: words('value max'), meter: words('value min max low high optimum'), details: words('open'), time: words('datetime'), label: words('for'),
-  }
-  const SVG_OWN = words('viewBox preserveAspectRatio width height x y x1 y1 x2 y2 cx cy r rx ry fx fy d points transform fill fill-opacity fill-rule stroke stroke-width stroke-linecap stroke-linejoin stroke-dasharray stroke-dashoffset stroke-opacity stroke-miterlimit opacity offset stop-color stop-opacity gradientUnits gradientTransform spreadMethod text-anchor dominant-baseline font-size font-weight font-family letter-spacing dx dy rotate pathLength vector-effect')
-  const cased = new Map([...SVG_OWN, ...SHAPES].map(name => [name.toLowerCase(), name])) // HTML may write viewbox
-  const INPUTS = words('text number range checkbox radio search')
-  let port = null, worker = null, latest = null, drawn = '', drawing = 0, asked = false, cost = 0, slow = 0, wanted = null
+  const rules = rulebook(L)
+  let port = null, worker = null, latest = null, drawn = '', drawing = 0, cost = 0, slow = 0, wanted = null
   let count = 0, since = 0, waiting = 0, ticker = 0, failed = '', shown = false, lines = 0
 
   const say = message => port?.postMessage(message)
@@ -72,83 +64,55 @@ export function bridge(nonce, L) {
     if (failed !== why) say({ error: failed = why })
   }
 
-  // ---- Pictures. Their size is read from the first bytes, before the browser unpacks them
-  const pictures = new Map() // data: address -> { url, pixels }
-  function sizeOf(b) {
-    const at = (i, n, little) => { let v = 0; for (let k = 0; k < n; k++) v = v * 256 + (b[little ? i + n - 1 - k : i + k] ?? 0); return v }
-    const is = (i, name) => [...name].every((c, k) => b[i + k] === c.charCodeAt(0))
-    if (is(1, 'PNG')) return ['png', at(16, 4), at(20, 4)]
-    if (is(0, 'GIF8')) return ['gif', at(6, 2, true), at(8, 2, true)]
-    if (is(0, 'RIFF') && is(8, 'WEBPVP8')) {
-      if (is(15, 'X')) return ['webp', at(24, 3, true) + 1, at(27, 3, true) + 1]
-      if (is(15, 'L')) { const v = at(21, 4, true); return ['webp', (v & 16383) + 1, (v >>> 14 & 16383) + 1] }
-      return ['webp', at(26, 2, true) & 16383, at(28, 2, true) & 16383]
-    }
-    if (b[0] === 255 && b[1] === 216) for (let i = 2; b[i] === 255 && i < b.length;) {
-      const mark = b[i + 1]
-      if (mark === 255) { i++; continue }
-      if (mark >= 0xC0 && mark <= 0xCF && ![0xC4, 0xC8, 0xCC].includes(mark)) return ['jpeg', at(i + 7, 2), at(i + 5, 2)]
-      i += 2 + Math.max(2, at(i + 2, 2))
-    }
-    return null
-  }
-  function picture(src) {
-    if (pictures.has(src)) return pictures.get(src)
-    let out = { url: '', pixels: 0 }
-    const [, coded, data] = /^data:image\/(?:png|jpeg|gif|webp)(;base64)?,([\s\S]*)$/i.exec(src) ?? []
-    try {
-      const raw = coded ? atob(data) : decodeURIComponent(data ?? ''), bytes = Uint8Array.from(raw, c => c.charCodeAt(0)), size = sizeOf(bytes)
-      if (size) out = { url: URL.createObjectURL(new Blob([bytes], { type: `image/${size[0]}` })), pixels: size[1] * size[2] }
-    } catch {}
-    pictures.set(src, out)
-    return out
-  }
-
   // ---- Drawing. A tree is a list of texts and of [tag, attributes, ...children]
   class Limit extends Error {}
-  const kids = node => node.slice(2)
+  const kids = node => node.slice(2), odd = 'It answered with something else than a drawing'
   /** Counts all of it before any of it is built. */
   function weigh(tree) {
-    let nodes = 0, pixels = 0
-    const seen = new Set()
+    let nodes = 0, chars = 0, path = 0, cells = 0, columns = 0, fields = 0, pixels = 0
+    const seen = new Set(), letters = new Set()
+    const over = (n, most, why) => { if (n > most) throw new Limit(why) }
+    // A character that is not in the usual fonts is looked for in all others, which takes a while for each
+    const read = s => {
+      over(chars += s.length, L.chars, `It drew more than ${L.chars} characters`)
+      for (const c of s) if (c > '\u017f') letters.add(c)
+      over(letters.size, L.letters, `It drew more than ${L.letters} different characters`)
+    }
     const walk = (list, depth) => {
-      if (depth > L.depth) throw new Limit(`It puts more than ${L.depth} elements inside each other`)
+      over(depth, L.depth, `It puts more than ${L.depth} elements inside each other`)
       for (const n of list) {
-        if (++nodes > L.nodes) throw new Limit('It drew too many elements')
-        if (typeof n === 'string') continue
-        if (!Array.isArray(n) || typeof n[0] !== 'string' || n[1] === null || typeof n[1] !== 'object') throw new Limit('It answered with something else than a drawing')
-        if (n[0] === 'img' && typeof n[1].src === 'string' && !seen.has(n[1].src)) {
-          seen.add(n[1].src)
-          if ((pixels += picture(n[1].src).pixels) > L.pixels) throw new Limit('Its pictures are too large')
+        over(++nodes, L.nodes, `It drew more than ${L.nodes} elements`)
+        if (typeof n === 'string') { read(n); continue }
+        if (!Array.isArray(n) || typeof n[0] !== 'string' || n[1] === null || typeof n[1] !== 'object') throw new Limit(odd)
+        const tag = n[0].toLowerCase(), given = Object.fromEntries(Object.entries(n[1]).map(([name, v]) => [name.toLowerCase(), String(v)]))
+        const long = name => given[name]?.length ?? 0, spans = name => Math.min(Math.max(1, Math.floor(+given[name]) || 1), L.span)
+        for (const name of ['value', 'placeholder', 'alt']) if (long(name)) read(given[name])
+        over(path += long('d') + long('points'), L.path, 'Its shapes have too many points')
+        if (tag === 'td' || tag === 'th') over(cells += spans('colspan') * spans('rowspan'), L.cells, 'Its tables have too many cells')
+        if (tag === 'col') over(columns += spans('span'), L.columns, 'Its tables have too many columns')
+        if (tag === 'input' || tag === 'textarea') over(++fields, L.fields, `It drew more than ${L.fields} fields`)
+        if (tag === 'img' && given.src && !seen.has(given.src)) {
+          over(seen.add(given.src).size, L.pictures, `It drew more than ${L.pictures} pictures`)
+          over(pixels += rules.picture(given.src).pixels, L.pixels, 'Its pictures are too large')
         }
         walk(kids(n), depth + 1)
       }
     }
-    if (!Array.isArray(tree)) throw new Limit('It answered with something else than a drawing')
+    if (!Array.isArray(tree)) throw new Limit(odd)
     walk(tree, 1)
-    for (const [src, { url }] of pictures) if (!seen.has(src)) { if (url) URL.revokeObjectURL(url); pictures.delete(src) }
+    rules.keep(seen)
   }
-  /** The element this node may become, or null. */
-  function kind(n, svg) {
+  /** What this node may become there, or null. */
+  function kind(n, at) {
     if (typeof n === 'string') return { text: n }
-    const low = n[0].toLowerCase(), name = svg ? cased.get(low) ?? '' : low
-    if (svg || low === 'svg') return SHAPES.has(name || low) ? { tag: name || low, ns: SVG } : null
-    return TAGS.has(low) ? { tag: low, ns: HTML } : null
+    const tag = rules.element(n[0], at)
+    return tag ? { tag, ns: at.svg || tag === 'svg' ? SVG : HTML } : null
   }
   function attributes({ tag, ns }, given) {
-    const out = new Map(), svg = ns === SVG
+    const out = new Map()
     for (const [key, v] of Object.entries(given)) {
-      let name = svg ? cased.get(key.toLowerCase()) ?? key : key.toLowerCase(), value = String(v)
-      if (name === 'title') name = 'aria-label' // a tooltip would lie outside the card
-      if (!(ANY.has(name) || /^(aria|data)-[a-z0-9-]+$/.test(name) || (svg ? SVG_OWN.has(name) : OWN[tag]?.has(name)))) continue
-      if (tag === 'img' && name === 'src' && !(value = picture(value).url)) continue
-      if (name === 'style') {
-        value = value.replace(/!/g, '')
-        if (/\\|url\s*\(|image(-set)?\s*\(|element\s*\(|src\s*\(|blob:/i.test(value.replace(/url\(\s*["']?#[\w-]+["']?\s*\)/gi, ''))) continue
-      } else if (svg && /url\(/i.test(value) && !/^\s*url\(\s*["']?#[\w-]+["']?\s*\)\s*$/i.test(value)) continue
-      if (name === 'tabindex' && !/^(0|-1)$/.test(value)) continue
-      if (name === 'type' && tag === 'input' && !INPUTS.has(value)) continue
-      out.set(name, value)
+      const one = rules.attribute(tag, ns === SVG, key, String(v))
+      if (one) out.set(one[0], one[1])
     }
     if (tag === 'button') out.set('type', 'button')
     if (tag === 'input' || tag === 'textarea') out.set('autocomplete', 'off')
@@ -165,80 +129,102 @@ export function bridge(nonce, L) {
       if (name === 'checked') el.checked = true
     }
   }
-  function build(node, want) {
+  const inside = (want, at) => ({ svg: want.ns === SVG, table: at.table || want.tag === 'table' })
+  function build(node, want, at) {
     if (want.text !== undefined) return text(want.text)
     const el = create(want.ns, want.tag)
     dress(el, want, node[1])
-    morph(el, kids(node), want.ns === SVG)
+    morph(el, kids(node), inside(want, at))
     return el
   }
-  function morph(el, list, svg) {
+  function morph(el, list, at) {
     let i = 0
     for (const node of list) {
-      const want = kind(node, svg), have = el.childNodes[i]
+      const want = kind(node, at), have = el.childNodes[i]
       if (!want) continue
       i++
-      if (!have) el.appendChild(build(node, want))
-      else if (want.text !== undefined ? have.nodeType !== 3 : have.localName !== want.tag || have.namespaceURI !== want.ns) el.replaceChild(build(node, want), have)
+      if (!have) el.appendChild(build(node, want, at))
+      else if (want.text !== undefined ? have.nodeType !== 3 : have.localName !== want.tag || have.namespaceURI !== want.ns) el.replaceChild(build(node, want, at), have)
       else if (want.text !== undefined) { if (have.data !== want.text) have.data = want.text }
-      else { dress(have, want, node[1]); morph(have, kids(node), want.ns === SVG) }
+      else { dress(have, want, node[1]); morph(have, kids(node), inside(want, at)) }
     }
     while (el.childNodes.length > i) el.removeChild(el.lastChild)
     if (el.localName === 'textarea' && el !== active() && el.value !== el.textContent) el.value = el.textContent
   }
-  /** The page lets one part draw at a time, so that it knows whose work it was if it never comes back. */
-  function ask() { drawing = 0; if (worker && !asked) { asked = true; say({ ask: true }) } }
+
+  // ---- What it covers. Painting comes after this, and nothing can stop it then. So everything that is laid out counts,
+  // also what lies outside the card or cannot be seen: it could still move or scroll into view
+  const style = getComputedStyle, SHAPE = /^(path|rect|circle|ellipse|line|polyline|polygon|text|tspan)$/
+  function covered(el, w, h) {
+    const r = el.getBoundingClientRect()
+    let more = 0
+    if (el.namespaceURI === SVG && SHAPE.test(el.localName)) {
+      const { stroke, strokeWidth, vectorEffect } = style(el), m = stroke === 'none' ? null : el.getScreenCTM()
+      if (m) more = parseFloat(strokeWidth) * (vectorEffect === 'non-scaling-stroke' ? 1 : Math.sqrt(Math.abs(m.a * m.d - m.b * m.c))) * 2 || 0
+    }
+    if (Math.max(r.width, r.height) + more > L.far) throw new Limit('It drew something far too large')
+    return r.width + more && r.height + more ? Math.min(r.width + more, w) * Math.min(r.height + more, h) : 0
+  }
+  /** Boxes that cost far more to paint than their size says: each of these makes the browser draw it apart from the rest. */
+  function effects(el) {
+    const s = style(el), broken = /dotted|dashed|double/
+    return (s.opacity < 1) + (s.transform !== 'none') + (s.overflowX !== 'visible') + (s.boxShadow !== 'none') + (s.backgroundImage.split('gradient(').length - 1) + (broken.test(s.borderTopStyle + s.borderRightStyle + s.borderBottomStyle + s.borderLeftStyle) ? 4 : 0) + (broken.test(s.outlineStyle) ? 4 : 0)
+  }
+  function spread() {
+    const w = innerWidth, h = innerHeight, most = Math.min(L.cover * w * h, L.area)
+    let sum = 0, extra = 0
+    for (const el of root.getElementsByTagName('*')) {
+      const more = effects(el)
+      if ((sum += covered(el, w, h) * (1 + more)) > most) throw new Limit('It draws too many large things on top of each other')
+      if ((extra += more) > L.effects) throw new Limit('It has too many dashed borders, shadows, gradients, or clipped, turned or see-through boxes')
+    }
+    calm()
+  }
+  // Motion never ends by itself, so there is less room for it
+  let pacing = false
+  function calm() {
+    if (body.className) return
+    const moving = new Set(document.getAnimations().map(a => a.effect?.target).filter(Boolean)), w = innerWidth, h = innerHeight
+    let sum = 0
+    for (const el of moving) sum += covered(el, w, h)
+    if (moving.size > L.moving || sum > L.movingCover * w * h) { body.className = 'still'; return }
+    if (moving.size && !pacing) { pacing = true; requestAnimationFrame(at => pace(at, [])) }
+  }
+  /** Turns motion off when the pictures come too slowly. */
+  function pace(last, took) {
+    requestAnimationFrame(now => {
+      if (now - last < 1000) took.push(now - last)
+      if (took.length < 40) { pace(now, took); return }
+      pacing = false
+      if (took.sort((a, b) => a - b)[20] > L.slowFrame) body.className = 'still'
+      else setTimeout(measure, 3000)
+    })
+  }
+  const measure = () => { if (worker) try { spread() } catch (e) { stop(e.message) } }
+  addEventListener('resize', measure)
+  let soon = 0
+  for (const name of ['animationstart', 'transitionrun']) root.addEventListener(name, () => { soon ||= setTimeout(() => { soon = 0; measure() }, 0) })
+
   function draw() {
-    asked = false
-    if (!worker || wanted === null) { say({ idle: true }); return }
+    drawing = 0
+    if (!worker || wanted === null) return
     const next = wanted, at = performance.now()
     wanted = null
     if (next !== drawn) {
       try {
         const tree = JSON.parse(next)
         weigh(tree)
-        morph(root, tree, false)
+        morph(root, tree, { svg: false, table: false })
+        spread()
         drawn = next
-        void root.scrollHeight // the browser's own share of the work counts too
-      } catch (e) { stop(e instanceof Limit ? e.message : 'FLESH could not draw what it answered'); return }
+      } catch (e) { root.textContent = ''; stop(e instanceof Limit ? e.message : 'FLESH could not draw what it answered'); return }
     }
     cost = performance.now() - at
+    // Painting comes later. It counts for how long the next drawing has to wait
+    requestAnimationFrame(from => requestAnimationFrame(to => { cost += Math.max(0, to - from - 34) }))
     slow = cost > L.slowMs ? slow + 1 : 0
     if (slow >= L.slowTimes || cost > L.stuckMs) { stop('Drawing it takes too long'); return }
     if (failed || !shown) { failed = ''; shown = true; say({ drawn: true }) }
-    let told = false
-    const idle = () => { if (!told) { told = true; say({ idle: true }) } }
-    requestAnimationFrame(() => setTimeout(idle, 0)) // after painting it
-    setTimeout(idle, 200) // a frame that is out of sight may not paint
-  }
-  /** Why this style sheet may not be used. It is read as the browser reads it, but does not apply to anything yet. */
-  function styleProblem(css) {
-    const sheet = new CSSStyleSheet()
-    sheet.replaceSync(css)
-    let search = 0
-    const walk = (rules, copies, depth) => {
-      if (depth > L.rules) return 'Its style puts too many rules inside each other'
-      for (const rule of rules) {
-        let next = copies
-        const chosen = [rule.selectorText, rule.start, rule.end].filter(Boolean).join(' ') // start and end: @scope
-        // A browser may write out the rules around this one for every &
-        next *= Math.max(1, chosen.split('&').length - 1)
-        if (next > L.copies) return 'Its style uses & too often inside itself'
-        // These look at all neighbours or children of an element, for every element
-        if ((search += chosen.split(/:has\(|~(?!=)|\sof\s/i).length - 1) > L.search) return 'Its style uses ~, :has() or :nth-child(... of ...) too often'
-        if (rule.style) {
-          for (const name of rule.style) {
-            const value = rule.style.getPropertyValue(name)
-            if (/element\s*\(/i.test(value) || (name.startsWith('--') && value.includes('\\'))) return `Its style may not use this for ${name}`
-            if (name === 'content' && (value.length > L.content || /var\(/i.test(value))) return 'A content in its style is too long, or comes from a variable'
-          }
-        }
-        const why = rule.cssRules ? walk(rule.cssRules, next, depth + 1) : ''
-        if (why) return why
-      }
-      return ''
-    }
-    return walk(sheet.cssRules, 1, 1)
   }
 
   // ---- The worker
@@ -253,14 +239,13 @@ export function bridge(nonce, L) {
     if (typeof m.tree !== 'string') return
     if (m.tree.length > L.text) { stop('It drew too much at once'); return }
     wanted = m.tree
-    if (!asked) drawing ||= setTimeout(ask, shown ? Math.max(L.drawMs, cost * 10) : 0)
+    drawing ||= setTimeout(draw, shown ? Math.max(L.drawMs, cost * 10) : 0)
   }
   function start({ runtime, script, style }) {
     if (worker) return
-    let why = ''
-    try { why = styleProblem(String(style)) } catch { why = 'FLESH could not read its style' }
+    const { css, why } = rules.sheet(style)
     if (why) { say({ stopped: why }); return }
-    styleTag.textContent = String(style)
+    styleTag.textContent = css
     const head = `(${runtime})(${JSON.stringify(L)});\n`
     lines = head.split('\n').length - 1
     const url = URL.createObjectURL(new Blob([head, String(script)], { type: 'text/javascript' }))
@@ -268,10 +253,10 @@ export function bridge(nonce, L) {
     worker.onmessage = fromWorker
     worker.onerror = e => { e.preventDefault(); fail(`${e.message || 'The code did not start'}${e.lineno > lines ? ` (line ${e.lineno - lines})` : ''}`) }
     if (latest) worker.postMessage({ data: latest })
-    say({ begun: true })
     ticker = setInterval(() => {
       if (waiting >= L.missed) { stop('It did not answer for a few seconds'); return }
       waiting++
+      say({ alive: true })
       worker?.postMessage({ ping: true })
     }, L.pingMs)
   }
@@ -297,7 +282,6 @@ export function bridge(nonce, L) {
       if (typeof m.theme === 'string') themeTag.textContent = m.theme
       if (m.data) { latest = m.data; worker?.postMessage({ data: m.data }) }
       if (m.start) start(m.start)
-      if (m.go) draw()
       if (m.fonts) addFonts(m.fonts)
     }
   })
@@ -356,7 +340,7 @@ export function bridge(nonce, L) {
 /** First thing in the worker. The policy already blocks what reaches out; without it a mistake there is not enough. */
 export function runtime(L) {
   'use strict'
-  const post = self.postMessage.bind(self), listen = self.addEventListener.bind(self)
+  const post = self.postMessage.bind(self), listen = self.addEventListener.bind(self), write = JSON.stringify, fail = Error
   // What a component gets to see. Nothing that holds bytes is on it: those are the quick way to use up the memory
   const KEEP = new Set('Object Function Array Number parseFloat parseInt Infinity NaN undefined Boolean String Symbol Date Promise RegExp Error AggregateError EvalError RangeError ReferenceError SyntaxError TypeError URIError JSON Math Intl Map Set WeakMap WeakSet WeakRef BigInt Proxy Reflect Iterator isNaN isFinite decodeURI decodeURIComponent encodeURI encodeURIComponent globalThis self console performance setTimeout clearTimeout setInterval clearInterval queueMicrotask structuredClone atob btoa URL URLSearchParams Event EventTarget addEventListener removeEventListener dispatchEvent constructor'.split(' '))
   for (let o = self; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) for (const name of Object.getOwnPropertyNames(o)) {
@@ -428,7 +412,7 @@ export function runtime(L) {
   const html = (parts, ...values) => new Html(parts.map((p, i) => i ? put(values[i - 1]) + p : p).join(''))
   const on = new Map(), state = {}
   let view = null, data = null, queued = false
-  const why = e => String(e?.message ?? e).slice(0, 400)
+  const why = e => { const s = `${e?.message ?? e}`; return s.length > 400 ? 'It failed with a very long message' : s }
   const context = () => ({ inputs: data.inputs, live: data.live, theme: data.theme, state })
   function draw() {
     queued = false
@@ -436,7 +420,10 @@ export function runtime(L) {
     try {
       const out = view(context())
       if (typeof out?.then === 'function') throw new Error('flesh.render must return html`...` at once, not a promise')
-      post({ tree: JSON.stringify(tree(put(out))) })
+      const drawing = write(tree(put(out)))
+      // Copying a huge text to the page would cost more than what it is used for
+      if (typeof drawing !== 'string' || drawing.length > L.text) throw new fail(`It drew too much at once: more than ${L.text / 1000} KB`)
+      post({ tree: drawing })
     } catch (e) { post({ error: why(e) }) }
   }
   const update = () => { if (!queued) { queued = true; setTimeout(draw, 0) } }

@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 
 const DIR = new URL('../apps/web/ui-web/', import.meta.url)
 const RENDERERS = ['diff', 'file', 'html', 'chart', 'table', 'image', 'terminal', 'component']
-const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', 'fresh.js', 'tooltip.js', 'drafts.js', ...RENDERERS.map(x => `embeds/${x}.js`), 'embeds/component_frame.js']
+const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', 'fresh.js', 'tooltip.js', 'drafts.js', ...RENDERERS.map(x => `embeds/${x}.js`), 'embeds/component_frame.js', 'embeds/component_rules.js']
 const CSS = ['embeds.css', 'fleet.css', 'feedback.css']
 const read = file => readFileSync(new URL(file, DIR), 'utf8')
 /** The stylesheet as it is at this interface size, with plain lengths. */
@@ -1091,15 +1091,15 @@ test('component: the frame holds only our own code, behind a policy with a numbe
   assert.ok(doc.startsWith('<!doctype html><meta http-equiv="Content-Security-Policy"'))
   assert.equal(doc.match(/<script/g).length, 1)
   assert.equal(doc.match(/<\/script/g).length, 1, 'our own code cannot close its tag')
-  const props = { name: 'burn', owner: '', hash: 'h1', inputs: { a: 1 }, text: 'plain' }, asked = []
-  const apiFetch = async url => { asked.push(url); return { ok: true, json: async () => ({ hash: 'h1', script: '</script>evil', style: 'x' }) } }
+  const props = { name: 'burn', owner: '', hash: 'h1', project: 'p1', inputs: { a: 1 }, text: 'plain' }, asked = []
+  const apiFetch = async url => { asked.push(url); return { ok: true, json: async () => ({ hash: 'h1', script: '</script>evil', style: 'x', paused: false }) } }
   const { root, view } = mountIn(R.component, props, { apiFetch })
   await settle()
   const frame = root.querySelector('iframe')
   assert.equal(frame.getAttribute('sandbox'), 'allow-scripts')
   assert.equal(frame.getAttribute('src'), null)
   assert.doesNotMatch(frame.getAttribute('srcdoc'), /evil/, "the component's code is not in the document")
-  assert.deepEqual(asked, ['/api/components/code?owner=&name=burn'])
+  assert.deepEqual(asked, ['/api/components/code?owner=&name=burn&project=p1'])
   view.destroy()
   assert.equal(root.querySelector('iframe'), null)
 })
@@ -1118,20 +1118,32 @@ test('component: a place that a frame reports stays inside its card', () => {
   assert.deepEqual(R.component.placeIn(box, Infinity, undefined), [400, 50])
 })
 
-test('component: a crash is blamed on the part that was drawing, or else on the ones that have not run for long', () => {
-  const blame = (note, times = {}, odd = 0) => R.component.toBlame({ run: ['a', 'b'], busy: '', hidden: false, sure: true, ...note }, times, odd, 10_000_000)
-  const long = { a: 600_000, b: 900_000 }
-  assert.deepEqual(blame({ busy: 'b' }, long), { off: ['b'], why: 'drawing' })
-  assert.deepEqual(blame({ busy: 'b', hidden: true, sure: false }), { off: ['b'], why: 'drawing' })
-  assert.deepEqual(blame({}), { off: ['a', 'b'], why: 'running' })
-  assert.deepEqual(blame({}, { a: 600_000 }), { off: ['b'], why: 'running' }, 'the new one, not the proven one')
-  // Switching the computer off once is no reason to pause parts that always ran well. Twice within an hour is
-  assert.deepEqual(blame({}, long), { off: [], odd: 10_000_000 })
-  assert.deepEqual(blame({}, long, 9_000_000), { off: ['a', 'b'], why: 'running' })
-  // A page in the background may be dropped, and an older desktop window closes without a word
-  assert.deepEqual(blame({ hidden: true }).off, [])
-  assert.deepEqual(blame({ sure: false }).off, [])
-  assert.deepEqual(blame({ run: [] }).off, [])
+test('component: a page counts as lost when it is gone or does not answer', async () => {
+  // `alive` are the pages that answer the question on the channel
+  const lost = async (notes, held, alive = []) => {
+    const line = { postMessage: () => { for (const here of alive) line.onmessage({ data: { here } }) } }
+    return R.component.lostPages(Object.entries(notes), held && new Set(held), line, 30)
+  }
+  const on = { projects: ['p1', 'p2'] }
+  assert.deepEqual(await lost({ a: on }, []), [['a', ['p1', 'p2']]], 'gone')
+  assert.deepEqual(await lost({ a: on, b: on }, ['a', 'b'], ['a']), [['b', ['p1', 'p2']]], 'there, but it hangs')
+  assert.deepEqual(await lost({ a: on, b: on }, null, ['a']), [['b', ['p1', 'p2']]], 'a browser that cannot say who is there')
+  // A phone may drop a page in the background
+  assert.deepEqual(await lost({ a: { ...on, hidden: true } }, []), [['a', []]])
+  assert.deepEqual(await lost({ a: { ...on, hidden: true } }, ['a']), [])
+  assert.deepEqual(await lost({ a: null, b: { projects: 'x' }, c: { projects: [1, 'p'] } }, []), [['a', []], ['b', []], ['c', ['p']]])
+})
+
+test('component: nothing runs where a crash would go unnoticed, or before the daemon has looked', async () => {
+  assert.equal(R.component.oldWindow({}), false)
+  assert.equal(R.component.oldWindow({ __fleshIpcNonce: 'x' }), true)
+  assert.equal(R.component.oldWindow({ __fleshIpcNonce: 'x', __fleshSaysGoodbye: true }), false)
+  for (const paused of [true, undefined, 'no']) {
+    const { root, view } = mountIn(R.component, { name: 'burn', owner: '', hash: 'h1', project: 'p1' }, { apiFetch: async () => ({ ok: true, json: async () => ({ hash: 'h1', script: '', style: '', paused }) }) })
+    await settle()
+    assert.equal(root.querySelector('iframe'), null)
+    view.destroy()
+  }
 })
 
 test('component: a press needs the right shape, an action, a visible part, the user and some time', () => {

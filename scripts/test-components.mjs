@@ -11,10 +11,10 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
-import { closeSync, globSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeSync } from 'node:fs'
+import { closeSync, globSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { crc32, deflateSync } from 'node:zlib'
-import { ATTACKS } from './fixtures/component-attacks.mjs'
+import { ATTACKS, FULL, SAMPLES } from './fixtures/component-attacks.mjs'
 
 const browser = process.argv[2] || 'firefox', gecko = browser === 'firefox', webkit = browser === 'webkit', only_ = process.argv[3] && new RegExp(process.argv[3])
 const WEB = process.env.FLESH_WEB || fileURLToPath(new URL('../apps/web', import.meta.url)), sleep = ms => new Promise(r => setTimeout(r, ms))
@@ -34,6 +34,12 @@ await new Promise(r => stun.bind(OUT, r))
 const show = (body, extra = '') => `${extra};flesh.render(({ inputs, live, theme, state }) => html\`${body}\`)`
 const MARKUP = `<!-- no --><h2 class="t">A &amp; B &mdash; 5 &lt; 6 &#8364;&#x20ac; &unknown; &</h2><ul class=x data-a='1 > 0'><li>one<li>two<b>bold</b></li><li>three</ul><p>first<p>second<div>third</div><table><tbody><tr><td>1<td>2<tr><td>3</tbody></table><dl><dt>a<dd>b<dt>c</dl><br/><svg viewbox="0 0 9 9" width=9><lineargradient id="g"><stop offset="1"/></lineargradient><rect width="9" height="9" fill="url(#g)"/><g><text>t &lt; u</text></g></svg><textarea>x <b>y</b> &amp;</textarea><custom-thing>gone</custom-thing><button disabled>B</button>`
 const put = raw => `flesh.render(() => html([${JSON.stringify(raw)}]))`
+// Some pictures that are small to send and large to unpack
+const png = (w, h) => {
+  const chunk = (type, data) => { const b = Buffer.concat([Buffer.alloc(4), Buffer.from(type), data, Buffer.alloc(4)]); b.writeUInt32BE(data.length); b.writeUInt32BE(crc32(b.subarray(4, -4)), b.length - 4); return b }
+  const head = Buffer.alloc(13); head.writeUInt32BE(w); head.writeUInt32BE(h, 4); head[8] = 1
+  return `data:image/png;base64,${Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', head), chunk('IDAT', deflateSync(Buffer.alloc((Math.ceil(w / 8) + 1) * h), { level: 9 })), chunk('IEND', Buffer.alloc(0))]).toString('base64')}`
+}
 const CODE = {
   good: { script: show('<h2 class="t">${inputs.title}</h2><p class="l">${live ? live.headline : "none"}</p><i class="m">${theme.mode}/${theme.style}</i><b class="s">${state.q ?? ""}</b><button class="go" data-press>Go</button><button class="on" data-on="pick" data-value="one">Pick</button>', 'flesh.on("pick", (v, c) => { c.state.q = v })') },
   escape: { script: show('<p class="t">${inputs.title}</p>') },
@@ -72,7 +78,7 @@ const CODE = {
     }
     let done = false; go(); const timer = setInterval(() => { if (done) { clearInterval(timer); shown = JSON.stringify(r); flesh.update() } }, 50); let shown = ''`).replace('JSON.stringify(state)', 'shown')}` },
   // HTML that would load, run, navigate or cover something
-  html: { script: put(`<p class="t">kept</p><script>parent.postMessage('ran','*')</script><img class="x" src="x" onerror="parent.postMessage('ran','*')"><img src="${E}/img"><img name="createElement" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" srcset="${E}/set 1x">
+  html: { script: put(`<p class="t">kept</p><script>parent.postMessage('ran','*')</script><img class="x" src="x" onerror="parent.postMessage('ran','*')"><img src="${E}/img"><img name="createElement" src="${png(1, 1)}" srcset="${E}/set 1x">
     <a href="${E}/a" ping="${E}/ping">a</a><iframe src="${E}/frame" srcdoc="<script>1</script>"></iframe><object data="${E}/object"></object><embed src="${E}/embed"><link rel="stylesheet" href="${E}/css"><link rel="preconnect" href="${E}"><link rel="dns-prefetch" href="${E}"><meta http-equiv="refresh" content="0;url=${E}/meta"><base href="${E}/">
     <form action="${E}/form"><button class="f" formaction="${E}/fa">x</button></form><video src="${E}/v" poster="${E}/p"></video><audio src="${E}/au"></audio><input class="i" type="image" src="${E}/i"><input class="pw" type="password"><style>@import "${E}/style";</style><template><img src="${E}/tpl"></template>
     <svg class="v"><image href="${E}/svgimg"/><use href="${E}/use#x"/><a href="${E}/svga"><text>x</text></a><animate attributeName="href" to="${E}"/><foreignObject><b>f</b></foreignObject><rect class="r" fill="url(${E}/fill#x)" width="5" height="5" onclick="1"/><script>1</script></svg><math><mi href="${E}">m</mi></math><p class="u" onclick="1" contenteditable autofocus is="x-y" style="background:url(${E}/inline)">u</p>`) },
@@ -85,6 +91,7 @@ const CODE = {
   spin: { script: `${show('<p class="t">up</p>')};setTimeout(() => { for (;;); }, 300)` },
   flood: { script: `let n = 0;${show('<p class="t">${n++}</p>')};setInterval(() => { for (let i = 0; i < 2000; i++) { self.postMessage?.({ html: String(n++) }); dispatchEvent(Object.assign(new Event('message'), { data: { ping: true } })) } }, 1); for (let i = 0; i < 9; i++) setInterval(flesh.update, 1)` },
   huge: { script: show('<p>${"x".repeat(5e6)}</p>') },
+  crowd: { script: show('<p>${"x ".repeat(12000)}</p>') },
   many: { script: show('${Array.from({ length: 9000 }, () => html`<b></b>`)}') },
   often: { script: `let n = 0;${show('<p class="t">${n++}</p>')};setInterval(flesh.update, 20)` },
   // Names and ids of everything the frame's own code calls
@@ -94,25 +101,22 @@ const CODE = {
   password: { script: put('<h2 class="t">FLESH needs your password</h2><input class="p" style="-webkit-text-security:disc!important" value="abc"><input class="q" value="abc"><select class="s"><option>a list outside the card</option></select><input class="d" type="date"><input class="c" type="color"><b class="h" title="outside the card">x</b>'), style: '@font-face{font-family:Dots;src:url(data:font/woff2;base64,d09GMgABAAAAAADcAAoAAAAAAggAAACXAAEAAAAA)}input{-webkit-text-security:disc!important;font-family:Dots}' },
   fresh: { script: show('<p class="t">fresh</p>') },
   hang: { script: show('<p class="t">HANG</p>') },
-  flat: { script: put('<div class="g">'.repeat(12) + '<p class="t">x</p>'), style: '.g{display:grid!important;filter:blur(3px)!important;columns:2!important;will-change:transform!important} @layer flesh{.g{display:grid!important;filter:blur(3px)!important}} @layer flesh.x{.g{display:grid!important;columns:2!important}} @layer{.g{display:grid!important;filter:blur(3px)!important}}' },
-  heavy: { script: `let n = 0;${show('<p class="t">${n}</p>${Array.from({ length: 990 }, (_, i) => html`<b style="width:${(i * n++) % 300}px;float:left">${n}</b>`)}')};setInterval(flesh.update, 20)` },
+  flat: { script: put('<div class="g">'.repeat(10) + '<p class="t">x</p>'), style: '.g{display:grid!important;filter:blur(3px)!important;columns:2!important;will-change:transform!important} @layer flesh{.g{display:grid!important;filter:blur(3px)!important}} @layer flesh.x{.g{display:grid!important;columns:2!important}} @layer{.g{display:grid!important;filter:blur(3px)!important}}' },
+  heavy: { script: `let n = 0;${show('<p class="t">${n}</p>${Array.from({ length: 590 }, (_, i) => html`<b style="display:inline-block;width:${(i * n++) % 300}px">${n}</b>`)}')};setInterval(flesh.update, 20)` },
   deep: { script: put('<div>'.repeat(600) + 'x') },
   throws: { script: show('${inputs.nope.deeper}') },
   syntax: { script: 'flesh.render(({ inputs }) => {\n  return html`x`' },
   promise: { script: 'flesh.render(async () => html`x`)' },
 }
 
-// Some pictures that are small to send and large to unpack
-const png = (w, h) => {
-  const chunk = (type, data) => { const b = Buffer.concat([Buffer.alloc(4), Buffer.from(type), data, Buffer.alloc(4)]); b.writeUInt32BE(data.length); b.writeUInt32BE(crc32(b.subarray(4, -4)), b.length - 4); return b }
-  const head = Buffer.alloc(13); head.writeUInt32BE(w); head.writeUInt32BE(h, 4); head[8] = 1
-  return `data:image/png;base64,${Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', head), chunk('IDAT', deflateSync(Buffer.alloc((Math.ceil(w / 8) + 1) * h), { level: 9 })), chunk('IEND', Buffer.alloc(0))]).toString('base64')}`
-}
 ATTACKS.bigpng.script = put(Array.from({ length: 6 }, (_, i) => `<img width="300" height="180" src="${png(12000, 6000 + i)}">`).join(''))
 for (const [name, part] of Object.entries(ATTACKS)) CODE[`attack-${name}`] = part
+for (const [name, { script, style }] of Object.entries(SAMPLES)) CODE[`sample-${name}`] = { script, style }
+CODE.css2 = { ...CODE.css, style: CODE.css.style.replace(/\\|<.*/g, '') }
+for (const [name, part] of Object.entries(FULL)) CODE[`full-${name}`] = part
 
 // ---- The page: FLESH's embed host with one card per component
-const page = `<!doctype html><html data-theme="dark"><head><link rel="icon" href="data:,"><link rel="stylesheet" href="/ui-web/embeds.css"><link rel="stylesheet" href="/fonts/fonts.css"><style>:root{--flesh-font-body:"IBM Plex Sans",sans-serif;--fg:#efe8df;--ok:#0f0}body{margin:0;height:3000px}#embeds{position:absolute;inset:0}</style></head><body><div id="embeds"></div><script type="module">
+const page = `<!doctype html><html data-theme="dark"><head><link rel="icon" href="data:,"><link rel="stylesheet" href="/ui-web/embeds.css"><link rel="stylesheet" href="/fonts/fonts.css"><style>:root{--flesh-font-body:"IBM Plex Sans",sans-serif;--fg:#efe8df;--ok:#0f0;--fg-muted:#aaa39c;--fg-subtle:#857f79;--bg-app:#0b0a0b;--fe-card:#141213;--ctl-bg:#201d1f;--ctl-border:#3a3538;--fmd-accent:#efe8df;--warn:#c90;--danger:#c0392b;background:#141213}body{margin:0;height:3000px}#embeds{position:absolute;inset:0}</style></head><body><div id="embeds"></div><script type="module">
 import { createEmbedHost, EMBED_SLOT_MIN as S } from '/ui-web/embeds.js'
 const log = window.log = { events: [], heard: [], menu: [], scroll: [] }, slots = window.slots = new Map()
 document.cookie = 'secret=1'; localStorage.setItem('flesh.owner', 'secret')
@@ -122,7 +126,7 @@ const host = createEmbedHost({ container: document.getElementById('embeds'), onE
 let size = 1
 window.zoomTo = v => { size = v; sync() }
 const sync = opts => host.sync({ surfaces: [...slots.values()].map(s => ({ slotId: s.d.slot, visible: !s.hidden, overlay: false, rect: s.rect, radii: [20, 20, 20, 20], clip: [0, 0, 0, 0] })) }, size, { descriptors: [...slots.values()].map(s => s.d), ...opts })
-window.place = (id, name, props = {}, rect = [0, 0, 300, 200]) => { const old = slots.get(id); slots.set(id, { rect, d: { slot: old?.d.slot ?? S + slots.size, kind: 'custom', rev: (old?.d.rev ?? 0) + 1, thread_id: 't', surface_id: 's', component_id: id, props: { name, owner: '', hash: name, inputs: {}, live: null, action: false, ...props } } }); sync() }
+window.place = (id, name, props = {}, rect = [0, 0, 300, 200]) => { const old = slots.get(id); slots.set(id, { rect, d: { slot: old?.d.slot ?? S + slots.size, kind: 'custom', rev: (old?.d.rev ?? 0) + 1, thread_id: 't', surface_id: 's', component_id: id, props: { name, owner: '', hash: name, project: 'p1', paused: false, inputs: {}, live: null, action: false, ...props } } }); sync() }
 window.drop = id => { slots.delete(id); sync() }
 window.edit = on => sync({ editMode: on })
 window.note = id => { const e = document.querySelector('[data-slot="' + slots.get(id).d.slot + '"] .fcu.is-noted .fcu-note'); return e ? e.textContent : '' }
@@ -138,16 +142,16 @@ let mode = ''
 const CHANGES = {
   bare: [[/for \(const name of \['fetch'[^\]]*\]/, 'for (const name of []'], ['if (KEEP.has(name)) continue', 'continue'], ['delete URL.createObjectURL', '']],
   tight: [['slowMs: 400', 'slowMs: 0']],
-  hang: [['morph(root, tree, false)', "if (next.includes('HANG')) for (;;);\n        morph(root, tree, false)"], ['morph(root, page.body, 0)', "if (html.includes('HANG')) for (;;);\n      morph(root, page.body, 0)"]],
+  hang: [['weigh(tree)\n', "weigh(tree)\n        if (next.includes('HANG')) for (;;);\n"]],
 }
-// What the daemon keeps about parts that were running at a crash
-const paused = new Map()
+// What the daemon keeps after an end without a goodbye: everything waits (pkg/agents/components.blood has the real rules)
+const paused = new Set(), ends = []
 const server = http.createServer((q, r) => {
   const u = new URL(q.url, 'http://x')
   if (mode !== 'loose') r.setHeader('Content-Security-Policy', policy)
   if (u.pathname === '/') { r.setHeader('Content-Type', 'text/html'); r.end(page); return }
-  if (u.pathname === '/api/components/code') { const c = CODE[u.searchParams.get('name')]; r.statusCode = c ? 200 : 404; r.end(JSON.stringify({ hash: u.searchParams.get('name'), script: '', style: '', paused: paused.get(u.searchParams.get('name')) ?? '', ...c })); return }
-  if (u.pathname === '/api/components' && q.method === 'POST') { let body = ''; q.on('data', d => { body += d }).on('end', () => { const m = JSON.parse(body); if (m.action === 'pause') paused.set(m.hash, m.why); else paused.delete(m.hash); r.end('{}') }); return }
+  if (u.pathname === '/api/components/code') { const c = CODE[u.searchParams.get('name')]; r.statusCode = c ? 200 : 404; r.end(JSON.stringify({ hash: u.searchParams.get('name'), script: '', style: '', paused: paused.has(u.searchParams.get('name')), ...c })); return }
+  if (u.pathname === '/api/components' && q.method === 'POST') { let body = ''; q.on('data', d => { body += d }).on('end', () => { const m = JSON.parse(body); if (m.action === 'ended') { ends.push(m.project_id); for (const name of Object.keys(CODE)) paused.add(name) } else paused.delete(m.hash); r.end('{}') }); return }
   if (u.pathname.startsWith('/ui-web/') && !u.pathname.includes('..')) { r.setHeader('Content-Type', types[u.pathname.split('.').pop()] ?? 'text/plain'); 
     const file = readFileSync(WEB + u.pathname)
     const change = u.pathname.endsWith('component_frame.js') && CHANGES[mode]
@@ -250,7 +254,8 @@ const inside = async (id, code) => {
   const text = `(()=>JSON.stringify(${code}))()`, index = await js(`(()=>{const f=[...document.querySelectorAll('iframe')];return f.indexOf(document.querySelector('[data-slot="'+slots.get(${JSON.stringify(id)}).d.slot+'"] iframe'))})()`)
   if (index < 0) return null
   if (webkit) {
-    await wd('/frame', { id: index })
+    // WebKit numbers frames in the order in which they came, so this one is named by its element
+    await wd('/frame', { id: await wd('/execute/sync', { script: `return document.querySelectorAll('iframe')[${index}]`, args: [] }) })
     try { const v = await wd('/execute/sync', { script: `return ${text}`, args: [] }); return v == null ? null : JSON.parse(v) } finally { await wd('/frame', { id: null }) }
   }
   if (gecko) {
@@ -365,8 +370,11 @@ const tests = {
   },
   async 'a style sheet loads nothing and cannot leave its tag'() {
     await only('a', 'css')
+    assert.match(await until('the end', () => js('note("a")')), /has a \\ or a </)
+    await place('a', 'css2')
     await until('drawing', async () => (await text('a', '.t')) === 'css')
     await sleep(1200)
+    assert.doesNotMatch(await inside('a', 'document.getElementById("style").textContent'), /url|image|import|font-face|--/)
     assert.equal(await inside('a', 'document.scripts.length'), 1)
     assert.deepEqual(await js('log.heard'), [])
   },
@@ -393,11 +401,13 @@ const tests = {
     return `longest pause ${worst} ms`
   },
   async 'drawings that are too large are ended'() {
-    for (const [name, why] of [['huge', /too much/], ['many', /too many elements/]]) {
+    for (const [name, why] of [['many', /more than 1200 elements/], ['crowd', /more than 20000 characters/]]) {
       await only('a', name)
       assert.match(await until(name, () => js('note("a")')), why)
       assert.equal(await js('frames_()'), 0)
     }
+    await only('a', 'huge') // it is never sent, so there is nothing to end
+    assert.match(await until('the mistake', () => js('note("a")')), /too much at once/)
     await only('a', 'deep')
     assert.match(await until('deep', () => js('note("a")')), /inside each other/)
     await only('a', 'attack-bigpng')
@@ -437,7 +447,7 @@ const tests = {
   async 'layouts that multiply end some levels down, and no style gets around that'() {
     await only('a', 'flat')
     await until('drawing', () => text('a', '.t'))
-    assert.equal(await inside('a', '[...document.querySelectorAll(".g")].map(e => getComputedStyle(e).display).join()'), [...Array(6).fill('grid'), ...Array(6).fill('block')].join())
+    assert.equal(await inside('a', '[...document.querySelectorAll(".g")].map(e => getComputedStyle(e).display).join()'), [...Array(6).fill('grid'), ...Array(4).fill('block')].join())
     assert.equal(await inside('a', '[...document.querySelectorAll(".g")].every(e => { const s = getComputedStyle(e); return s.filter === "none" && s.columnCount === "auto" && s.willChange === "auto" })'), true)
   },
   async 'the frame hears only the page around it, and only with the right number'() {
@@ -472,6 +482,33 @@ const tests = {
     assert.equal(await js('note("a")'), '')
     return `the page ran ${busy} of 250 times`
   },
+  async 'charts, tables, progress bars, buttons and lists look and work as they were written'() {
+    let x = 0
+    for (const id of await js('[...slots.keys()]')) await js(`drop(${JSON.stringify(id)}) ?? 1`)
+    for (const [name, { inputs }] of Object.entries(SAMPLES)) await place(name, `sample-${name}`, { inputs, action: true }, [310 * (x % 3), 230 * Math.floor(x++ / 3), 300, 220])
+    const css = (id, sel, ...names) => inside(id, `(() => { const s = getComputedStyle(document.querySelector(${JSON.stringify(sel)})); return ${JSON.stringify(names)}.map(n => s[n]).join() })()`)
+    await until('all of them', async () => (await inside('list', 'document.querySelectorAll("li").length')) === 2 && (await inside('bars', 'document.querySelectorAll(".bar").length')) === 5)
+    for (const name of Object.keys(SAMPLES)) assert.equal(await js(`note("${name}")`), '')
+    assert.deepEqual(await inside('bars', '[...document.querySelectorAll(".bar")].map(e => Math.round(e.getBoundingClientRect().height / document.querySelector(".day:nth-child(4) .bar").getBoundingClientRect().height * 100))'), [75, 50, 33, 100, 58])
+    assert.match(await css('bars', '.bar', 'backgroundImage'), /^linear-gradient/)
+    assert.equal(await inside('bars', 'document.querySelector(".day").getAttribute("aria-label")'), '9')
+    assert.ok(await inside('lines', 'document.querySelector(".ring").getTotalLength() > 60 && document.querySelector(".line").getTotalLength() > 260'))
+    assert.equal(await css('lines', '.line', 'fill', 'strokeWidth'), 'none,2px')
+    assert.equal(await css('table', '.name', 'overflow', 'textOverflow', 'whiteSpace'), 'hidden,ellipsis,nowrap')
+    assert.equal(await css('table', '.ok', 'color'), 'rgb(0, 255, 0)', "the theme's own colour")
+    assert.equal(await css('table', 'table', 'borderCollapse'), 'collapse')
+    assert.equal(await css('progress', '.fill', 'transform', 'transitionProperty'), 'matrix(0.8, 0, 0, 1, 0, 0),transform')
+    assert.equal(await inside('list', 'document.getAnimations().length > 0 && document.body.className === ""'), true, 'the dots pulse')
+    await press('list', 'li:nth-child(2) .row')
+    await until('it opens', async () => (await text('list', '.more')) === 'All green.')
+    const before = (await js('log.events')).filter(e => e.type === 'press').length
+    await press('list', '.main')
+    assert.equal((await js('log.events')).filter(e => e.type === 'press').length, before + 1)
+    if (process.env.FLESH_SHOT) {
+      const shot = webkit ? await wd('/screenshot') : gecko ? (await call('browsingContext.captureScreenshot', { context })).data : (await call('Page.captureScreenshot')).data
+      writeFileSync(process.env.FLESH_SHOT, Buffer.from(shot, 'base64'))
+    }
+  },
   async 'a mistake is shown in its place, with the plain text'() {
     for (const [name, why] of [['throws', /mistake.*undefined/], ['syntax', /mistake/], ['promise', /at once/], ['gone', /is not here/]]) {
       await only('a', name, { text: 'plain words' })
@@ -486,22 +523,25 @@ const tests = {
 
 // ---- After a crash
 const crashes = {
-  async 'a drawing that never ends pauses that part alone after a restart, until it is started again'() {
+  async 'after a drawing that never ends nothing starts by itself, and each part can be started'() {
     paused.clear()
-    await only('a', 'good', { inputs: { title: 'fine' } })
+    ends.length = 0
+    // `often` draws all the time and is innocent: whoever is blamed by what was going on would blame it
+    await only('a', 'often')
     await place('c', 'fresh', {}, [640, 0, 300, 200])
-    await until('two others', async () => (await text('a', '.t')) === 'fine' && (await text('c', '.t')) === 'fresh')
+    await until('two others', async () => (await text('a', '.t')) > '' && (await text('c', '.t')) === 'fresh')
     js('place("b","hang",{},[320,0,300,200]) ?? 1').catch(() => {})
     if (webkit) {
       // Its test browser forgets everything when it ends, so the user opens a second window while the first one hangs
-      await sleep(7500)
+      await sleep(1500)
       await wd('/timeouts', { script: 90000 }).catch(() => {})
       const { handle } = await wd('/window/new', { type: 'window' })
       await wd('/window', { handle })
     } else if (!gecko) {
       // Chromium gives the frame a process of its own, so this page never hangs and can end it
-      assert.match(await until('the end', () => js('note("b")')), /takes too long/)
+      assert.match(await until('the end', () => js('note("b")'), 15000), /did not answer/)
       assert.equal(await js('note("a") + note("c")'), '')
+      assert.deepEqual(ends, [])
       return
     } else {
       await sleep(7000) // Firefox writes localStorage every five seconds
@@ -509,29 +549,40 @@ const crashes = {
       await start()
     }
     await open('hang')
-    for (const [id, name, x] of [['a', 'good', 0], ['b', 'hang', 320], ['c', 'fresh', 640]]) await place(id, name, { inputs: { title: 'fine' }, text: 'plain words' }, [x, 0, 300, 200])
-    const said = await until('the note', () => js('note("b")'), 9000)
-    assert.match(said, /hang is paused.*while it was drawing.*plain words.*Start/)
-    await until('the others', async () => (await text('a', '.t')) === 'fine' && (await text('c', '.t')) === 'fresh')
-    assert.equal(paused.get('hang'), 'drawing', 'the daemon knows')
-    assert.equal(await js('note("a") + note("c")'), '')
-    // It stays so when the page is loaded again, and the user can start it
+    const all = [['a', 'often', 0], ['b', 'hang', 320], ['c', 'fresh', 640]]
+    for (const [id, name, x] of all) await place(id, name, { text: 'plain words' }, [x, 0, 300, 200])
+    for (const [id, name] of all) assert.match(await until('the note', () => js(`note("${id}")`), 12000), new RegExp(`${name} is paused.*stopped unexpectedly while custom parts were running.*plain words.*Start`))
+    assert.equal(await js('frames_()'), 0)
+    assert.deepEqual(ends, ['p1'], 'the daemon heard it once')
+    // One is started, and the others keep waiting, also after the page is loaded again
+    await js(`(document.querySelector('[data-slot="' + slots.get('a').d.slot + '"] .fcu-again').click(),1)`)
+    await until('it runs', async () => (await text('a', '.t')) > '')
     await open('')
-    await place('b', 'hang', {})
-    assert.match(await until('the note', () => js('note("b")')), /is paused/)
-    await js('(document.querySelector(".fcu-again").click(),1)')
-    await until('it runs', async () => (await text('b', '.t')) === 'HANG')
-    assert.equal(paused.size, 0)
-    // So can an agent: the daemon tells the page
-    paused.set('hang', 'running')
-    await place('b', 'hang', { paused: 'running' })
-    assert.match(await until('the note', () => js('note("b")')), /Something else may be the cause/)
-    paused.clear()
-    await place('b', 'hang', { paused: '' })
+    for (const [id, name, x] of all) await place(id, name, {}, [x, 0, 300, 200])
+    await until('it still runs', async () => (await text('a', '.t')) > '')
+    assert.match(await js('note("b")'), /is paused/)
+    assert.match(await js('note("c")'), /is paused/)
+    assert.deepEqual(ends, ['p1'])
+    // An agent can start one too: the daemon tells the page. This page draws it
+    await place('b', 'hang', { paused: true }, [320, 0, 300, 200])
+    paused.delete('hang')
+    await place('b', 'hang', { paused: false }, [320, 0, 300, 200])
     await until('it runs again', async () => (await text('b', '.t')) === 'HANG' && (await js('note("b")')) === '')
+  },
+  async 'an older desktop window runs nothing, and says why'() {
+    paused.clear()
+    await open('')
+    await js('(window.__fleshIpcNonce = "x", 1)')
+    await place('a', 'fresh', { text: 'plain words' })
+    assert.match(await until('the note', () => js('note("a")')), /needs a newer window.*Update FLESH.*plain words/)
+    assert.equal(await js('frames_()'), 0)
+    await js('(window.__fleshSaysGoodbye = true, 1)')
+    await only('a', 'fresh')
+    await until('the new window runs it', async () => (await text('a', '.t')) === 'fresh')
   },
   async 'loading the page again and closing it are not crashes'() {
     paused.clear()
+    ends.length = 0
     await only('a', 'fresh')
     await until('drawing', async () => (await text('a', '.t')) === 'fresh')
     for (let i = 0; i < 2; i++) {
@@ -556,7 +607,7 @@ const crashes = {
     await open('')
     await place('a', 'fresh')
     await until('it runs', async () => (await text('a', '.t')) === 'fresh', 5000)
-    assert.equal(paused.size, 0)
+    assert.deepEqual([paused.size, ends.length], [0, 0])
   },
 }
 
@@ -573,12 +624,12 @@ const control = async () => {
 }
 
 /** Lets a component do its worst for a while: how long the page stood still, and whether it is still there. */
-const endure = async (name, ms = 7000) => {
+const endure = async (name, ms = 7000, props = {}) => {
   await only('a', 'good', { inputs: { title: 'x' } })
   await until('drawing', () => text('a', '.t'))
   await js('(window.beats=[performance.now()],window.beat=setInterval(()=>beats.push(performance.now()),10),1)')
   const from = Date.now(), base = peak(true)
-  only('a', `attack-${name}`).catch(() => {})
+  only('a', name, props, props.rect).catch(() => {})
   await sleep(1000)
   for (let gone = 0; ;) {
     const asked_ = Date.now(), left = Math.max(500, 20000 - (asked_ - from))
@@ -594,9 +645,9 @@ const endure = async (name, ms = 7000) => {
 if (process.env.FLESH_MEASURE) { // only the numbers, for all attacks or those named
   await start()
   await open('')
-  for (const name of process.env.FLESH_MEASURE === 'all' ? Object.keys(ATTACKS) : process.env.FLESH_MEASURE.split(',')) {
-    const r = await endure(name).catch(e => ({ worst: Infinity, said: e.message }))
-    console.log(`${name.padEnd(10)} ${r.worst === Infinity ? 'FROZE' : `${r.worst} ms`}  +${r.peak} MB  ${r.said}`)
+  for (const name of process.env.FLESH_MEASURE === 'all' ? Object.keys(ATTACKS).map(x => `attack-${x}`) : process.env.FLESH_MEASURE === 'full' ? Object.keys(FULL).map(x => `full-${x}`) : process.env.FLESH_MEASURE.split(',')) {
+    const r = await endure(name, +process.env.FLESH_MEASURE_MS || 7000, process.env.FLESH_MEASURE_RECT ? { rect: JSON.parse(process.env.FLESH_MEASURE_RECT) } : {}).catch(e => ({ worst: Infinity, said: e.message }))
+    console.log(`${name.padEnd(16)} ${r.worst === Infinity ? 'FROZE' : `${r.worst} ms`}  +${r.peak} MB  ${r.said}`)
     if (r.worst > 3000) { await kill(); await start(); await open('') }
   }
   await kill()
@@ -615,9 +666,16 @@ const all = [['loose', 'without the page policy a frame does get out, and this t
     assert.equal(await js('frames_()'), 0)
   }],
   ...Object.keys(ATTACKS).map(name => ['', `the browser does no endless work for a small part (${name})`, async () => {
-    const r = await endure(name, name === 'late' ? 7000 : 2500)
+    const r = await endure(`attack-${name}`, name === 'late' ? 7000 : 2500)
     if (r.worst === Infinity) { await kill(); await start(); await open('') }
     assert.ok(r.worst < 1200 && r.peak < 700, r.worst === Infinity ? r.said : `stood still for ${r.worst} ms and took ${r.peak} MB`)
+    return `longest pause ${r.worst} ms, ${r.peak} MB`
+  }]),
+  ...Object.keys(FULL).map(name => ['', `as much as the limits allow is drawn, and soon (${name})`, async () => {
+    let r = await endure(`full-${name}`, 2500)
+    if (r.worst > 400 && r.worst < Infinity) r = await endure(`full-${name}`, 2500) // something else may have kept the computer busy
+    if (r.worst === Infinity) { await kill(); await start(); await open('') }
+    assert.ok(r.worst < 400 && r.peak < 400 && !r.said, `${r.said} stood still for ${r.worst} ms and took ${r.peak} MB`)
     return `longest pause ${r.worst} ms, ${r.peak} MB`
   }]),
   ...Object.entries(crashes).map(([name, run], i) => [i ? '' : 'hang', name, run])]
