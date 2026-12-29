@@ -1377,7 +1377,12 @@ export async function start(opts = {}) {
   // never injects a `Tick` between them; an unconsumed scroll leaves `FrameBuffers` untouched.
   function dispatchScroll(movePt, sx, sy) {
     const now = movePt ? performance.now() : lastStepNow
-    if (movePt && !send(ev.move, 0, movePt[0], movePt[1], now)) return false
+    // Route the scroll before following the new end of a streaming reply.
+    // Embedded pages still need separate frames to detect scroll consumption.
+    const br = window.__fleshWasm
+    if (movePt && captureScroll && br?.exports.flesh_scroll_point) {
+      br.exports.flesh_scroll_point(br.handle, movePt[0], movePt[1])
+    } else if (movePt && !send(ev.move, 0, movePt[0], movePt[1], now)) return false
     if (tornDown || ui.dead) return false
     const before = !captureScroll && lastFrame ? frameDigest(lastFrame) : null
     const after = send(ev.scroll, 0, sx, sy, now)
