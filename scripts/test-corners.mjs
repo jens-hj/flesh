@@ -151,7 +151,7 @@ const building = (p, w) => {
   p.press('Expand subagents')
   p.press('Expand subagents')
   const rows = p.draw().controls.map(c => c.value)
-  if (!rows.includes('@typesetter, Building · 2 min') || !rows.includes('@helper, Waiting for @typesetter to finish building')) throw Error('Missing build status')
+  if (!rows.includes('@typesetter, Running, 1 agent working, Building · 2 min') || !rows.includes('@helper, Running, Waiting for @typesetter to finish building')) throw Error('Missing build status ' + rows.filter(x => x.startsWith('@')).join(' | '))
   p.press(/@helper/)
   const f = p.draw()
   if (!f.runs.some(r => r.text.startsWith('Waiting for @typesetter')) || !f.controls.some(c => c.value === 'Stop @helper')) throw Error('No build line with Stop')
