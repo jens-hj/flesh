@@ -1,0 +1,124 @@
+namespace flesh.agents
+
+// A wait is part of the goal, never a queued job or a sleeping worker. Keep the
+// original provider and permission ceiling even if another project is opened.
+@derive(std.Json, Eq)
+pub struct GoalWait {
+    pub since: u64
+    pub label: str
+    pub provider: str
+    pub model: str
+    pub ceiling: str
+}
+
+const GOAL_WAIT_SECONDS: u64 = 900
+pub const AGENT_WAIT_HINT: str = "Do not sleep or poll for agents. End your turn when only their work remains. Reports from agents you started wake you. For external checks such as CI or deployments use flesh_schedule_task."
+
+// Direct children report to this chat. Count their whole branch even after they finish.
+// Older agents without a thread id belong to their project's main chat.
+fn goal_children(o: Orchestrator, pid: str) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for i in 0..o.subagents.len() {
+        let a = o.subagents[i]
+        if a.project_id!=pid || !a.parent_id.is_empty() || !a.remote_origin.is_empty() { continue }
+        if !a.workspace_thread_id.is_empty() && a.workspace_thread_id!="main/$pid" { continue }
+        if work_goes_on(work_below(o.subagents,[],[a.id.clone()])) { ids.push(i) }
+    }
+    ids
+}
+
+fn wait_label(o: Orchestrator, ids: Vec<u64>) -> str {
+    if ids.len()>2 { return "Waiting for ${ids.len()} agents" }
+    let names = ids.map { i => "@${o.subagents[i].handle}" }
+    "Waiting for ${std.text.join(names," and ")}"
+}
+
+fn goal_progress(mut o: Orchestrator, pid: str, label: str) {
+    if orchestrator_active_profile(o).id!=pid { return }
+    flesh.a2ui.store_set_data_path(mut o.store,"workspace","/agent/status",flesh.a2ui.json_str(label))
+    sync_console_logs(mut o,label)
+}
+
+fn next_goal_round(mut o: Orchestrator, i: u64, turn: GoalWait, note: str) {
+    let g = o.project_goals[i].clone()
+    o.project_goals[i].waiting = .None
+    if g.iteration>=50 {
+        o.project_goals[i].active = false
+        o.project_goals[i].status = "paused"
+        o.logs.push("◎ Goal reached safety limit (50 rounds) — steer or re-set /goal to continue")
+        return
+    }
+    let next_iter = g.iteration + 1
+    o.project_goals[i].iteration = next_iter
+    let qid = o.next_queue_id
+    o.next_queue_id += 1
+    o.message_queue.push(QueuedMessage {
+        project_id: g.project_id.clone()
+        permission_ceiling: turn.ceiling.clone()
+        id: qid
+        prompt: "[Goal Mode · Round #$next_iter] Do not settle yet — continue pursuing the active goal until it is 100% complete and verified:\n${g.text}\n$note\nAudit what remains, test/verify thoroughly, fix any remaining issues, and keep driving forward. Only call `flesh_complete_goal(summary)` or emit `<goal_achieved>summary</goal_achieved>` once fully reached."
+        agent: turn.provider.clone()
+        model: turn.model.clone()
+        mode: "queue"
+    })
+    if orchestrator_active_profile(o).id==g.project_id {
+        o.logs.push("◎ Goal not yet achieved — continuing automatically (Round #$next_iter)")
+        sync_console_logs(mut o,"Pursuing goal (Round #$next_iter)...")
+    }
+}
+
+fn continue_or_wait(mut o: Orchestrator, pid: str, provider: str, job: QueuedMessage, now: u64) needs { std.sys.Fs } {
+    for i in 0..o.project_goals.len() {
+        let g = o.project_goals[i]
+        if g.project_id!=pid || !g.active || g.status!="pursuing" { continue }
+        let ids = goal_children(o,pid)
+        let turn = GoalWait { since: now, provider: provider.clone(), model: job.model.clone(), ceiling: job.permission_ceiling.clone(), label: "" }
+        if ids.is_empty() || g.iteration>=50 {
+            next_goal_round(mut o,i,turn,"")
+        } else {
+            turn.label = wait_label(o,ids)
+            goal_progress(mut o,pid,turn.label)
+            o.project_goals[i].waiting = .Some(move turn)
+        }
+        record_save(mut o.logs,"goals",save_goals_disk(o.home_dir,o.project_goals))
+        break
+    }
+}
+
+// The scheduler already wakes the main worker. A pending report or message
+// always gets the turn instead of a timer, including on the deadline itself.
+pub fn tick_goal_waits(mut o: Orchestrator, now: u64) -> u64 needs { std.sys.Fs } {
+    if o.queue_paused || now==0 { return 0 }
+    let changed: u64 = 0
+    for i in 0..o.project_goals.len() {
+        let .Some(wait) = o.project_goals[i].waiting.clone() else { continue }
+        let pid = o.project_goals[i].project_id.clone()
+        if !o.project_goals[i].active || o.project_goals[i].status!="pursuing" || project_index(o,pid).is_none() { continue }
+        if o.active_job_project_id==pid || has_queued_work(o,pid) { continue }
+        let ids = goal_children(o,pid)
+        if !ids.is_empty() && now>=wait.since && now-wait.since<GOAL_WAIT_SECONDS {
+            let label = wait_label(o,ids)
+            if label==wait.label { continue }
+            wait.label = label.clone()
+            goal_progress(mut o,pid,label)
+            o.project_goals[i].waiting = .Some(move wait)
+        } else {
+            let note = ""
+            if !ids.is_empty() {
+                let names: Vec<str> = []
+                for j in ids {
+                    let a = o.subagents[j]
+                    let since = if a.started_unix>0 { a.started_unix } else { wait.since }
+                    let minutes = (now-std.num.min(now,since))/60
+                    let what = if agent_state([],a)=="queued" { "queued" } else { "working" }
+                    names.push("@${a.handle} ($what for $minutes min)")
+                }
+                note = "Still waiting for reports from ${std.text.join(names,", ")}.\n"
+            }
+            next_goal_round(mut o,i,wait,note)
+        }
+        changed += 1
+    }
+    if changed>0 { record_save(mut o.logs,"goals",save_goals_disk(o.home_dir,o.project_goals)) }
+    changed
+}
