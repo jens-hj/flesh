@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // node scripts/test-mesh-projects.mjs <daemon> [web root]
 import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { createServer, request } from 'node:http'
 import { once } from 'node:events'
@@ -25,6 +26,11 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
     }
     const git = (...args) => require('child_process').execFileSync('git', ['-c','user.name=Test','-c','user.email=test@localhost',...args])
     fs.writeFileSync('answer', fs.readFileSync('source'))
+    const size = Number(fs.readFileSync('size','utf8'))
+    if (size) {
+      fs.writeFileSync('made',require('crypto').randomBytes(size))
+      git('add','made')
+    }
     git('add','answer')
     git('commit','-qm','done')
   }
@@ -36,7 +42,24 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
 const daemon = resolve(process.argv[2]), web = resolve(process.argv[3] || 'apps/web')
 const port = 38000 + process.pid % 12000
 const { machine, stop } = await openRig({ daemon, web, browser: false, agent })
-let old = false, drop = false
+let slow = false, old = false, drop = false, loseReply = false, retryID, reject = false
+const returns = createServer(async (req,res) => {
+  const chunks = []
+  for await (const chunk of req) chunks.push(chunk)
+  const data = Buffer.concat(chunks)
+  if (reject && req.url === '/api/mesh/task/event' && JSON.parse(data).commits) {
+    reject = false
+    res.writeHead(413)
+    return res.end()
+  }
+  const up = request({ host:'127.0.0.1', port, path:req.url, method:req.method,
+    headers:{ ...req.headers,host:'127.0.0.1:'+port,connection:'close' } }, r => {
+    res.writeHead(r.statusCode,r.headers)
+    r.pipe(res)
+  })
+  up.on('error', () => res.destroy())
+  up.end(data)
+})
 const sizes = []
 // Change only the capabilities returned by ping, or interrupt one project upload.
 const proxy = createServer(async (req, res) => {
@@ -49,6 +72,19 @@ const proxy = createServer(async (req, res) => {
     headers: { ...req.headers, host: '127.0.0.1:' + (port+1), connection: 'close' } }, async r => {
     const bytes = []
     for await (const b of r) bytes.push(b)
+    if (slow && req.url==='/api/mesh/handoff/receive' && JSON.parse(data).action==='project-info') {
+      slow = false
+      await new Promise(resolve=>setTimeout(resolve,8500))
+    }
+    if (upload && loseReply && r.statusCode===200) {
+      loseReply = false
+      retryID = JSON.parse(data).id
+      return res.destroy()
+    }
+    if (upload && retryID) {
+      assert.equal(JSON.parse(data).id,retryID)
+      retryID = null
+    }
     let body = Buffer.concat(bytes)
     if (old && req.url === '/api/mesh/ping') {
       const ping = JSON.parse(body)
@@ -66,20 +102,28 @@ const proxy = createServer(async (req, res) => {
 try {
   proxy.listen(port+2, '127.0.0.1')
   await once(proxy,'listening')
-  const a = await machine('here', port)
+  returns.listen(port+3,'127.0.0.1')
+  await once(returns,'listening')
+  const a = await machine('here', port, 'alpha', 'http://127.0.0.1:' + (port+3))
   const b = await machine('there', port+1, 'other', 'http://127.0.0.1:' + (port+2))
   const root = join(a.home,'alpha')
   const git = (cwd,...args) => execFileSync('git',['-c','user.name=Test','-c','user.email=test@localhost',...args],{cwd,encoding:'utf8'}).trim()
   const commit = value => {
     writeFileSync(join(root,'source'),value)
-    git(root,'add','.')
+    git(root,'add','source','size')
     git(root,'commit','-qm',value)
     return git(root,'rev-parse','HEAD')
   }
   git(root,'init','-qb','main')
   writeFileSync(join(root,'.gitignore'),'.env\n')
   writeFileSync(join(root,'.env'),'not shared')
+  const big = 5 * 1024 * 1024
+  writeFileSync(join(root,'size'),String(big))
+  writeFileSync(join(root,'large'),randomBytes(big))
+  writeFileSync(join(root,'dirty'),'tracked')
+  git(root,'add','.')
   const first = commit('one')
+  writeFileSync(join(root,'notes'),'only here')
   writeFileSync(join(root,'dirty'),'uncommitted')
   const clash = join(b.home,'clash')
   mkdirSync(clash)
@@ -108,9 +152,10 @@ try {
   assert.equal((await delegate()).status_code,502)
   assert.ok(!(await projects()).some(p => p.id==='alpha'))
   drop = false
-  const run = async expected => {
+  const run = async (expected,skipped=false) => {
     const task = await delegate()
     assert.equal(task.status_code,200,task.error)
+    assert.deepEqual(task.untracked_files_left_here,['notes'])
     if (expected==='one') {
       assert.ok(await until(async () => (await b.api('/api/workspace')).builds.some(j => j.project==='alpha' && j.gb===1 && j.since>0)), 'remote turn')
       assert.equal((await a.api('/api/workspace')).builds.length,0)
@@ -118,12 +163,19 @@ try {
     const result = await until(async () => (await a.api('/api/mesh/tasks')).tasks.find(t => t.id===task.task_id && ['failed','archived'].includes(t.state)),30000)
     assert.ok(result,'agent did not finish')
     const branch = /flesh\/mesh-[a-f0-9-]+/.exec(result.detail)?.[0]
+    if (skipped) {
+      assert.ok(!branch)
+      assert.match(result.detail,/Commits stayed.*(too large|8 MiB)/)
+      return
+    }
     assert.ok(branch,'result missing branch, task state ' + result.state)
+    if (expected==='one') assert.equal(+git(root,'cat-file','-s',branch+':made'),big)
     assert.equal(git(root,'show',branch+':answer'),expected)
     assert.equal(git(root,'branch','--show-current'),'main')
     const n = (await b.api('/api/workspace')).subagents.find(n => n.remote_origin===here && n.worktree_path && readFileSync(join(n.worktree_path,'source'),'utf8')===expected)
     assert.ok(n && n.worktree_path.startsWith(join(b.home,'.flesh/projects/')))
     assert.ok(!existsSync(join(n.worktree_path,'.env')))
+    assert.ok(!existsSync(join(n.worktree_path,'notes')))
     assert.equal(readFileSync(join(n.worktree_path,'dirty'),'utf8'),'uncommitted')
     return n.worktree_path
   }
@@ -139,9 +191,13 @@ try {
   const own = git(main,'rev-parse','HEAD')
   writeFileSync(join(main,'source'),'local edits')
   writeFileSync(join(path,'source'),'agent edits')
+  writeFileSync(join(root,'size'),'0')
   const next = commit('two')
+  slow = true
+  loseReply = true
   const second = await run('two')
   assert.notEqual(path,second)
+  assert.equal(retryID,null)
   assert.equal(git(root,'rev-parse','HEAD'),next)
   assert.equal(readFileSync(join(path,'source'),'utf8'),'agent edits')
   assert.equal(readFileSync(join(main,'source'),'utf8'),'local edits')
@@ -158,11 +214,20 @@ try {
   const hand = await a.api('/api/mesh/handoff',{thread_id:extra.thread.id,environment_id:away})
   assert.equal(hand.status_code,200,hand.error)
   assert.equal(readFileSync(join(hand.thread.worktree_path,'dirty'),'utf8'),'uncommitted')
+  reject = true
+  await run('two',true)
+  assert.ok(!reject)
+  writeFileSync(join(root,'size'),String(9*1024*1024))
+  await run('two',true)
+  writeFileSync(join(root,'size'),'0')
+  await run('two')
   assert.equal((await delegate({ remote_project_id:'other' })).status_code,200)
   await link('Read-only')
   assert.ok(!await ready())
-  console.log('ok: remote build turn, setup notice, threads and handoff, permissions, old capabilities, interrupted setup, same name, isolated copies, updates, preserved edits, returned commits, explicit project')
+  console.log('ok: 5 MiB both ways, lost reply, 413 fallback, oversized result, tracked files, remote build turn, setup notice, threads and handoff, permissions, old capabilities, interrupted setup, same name, isolated copies, updates, preserved edits, returned commits, explicit project')
 } finally {
+  returns.closeAllConnections()
+  returns.close()
   proxy.closeAllConnections()
   proxy.close()
   await stop()
