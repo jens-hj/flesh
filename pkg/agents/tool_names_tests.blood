@@ -41,3 +41,93 @@ test "titles of other steps stay as they are" {
         assert step_title(title) == title
     }
 }
+
+fn feed(kind: AgentKind, lines: Vec<str>) -> StreamParserState {
+    let p = stream_parser_new(kind)
+    for l in lines { stream_parser_feed_line(mut p, l) }
+    p
+}
+
+fn steps_of(p: StreamParserState) -> str {
+    std.text.join(p.activities.map { a => "${a.kind} ${a.status} ${a.title}" }, " | ")
+}
+
+// The events below were recorded from Claude Code 2 and codex-cli 0.180.0, without what the parser does not read
+test "a call to a FLESH tool keeps its name and says what it was about" {
+    let claude = [
+        r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_01TE7TqPLjqfLaj6JKrqaM3f","name":"mcp__flesh__flesh_message_agent","input":{},"caller":{"type":"direct"}}}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":""}}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"target\": \"@ship"}}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\", \"message\": \"hello there"}}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"}"}}}"#
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01TE7TqPLjqfLaj6JKrqaM3f","name":"mcp__flesh__flesh_message_agent","input":{"target":"@ship","message":"hello there"},"caller":{"type":"direct"}}]}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_stop","index":1}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_01W7iEdNT4GdKW5fhFD7VeJs","name":"mcp__flesh__flesh_control","input":{},"caller":{"type":"direct"}}}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":""}}}"#
+        r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01TE7TqPLjqfLaj6JKrqaM3f","type":"tool_result","content":[{"type":"text","text":"ok"}]}]}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"action\": \"settings.update"}}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\", \"args\": {}"}}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"}"}}}"#
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01W7iEdNT4GdKW5fhFD7VeJs","name":"mcp__flesh__flesh_control","input":{"action":"settings.update","args":{}},"caller":{"type":"direct"}}]}}"#
+        r#"{"type":"stream_event","event":{"type":"content_block_stop","index":2}}"#
+        r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01W7iEdNT4GdKW5fhFD7VeJs","type":"tool_result","content":[{"type":"text","text":"ok"}]}]}}"#
+    ]
+    let p = stream_parser_new(AgentKind.Claude)
+    for l in claude {
+        stream_parser_feed_line(mut p, l)
+        for a in p.activities { assert a.kind == "tool" && !a.title.contains("hello") && !a.detail.contains("hello") }
+    }
+    assert steps_of(p) == "tool done flesh_message_agent · @ship | tool done flesh_control · settings.update"
+    assert steps_of(feed(AgentKind.Codex, [
+        r#"{"type":"item.started","item":{"id":"item_3","type":"mcp_tool_call","server":"flesh","tool":"flesh_message_agent","arguments":{"target":"@ship","message":"hello there"},"result":null,"error":null,"status":"in_progress"}}"#
+        r#"{"type":"item.completed","item":{"id":"item_3","type":"mcp_tool_call","server":"flesh","tool":"flesh_message_agent","arguments":{"target":"@ship","message":"hello there"},"result":{"content":[{"type":"text","text":"ok"}],"structured_content":null},"error":null,"status":"completed"}}"#
+        r#"{"type":"item.started","item":{"id":"item_4","type":"mcp_tool_call","server":"flesh","tool":"flesh_control","arguments":{"action":"settings.update","args":{}},"result":null,"error":null,"status":"in_progress"}}"#
+        r#"{"type":"item.completed","item":{"id":"item_4","type":"mcp_tool_call","server":"flesh","tool":"flesh_control","arguments":{"action":"settings.update","args":{}},"result":{"content":[{"type":"text","text":"ok"}],"structured_content":null},"error":null,"status":"completed"}}"#
+    ])) == "tool done flesh_message_agent · @ship | tool done flesh_control · settings.update"
+}
+
+test "a FLESH tool is recognised in the events of the other harnesses" {
+    assert steps_of(feed(AgentKind.Antigravity, [
+        r#"{"event":"tool_call","id":"a","name":"mcp_flesh_flesh_pr_read","input":{"number":12}}"#
+        r#"{"event":"tool_call","id":"b","name":"call_mcp_tool","input":{"ServerName":"flesh","ToolName":"flesh_schedule_task","Arguments":"{\"title\":\"Nightly\",\"prompt\":\"private\"}"}}"#
+        r#"{"event":"tool_call","id":"c","name":"call_mcp_tool","input":{"ServerName":"other","ToolName":"flesh_control","Arguments":{"action":"x"}}}"#
+    ])) == "tool running flesh_pr_read · #12 | tool running flesh_schedule_task · Nightly | tool running call_mcp_tool"
+    assert steps_of(feed(AgentKind.OpenCode, [
+        r#"{"type":"tool_use","part":{"tool":"flesh_flesh_read_agent","callID":"a","state":{"status":"completed","input":{"target":"ag-5"},"output":"ok"}}}"#
+    ])) == "tool done flesh_read_agent · ag-5"
+    assert steps_of(feed(AgentKind.Codex, [
+        r#"{"type":"item.started","item":{"id":"a","type":"mcp_tool_call","server":"github","tool":"pr_create","arguments":{"title":"T"}}}"#
+        r#"{"type":"item.started","item":{"id":"b","type":"mcp_tool_call","server":"other","tool":"flesh_message_agent","arguments":{"target":"@a"}}}"#
+    ])) == "tool running github.pr_create | tool running other.flesh_message_agent"
+}
+
+test "titles of FLESH tools never hold messages, commands, links or secrets" {
+    let secret = "s3cret"
+    for id in EVERY_TOOL.split(" ") {
+        let about: Vec<str> = ["title", "name", "label", "target", "action"]
+        let fields: Vec<str> = []
+        for k in ["message", "task", "prompt", "body", "reason", "command", "url", "text", "expression", "summary", "details", "note", "html", "q", "description", "path", "token", "value"] { fields.push("\"$k\":\"$secret\"") }
+        for k in about { fields.push("\"$k\":\"fine\"") }
+        fields.push("\"args\":{\"token\":\"$secret\"}")
+        let args = flesh.a2ui.parse_json_val("{${std.text.join(fields, ",")}}")?
+        let (title, detail) = summarize_tool_call("mcp__flesh__flesh_$id", "tool", args)
+        assert !title.contains(secret) && detail.is_empty()
+        assert title == "flesh_$id" || title == "flesh_$id · fine" || title == "flesh_$id · @fine"
+    }
+    assert flesh_tool_about("request_secret", flesh.a2ui.parse_json_val(r#"{"title":"The key abc"}"#)?) == ""
+    assert flesh_tool_about("request_approval", flesh.a2ui.parse_json_val(r#"{"title":"Run","command":"rm"}"#)?) == ""
+    assert flesh_tool_about("message_agent", flesh.a2ui.parse_json_val(r#"{"target":"@ship please look"}"#)?) == ""
+    let long = flesh_tool_about("pr_create", flesh.a2ui.parse_json_val("{\"title\":\"a\\nb ${"ø".repeat(90)}\"}")?)
+    assert long.starts_with("a b ø") && long.ends_with("...") && long.len() < 70u64
+}
+
+test "a FLESH tool over ACP keeps its step when later updates say less" {
+    let t = acp_prompting("full-access")
+    for u in [
+        r#"{"sessionUpdate":"tool_call","toolCallId":"c1","title":"flesh_message_agent (flesh MCP Server)","kind":"other","status":"pending","rawInput":{"target":"@ship","message":"private"}}"#
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"c1","title":"flesh_message_agent (flesh MCP Server)","status":"in_progress"}"#
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed"}"#
+        r#"{"sessionUpdate":"tool_call","toolCallId":"c2","title":"mcp__flesh__flesh_pr_read","kind":"read","status":"failed","rawInput":{"number":7}}"#
+    ] { let _ = acp_talk(mut t, ["{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":$u}}"]) }
+    assert steps_of(t.parser) == "tool done flesh_message_agent · @ship | tool error flesh_pr_read · #7"
+}
