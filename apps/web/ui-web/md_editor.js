@@ -64,10 +64,10 @@ function renderInlineMarkdown(raw) {
         }
       }
     }
-    // Inline attachment reference: [IMG #1] / [FILE #2]. The brackets stay in the text (the overlay must line
+    // Inline reference: [IMG #1] / [FILE #2] / [QTE #3]. The brackets stay in the text (the overlay must line
     // up with it) but are not painted.
     if (raw[i] === '[') {
-      const attMatch = raw.slice(i).match(/^\[((?:IMG|FILE) #[^\]\s]+)\]/)
+      const attMatch = raw.slice(i).match(/^\[((?:IMG|FILE|QTE) #[^\]\s]+)\]/)
       if (attMatch) {
         out += `<span class="fmd-tok-rose"><span class="fmd-hide">[</span>${escapeHtml(attMatch[1])}<span class="fmd-hide">]</span></span>`
         i += attMatch[0].length
@@ -207,12 +207,21 @@ function replaceRangePreserveUndo(ta, start, end, text) {
   ta.focus({ preventScroll: true })
   ta.setSelectionRange(start, end)
   try {
-    if (typeof document.execCommand === 'function' && document.execCommand('insertText', false, text)) {
+    if (typeof document.execCommand === 'function' && (text ? document.execCommand('insertText', false, text) : document.execCommand('delete'))) {
       return
     }
   } catch {}
   ta.setRangeText(text, start, end, 'end')
   ta.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
+/** The part of `from` to replace, and with what, to get `to`. */
+export function changedRange(from, to) {
+  let start = 0, tail = 0
+  const max = Math.min(from.length, to.length)
+  while (start < max && from[start] === to[start]) start++
+  while (tail < max - start && from[from.length - 1 - tail] === to[to.length - 1 - tail]) tail++
+  return [start, from.length - tail, to.slice(start, to.length - tail)]
 }
 
 export function handleMarkdownNewline(ta) {
@@ -400,7 +409,11 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
     } finally {
       br.exports.blood_free(ptr, cap)
     }
-    if (ta.value !== nextText) {
+    if (ta.value !== nextText && br.exports.flesh_prompt_keeps_undo?.(br.handle) === 1) {
+      const [start, end, text] = changedRange(ta.value, nextText)
+      replaceRangePreserveUndo(ta, start, end, text)
+      pushToWasm()
+    } else if (ta.value !== nextText) {
       ta.value = nextText
       updateBackdrop()
       const h = visible ? measureHeight() : 38

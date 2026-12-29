@@ -183,6 +183,7 @@ pub enum Msg {
     InsertAttachmentRef(str)
     ToggleAttachmentZoom(str)
     AddCitation(flesh.agents.CitationRef)
+    InsertCitationRef(str)
     RemoveCitation(str)
     ClearCitations
     AutocompleteNext
@@ -459,6 +460,12 @@ pub struct FleshState {
     /// Reference tokens the web composer should insert at its caret on the next frame
     pub pending_inline_insert: str = ""
     pub pending_citations: Vec<flesh.agents.CitationRef> = []
+    /// Quotes of this message whose tag was deleted
+    pub dropped_quotes: Vec<flesh.agents.CitationRef> = []
+    /// The last number given to a quote of this message
+    pub quote_seq: u64 = 0
+    /// The last change to the text by the app is one that undo in the web page takes back
+    pub prompt_keep_undo: bool = false
     pub ac_selected: u64 = 0
     pub ac_dismissed: bool = false
     pub submit_morph_t: f32 = 0.0
@@ -594,10 +601,7 @@ pub struct FleshState {
     pub native_blood_tex: ui.ImageId = ui.ImageId.none()
     /// Connected FLESH daemon base URL (local `http://127.0.0.1:8787` or remote Tailscale HTTPS).
     pub desktop_endpoint: str = "http://127.0.0.1:8787"
-    // Chat history expansion & rich citation metadata
     pub chat_show_all_history: bool = false
-    pub citation_metas: Vec<UiCitationMeta> = []
-    pub next_citation_seq: u64 = 1
     // Multi-thread sidebar state (Phase 1B /api/threads)
     pub threads: Vec<ThreadSummary> = []
     pub active_thread_id: str = ""
@@ -835,6 +839,7 @@ pub fn prompt_set_programmatic(mut s: FleshState, text: str) {
     s.prompt_text = text.clone()
     s.prompt_field.set(text)
     s.prompt_rev += 1u64
+    s.prompt_keep_undo = false
     if text.is_empty() {
         s.prompt_height = 38.0f32
     }
@@ -5682,8 +5687,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                     let ci = if newest_first { n_cit - 1u64 - i } else { i }
                                     let cit = s.pending_citations[ci].clone()
                                     let cid = cit.id.clone()
-                                    let ref_tok = "[${cit.id}] "
-                                    flesh_citation_chip(mut v, th, "cit_${ci}", cit, Msg.InsertPromptText(ref_tok), Msg.RemoveCitation(cid))
+                                    flesh_citation_chip(mut v, th, "cit_${ci}", cit, Msg.InsertCitationRef(cid.clone()), Msg.RemoveCitation(cid))
                                 }
                             }
                         }
@@ -7568,8 +7572,10 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.show_all_surfaces = !s.show_all_surfaces
         }
         Msg.PromptChange(ch) => {
+            let before = prompt_current_text(s)
             let _ = s.prompt_field.apply_change(ch)
             s.prompt_text = s.prompt_field.value.clone()
+            quotes_follow_text(mut s, before)
             s.ac_dismissed = false
             s.ac_selected = 0u64
         }
@@ -7585,9 +7591,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             if !prompt.is_empty() || !s.pending_attachments.is_empty() || !s.pending_citations.is_empty() {
                 let atts = s.pending_attachments.clone()
                 let cits = s.pending_citations.clone()
-                prompt_set_programmatic(mut s, "")
-                s.pending_attachments = []
-                s.pending_citations = []
+                composer_clear(mut s)
                 s.show_agent_picker = false
                 s.show_model_picker = false
                 if prompt == "/settings" && atts.is_empty() && cits.is_empty() {
@@ -7631,9 +7635,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             if !prompt.is_empty() || !s.pending_attachments.is_empty() || !s.pending_citations.is_empty() {
                 let atts = s.pending_attachments.clone()
                 let cits = s.pending_citations.clone()
-                prompt_set_programmatic(mut s, "")
-                s.pending_attachments = []
-                s.pending_citations = []
+                composer_clear(mut s)
                 s.show_agent_picker = false
                 s.show_model_picker = false
                 if prompt == "/settings" && atts.is_empty() && cits.is_empty() {
@@ -8037,23 +8039,14 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                 }
             }
         }
-        Msg.AddCitation(cit) => {
-            let cid = cit.id.clone()
-            s.pending_citations.push(move cit)
-            s.status_banner = "Cited [$cid] — write your reply or click chip to reference inline"
-        }
+        Msg.AddCitation(cit) => quote_add(mut s, cit)
+        Msg.InsertCitationRef(id) => insert_inline_token(mut s, flesh.agents.quote_tag(id))
         Msg.RemoveCitation(id) => {
-            let next: Vec<flesh.agents.CitationRef> = []
-            for i in 0..s.pending_citations.len() {
-                if s.pending_citations[i].id != id {
-                    next.push(s.pending_citations[i].clone())
-                }
-            }
-            s.pending_citations = move next
-            s.status_banner = "Removed citation [$id]"
+            quote_remove(mut s, id)
+            s.status_banner = "Removed $id"
         }
         Msg.ClearCitations => {
-            s.pending_citations = []
+            for q in s.pending_citations.clone() { quote_remove(mut s, q.id) }
             s.status_banner = "Cleared citations"
         }
         Msg.AutocompleteNext => {
