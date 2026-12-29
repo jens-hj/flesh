@@ -1,0 +1,134 @@
+namespace flesh.agents
+
+// How the tools of FLESH's own MCP server are called on the page. Every harness writes the same tool in its own way:
+//   mcp__flesh__flesh_message_agent      Claude Code
+//   flesh.flesh_message_agent            Codex
+//   flesh_flesh_message_agent            OpenCode
+//   flesh_message_agent (flesh MCP Server)   Gemini
+// A step keeps such a name as its title, and what the call was about after " · ".
+
+pub struct FleshTool {
+    /// Such as "Message Agent"
+    pub name: str
+    /// Such as "@ship". Empty when the title does not say.
+    pub about: str = ""
+}
+
+const ABOUT_SEP: str = " · "
+
+/// "message_agent" for any spelling of `flesh_message_agent`. Empty for everything else, also for a tool of another
+/// server that is called the same.
+pub fn flesh_tool_id(raw: str) -> str {
+    let n = raw.trim().lower()
+    if n.ends_with(" (flesh mcp server)") { n = n[0u64..n.len() - 19u64].clone() }
+    for lead in ["tool: ", "functions.", "mcp__", "mcp--", "mcp_", "mcp.", "mcp/", "mcp:"] {
+        if n.starts_with(lead) { n = n[lead.len()..n.len()].clone() }
+    }
+    // The server's name, before the tool's own
+    for lead in ["flesh__", "flesh--", "flesh.", "flesh/", "flesh:", "flesh-", "flesh_"] {
+        if n.starts_with("${lead}flesh_") { n = n[lead.len()..n.len()].clone() }
+    }
+    if !n.starts_with("flesh_") { return "" }
+    let id = n[6u64..n.len()].clone()
+    let words = false
+    for b in std.bytes.of_str(id) {
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) { words = true } else if b != 95u8 { return "" }
+    }
+    if words { id } else { "" }
+}
+
+/// "pr_create" becomes "PR Create".
+priv fn tool_words(id: str) -> str {
+    let out: Vec<str> = []
+    for w in id.split("_") {
+        if w.is_empty() { continue }
+        out.push(match w {
+            "ui" | "mcp" | "pr" | "ci" | "html" | "id" | "url" | "api" => w.upper()
+            _ => "${w[0u64..1u64].upper()}${w[1u64..w.len()]}"
+        })
+    }
+    std.text.join(out, " ")
+}
+
+/// Reads the title of a step that used one of FLESH's own tools.
+pub fn flesh_tool(title: str) -> Option<FleshTool> {
+    let (raw, about) = split_first(title, ABOUT_SEP) ?? (title.clone(), "")
+    let id = flesh_tool_id(raw)
+    if id.is_empty() { return .None }
+    .Some(FleshTool { name: tool_words(id), about: about.trim() })
+}
+
+/// The title of a step as plain text: "FLESH Message Agent · @ship". Other titles stay as they are.
+pub fn step_title(title: str) -> str {
+    let .Some(t) = flesh_tool(title) else { return title.clone() }
+    if t.about.is_empty() { "FLESH ${t.name}" } else { "FLESH ${t.name}$ABOUT_SEP${t.about}" }
+}
+
+// ---- What a call was about ----
+
+const ABOUT_MAX: u64 = 60
+
+priv fn short_about(text: str) -> str { truncate_str_safe(one_line(text), ABOUT_MAX) }
+
+priv fn one_line(text: str) -> str { text.replace("\n", " ").replace("\r", " ").replace("\t", " ").trim() }
+
+/// Arguments come as an object, or as text that holds one.
+priv fn tool_args(v: flesh.a2ui.JsonVal) -> flesh.a2ui.JsonVal {
+    match v {
+        flesh.a2ui.JsonVal.Str(raw) => try { flesh.a2ui.parse_json_val(raw)? } catch { flesh.a2ui.ParseError { .. } => flesh.a2ui.JsonVal.Null }
+        _ => v.clone()
+    }
+}
+
+/// The one argument that says what a call to a FLESH tool was about. Each tool names its own, so nothing else a call
+/// carries can get into a title: no message, task, reason, command, link with a token, or secret.
+fn flesh_tool_about(id: str, input: flesh.a2ui.JsonVal) -> str {
+    match id {
+        "message_agent" | "read_agent" | "cancel_agent" | "unarchive_agent" | "get_agent_queue" | "merge_agent_queue"
+            | "cancel_agent_queue" | "force_send_agent_queue" | "reorder_agent_queue" => {
+            // An agent is a handle or an id. Anything else in this place is a mistake that may hold more than a name.
+            let who = jv_obj_str(input, "target").trim()
+            for b in std.bytes.of_str(who) {
+                if !((b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8 || b == 64u8) { return "" }
+            }
+            short_about(who)
+        }
+        "spawn_agent" => {
+            let name = jv_obj_str(input, "name").trim()
+            if name.is_empty() || name.contains(" ") || name.starts_with("@") { short_about(name) } else { short_about("@$name") }
+        }
+        "control" => short_about(jv_obj_str(input, "action"))
+        "pr_read" | "pr_review" | "pr_merge" | "pr_link" | "pr_unlink" | "pr_watch" | "pr_unwatch" | "issue_read" | "issue_link" => {
+            let n = jv_obj_u64(input, "number")
+            if n > 0u64 { "#$n" } else { "" }
+        }
+        "add_project_link" | "update_project_link" => short_about(jv_obj_str(input, "label"))
+        "pr_create" | "issue_create" | "thread_create" | "thread_fork" | "thread_organize" | "ask_user" | "ask_user_async"
+            | "schedule_task" | "notify_user" | "html_preview" | "ui_inject" => short_about(jv_obj_str(input, "title"))
+        _ => ""
+    }
+}
+
+/// The step of a call to one of FLESH's own tools, whatever the harness. `.None` for every other call. Some harnesses
+/// call all MCP tools through one tool of theirs, which gets the real name as an argument.
+fn flesh_tool_call(name: str, input: flesh.a2ui.JsonVal) -> Option<str> {
+    // The name can be a title made from an earlier event of the same call
+    let (raw, _) = split_first(name, ABOUT_SEP) ?? (name.clone(), "")
+    let id = flesh_tool_id(raw)
+    let args = tool_args(input)
+    if id.is_empty() && name.lower().contains("mcp") {
+        for key in ["ToolName", "toolName", "tool_name", "tool"] {
+            if id.is_empty() { id = flesh_tool_id(jv_obj_str(input, key)) }
+        }
+        for key in ["ServerName", "serverName", "server_name", "server"] {
+            let server = jv_obj_str(input, key).lower()
+            if !server.is_empty() && server != "flesh" { return .None }
+        }
+        for key in ["Arguments", "arguments", "args", "input"] {
+            if jv_obj_get(input, key) is .Some(v) { args = tool_args(v) }
+        }
+    }
+    if id.is_empty() { return .None }
+    let about = flesh_tool_about(id, args)
+    .Some(if about.is_empty() { "flesh_$id" } else { "flesh_$id$ABOUT_SEP$about" })
+}
