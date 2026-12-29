@@ -47,15 +47,15 @@ async function start(root, end, { daemon, web, browser = process.env.BROWSER_BIN
   let ws
   const stop = () => { ws?.close(); return end() }
 
-  async function machine(name, at) {
+  async function machine(name, at, project = 'alpha', endpoint = '') {
     const home = join(root, name), url = `http://127.0.0.1:${at}`
-    mkdirSync(join(home, 'alpha'), { recursive: true }); mkdirSync(join(home, 'bin'))
-    writeFileSync(join(home, 'alpha/README.md'), 'x')
+    mkdirSync(join(home, project), { recursive: true }); mkdirSync(join(home, 'bin'))
+    writeFileSync(join(home, project, 'README.md'), 'x')
     writeFileSync(join(home, 'bin/claude'), agent); chmodSync(join(home, 'bin/claude'), 0o755)
     const m = {
       home, url,
       async start() {
-        const log = openSync(join(home, 'log'), 'a'), run = () => spawn(daemon, ['--port', String(at), '--web-root', web, '--endpoint', url, join(home, 'alpha')], {
+        const log = openSync(join(home, 'log'), 'a'), run = () => spawn(daemon, ['--port', String(at), '--web-root', web, '--endpoint', endpoint || url, join(home, project)], {
           cwd: home, detached: true, stdio: ['ignore', log, log], env: { HOME: home, PATH: `${join(home, 'bin')}:${process.env.PATH}`, XDG_RUNTIME_DIR: home },
         })
         // The system can hold on to the port for a moment after a restart
@@ -79,6 +79,8 @@ async function start(root, end, { daemon, web, browser = process.env.BROWSER_BIN
     await m.start()
     return m
   }
+
+  if (browser === false) return { machine, stop }
 
   // One browser for all devices
   spawn(browser, ['--headless=new', `--user-data-dir=${join(root, 'browser')}`, `--remote-debugging-port=${port + 50}`, '--no-first-run', '--hide-scrollbars', '--disable-gpu', 'about:blank'], { detached: true, stdio: 'ignore', env })
