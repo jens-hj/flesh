@@ -286,14 +286,14 @@ export function createFleetView({ container, onEvent, marks, pinned = '', expand
         if (form !== next) { form = next; mark.replaceChildren(icon(`machine_${form}`, 16)) }
         const label = m.hostname || m.machine_id
         setText(name, label)
-        setAttr(name, 'title', [label, m.os_arch, m.is_local ? 'this machine' : m.latency_ms > 0 && `${m.latency_ms} ms`].filter(Boolean).join(' · '))
+        setAttr(name, 'title', [label, m.projects_ready && 'Ready for any project', m.os_arch, m.is_local ? 'this machine' : m.latency_ms > 0 && `${m.latency_ms} ms`].filter(Boolean).join(' · '))
         setText(version, m.version ? `v${String(m.version).replace(/^v/, '')}` : '')
         const held = m.locks ?? []
         setText(lockText, held.length > 1 ? `${held.length} locks` : held[0]?.resource ?? '')
         locks.classList.toggle('is-on', held.length > 0)
         setAttr(state, 'data-state', m.state)
-        setText(state, `${STATE[m.state] ?? 'ONLINE'}${m.state === 'stale' && m.age_ms ? ` ${fmtTime(m.age_ms / 1000)}` : ''}`)
-        setAttr(head, 'aria-label', `${label}, ${STATE[m.state] ?? 'ONLINE'}, ${active} active of ${total}`)
+        setText(state, m.projects_ready ? 'READY' : `${STATE[m.state] ?? 'ONLINE'}${m.state === 'stale' && m.age_ms ? ` ${fmtTime(m.age_ms / 1000)}` : ''}`)
+        setAttr(head, 'aria-label', `${label}, ${m.projects_ready ? 'Ready for any project' : STATE[m.state] ?? 'ONLINE'}, ${active} active of ${total}`)
         setAttr(el, 'data-state', m.state)
         el.classList.toggle('is-header-only', headerOnly)
         hint.classList.toggle('is-on', m.state === 'no_access')
