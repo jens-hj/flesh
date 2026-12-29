@@ -33,6 +33,8 @@ pub struct ComponentsView {
     /// The one that was just removed, for undo
     pub gone: Option<flesh.agents.ComponentInfo> = .None
     pub gone_said: str = ""
+    /// The templates that still have the removed one, in words, until it is taken out of them
+    pub gone_in: str = ""
     pub gone_open: bool = false
     pub gone_t: f32 = 0.0
 }
@@ -42,6 +44,7 @@ pub enum ComponentMsg {
     Promote
     Demote
     Remove
+    TakeOut
     Undo
     HideUndo
 }
@@ -75,7 +78,7 @@ fn component_props(s: FleshState, surf: flesh.a2ui.Surface, comp: flesh.a2ui.Com
     let live = if component_live(s, surf, comp) is .Some(d) { std.json.encode(d) } else { "null" }
     let inputs = flesh.a2ui.json_encode_val(flesh.agents.component_inputs(surf, props, info.inputs))
     let title = flesh.a2ui.surface_resolve_str(surf, comp.label)
-    "{\"name\":${std.json.encode(info.name)},\"owner\":${std.json.encode(info.owner)},\"hash\":\"${info.hash}\",\"inputs\":$inputs,\"live\":$live,\"action\":${comp.action.is_some()},\"title\":${std.json.encode(if title.is_empty() { info.name.clone() } else { title })},\"text\":${std.json.encode(flesh.a2ui.surface_resolve_str(surf, comp.text))}}"
+    "{\"name\":${std.json.encode(info.name)},\"owner\":${std.json.encode(info.owner)},\"hash\":${std.json.encode(info.hash)},\"paused\":${std.json.encode(info.paused)},\"inputs\":$inputs,\"live\":$live,\"action\":${comp.action.is_some()},\"title\":${std.json.encode(if title.is_empty() { info.name.clone() } else { title })},\"text\":${std.json.encode(flesh.a2ui.surface_resolve_str(surf, comp.text))}}"
 }
 
 /// The user pressed a component. The page has checked the press; here it becomes the action the workspace placed on it.
@@ -127,6 +130,9 @@ fn draw_component(s: FleshState, mut v: ui.View<Msg>, th: Theme, surf: flesh.a2u
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
         if !label.is_empty() { flesh_cut_line(mut v, "title", label, 20.0f32, style_card_title(mut v, th)) }
         draw_embed_slot(mut v, th, embeds_find_slot(s, surf.id, comp.id), h, if text.is_empty() { "Loading $name..." } else { text })
+        // Outside the frame, where the component cannot cover it: whatever it looks like, it is not FLESH that asks
+        let by_st = v.style(ui.Style { color: .Some(th.fg_dim), font: ui.Font.sized(11.0, FACE_BODY_REG) })
+        v.row("by", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => flesh_cut_line(mut v, "t", "$name, made by an agent", 15.0f32, by_st) }
     }
 }
 
@@ -209,6 +215,12 @@ fn component_msg(mut s: FleshState, m: ComponentMsg) -> Option<RemoteRpc> {
         return .None
     }
     if m is ComponentMsg.HideUndo { s.cmp.gone_open = false; return .None }
+    if m is ComponentMsg.TakeOut {
+        let c = s.cmp.gone.clone() ?? return .None
+        s.cmp.gone_said = "Removed ${c.name}, also from ${s.cmp.gone_in}."
+        s.cmp.gone_in = ""
+        return component_rpc(flesh.agents.ComponentReq { action: "take_out", project_id: c.owner.clone(), shared: c.owner.is_empty(), name: c.name })
+    }
     if m is ComponentMsg.Undo {
         let c = s.cmp.gone.clone() ?? return .None
         s.cmp.gone_open = false
@@ -220,7 +232,10 @@ fn component_msg(mut s: FleshState, m: ComponentMsg) -> Option<RemoteRpc> {
     if action == "delete" {
         s.cmp.gone = .Some(c.clone())
         let shown = component_uses_of(s, c).filter { u => u.place != "template" }
+        let carried = component_uses_of(s, c).filter { u => u.place == "template" }
+        s.cmp.gone_in = component_places(s, carried)
         s.cmp.gone_said = if shown.is_empty() { "Removed ${c.name}." } else { "Removed ${c.name}. There is a note in its place now in ${component_places(s, shown)}." }
+        if !carried.is_empty() { s.cmp.gone_said.push(" It is still in ${s.cmp.gone_in}. Using ${if carried.len() == 1u64 { "that template" } else { "one of those" }} adds it again.") }
         s.cmp.gone_open = true
         s.cmp.open = false
     }
@@ -258,9 +273,11 @@ fn component_help(s: FleshState, c: flesh.agents.ComponentInfo) -> Vec<str> {
     let shown = uses.filter { u => u.place != "template" }
     let used = if uses.is_empty() { "Nothing uses it yet." } else { "Used in ${component_places(s, uses)}." }
     let others = if s.cmp.paired == 0u64 { "" } else if s.cmp.paired == 1u64 { " and sends it to your other machine" } else { " and sends it to your ${s.cmp.paired} other machines" }
+    // Another one of this name is shared already
+    let over = if c.owner.is_empty() { "" } else if (s.orch.component_infos.any { x => x.owner.is_empty() && x.name == c.name && x.hash != c.hash }) { " It takes the place of the ${c.name} that all projects use now; an agent can bring that one back." } else { "" }
     let share = if c.owner.is_empty() {
         "\"Stop sharing\" gives every project that shows it a copy of its own${if s.cmp.paired == 0u64 { "" } else { ", also on your other machines" }}, and new projects no longer get it.${if s.cmp.paired == 0u64 { "" } else { " \"Send again\" is for a machine that was off." }}"
-    } else { "\"Use on all my machines\" makes it available in every project here$others." }
+    } else { "\"Use on all my machines\" makes it available in every project here$others.$over" }
     let left = if shown.is_empty() { "\"Remove\" takes it out of this list." } else { "\"Remove\" takes it out of this list. Where it is shown now, a note appears in its place." }
     [used, share, "$left You can undo that."]
 }
@@ -268,10 +285,12 @@ fn component_help(s: FleshState, c: flesh.agents.ComponentInfo) -> Vec<str> {
 fn draw_component_undo(s: FleshState, mut v: ui.View<Msg>, th: Theme, width: f32) {
     if !s.cmp.gone_open && s.cmp.gone_t < 0.006f32 { return }
     let bar_st = v.style(ui.Style { bg: .Some(th.bg_overlay), border: .Some(th.border), border_w: 1.0, radius: radius_around(8.0f32, 7.0f32), pad: ui.Insets { top: 7.0, bottom: 7.0, left: 12.0, right: 7.0 } })
-    flesh_anim_reveal(mut v, "cmp_undo_rev", s.cmp.gone_t, s.cmp.gone_open, 46.0f32, false) { mut v, _e =>
+    let more = !s.cmp.gone_in.is_empty()
+    flesh_anim_reveal(mut v, "cmp_undo_rev", s.cmp.gone_t, s.cmp.gone_open, if more { 84.0f32 } else { 46.0f32 }, false) { mut v, _e =>
         v.row("cmp_undo", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, style: bar_st }) { mut v =>
             // Beside the text: the card, this strip, both buttons and their gaps
-            draw_paragraph(mut v, th, "t", s.cmp.gone_said, width - 170.0f32, 12.5f32)
+            draw_paragraph(mut v, th, "t", s.cmp.gone_said, width - (if more { 320.0f32 } else { 170.0f32 }), 12.5f32)
+            if more { flesh_button(mut v, th, "cmp_undo_out", "Take it out there", "secondary", Msg.Component(ComponentMsg.TakeOut)) }
             flesh_button(mut v, th, "cmp_undo_go", "Undo", "secondary", Msg.Component(ComponentMsg.Undo))
             flesh_icon_button(mut v, th, "cmp_undo_no", "close", "Hide this note", false, "ghost", 30.0, Msg.Component(ComponentMsg.HideUndo))
         }
