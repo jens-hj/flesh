@@ -397,19 +397,21 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
     const rev = br.exports.flesh_get_prompt_rev(br.handle) >>> 0
     if (rev === lastPromptRev) return
     lastPromptRev = rev
-    const cap = 65536
-    const ptr = br.exports.blood_alloc(cap, 16) >>> 0
-    if (!ptr) return
     let nextText = ''
-    try {
-      const len = br.exports.flesh_get_prompt(br.handle, ptr, cap) >>> 0
-      if (len > 0 && len <= cap) {
-        nextText = decoder.decode(new Uint8Array(br.exports.memory.buffer, ptr, len))
+    for (let cap = 65536; ; cap *= 4) {
+      const ptr = br.exports.blood_alloc(cap, 16) >>> 0
+      if (!ptr) return
+      let len = 0
+      try {
+        len = br.exports.flesh_get_prompt(br.handle, ptr, cap) >>> 0
+        if (len < cap) nextText = decoder.decode(new Uint8Array(br.exports.memory.buffer, ptr, len))
+      } finally {
+        br.exports.blood_free(ptr, cap)
       }
-    } finally {
-      br.exports.blood_free(ptr, cap)
+      if (len < cap) break // a full buffer may hold only the start
     }
-    if (ta.value !== nextText && br.exports.flesh_prompt_keeps_undo?.(br.handle) === 1) {
+    const how = br.exports.flesh_prompt_keeps_undo?.(br.handle)
+    if (ta.value !== nextText && how === 1) {
       const [start, end, text] = changedRange(ta.value, nextText)
       replaceRangePreserveUndo(ta, start, end, text)
       pushToWasm()
@@ -432,7 +434,8 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
           onSyncToWasm?.()
         }
       }
-      if (nextText.length > 0 && visible) {
+      // A draft that came with its chat or from another device does not ask for the keyboard
+      if (nextText.length > 0 && visible && how !== 2) {
         ta.focus({ preventScroll: true })
         ta.setSelectionRange(nextText.length, nextText.length)
       }
