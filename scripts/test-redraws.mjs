@@ -64,11 +64,13 @@ async function checkFeedback() {
 async function exercise() {
   let phaseCanvas
   let frames = 0, lastToken = '', pulses = 0
+  const times = []
   window.__fleshOnStep = () => frames++
   const fill = CanvasRenderingContext2D.prototype.fillText
   CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
     if (text.startsWith('Long phase')) phaseCanvas = this.canvas
     if (text.startsWith('token')) lastToken = text
+    if (this.canvas.className === 'step-time') times.push(text)
     if (text === 'Thinking' && this.canvas.width < 400) pulses++
     return fill.call(this, text, ...args)
   }
@@ -138,6 +140,19 @@ async function exercise() {
   send('flesh_resume', { project_id: 'alpha', raw_chat: true })
   send('flesh_set_clock', { now: 1800000000, offset_min: 0 })
   const moving = await count('chat')
+  // A long command: its time goes on in a small canvas, and the window rests
+  const long = { type: 'stream_delta', d: { text: '', phase: 'Running command', thinking: false } }
+  send('flesh_apply_event', { type: 'activity_patch', d: { activities: [{ id: 'c1', kind: 'command', title: 'Run `make`', detail: '$ make', about: 'Build the site', status: 'running', no_output: true, started_unix: Math.floor(Date.now() / 1000) - 42 }] } })
+  send('flesh_apply_event', long)
+  const { daemonClock } = await import('/ui-web/step_time.js')
+  daemonClock.set(Date.now(), true)
+  await wait(650)
+  frames = 0
+  times.length = 0
+  await wait(2300)
+  counts.longCommand = frames
+  if (times.length < 2 || times.length > 3 || !times.every(t => /^4[2-9] s$/.test(t))) throw Error('The time of a step shows ' + JSON.stringify(times))
+  send('flesh_apply_event', { type: 'activity_patch', d: { activities: [] } })
   send('flesh_apply_event', { type: 'stream_delta', d: { text: '', phase: 'Long phase '.repeat(60), thinking: true } })
   await frame()
   await frame()
@@ -225,7 +240,7 @@ try {
   const report = JSON.parse(await Promise.race([result.promise, closed.then(() => { throw Error('Firefox exited early') })]))
   console.log(report)
   assert.ifError(report.error)
-  assert.deepEqual(report.counts, { idle: 0, anotherThread: 0, workspace: 0, fourAgents: 1, chat: 0, streaming: 5, hidden: 0, usage: 0, reducedMotion: 0 })
+  assert.deepEqual(report.counts, { idle: 0, anotherThread: 0, workspace: 0, fourAgents: 1, chat: 0, longCommand: 0, streaming: 5, hidden: 0, usage: 0, reducedMotion: 0 })
   assert.ok(report.moving > 1, 'Visible phase label did not animate')
   assert.equal(report.still, 0)
 } finally {
