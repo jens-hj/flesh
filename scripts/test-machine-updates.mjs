@@ -41,7 +41,7 @@ const proxy = createServer(async (req, res) => {
       ping.version = fake.version
       if (fake.rollback) ping.rollback_target = release
       ping.agents_busy = fake.busy
-      if (fake.legacy) { delete ping.install; delete ping.agents_busy }
+      if (fake.legacy) { delete ping.install; delete ping.agents_busy; delete ping.update_restricted; delete ping.rollback_target }
       if (fake.unsupported) ping.caps = []
       text = JSON.stringify(ping)
     }
@@ -102,7 +102,8 @@ try {
   assert((await peer(b)).update.available)
   const access = async level => {
     await b.api('link', { from_id: a.id, to_id: b.id, access: level })
-    assert(await until(async () => (await a.api('status')).links.some(l => l.to_id === b.id && l.access === level)))
+    // The target owns its incoming permissions. Its link can differ from our outgoing copy.
+    await check(b)
   }
   await access('Read-only')
   await update('one', b, 409)
