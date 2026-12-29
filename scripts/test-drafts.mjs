@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Unsent text on several devices, with real daemons and a real browser:
-//   node scripts/test-drafts.mjs <daemon> [web root] [one|two|agents|busy|pair ...]
+//   node scripts/test-drafts.mjs <daemon> [web root] [one|two|agents|busy|tags|far|pair ...]
 // The web root needs the built surface.wasm. BROWSER_BIN names a Chromium. The parts run side by side.
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -230,6 +230,117 @@ const parts = {
     await until(async () => await drawn(m, 'first version', 'second version') === '[0,1,false]', 4000)
     say(await drawn(m, 'first version', 'second version') === '[0,1,false]', `after "Steer now" the chat has both versions ${await drawn(m, 'first version', 'second version')}`)
     say(await a.text() === 'my own draft' && (await saved(m)).shown.draft.text === 'my own draft', 'the draft did not survive the change')
+  },
+
+  /** Attachments: tags as one piece, chips that follow them, and the way to a subagent. */
+  async tags({ machine, device, port }) {
+    const m = await machine('desk', port), [a, b] = await Promise.all([device(m), device(m, { width: 400, height: 820 })])
+    const dot = join(m.home, 'dot.png'), note = join(m.home, 'note.txt')
+    writeFileSync(dot, PNG); writeFileSync(note, 'the word is heliotrope')
+    const chips = d => d.js(`[...document.querySelectorAll('#access button, #access-overlay button')].filter(b=>/Remove (attachment|citation)/.test([b.ariaLabel,b.getAttribute('aria-description'),b.textContent].join(' '))).length`)
+    const has = (d, n) => until(async () => await chips(d) === n, 4000)
+    const caret = n => a.js(`document.querySelector('.flesh-md-area').setSelectionRange(${n},${n})`)
+    await a.type('see '); await a.attach(dot); await a.shows(/IMG/); await a.attach(note); await a.shows(/FILE/); await a.quote('An atomic is enough'); await a.shows(/QTE/)
+    const full = await a.text()
+    say(await has(a, 3), `three chips expected, ${await chips(a)} there`)
+    // Every kind of tag, from both sides
+    for (const kind of ['IMG', 'FILE', 'QTE']) for (const [key, code, back] of [['Backspace', 8, true], ['Delete', 46, false]]) {
+      const tag = new RegExp(`\\[${kind} #\\d+\\]`).exec(full), start = tag.index, end = start + tag[0].length
+      await a.focus(); await caret(back ? end : start); await a.key(key, code)
+      const want = full.slice(0, start) + full.slice(end)
+      say(await until(async () => await a.text() === want, 2000), `${key} at ${kind}: "${await a.text()}"`)
+      say(await has(a, 2), `${key} at ${kind} leaves ${await chips(a)} chips`)
+      await a.key('z', 90, 2)
+      say(await until(async () => await a.text() === full, 2000) && await has(a, 3), `${key} at ${kind}, undone: "${await a.text()}", ${await chips(a)} chips`)
+      await a.key('Z', 90, 10)
+      say(await until(async () => await a.text() === want, 2000) && await has(a, 2), `${key} at ${kind}, done again: "${await a.text()}", ${await chips(a)} chips`)
+      await a.key('z', 90, 2); await until(async () => await a.text() === full, 2000)
+    }
+    // Inside a tag nothing is special
+    const inside = full.indexOf('[IMG') + 3
+    await caret(inside); await a.key('Backspace', 8)
+    say(await a.text() === full.slice(0, inside - 1) + full.slice(inside), `Backspace inside a tag: "${await a.text()}"`)
+    await a.key('z', 90, 2); await until(async () => await a.text() === full, 2000)
+    // The chip, and undo
+    await a.press('Remove attachment')
+    say(await until(async () => !/IMG/.test(await a.text())) && await has(a, 2), `the chip removed: "${await a.text()}"`)
+    await a.focus(); await a.key('z', 90, 2)
+    say(await until(async () => await a.text() === full, 2000) && await has(a, 3), `the chip back: "${await a.text()}", ${await chips(a)} chips`)
+    // On the other device, where one is removed
+    await a.blur()
+    say(await b.shows(full.trim()) && await has(b, 3), `on the other device: "${await b.text()}", ${await chips(b)} chips`)
+    await b.press('Remove attachment')
+    say(await until(async () => !/IMG/.test(await a.text()), 8000) && await has(a, 2), `removed there, here it is "${await a.text()}" with ${await chips(a)} chips`)
+    const d = (await saved(m)).shown.draft
+    say(d.attachments.length === 1 && !/IMG/.test(d.text), `removed there, kept: ${JSON.stringify(d)}`)
+    await a.clear(); await a.blur()
+
+    // To a subagent: at rest, at work, and through its queue with a change in between
+    const turn = re => m.turns().find(t => re.test(t) && !/Result from subagent/.test(t)), agent = async () => (await m.api('/api/workspace')).subagents[0]
+    await m.api('/api/agents/spawn', { task: 'say hi', name: 'eye', harness: 'claude' })
+    await until(async () => (await agent())?.status === 'archived')
+    if (!await a.find('eye')) await a.press('^Show archived')
+    if (!await until(() => a.find('eye'), 1000)) await a.press('^Expand subagents')
+    await a.press('eye'); await a.shows('')
+    await a.type('at rest '); await a.attach(dot); await a.shows(/IMG/); await a.send()
+    say(await until(() => turn(/at rest/)) && /att-\d+-dot\.png/.test(turn(/at rest/)), `to an agent at rest: ${m.turns().at(-1)?.slice(-300)}`)
+    await a.shows(''); await a.type('stay busy'); await a.send(); await until(() => turn(/stay busy/))
+    await a.type('in the queue '); await a.attach(dot); await a.shows(/IMG/); await a.queue(); await a.shows('')
+    const queue = async () => (await agent()).message_queue
+    if (process.env.SHOT) await a.shot(process.env.SHOT)
+    say(await until(async () => (await queue())[0]?.attachments?.length === 1, 5000), `the queue holds ${JSON.stringify(await queue())}`)
+    await a.press('^(Edit|Change).*message'); await a.shows(/in the queue/)
+    say(await has(a, 1), 'the message to change came without its image')
+    await a.attach(note); await a.shows(/FILE/); await a.send()
+    say(await until(async () => (await queue())[0]?.attachments?.length === 2, 5000), `changed, the queue holds ${JSON.stringify(await queue())}`)
+    // Refused: everything comes back, once
+    await a.block('/api/agents/message', 409); await a.type('refused '); await a.attach(dot); await a.shows(/IMG/); await a.send()
+    say(await a.shows(/^refused \[IMG #\d+\]\s*$/) && await has(a, 1), `refused, the text is "${await a.text()}" with ${await chips(a)} chips`)
+    await a.block('/api/agents/message', 409, 1500); await a.send(); await a.shows(''); await a.type('typed since')
+    say(await until(() => a.find(OTHER)) && await a.text() === 'typed since' && await chips(a) === 0, `refused after more was typed: "${await a.text()}" with ${await chips(a)} chips`)
+    await a.press(OTHER)
+    say(await a.shows(/^refused \[IMG/) && await has(a, 1), `the other draft: "${await a.text()}" with ${await chips(a)} chips`)
+    await a.block(''); await a.send()
+    say(await until(() => turn(/refused/)) && /dot\.png/.test(turn(/refused/)), `sent after all while it works: ${m.turns().at(-1)?.slice(-300)}`)
+    writeFileSync(join(m.home, 'go'), '')
+    say(await until(() => turn(/in the queue/)) && /dot\.png/.test(turn(/in the queue/)) && /heliotrope/.test(turn(/in the queue/)), `from the queue: ${m.turns().at(-1)?.slice(-400)}`)
+    // An agent passes a file on, by the path it was given
+    const path = /path="([^"]*dot\.png)"/.exec(turn(/at rest/))[1]
+    const tool = (name, args) => m.api('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+    await tool('flesh_spawn_agent', { task: 'passed with the task', name: 'ear', harness: 'claude', attachments: [path] })
+    say(await until(() => turn(/passed with the task/)) && turn(/passed with the task/).includes(`path="${path}"`), 'a new agent did not get the file')
+    await tool('flesh_message_agent', { target: '@ear', message: 'passed with a message', attachments: [path] })
+    say(await until(() => turn(/passed with a message/)) && turn(/passed with a message/).includes(`path="${path}"`), 'a message between agents lost the file')
+    const no = JSON.stringify(await tool('flesh_message_agent', { target: '@ear', message: 'not this', attachments: [join(m.home, 'note.txt')] }))
+    say(/Not an attachment/.test(no) && !turn(/not this/), `a file from elsewhere: ${no.slice(0, 200)}`)
+  },
+
+  /** An agent on the user's other machine gets the files too. */
+  async far({ machine, device, port }) {
+    const [here, there] = await Promise.all([machine('desk', port), machine('server', port + 1)])
+    await here.api('/api/mesh/join', { uri: (await there.api('/api/mesh/invite', {})).active_invite_uri ?? '' })
+    const away = (await there.api('/api/mesh/status')).local.machine_id, home = (await here.api('/api/mesh/status')).local.machine_id
+    await there.api('/api/mesh/link', { from_id: home, to_id: away, access: 'Full access' })
+    await until(async () => (await here.api('/api/mesh/status')).links?.some(l => l.to_id === away && l.access === 'Full access'), 8000)
+    await here.api('/api/mesh/check', { machine_id: away })
+    const dot = join(here.home, 'dot.png'), note = join(here.home, 'note.txt')
+    writeFileSync(dot, PNG); writeFileSync(note, 'the word is heliotrope')
+    const made = await here.api('/api/mesh/delegate', { environment_id: away, project_id: 'alpha', remote_project_id: 'alpha', task: 'stay busy', name: 'far', harness: 'claude' })
+    say(await until(() => there.turns().length === 1), `the agent did not start: ${JSON.stringify(made).slice(0, 300)}`)
+    const a = await device(here)
+    if (!await until(() => a.find('far'), 3000)) await a.press('^Expand subagents')
+    await a.press('far'); await a.shows('')
+    await a.type('from the desk '); await a.attach(dot); await a.shows(/IMG/); await a.attach(note); await a.shows(/FILE/); await a.quote('An atomic is enough'); await a.shows(/QTE/); await a.send()
+    say(await a.shows(''), `sent, the text is "${await a.text()}"`)
+    writeFileSync(join(there.home, 'go'), '')
+    const turn = () => there.turns().find(t => /from the desk/.test(t)) ?? ''
+    say(await until(turn, 20000), 'the message did not reach the other machine')
+    say(/heliotrope/.test(turn()) && /An atomic is enough/.test(turn()), `without its file or quote: ${turn().slice(-500)}`)
+    const path = /path="([^"]*dot\.png)"/.exec(turn())?.[1] ?? ''
+    say(path.startsWith(there.home) && readFileSync(path).equals(PNG), `the image is at "${path}"`)
+    say(!here.turns().some(t => /from the desk/.test(t)), 'this machine answered the message itself')
+    const log = (await here.api('/api/workspace')).subagents.find(x => x.handle === 'far').logs.join('\n')
+    say(/from the desk.*\+2 attached: dot\.png, note\.txt/.test(log), `the agent's chat here says: ${log.slice(-300)}`)
   },
 
   /** Two paired machines: a chat of one, open on both. */

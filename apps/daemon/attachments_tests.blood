@@ -1,0 +1,94 @@
+namespace flesh.daemon
+
+const DAY: i64 = 86_400_000
+
+@timeout(ms: 30000)
+test "files go to an agent on another machine with the task and with messages" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("task-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        std.sys.Fs.make_dir_all("$home/demo")?
+        let o = flesh.agents.orchestrator_new(["$home/demo"])
+        o.attachment_dir = "$home/files"
+        o.next_attachment_id = 5
+        let state = std.sync.Shared.new_mutex(move o)
+        defer std.sync.Shared.release_mutex(move state)
+        std.sys.Fs.write_atomic("$home/att-90-dot.png",std.bytes.of_str("not really"))?
+        let here = flesh.agents.AttachmentRef { id: "att-90",name: "dot.png",mime: "image/png",size: 10,path: "/elsewhere",is_image: true }
+        let sp = flesh.mesh.StoredPeer { peer: flesh.mesh.Peer { machine_id: "peer",hostname: "box",endpoint: "http://127.0.0.1:1",transport: "lan",status: "standby",fingerprint: "",pubkey_b64: "" },shared_secret: "" }
+        let old = pack_task_files(home,sp,[here.clone()])
+        assert old is .Err(reply) && reply.status==409 && reply.json.contains("Update FLESH")
+        sp.caps = [TASK_FILES_CAP]
+        let packed = match pack_task_files(home,sp,[here.clone()]) { .Ok(list) => list
+            .Err(_) => { assert false } }
+        assert packed.len()==1 && packed[0].attachment.path.is_empty()
+        let missing = here.clone()
+        missing.id = "att-91"
+        assert pack_task_files(home,sp,[missing]) is .Err(reply) && reply.json.contains("no longer")
+        let db = flesh.store.database_path(home)?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let id = "0123456789abcdef0123456789abcdef"
+            let w = TaskWire { task_id: id.clone(),task: "look",project_id: "demo",remote_project_id: "demo",files: packed.clone() }
+            assert db_apply(DbCommand { op: "remote_submit",scope_id: "peer",payload: std.json.encode(w) },epoch,2,state)?.status==200
+            let first = std.sync.Shared.with_mutex(state,{ o => o.subagents[0].message_queue[0].attachments[0].clone() })
+            assert first.path=="$home/files/att-5-dot.png" && std.sys.Fs.read_text(first.path)?=="not really"
+            let m = TaskWire { task_id: id.clone(),control_id: "c1",action: "message",files: packed.clone() }
+            let c = DbCommand { op: "remote_control",scope_id: "peer",payload: std.json.encode(m) }
+            // Delivered twice, kept once
+            assert db_apply(c,epoch,3,state)?.status==200 && db_apply(c,epoch,4,state)?.status==200
+            let q = std.sync.Shared.with_mutex(state,{ o => o.subagents[0].message_queue.clone() })
+            assert q.len()==2 && q[1].attachments[0].id=="att-6" && std.sys.Fs.list("$home/files")?.len()==2
+            assert is_whole(m.files[0])
+            m.files[0].data = "ZWxzZQ=="
+            assert !is_whole(m.files[0])
+            // A file that cannot be stored refuses the whole message
+            m.control_id = "c2"
+            m.files.push(m.files[0].clone())
+            m.files[1].data = "?"
+            c.payload = std.json.encode(m)
+            assert db_apply(c,epoch,5,state)?.status==400 && std.sys.Fs.list("$home/files")?.len()==2
+        }
+    }
+}
+
+fn left(home: str,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,epoch: str,now: i64) -> Vec<str>
+    needs { sql.Db,std.sys.Fs,std.sys.Random } fails { sql.Error,std.sys.IoError } {
+    let _ = db_apply(DbCommand { op: "upload_sweep" },epoch,now,state)?
+    let names = std.sys.Fs.list("$home/files")?.map { e => e.name.clone() }
+    names.sort()
+    names
+}
+
+@timeout(ms: 30000)
+test "a file that was removed before sending goes after a week, never one that is in use" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("uploads")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        std.sys.Fs.make_dir_all("$home/demo")?
+        std.sys.Fs.make_dir_all("$home/files")?
+        for n in 1..6 { std.sys.Fs.write_atomic("$home/files/att-$n-x.png",std.bytes.of_str("x"))? }
+        std.sys.Fs.write_atomic("$home/files/att-11-x.png",std.bytes.of_str("x"))?
+        let o = flesh.agents.orchestrator_new(["$home/demo"])
+        o.attachment_dir = "$home/files"
+        let .Ok(_) = flesh.agents.orchestrator_spawn_agent(mut o,flesh.agents.SpawnAgentReq { task: "x",attachments: [flesh.agents.AttachmentRef { id: "att-3",name: "x.png" }] }) else { assert false }
+        let state = std.sync.Shared.new_mutex(move o)
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(home)?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            // 1 removed, 2 in a draft, 3 with an agent, 4 and 11 without a mark, 5 removed later
+            for n in ["att-1","att-2","att-3","att-5"] { assert db_apply(DbCommand { op: "upload_new",thread: n.clone() },epoch,1,state)?.status==200 }
+            write_drafts("main/demo",flesh.agents.ChatDrafts { shown: flesh.agents.DraftEntry { draft: flesh.agents.ComposerDraft { text: "a",attachments: [flesh.agents.AttachmentRef { id: "att-2",name: "x.png" },flesh.agents.AttachmentRef { id: "att-5",name: "x.png" }] } } })?
+            assert left(home,state,epoch,6*DAY)?.len()==6
+            write_drafts("main/demo",flesh.agents.ChatDrafts { shown: flesh.agents.DraftEntry { draft: flesh.agents.ComposerDraft { text: "a",attachments: [flesh.agents.AttachmentRef { id: "att-2",name: "x.png" }] } } })?
+            assert left(home,state,epoch,8*DAY)?==["att-11-x.png","att-2-x.png","att-3-x.png","att-4-x.png","att-5-x.png"]
+            assert left(home,state,epoch,14*DAY)?==["att-11-x.png","att-2-x.png","att-3-x.png","att-4-x.png"]
+            assert left(home,state,epoch,99*DAY)?.len()==4
+        }
+    }
+}

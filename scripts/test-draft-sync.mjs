@@ -165,6 +165,29 @@ test('a message that was not sent comes back', async () => {
   assert.deepEqual([a.text(), a.other(), b.text()].flat().sort(), ['keep me', 'newer', a.text()].sort())
 })
 
+test('a text typed while a message was refused stays on top until the button is pressed', async () => {
+  const [, a] = await two()
+  a.type('refused'); await pass(3000)
+  const sending = a.send(false, 1500)
+  await pass(300); a.type('typed since')
+  await pass(1500); await sending
+  await pass(1500); a.leave(); await pass(5000)
+  assert.deepEqual([a.text(), a.other()], ['typed since', ['refused']])
+  a.swap(); await pass(3000)
+  assert.deepEqual([a.text(), a.other()], ['refused', ['typed since']])
+})
+
+test('the button works right after a message was refused', async () => {
+  const [m, a] = await two()
+  a.type('refused'); await pass(3000)
+  const sending = a.send(false, 1500)
+  await pass(300); a.type('typed since')
+  m.lag = 40
+  await pass(1200); await sending
+  a.leave(); a.swap(); await pass(3000)
+  assert.deepEqual([a.text(), a.other()], ['refused', ['typed since']])
+})
+
 test('nothing is lost in a reload or without a connection', async () => {
   const [m, a, b] = await two()
   m.down = 'off'
