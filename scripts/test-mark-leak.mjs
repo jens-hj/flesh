@@ -54,7 +54,7 @@ const work = { generated_ms: 1800000000000, machines: [{ machine_id: 'node-0', h
 const chat = page => { page.send('flesh_resume', { project_id: 'alpha', raw_chat: true }) }
 /** Place, width, how to get there, how many marks it adds at least, and the part of the window they are in: x and y from, to */
 const places = [
-  ['the project card and its thread', 1300, p => state(p, {}, true), 2, [0, 260, 100, 200]],
+  ['the row of the project and its thread', 1300, p => state(p, {}, true), 1, [0, 260, 100, 200]],
   ['the agents below a thread', 1300, p => { state(p, { subagents: four }); p.press('Expand subagents') }, 4, [0, 260, 150, 320]],
   ['the bar over the raw chat', 1300, p => { state(p, {}, true); chat(p) }, 1, [260, 1300, 0, 50]],
   ['the bar above the composer', 1300, p => state(p, {}, true), 1, [260, 1300, 600, 860]],
@@ -63,7 +63,7 @@ const places = [
   ['the template editor', 1300, p => { state(p, { templates: [own], subagents: [agent('t', 'running', { title: 'Template editor', no_report: true })] }); p.tap(230, 830); p.press('Templates'); p.press('Try the template Mine') }, 1, [260, 1300, 0, 860]],
   ['the machines as cards', 800, p => { openFleet(p, fixture, machines(1)); p.motion(true); p.send('flesh_apply_fleet', work); switchTab(p, 'Live') }, 1, [0, 800, 0, 860]],
   ['the top bar of a phone', 400, p => state(p, {}, true), 1, [200, 400, 0, 50]],
-  ['the menu of a phone', 400, p => { state(p, { subagents: four }, true); p.press('Open menu'); p.press('Expand subagents') }, 6, [0, 330, 60, 400]],
+  ['the menu of a phone', 400, p => { state(p, { subagents: four }, true); p.press('Open menu'); p.press('Expand subagents') }, 5, [0, 330, 60, 400]],
 ]
 for (const [what, w, open, least, [x0, x1, y0, y1]] of places) for (const scale of [1, 1.5]) {
   const page = await openPage(wasm, w, 860)
