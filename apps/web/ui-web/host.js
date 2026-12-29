@@ -12,6 +12,7 @@ import { createEmbedHost, isEmbedTarget, surfaceStyle } from './embeds.js'
 import { createFleetView } from './fleet.js'
 import { createFeedbackView } from './feedback.js'
 import { createAttachmentImages } from './attachments.js'
+import { createActivityPulse } from './activity_pulse.js'
 import { createStatusMarks } from './status_marks.js'
 
 // Browsers wrap `setTimeout` delays past signed 32-bit int max to 1 ms.
@@ -956,7 +957,7 @@ export async function start(opts = {}) {
   let fleetView = null
   let feedbackView = null
   let attachedImages = null
-  let statusMarks = null
+  let statusMarks = null, activityPulse = null
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
   const MARK_CAP = 128
   let markPtr = 0
@@ -1145,6 +1146,7 @@ export async function start(opts = {}) {
       attachedImages.sync(frame, uiScale, br.exports.flesh_zoom_progress(br.handle) >>> 0)
     }
     statusMarks?.sync(frame, uiScale)
+    activityPulse?.sync(frame.runs, scale, uiScale, width, height)
   }
   let lastClickClient = {
     x: typeof window !== 'undefined' ? window.innerWidth * 0.72 : 900,
@@ -1242,6 +1244,7 @@ export async function start(opts = {}) {
     feedbackView = null
     attachedImages?.destroy()
     attachedImages = null
+    activityPulse?.destroy()
     statusMarks?.destroy()
     statusMarks = null
     mdPrompt?.destroy()
@@ -1288,7 +1291,7 @@ export async function start(opts = {}) {
   }
 
   function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now()) {
-    if (tornDown || ui.dead) return null
+    if (tornDown || ui.dead || document.hidden) return null
     const mySeq = ++sendSeq
     let frame
     lastFrame = null
@@ -1390,7 +1393,7 @@ export async function start(opts = {}) {
   }
 
   function resize(force = false) {
-    if (tornDown || ui.dead) return
+    if (tornDown || ui.dead || document.hidden) return
     const cssW = posFinite(surface.clientWidth)
     const cssH = fixedHeight || posFinite(surface.clientHeight)
     const rawDpr = typeof devicePixelRatio === 'number' ? posFinite(devicePixelRatio) : 0
@@ -1404,7 +1407,7 @@ export async function start(opts = {}) {
     scale = nextS
     const pxW = Math.max(1, Math.round(cssW * baseDpr))
     const pxH = Math.max(1, Math.round(cssH * baseDpr))
-    for (const canvas of surface.querySelectorAll('canvas')) {
+    for (const canvas of surface.querySelectorAll(':scope > canvas')) {
       canvas.width = pxW
       canvas.height = pxH
     }
@@ -1534,6 +1537,7 @@ export async function start(opts = {}) {
       const marksUnder = markLayer('marks'), marksOver = markLayer('marks-over')
       embedsLayer.after(marksUnder)
       accessOverlay.before(marksOver)
+      activityPulse = createActivityPulse(marksUnder, marksOver)
       statusMarks = createStatusMarks({
         under: marksUnder, over: marksOver, still: () => reducedMotion.matches, read: readStatusMark,
       })
@@ -2302,15 +2306,15 @@ export async function start(opts = {}) {
     teardown.announce = announcer.announce
     const tickFx = now => {
       fxRaf = 0
-      if (tornDown || ui.dead) return
+      if (tornDown || ui.dead || document.hidden) return
       const br = typeof window !== 'undefined' ? window.__fleshWasm : null
       if (!br || typeof br.exports?.flesh_tick_fx !== 'function') return
       const dt = fxLastMs ? Math.min(48, Math.max(4, Math.round(now - fxLastMs))) : 16
       fxLastMs = now
-      const still = (br.exports.flesh_tick_fx(br.handle, dt) >>> 0) === 1
+      const still = br.exports.flesh_tick_fx(br.handle, dt) >>> 0
       inFxTick = true
       try {
-        send(EV.tick, 0, 0, 0)
+        if (still !== 2) send(EV.tick, 0, 0, 0)
       } finally {
         inFxTick = false
       }
@@ -2321,7 +2325,7 @@ export async function start(opts = {}) {
       }
     }
     ensureFxLoop = () => {
-      if (fxRaf || tornDown || ui.dead) return
+      if (fxRaf || tornDown || ui.dead || document.hidden) return
       const br = typeof window !== 'undefined' ? window.__fleshWasm : null
       if (!br || typeof br.exports?.flesh_tick_fx !== 'function') return
       if ((br.exports.flesh_tick_fx(br.handle, 0) >>> 0) === 1) {
@@ -2378,12 +2382,22 @@ export async function start(opts = {}) {
       })
     }
     window.__fleshCheckFx = ensureFxLoop
+    // External changes are already in WASM. The next input, animation or
+    // scheduled frame consumes all of them. send() cancels the redundant RAF.
     window.__fleshRedraw = () => {
-      if (!tornDown && !ui.dead) {
-        send(EV.tick, 0, 0, 0)
-        ensureFxLoop()
-      }
+      if (tornDown || ui.dead || document.hidden || raf || fxRaf) return
+      raf = requestAnimationFrame(() => { raf = 0; send(EV.tick) })
     }
+    listen(document, 'visibilitychange', () => {
+      if (document.hidden) {
+        clearSchedule()
+        cancelAnimationFrame(fxRaf)
+        fxRaf = fxLastMs = 0
+      } else {
+        window.__fleshRedraw()
+        resize() // Also consume a resize or scale change that happened while hidden.
+      }
+    })
     if (!showShapes) applyShapesVis()
     if (!showLabels) applyLabelsVis()
     resize()
