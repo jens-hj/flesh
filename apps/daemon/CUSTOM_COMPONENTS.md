@@ -170,7 +170,7 @@ Longest pause of the page and the memory it cost: with the limits of the round b
 An idle page shows 10 to 25 ms as well. In Firefox a page can go on while the browser's own window stands still, which this does
 not show. The other attacks, those of the first round included, stay below 60 ms now, and as much as the limits allow
 (`FULL` in the same file) below 100 ms, also when it is drawn again all the time. Only grids with 1180 elements that span as much
-as they may, five more grids deep, take up to 0.4 s in WebKitGTK. The third review found grids with `dense` and spans of 100
+as they may, five more grids deep, take 0.4 s in WebKitGTK, and 0.9 s on a busy computer. The third review found grids with `dense` and spans of 100
 (no answer for 19 s) and `aspect-ratio` on six levels of flex or grid (6 s); now they take 56 ms and 0.5 s there.
 
 ## After a drawing that took too long

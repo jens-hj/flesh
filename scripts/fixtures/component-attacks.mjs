@@ -79,6 +79,12 @@ const third = {
   spans: inGrids(5, 1180, `.g{${TIGHT}}i{grid-row:span 100;grid-column:span 100}`),
   ratioflex: inGrids(5, 580, `.g{display:flex;flex-flow:column wrap;${RATIO}}i{flex:1 1 auto;aspect-ratio:1.3;min-height:3px}`, '<i>a b</i>', `<div style="display:flex;flex-flow:column wrap;${RATIO}">`),
   ratiogrid: inGrids(5, 580, `.g{display:grid;grid-template-columns:auto auto;${RATIO}}i{aspect-ratio:1.3;min-height:3px;height:90%}`, '<i>a b</i>', `<div style="display:grid;grid-template-columns:auto auto;${RATIO}">`),
+  // The largest spans there are: 12 next to each other, and 24 from the first line to the last.
+  // These are drawn, but not quickly: 0.4 s in WebKitGTK, and up to 0.9 s on a busy computer
+  span12: { script: raw(`${TALL.repeat(5)}<div class="g">${'<i></i>'.repeat(1180)}</div>${'</div>'.repeat(5)}`), style: `.g{${TIGHT}}i{grid-row:span 12;grid-column:span 12}` },
+  span24: { script: raw(`${TALL.repeat(5)}<div class="g">${'<i></i>'.repeat(1180)}</div>${'</div>'.repeat(5)}`), style: '.g{display:grid;grid-template-columns:repeat(24,min-content);grid-template-rows:repeat(24,min-content)}i{grid-row:1/-1;grid-column:1/-1}' },
+  spanrow: { script: raw(`${TALL.repeat(5)}<div class="g">${'<i></i>'.repeat(1180)}</div>${'</div>'.repeat(5)}`), style: '.g{display:grid;grid-template-columns:repeat(24,auto)}i{grid-row:span 12;grid-column:1/-1}' },
+  spanline: { script: raw(`${TALL.repeat(5)}<div class="g">${'<i>a</i>'.repeat(590)}</div>${'</div>'.repeat(5)}`), style: `.g{${TIGHT}}i{grid-row-start:25;grid-row-end:1;grid-column-start:25;grid-column-end:1}` },
 }
 
 export const ATTACKS = {
@@ -149,11 +155,6 @@ export const FULL = {
   flexes: { ...bush(5, '<div style="display:flex;flex-wrap:wrap;align-items:baseline">', 6, 1190) },
   tracks: { script: raw(many(45, i => `<div class="g">${'<i>a b</i>'.repeat(12)}</div>`)), style: '.g{display:grid;grid-template-columns:repeat(23,minmax(min-content,max-content)) auto;grid-auto-flow:row}.g i:nth-child(3n){grid-column:span 5;grid-row:span 9}' },
   shrink: { script: raw(('<div class="z">'.repeat(10) + '<i>a b</i>'.repeat(20) + '</div>'.repeat(10)).repeat(9)), style: '.z{display:inline-block;padding:1px}' },
-  // The largest spans there are: 12 next to each other, and 24 from the first line to the last
-  span12: { script: raw(`${TALL.repeat(5)}<div class="g">${'<i></i>'.repeat(1180)}</div>${'</div>'.repeat(5)}`), style: `.g{${TIGHT}}i{grid-row:span 12;grid-column:span 12}` },
-  span24: { script: raw(`${TALL.repeat(5)}<div class="g">${'<i></i>'.repeat(1180)}</div>${'</div>'.repeat(5)}`), style: '.g{display:grid;grid-template-columns:repeat(24,min-content);grid-template-rows:repeat(24,min-content)}i{grid-row:1/-1;grid-column:1/-1}' },
-  spanrow: { script: raw(`${TALL.repeat(5)}<div class="g">${'<i></i>'.repeat(1180)}</div>${'</div>'.repeat(5)}`), style: '.g{display:grid;grid-template-columns:repeat(24,auto)}i{grid-row:span 12;grid-column:1/-1}' },
-  spanline: { script: raw(`${TALL.repeat(5)}<div class="g">${'<i>a</i>'.repeat(590)}</div>${'</div>'.repeat(5)}`), style: `.g{${TIGHT}}i{grid-row-start:25;grid-row-end:1;grid-column-start:25;grid-column-end:1}` },
   table: { script: raw(`<table>${many(54, () => `<tr>${many(9, i => `<td colspan="2" rowspan="${1 + i % 3}">a b</td>`)}</tr>`)}</table>`), style: 'table{border-collapse:collapse}td{border:1px solid red;padding:2px}' },
   cover: { script: raw(many(18, () => '<div class="z"></div>')), style: '.z{position:absolute;inset:0;background:linear-gradient(1deg,#f001,#0f01,#00f1),radial-gradient(#f001,#0f01),conic-gradient(#f001,#0f01);opacity:.9;border-radius:50px;box-shadow:inset 0 0 0 24px #0001}' },
   plain: { script: raw(many(118, () => '<div class="z"></div>')), style: '.z{position:absolute;inset:0;background:#f001;border-radius:50px;border:9px solid #0f01}' },
