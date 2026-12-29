@@ -153,7 +153,7 @@ fn fleet_fanout(local: flesh.telemetry.MachineTelemetry,peers: Vec<flesh.mesh.St
     snap
 }
 
-fn fleet_loop(cache: std.sync.Shared<std.sync.Mutex<FleetCache>>,cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,
+fn fleet_loop(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,cache: std.sync.Shared<std.sync.Mutex<FleetCache>>,cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,
     mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,home: str,stop: std.sync.Channel<u64>)
     needs { std.sys.Clock,std.sys.Fs,std.sys.Process,Store,flesh.mesh.Crypto,http.Client } {
     let collector = flesh.telemetry.Collector {}
@@ -171,6 +171,20 @@ fn fleet_loop(cache: std.sync.Shared<std.sync.Mutex<FleetCache>>,cursor: std.syn
         let now = db_now()
         let work = Store.call(DbCommand { op: "fleet" })
         let local = work.machine
+        let jobs = std.sync.Shared.with_mutex(state,{ o => flesh.agents.builds(o.build_queue) })
+        let running: u64 = 0
+        for job in jobs {
+            if job.since>0 { running += 1 }
+            for w in mut local.workloads {
+                if w.thread_id==job.thread && (job.since>0 || w.phase=="Running") {
+                    w.phase = flesh.agents.build_label(job)
+                    if job.since>0 { w.elapsed_s = std.num.max(0i64,now/1000-job.since.to_i64()) }
+                }
+            }
+        }
+        if running>0 {
+            local.locks.push(flesh.telemetry.FleetLock { resource: if running==1 { "Building" } else { "$running builds" }, owner: "builds" })
+        }
         let (identity,os) = std.sync.Shared.with_mutex(mesh,{ m => (m.local.clone(),m.local_os_arch.clone()) })
         local.machine_id = identity.machine_id
         local.hostname = identity.hostname

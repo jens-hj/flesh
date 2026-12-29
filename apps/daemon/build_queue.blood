@@ -1,0 +1,118 @@
+namespace flesh.daemon
+
+// This endpoint only reserves memory. Commands, paths and their output stay in
+// the agent's own process group. Never accept a project or owner from the shell.
+const ROUTE_HEAVY: u32 = 201
+
+@derive(std.Json)
+struct Heavy {
+    op: str
+    pid: u64
+    key: u64
+    gb: u64
+    ancestors: Vec<u64> = []
+}
+
+fn build_request(mut o: flesh.agents.Orchestrator, scope: flesh.agents.RunScope, r: Heavy, capacity: u64, now: u64) -> str {
+    let pos = o.build_queue.len()
+    for i in 0..o.build_queue.len() {
+        let q = o.build_queue[i]
+        if q.run!=scope.run_id { continue }
+        if q.pid==r.pid && q.key==r.key { pos = i
+            break }
+        if r.op=="ask" && q.job.since>0 && (r.pid==q.pid || r.ancestors.contains(q.pid)) { return "nested" }
+    }
+    if r.op=="done" {
+        if pos<o.build_queue.len() {
+            let kept: Vec<flesh.agents.BuildRequest> = []
+            for i in 0..o.build_queue.len() { if i!=pos { kept.push(o.build_queue[i].clone()) } }
+            o.build_queue = move kept
+        }
+        return "done"
+    }
+    if pos==o.build_queue.len() {
+        if r.op!="ask" || pos>=1024 { return "gone" }
+        let owner = if flesh.agents.find_agent_idx(o.subagents,scope.agent_id) is .Some(i) {
+            "@${o.subagents[i].handle}"
+        } else { "@workspace" }
+        let job = flesh.agents.Build { thread: scope.thread_id.clone(), project: scope.project_id.clone(), owner, gb: r.gb }
+        o.build_queue.push(flesh.agents.BuildRequest { job, run: scope.run_id, pid: r.pid, key: r.key, last_seen: now })
+    }
+    o.build_queue[pos].last_seen = now
+    if r.op=="ask" { flesh.agents.admit_builds(mut o.build_queue,capacity,now) }
+    if o.build_queue[pos].job.since>0 { return "go" }
+    flesh.agents.build_label(flesh.agents.builds(o.build_queue)[pos])
+}
+
+fn build_changed(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>) needs { http.SseHub, std.sys.Clock, flesh.mesh.Crypto } {
+    let (epoch,seq) = std.sync.Shared.with_mutex(cursor,{ h => (h.epoch.clone(),h.head) })
+    publish_delta(epoch,DbReply { seq, event: "build_update", data: "{}" },db_now(),true)
+}
+
+fn heavy_route(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,
+    env: Vec<(str,str)>, caller: flesh.agents.RunScope, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, flesh.mesh.Crypto, http.SseHub } {
+    if caller.run_id==0 { return protected_response(http.Response.error_json(403,"run_required","Agent runs only")) }
+    let r = req.json<Heavy>() ?? return protected_response(http.Response.error_json(400,"bad_json","Invalid build request"))
+    if r.pid<2 || r.gb==0 || r.gb>65536 || r.ancestors.len()>256 || (r.op!="ask" && r.op!="live" && r.op!="done") {
+        return protected_response(http.Response.error_json(400,"invalid","Invalid build request"))
+    }
+    let now = flesh.mesh.Crypto.now_unix_sec()
+    let free = if r.op=="ask" { flesh.telemetry.available_mib() } else { 0u64 }
+    let limited = !flesh.agents.agent_slice(env).is_empty()
+    let (reply,changed) = std.sync.Shared.with_mutex(state,{ mut o =>
+        if !run_is_current(o,caller) { return ("gone",false) }
+        let cap = if limited && o.settings.agent_memory_gb>0 { std.num.min(free,o.settings.agent_memory_gb*1024) } else { free }
+        let before = flesh.agents.builds(o.build_queue)
+        let answer = build_request(mut o,caller,r,cap,now)
+        (move answer,before!=flesh.agents.builds(o.build_queue))
+    })
+    if changed { build_changed(cursor) }
+    protected_response(http.Response.text(200,reply))
+}
+
+/// The monitor lives until the last writer closes the pipe. A short-lived
+/// timestamp survives HTTP outages and non-systemd restarts, without granting
+/// the old agent any authority on the new daemon. Never restore waiters.
+fn build_pulses(home: str, port: u16, now: u64) -> Vec<flesh.agents.BuildRequest> needs { std.sys.Fs } {
+    let dir = std.path.join(home,".cache/flesh/agent-bin")
+    let out: Vec<flesh.agents.BuildRequest> = []
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if !entry.name.starts_with("turn-$port-") { continue }
+        let parts = entry.name.split("-")
+        if parts.len()!=5 { continue }
+        let pid = std.num.parse_u64(parts[2]) ?? continue
+        let key = std.num.parse_u64(parts[3]) ?? continue
+        let gb = std.num.parse_u64(parts[4]) ?? continue
+        if gb==0 || gb>65536 { continue }
+        let path = "$dir/${entry.name}"
+        let stat = std.sys.Fs.stat(path) ?? continue
+        if !(stat.kind is .File) || stat.modified.ns<=0 { continue }
+        let stamp = stat.modified.ns.to_u64()/1000000000
+        if stamp>now+5 || now>stamp+6 {
+            let _ = try std.sys.Fs.remove(path)
+            continue
+        }
+        let job = flesh.agents.Build { thread: "", project: "", owner: "an earlier build", gb, since: stamp }
+        out.push(flesh.agents.BuildRequest { job, run: 0, pid, key, last_seen: stamp })
+    }
+    out
+}
+
+fn expire_builds(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,
+    home: str,port: u16) needs { std.sys.Fs,flesh.mesh.Crypto,http.SseHub,std.sys.Clock } {
+    if std.sync.Shared.with_mutex(state,{ o => o.build_queue.is_empty() }) { return }
+    let now = flesh.mesh.Crypto.now_unix_sec()
+    let alive = build_pulses(home,port,now)
+    let changed = std.sync.Shared.with_mutex(state,{ mut o =>
+        let kept: Vec<flesh.agents.BuildRequest> = []
+        for r in o.build_queue {
+            let pulse = alive.any { p => p.pid==r.pid && p.key==r.key }
+            if pulse || (r.run!=0 && now<=r.last_seen+5) { kept.push(r.clone()) }
+        }
+        if kept.len()==o.build_queue.len() { return false }
+        o.build_queue = move kept
+        true
+    })
+    if changed { build_changed(cursor) }
+}

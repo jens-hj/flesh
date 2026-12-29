@@ -1,0 +1,130 @@
+namespace flesh.daemon
+
+// Installed daemons need no checkout or additional package. Put this directory
+// only on the agents' PATH. Leave all other CLI and flock arguments untouched.
+const BUILD_LAUNCHER: str = r#"#!/usr/bin/env bash
+set +x
+dir=${0%/*}
+# Do not call ourselves if a provider has reordered PATH.
+plain_path=:${PATH}:
+while [[ $plain_path == *":$dir:"* ]]; do plain_path=${plain_path/":$dir:"/:}; done
+plain_path=${plain_path#:}
+plain_path=${plain_path%:}
+case ${0##*/} in
+  flock)
+    if [[ -n $FLESH_RUN_TOKEN && $1 == /tmp/flesh-heavy.lock && $# -ge 2 && $2 != -* ]]; then
+      shift
+      exec "$dir/flesh" heavy -- "$@"
+    fi
+    PATH=$plain_path exec flock "$@" ;;
+esac
+if [[ $1 != heavy ]]; then PATH=$plain_path exec flesh "$@"; fi
+shift
+gb=4
+if [[ $1 == --gb ]]; then gb=$2; shift 2; fi
+if [[ $1 == -- ]]; then shift; fi
+if [[ ! $gb =~ ^[1-9][0-9]{0,4}$ || $gb -gt 65536 || $# == 0 ]]; then
+  echo 'usage: flesh heavy [--gb N] -- command [args...]' >&2
+  exit 64
+fi
+# Fast path survives PID namespaces. Independent commands started by the
+# same harness never inherit this variable from one another.
+if [[ -n $FLESH_HEAVY_TURN || -z $FLESH_RUN_TOKEN ]]; then exec "$@"; fi
+# A caller using the old absolute flock binary may already own the lock.
+# Never wait inside it. The PATH shim above translates ordinary legacy calls.
+if [[ -e /tmp/flesh-heavy.lock ]]; then
+  for fd in /proc/$$/fd/*; do
+    if [[ $fd -ef /tmp/flesh-heavy.lock ]]; then export FLESH_HEAVY_TURN=$$; exec "$@"; fi
+  done
+fi
+if [[ ! $FLESH_DAEMON_URL =~ ^http://127\.0\.0\.1:[0-9]+$ ]]; then
+  echo 'FLESH build queue unavailable. Running directly.' >&2
+  exec "$@"
+fi
+# If a script filtered the environment, identify the enclosing turn by
+# ancestry. Only numeric process IDs go over the wire, never argv.
+parents=$(ps -A -o pid= -o ppid= | awk -v p="$$" '{a[$1]=$2} END{for(i=0;i<256 && a[p]>1;i++){p=a[p];printf "%s%d",i?",":"",p}}')
+key=$((RANDOM * 32768 + RANDOM + 1))
+request() {
+  printf 'Authorization: Bearer %s\n' "$FLESH_RUN_TOKEN" |
+    curl -q --noproxy '*' -s --max-time 3 -H @- -H 'Content-Type: application/json' \
+      -d "{\"op\":\"$1\",\"pid\":$$,\"key\":$key,\"gb\":$gb,\"ancestors\":[$parents]}" \
+      -w ' %{http_code}' "$FLESH_DAEMON_URL/heavy"
+}
+# The command replaces this shell, keeping its stdin, signals and exit status.
+# Its descendants inherit the writer. Wait for the last one, even if the
+# command itself is killed. Some programs close extra descriptors on launch.
+monitor() {
+  parents=
+  # Local proof for a replacement daemon, even after the run token is revoked.
+  # Never follow an existing file or store a bearer in it.
+  pulse="$dir/turn-${FLESH_DAEMON_URL##*:}-$$-$key-$gb"
+  umask 077
+  if ! (set -C; : > "$pulse"); then pulse=; fi
+  while :; do
+    IFS= read -r -t 2
+    rc=$?
+    if (( rc == 1 )); then
+      kill -0 "$$" 2>/dev/null || break
+      sleep 1
+    fi
+    if [[ -n $pulse ]]; then touch -h "$pulse"; else request live; fi
+  done
+  if [[ -n $pulse ]]; then rm -f -- "$pulse"; fi
+  request done
+}
+# Cancellation while waiting should not cost the next command a polling interval.
+trap 'request done >/dev/null' EXIT
+next=0
+while :; do
+  reply=$(request ask)
+  case $reply in
+    'go 200')
+      export FLESH_HEAVY_TURN=$$
+      exec 9> >(monitor >/dev/null 2>&1)
+      exec "$@" ;;
+    'nested 200') export FLESH_HEAVY_TURN=$$; exec "$@" ;;
+    Waiting*' 200')
+      if (( SECONDS >= next )); then
+        echo "${reply% 200} ($SECONDS s). Keep this session open or extend the timeout." >&2
+        next=$((SECONDS+10))
+      fi
+      sleep 1 ;;
+    *' 401'|*' 403'|'gone 200')
+      echo 'FLESH denied this build request. The agent run may have ended.' >&2
+      exit 77 ;;
+    *) echo 'FLESH build queue unavailable. Running directly.' >&2
+       export FLESH_HEAVY_TURN=$$
+       exec "$@" ;;
+  esac
+done
+"#
+
+fn save_launcher(dir: str,name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid,nonce) = std.sys.Fs.temp_seed(dir)
+    let tmp = "$dir/.$name-$pid-$nonce"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp),.ReadWriteCreateNew,448u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,BUILD_LAUNCHER)?
+    std.sys.Fs.rename(tmp,"$dir/$name")?
+}
+
+fn build_environment(env: Vec<(str,str)>,home: str) -> Vec<(str,str)> needs { std.sys.Fs, std.sys.Stdio } {
+    if std.os.windows() || home.is_empty() { return env.clone() }
+    let dir = std.path.join(home,".cache/flesh/agent-bin")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        save_launcher(dir,"flesh")?
+        if std.os.linux() { save_launcher(dir,"flock")? }
+    } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("Could not prepare flesh heavy")
+        return env.clone()
+    }}
+    let out: Vec<(str,str)> = []
+    for (k,v) in env {
+        if k=="PATH" { out.push(("PATH","$dir:$v")) }
+        else if k!="FLESH_HEAVY_TURN" && k!="FLESH_HEAVY" { out.push((k.clone(),v.clone())) }
+    }
+    out.push(("FLESH_HEAVY","$dir/flesh"))
+    out
+}
