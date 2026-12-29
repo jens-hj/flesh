@@ -251,3 +251,65 @@ test "scoped directory add and target-only update never authorize ACP roots" {
         assert !flesh.agents.orchestrator_project_config_for(o,profile).links[links.len()-1].owner_root
     }
 }
+
+test "machine updates compare stable releases and keep own builds out of the queue" {
+    assert release_tag(r#"{"tag_name":"v0.2.10","other":42}"#)=="0.2.10"
+    for bad in ["v0.2.3-beta","v0.2.03","latest","v0.2","v0.2.3/../../","1.0.0"] {
+        assert release_tag(std.json.encode(ReleaseTag { tag_name: bad.clone() })).is_empty()
+    }
+    assert flesh.mesh.newer_release("0.2.10","0.2.9") && !flesh.mesh.newer_release("0.2.0","0.2.1")
+    provide { std.sys.MemFs, flesh.mesh.Crypto.Stub("dev","host",1700000000) } {
+        let local = flesh.mesh.mesh_demo_snapshot().local
+        let m = flesh.mesh.State { local: local.clone(),active_machine_id: local.machine_id.clone(),local_version: "0.2.0",
+            local_install: installation("/home","/src/apps/web"), release: "0.2.1" }
+        let p = flesh.mesh.mesh_demo_snapshot().peers[1].clone()
+        p.install = "managed"
+        p.version = "0.2.0"
+        m.stored_peers.push(flesh.mesh.StoredPeer { peer: p.clone(), shared_secret: "" })
+        m.links.push(flesh.mesh.Link { from_id: local.machine_id.clone(),to_id: p.machine_id.clone(),transport: "LAN",access: "Read-only" })
+        let blocked = flesh.mesh.mesh_snapshot(m).peers[1].update
+        assert !blocked.available && blocked.note=="Full access required"
+        p.install = "manual"
+        assert flesh.mesh.update_block(m,p)=="Not installed by the FLESH installer"
+        assert m.local_install=="source" && update_request(mut m,UPDATE_ALL,"").status==409
+        m.local_install = "managed"
+        assert update_request(mut m,UPDATE_ALL,"").status==200
+        m.updates.push(flesh.mesh.UpdateJob { id: "remote",target: "0.2.1",phase: "waiting" })
+        let .Some(j) = next_update(m) else { assert false }
+        assert j.id=="remote" && flesh.mesh.update_note(j)=="Updates when its agents are done"
+        assert update_request(mut m,UPDATE_CANCEL,"remote").status==200
+        assert m.updates.len()==1 && m.updates[0].id==local.machine_id
+    }
+}
+
+test "machine updates target only public releases and retry every waiting peer" {
+    let local = flesh.mesh.mesh_demo_snapshot().local
+    let m = flesh.mesh.State { local: local.clone(),active_machine_id: local.machine_id.clone(),local_version: "0.9.9" }
+    assert flesh.mesh.latest_version(m).is_empty()
+    m.release = "0.2.1"
+    assert flesh.mesh.latest_version(m)=="0.2.1"
+    m.updates = [
+        flesh.mesh.UpdateJob { id: local.machine_id.clone(),target: "0.2.1" },
+        flesh.mesh.UpdateJob { id: "busy", target: "0.2.1", phase: "waiting" },
+        flesh.mesh.UpdateJob { id: "idle", target: "0.2.1" },
+    ]
+    let .Some(first) = next_update(m) else { assert false }
+    assert first.id=="idle"
+    m.updates[2].phase = "done"
+    let .Some(second) = next_update(m) else { assert false }
+    assert second.id=="busy"
+}
+
+test "build process identity survives exec and distinguishes stopped and zombie states" {
+    if std.os.linux() {
+        provide { std.sys.MemFs, std.sys.SystemProcess } {
+            std.sys.Fs.make_dir_all("/proc/42")?
+            for state in ["R","T","Z"] {
+                std.sys.write_text("/proc/42/stat","42 (tool ) name) $state 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 87654 23")?
+                let (born,paused) = build_process(42)
+                assert born==(if state=="Z" { "" } else { "87654" })
+                assert paused==(state=="T")
+            }
+        }
+    }
+}

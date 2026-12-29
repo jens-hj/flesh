@@ -1,0 +1,79 @@
+namespace flesh.daemon
+
+// Older installers replace the checkout's service command. Keep the explicit
+// defaults with this mesh identity, outside the settings shared with peers.
+@derive(std.Json)
+struct Startup {
+    machine: str = ""
+    port: u16 = 0
+    endpoint: str = ""
+    projects: Vec<str> = []
+}
+
+fn tailnet_name() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("tailscale")
+    cmd.args = ["status","--json","--peers=false"]
+    cmd.timeout_ns = 2000000000
+    let out = std.sys.run_bytes(cmd,262144) ?? return ""
+    if out.status!=(std.sys.Exit.Code { code: 0 }) { return "" }
+    let raw = std.json.Cursor.new(out.stdout)
+    let me = raw.field("Self") ?? return ""
+    let field = me.field("DNSName") ?? return ""
+    let name = field.as_str() ?? return ""
+    if name.ends_with(".") { name[0..name.len()-1].clone() } else { name }
+}
+
+// Never probe a saved address. Compare it to today's local identity instead.
+fn startup_origin(ep: str, port: u16, host: str, dns: str) -> bool {
+    if !flesh.mesh.valid_endpoint(ep) { return false }
+    let addr = ep.split("://")[1].lower()
+    addr=="localhost:$port" || addr=="127.0.0.1:$port" ||
+        (!host.is_empty() && addr=="${host.lower()}:$port") ||
+        (!dns.is_empty() && addr=="${dns.lower()}:$port")
+}
+
+fn write_startup(dir: str, file: str, value: Startup) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid,nonce) = std.sys.Fs.temp_seed(dir)
+    let tmp = "$dir/.startup-$pid-$nonce"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp),.ReadWriteCreateNew,384u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,std.json.encode(value))?
+    std.sys.Fs.rename(tmp,file)?
+}
+
+fn startup_projects(mut local: flesh.mesh.LocalIdentity, dir: str, port: u16, endpoint: Option<str>,
+    projects: Vec<str>, open: Option<Vec<str>>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if local.machine_id.is_empty() { return projects.clone() }
+    let file = std.path.join(dir,"startup.json")
+    let raw = std.sys.Fs.read_text(file) ?? ""
+    let prefs = std.json.decode<Startup>(raw) ?? Startup {}
+    if prefs.machine!=local.machine_id || prefs.port!=port {
+        prefs = Startup { machine: local.machine_id.clone(), port }
+    }
+    if endpoint is .Some(arg) {
+        // --endpoint "" explicitly returns to automatic detection.
+        prefs.endpoint = if flesh.mesh.valid_endpoint(arg) { arg.clone() } else { "" }
+    } else if !prefs.endpoint.is_empty() && prefs.endpoint!=local.endpoint {
+        let dns = if prefs.endpoint.lower().contains(".ts.net:") { tailnet_name() } else { "" }
+        if startup_origin(prefs.endpoint,port,local.hostname,dns) { local.endpoint = prefs.endpoint.clone() }
+    }
+
+    let initial = projects.clone()
+    if projects.is_empty() {
+        for p in prefs.projects {
+            // A project closed since the update must stay closed.
+            if open is .Some(paths) { if !paths.contains(p) { continue } }
+            if std.sys.Fs.exists(p) ?? false { initial.push(p.clone()) }
+        }
+    } else {
+        prefs.projects = []
+        for p in projects {
+            if p.starts_with("/") { prefs.projects.push(p.clone()) }
+            else if (try std.sys.Fs.resolve(p)) is .Ok(full) { prefs.projects.push(full.clone()) }
+        }
+    }
+    if (endpoint.is_some() || !projects.is_empty()) && raw!=std.json.encode(prefs) {
+        if (try write_startup(dir,file,prefs)).is_err() { std.sys.Stdio.eprintln("Could not save daemon startup settings") }
+    }
+    initial
+}

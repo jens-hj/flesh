@@ -13,7 +13,7 @@ struct Heavy {
     ancestors: Vec<u64> = []
 }
 
-fn build_request(mut o: flesh.agents.Orchestrator, scope: flesh.agents.RunScope, r: Heavy, capacity: u64, now: u64) -> str {
+fn build_request(mut o: flesh.agents.Orchestrator, scope: flesh.agents.RunScope, r: Heavy, capacity: u64, now: u64, born: str, paused: Set<u64>) -> str {
     let pos = o.build_queue.len()
     for i in 0..o.build_queue.len() {
         let q = o.build_queue[i]
@@ -21,6 +21,12 @@ fn build_request(mut o: flesh.agents.Orchestrator, scope: flesh.agents.RunScope,
         if q.pid==r.pid && q.key==r.key { pos = i
             break }
         if r.op=="ask" && q.job.since>0 && (r.pid==q.pid || r.ancestors.contains(q.pid)) { return "nested" }
+    }
+    if r.op=="grow" {
+        if pos<o.build_queue.len() && o.build_queue[pos].job.since>0 && r.gb>o.build_queue[pos].job.gb {
+            o.build_queue[pos].job.gb = r.gb
+        }
+        return "nested"
     }
     if r.op=="done" {
         if pos<o.build_queue.len() {
@@ -36,10 +42,9 @@ fn build_request(mut o: flesh.agents.Orchestrator, scope: flesh.agents.RunScope,
             "@${o.subagents[i].handle}"
         } else { "@workspace" }
         let job = flesh.agents.Build { thread: scope.thread_id.clone(), project: scope.project_id.clone(), owner, gb: r.gb }
-        o.build_queue.push(flesh.agents.BuildRequest { job, run: scope.run_id, pid: r.pid, key: r.key, last_seen: now })
+        o.build_queue.push(flesh.agents.BuildRequest { job, run: scope.run_id, pid: r.pid, key: r.key, born: born.clone() })
     }
-    o.build_queue[pos].last_seen = now
-    if r.op=="ask" { flesh.agents.admit_builds(mut o.build_queue,capacity,now) }
+    if r.op=="ask" { flesh.agents.admit_builds(mut o.build_queue,capacity,now,paused) }
     if o.build_queue[pos].job.since>0 { return "go" }
     flesh.agents.build_label(flesh.agents.builds(o.build_queue)[pos])
 }
@@ -50,81 +55,189 @@ fn build_changed(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>) needs { h
 }
 
 fn heavy_route(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,
-    env: Vec<(str,str)>, caller: flesh.agents.RunScope, req: http.Request) -> http.Response
+    env: Vec<(str,str)>, caller: flesh.agents.RunScope, req: http.Request, port: u16) -> http.Response
     needs { std.sys.Fs, std.sys.Process, flesh.mesh.Crypto, http.SseHub } {
-    if caller.run_id==0 { return protected_response(http.Response.error_json(403,"run_required","Agent runs only")) }
     let r = req.json<Heavy>() ?? return protected_response(http.Response.error_json(400,"bad_json","Invalid build request"))
-    if r.pid<2 || r.gb==0 || r.gb>65536 || r.ancestors.len()>256 || (r.op!="ask" && r.op!="live" && r.op!="done") {
+    if r.pid<2 || r.gb==0 || r.gb>65536 || r.ancestors.len()>256 || (r.op!="ask" && r.op!="grow" && r.op!="live" && r.op!="done") {
         return protected_response(http.Response.error_json(400,"invalid","Invalid build request"))
     }
+    let token = req.bearer() ?? ""
+    let home = std.sync.Shared.with_mutex(state,{ o => o.home_dir.clone() })
+    let dir = std.path.join(home,".cache/flesh/agent-bin")
+    let ticket = "$dir/wait-$port-${r.pid}-${r.key}-${r.gb}"
+    let proof = ""
+    if caller.run_id==0 {
+        let known = std.sync.Shared.with_mutex(state,{ o => o.build_queue.any { q =>
+            q.run==0 && !q.proof.is_empty() && q.pid==r.pid && q.key==r.key && q.job.gb==r.gb
+        } })
+        if known && flesh.mesh.valid_hex(token,64) { proof = flesh.mesh.Crypto.sha256_hex("$ticket:$token") }
+        if proof.is_empty() { return protected_response(http.Response.error_json(401,"run_required","Agent runs only")) }
+    }
     let now = flesh.mesh.Crypto.now_unix_sec()
+    let paused: Set<u64> = Set.new()
+    let born = ""
+    if r.op=="ask" {
+        let (start,stopped) = build_process(r.pid)
+        if start.is_empty() { return protected_response(http.Response.text(200,"gone")) }
+        born = move start
+        if stopped { let _ = paused.insert(r.pid) }
+        let waiters = std.sync.Shared.with_mutex(state,{ o => o.build_queue.filter { q => q.job.since==0 } })
+        for q in waiters {
+            let (stamp,held) = build_process(q.pid)
+            if held || stamp!=q.born { let _ = paused.insert(q.pid) }
+        }
+    }
     let free = if r.op=="ask" { flesh.telemetry.available_mib() } else { 0u64 }
     let limited = !flesh.agents.agent_slice(env).is_empty()
     let (reply,changed) = std.sync.Shared.with_mutex(state,{ mut o =>
-        if !run_is_current(o,caller) { return ("gone",false) }
+        if caller.run_id==0 {
+            if !o.build_queue.any({ q => q.run==0 && q.pid==r.pid && q.key==r.key && q.job.gb==r.gb &&
+                flesh.mesh.ct_eq_str(q.proof,proof) }) { return ("gone",false) }
+        } else if !run_is_current(o,caller) { return ("gone",false) }
         let cap = if limited && o.settings.agent_memory_gb>0 { std.num.min(free,o.settings.agent_memory_gb*1024) } else { free }
         let before = flesh.agents.builds(o.build_queue)
-        let answer = build_request(mut o,caller,r,cap,now)
+        let answer = build_request(mut o,caller,r,cap,now,born,paused)
         (move answer,before!=flesh.agents.builds(o.build_queue))
     })
+    if r.op=="ask" && (reply.starts_with("Waiting") || reply=="go") && !(std.sys.Fs.exists(ticket) ?? false) {
+        let _ = try save_waiter(dir,ticket,token,born)
+    } else if reply=="done" { let _ = try std.sys.Fs.remove(ticket) }
     if changed { build_changed(cursor) }
     protected_response(http.Response.text(200,reply))
 }
 
-/// The monitor lives until the last writer closes the pipe. A short-lived
-/// timestamp survives HTTP outages and non-systemd restarts, without granting
-/// the old agent any authority on the new daemon. Never restore waiters.
-fn build_pulses(home: str, port: u16, now: u64) -> Vec<flesh.agents.BuildRequest> needs { std.sys.Fs } {
+// The process name in /proc may itself contain spaces and closing parentheses.
+// Start ticks (field 22) distinguish PID reuse. Stopped builds retain memory,
+// but stopped waiters must not take it from a runnable job.
+fn build_process(pid: u64) -> (str,bool) needs { std.sys.Fs,std.sys.Process } {
+    if pid<2 { return ("",false) }
+    if std.os.linux() {
+        let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? return ("",false)
+        let end = stat.rfind(") ") ?? return ("",false)
+        let fields = stat[end+2..stat.len()].trim().split(" ")
+        if fields.len()<20 || fields[0]=="Z" || fields[0]=="X" { return ("",false) }
+        return (fields[19].clone(),fields[0]=="T" || fields[0]=="t")
+    }
+    let ps = std.sys.command("ps")
+    ps.args = ["-p","$pid","-o","stat=,lstart="]
+    ps.timeout_ns = 1000000000
+    let out = std.sys.run_bytes(ps,1024) ?? return ("",false)
+    let line = (std.text.from_utf8(out.stdout) ?? "").trim()
+    let i = line.find(" ") ?? return ("",false)
+    if line.starts_with("Z") { return ("",false) }
+    (line[i..line.len()].trim(),line.starts_with("T"))
+}
+
+fn build_alive(pid: u64) -> bool needs { std.sys.Fs,std.sys.Process } {
+    let (born,_) = build_process(pid)
+    !born.is_empty()
+}
+
+fn build_boot() -> u64 needs { std.sys.Fs,std.sys.Process } {
+    if std.os.linux() {
+        for line in (std.sys.Fs.read_text("/proc/stat") ?? "").lines() {
+            if line.starts_with("btime ") { return std.num.parse_u64(line[6..line.len()].trim()) ?? 0 }
+        }
+    } else if std.os.macos() {
+        let cmd = std.sys.command("sysctl")
+        cmd.args = ["-n","kern.boottime"]
+        let result = std.sys.run_bytes(cmd,1024) ?? return 0
+        let first = (std.text.from_utf8(result.stdout) ?? "").split(",")[0].split("=")
+        if first.len()==2 { return std.num.parse_u64(first[1].trim()) ?? 0 }
+    }
+    0
+}
+
+// A replacement daemon may honour exactly one already queued request. The
+// verifier is not a bearer and cannot authorise an MCP call or a new job.
+fn save_waiter(dir: str,path: str,token: str,born: str) needs { std.sys.Fs,flesh.mesh.Crypto } fails { std.sys.IoError } {
+    let digest = flesh.mesh.Crypto.sha256_hex("$path:$token")
+    if !flesh.mesh.valid_hex(digest,64) { return }
+    let (pid,nonce) = std.sys.Fs.temp_seed(dir)
+    let tmp = "$dir/.wait-$pid-$nonce"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp),.ReadWriteCreateNew,384u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,"$born\n$digest")?
+    std.sys.Fs.rename(tmp,path)?
+}
+
+fn build_pulses(home: str, port: u16, now: u64, boot: bool = true) -> Vec<flesh.agents.BuildRequest> needs { std.sys.Fs,std.sys.Process } {
     let dir = std.path.join(home,".cache/flesh/agent-bin")
     let out: Vec<flesh.agents.BuildRequest> = []
+    let boot_sec = if boot { build_boot() } else { 0u64 }
     for entry in std.sys.Fs.list(dir) ?? [] {
-        if !entry.name.starts_with("turn-$port-") { continue }
+        let waiting = entry.name.starts_with("wait-$port-")
+        if !waiting && !entry.name.starts_with("turn-$port-") { continue }
         let parts = entry.name.split("-")
-        if parts.len()!=5 && parts.len()!=6 { continue }
+        if (waiting && parts.len()!=5) || (!waiting && parts.len()!=6) { continue }
         let pid = std.num.parse_u64(parts[2]) ?? continue
         let key = std.num.parse_u64(parts[3]) ?? continue
         let gb = std.num.parse_u64(parts[4]) ?? continue
         if gb==0 || gb>65536 { continue }
         let path = "$dir/${entry.name}"
         let stat = std.sys.Fs.stat(path) ?? continue
-        if !(stat.kind is .File) || stat.modified.ns<=0 { continue }
-        let stamp = stat.modified.ns.to_u64()/1000000000
-        // Linux can notice a killed process group before the next heartbeat.
-        // Keep the reservation when the leader died but its pipe reader lives.
-        let guard = if parts.len()==6 { std.num.parse_u64(parts[5]) ?? 0u64 } else { 0u64 }
-        let gone = std.os.linux() && guard>1 && !(std.sys.Fs.exists("/proc/$guard") ?? true)
-            && !(std.sys.Fs.exists("/proc/$pid") ?? true)
-        if gone || stamp>now+5 || now>stamp+6 {
-            // The monitor can unlink the same pulse between stat and removal.
-            std.sys.Fs.remove(path) ?? continue
-        } else {
-            let job = flesh.agents.Build { thread: "", project: "", owner: "an earlier build", gb, since: stamp }
-            out.push(flesh.agents.BuildRequest { job, run: 0, pid, key, last_seen: stamp })
+        if !(stat.kind is .File) { continue }
+        let nanos = if stat.modified.ns>0 { stat.modified.ns.to_u64() } else { 0u64 }
+        let stamp = nanos/1000000000
+        // Atomically written records hold the leader start and either a
+        // verifier (waiter) or the monitor start (running command).
+        let lines = (std.sys.Fs.read_text(path) ?? continue).lines()
+        let (born,_) = build_process(pid)
+        let guard = if waiting { 0u64 } else { std.num.parse_u64(parts[5]) ?? continue }
+        let (watch,_) = build_process(guard)
+        if stamp<boot_sec || lines.len()!=2 || ((born.is_empty() || born!=lines[0]) &&
+            (waiting || watch.is_empty() || watch!=lines[1])) {
+            let _ = try std.sys.Fs.remove(path)
+            continue
         }
+        if waiting && !boot { continue }
+        let proof = if waiting { lines[1].clone() } else { "" }
+        if waiting && !flesh.mesh.valid_hex(proof,64) { continue }
+        let job = flesh.agents.Build { thread: "", project: "", owner: "an earlier build", gb, since: if waiting { 0 } else { std.num.max(1,std.num.min(now,stamp)) } }
+        // A monitor creates its pulse before unlinking the ticket. Prefer
+        // the running job if the startup scan observes both files.
+        if waiting && out.any({ j => j.pid==pid && j.key==key }) { continue }
+        if !waiting && boot { out = out.filter { j => j.pid!=pid || j.key!=key } }
+        let entry_job = flesh.agents.BuildRequest { job, run: 0, pid, key, born: lines[0].clone(), queued_ns: nanos, proof }
+        // Directory iteration order is arbitrary. Keep the oldest waiter first.
+        if waiting {
+            for i in 0..out.len() {
+                if out[i].job.since==0 && out[i].queued_ns>entry_job.queued_ns {
+                    entry_job = std.mem.replace(mut out[i],entry_job.clone())
+                }
+            }
+        }
+        out.push(move entry_job)
     }
     out
 }
 
 fn expire_builds(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,
-    home: str,port: u16) needs { std.sys.Fs,flesh.mesh.Crypto,http.SseHub } {
+    home: str,port: u16) needs { std.sys.Fs,std.sys.Process,flesh.mesh.Crypto,http.SseHub } {
     let jobs = std.sync.Shared.with_mutex(state,{ o => o.build_queue.clone() })
-    if jobs.is_empty() { return }
-    let now = flesh.mesh.Crypto.now_unix_sec()
-    let alive = build_pulses(home,port,now)
+    let alive = build_pulses(home,port,flesh.mesh.Crypto.now_unix_sec(),false)
+    if jobs.is_empty() && alive.is_empty() { return }
     let gone: Set<u64> = Set.new()
-    if std.os.linux() {
-        for r in jobs {
-            if !(std.sys.Fs.exists("/proc/${r.pid}") ?? true) { let _ = gone.insert(r.pid) }
-        }
+    for r in jobs {
+        let (born,_) = build_process(r.pid)
+        if born.is_empty() || born!=r.born { let _ = gone.insert(r.pid) }
     }
     let changed = std.sync.Shared.with_mutex(state,{ mut o =>
         let kept: Vec<flesh.agents.BuildRequest> = []
         for r in o.build_queue {
             let pulse = alive.any { p => p.pid==r.pid && p.key==r.key }
-            let recent = r.run!=0 && now<=r.last_seen+5 && (r.last_seen>=now || !gone.contains(r.pid))
-            if pulse || recent { kept.push(r.clone()) }
+            if !pulse && gone.contains(r.pid) { continue }
+            let job = r.clone()
+            if pulse && job.job.since==0 {
+                for p in alive { if p.pid==r.pid && p.key==r.key { job.job.since = p.job.since } }
+            }
+            kept.push(move job)
         }
-        if kept.len()==o.build_queue.len() { return false }
+        // A monitor can publish just after the startup scan.
+        for p in alive {
+            if !kept.any({ r => r.pid==p.pid && r.key==p.key }) { kept.push(p.clone()) }
+        }
+        if flesh.agents.builds(kept)==flesh.agents.builds(o.build_queue) { return false }
         o.build_queue = move kept
         true
     })

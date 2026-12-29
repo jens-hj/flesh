@@ -88,7 +88,8 @@ export function buildFleetGraph(snapshot, { expanded = [] } = {}) {
   const machines = (snapshot?.machines ?? []).map(m => {
     const id = m.machine_id, key = `x|${id}`
     const card = { key, id, m, rows: [], idle: null, headerOnly: HEADER_ONLY.has(m.state), ...{ active: 0, total: 0 } }
-    const list = card.headerOnly ? [] : (m.workloads ?? []).map(w => {
+    // Older peers include idle threads that have never selected a provider.
+    const list = card.headerOnly ? [] : (m.workloads ?? []).filter(w => w.status !== 'archived' && (w.harness_id || w.status !== 'idle')).map(w => {
       const status = w.status in RANK ? w.status : 'idle'
       const harness = String(w.harness_id || 'unknown'), model = String(w.model_id ?? '')
       const hKey = `h|${harness}`, mKey = `m|${harness}|${model}`
@@ -148,7 +149,7 @@ export function relatedKeys(graph, key) {
 // --- layout ---
 export const SIZE = Object.freeze({
   pad: 22, gap: 14, node: 80, nodeCompact: 62, port: 4.5,
-  cardPad: 10, header: 34, meters: 40, row: 54, rowGap: 6, idle: 30, section: 8, cardGap: 20,
+  cardPad: 10, header: 34, progress: 20, meters: 40, row: 54, rowGap: 6, idle: 30, section: 8, cardGap: 20,
 })
 export function columnsFor(width) {
   if (width < 892) return null
@@ -181,7 +182,7 @@ export function layoutFleet(graph, width) {
   const rects = new Map(), inPort = new Map()
   let y = S.pad
   for (const m of graph.machines) {
-    let at = S.cardPad + S.header + (m.headerOnly ? 0 : S.section + S.meters)
+    let at = S.cardPad + S.header + (m.m.update?.note ? S.progress : 0) + (m.headerOnly ? 0 : S.section + S.meters)
     if (m.rows.length || m.idle) at += S.section
     const local = []
     for (const key of m.rows) { local.push([key, at, S.row]); at += S.row + S.rowGap }
@@ -269,7 +270,15 @@ export function createFleetView({ container, onEvent, marks, pinned = '', expand
   function machineCard() {
     const mark = span('ff-mark'), name = span('ff-name'), version = span('ff-tag'), locks = span('ff-tag is-lock'), lockText = h('span'), state = span('ff-state')
     locks.append(icon('lock', 12), lockText)
-    const head = h('button', { type: 'button', class: 'ff-head', 'aria-pressed': 'false' }, mark, name, version, h('span', { class: 'fe-gap' }), locks, state)
+    const head = h('button', { type: 'button', class: 'ff-pin', 'aria-pressed': 'false' }, mark, name)
+    const update = h('button', { type: 'button', class: 'ff-update' })
+    const note = h('div', { class: 'ff-line ff-progress' })
+    let request
+    update.addEventListener('click', e => {
+      e.stopPropagation()
+      if (request) onEvent?.(request)
+    })
+    const header = h('div', { class: 'ff-head' }, head, version, update, h('span', { class: 'fe-gap' }), locks, state)
     const cells = Array.from({ length: 6 }, () => {
       const label = span('ff-m-label'), value = span('ff-m-value'), bar = h('i')
       return { el: h('div', { class: 'ff-meter' }, label, value, h('span', { class: 'ff-m-track' }, bar)), label, value, bar }
@@ -277,7 +286,7 @@ export function createFleetView({ container, onEvent, marks, pinned = '', expand
     const strip = h('div', { class: 'ff-meters' }, cells.map(c => c.el))
     const hint = h('div', { class: 'ff-hint' }, 'Link this machine in Environments to see its work.')
     const list = h('div', { class: 'ff-rows' })
-    const el = h('section', { class: 'ff-machine' }, head, strip, hint, list)
+    const el = h('section', { class: 'ff-machine' }, header, note, strip, hint, list)
     let form = ''
     return {
       el, head, list,
@@ -286,14 +295,29 @@ export function createFleetView({ container, onEvent, marks, pinned = '', expand
         if (form !== next) { form = next; mark.replaceChildren(icon(`machine_${form}`, 16)) }
         const label = m.hostname || m.machine_id
         setText(name, label)
-        setAttr(name, 'title', [label, m.os_arch, m.is_local ? 'this machine' : m.latency_ms > 0 && `${m.latency_ms} ms`].filter(Boolean).join(' · '))
-        setText(version, m.version ? `v${String(m.version).replace(/^v/, '')}` : '')
+        setAttr(name, 'title', [label, m.projects_ready && 'Ready for any project', m.os_arch, m.is_local ? 'this machine' : m.latency_ms > 0 && `${m.latency_ms} ms`].filter(Boolean).join(' · '))
+        const u = m.update ?? {}
+        const cancel = ['queued', 'waiting'].includes(u.phase)
+        const caption = cancel ? 'Cancel' : u.phase === 'failed' ? 'Try again' : ''
+        const title = cancel ? `Cancel update on ${label}` : `Update ${label} to v${u.target}`
+        setText(version, m.version ? `v${String(m.version).replace(/^v/, '')}${m.install === 'source' ? ' · own build' : ''}` : '')
+        setText(note, u.note ?? '')
+        update.hidden = !cancel && !u.available
+        request = update.hidden ? null : { type: cancel ? 'cancel' : 'one', machine_id: m.machine_id }
+        if (request) {
+          setAttr(update, 'aria-label', title)
+          setAttr(update, 'title', title)
+          if (update.dataset.caption !== caption) {
+            update.dataset.caption = caption
+            update.replaceChildren(caption || icon('update', 16))
+          }
+        }
         const held = m.locks ?? []
         setText(lockText, held.length > 1 ? `${held.length} locks` : held[0]?.resource ?? '')
         locks.classList.toggle('is-on', held.length > 0)
         setAttr(state, 'data-state', m.state)
-        setText(state, `${STATE[m.state] ?? 'ONLINE'}${m.state === 'stale' && m.age_ms ? ` ${fmtTime(m.age_ms / 1000)}` : ''}`)
-        setAttr(head, 'aria-label', `${label}, ${STATE[m.state] ?? 'ONLINE'}, ${active} active of ${total}`)
+        setText(state, m.projects_ready ? 'READY' : `${STATE[m.state] ?? 'ONLINE'}${m.state === 'stale' && m.age_ms ? ` ${fmtTime(m.age_ms / 1000)}` : ''}`)
+        setAttr(head, 'aria-label', `${label}, ${m.projects_ready ? 'Ready for any project' : STATE[m.state] ?? 'ONLINE'}, ${active} active of ${total}`)
         setAttr(el, 'data-state', m.state)
         el.classList.toggle('is-header-only', headerOnly)
         hint.classList.toggle('is-on', m.state === 'no_access')

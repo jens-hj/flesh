@@ -3,7 +3,7 @@
 import { THUMB_SLOT_BASE, ZOOM_SLOT_BASE } from './embeds.js'
 
 /** Corner of a thumbnail, as in the chip that `flesh_attachment_chip` draws; `scripts/test-corners.mjs` compares them. */
-export const THUMB_RADIUS = 9
+export const THUMB_RADIUS = 15
 const ZOOM_RADIUS = 16
 const KEEP_MS = 10000
 const MIN_ZOOM = 48
@@ -90,6 +90,8 @@ export function createAttachmentImages({ container, apiFetch, onHeight, win = wi
       for (const [n, s] of seen) {
         const item = get(n)
         place(item.thumb, item.at = s.rect, THUMB_RADIUS, scale)
+        item.thumb.style.borderRadius = `${THUMB_RADIUS * scale}px 0 0 ${THUMB_RADIUS * scale}px`
+        item.thumb.style.outline = "none"
       }
       if (zoom) {
         const item = get(zoom.n), { naturalWidth: w, naturalHeight: h } = item.large

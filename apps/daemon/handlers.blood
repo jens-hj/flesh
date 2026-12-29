@@ -24,6 +24,10 @@ fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_post_route(mut b,"/api/mesh/handoff",176)?
         add_post_route(mut b,"/api/mesh/handoff/receive",177)?
         add_post_route(mut b,"/api/mesh/self-update",178)?
+        add_post_route(mut b,"/api/mesh/updates/check",UPDATE_CHECK)?
+        add_post_route(mut b,"/api/mesh/updates/one",UPDATE_ONE)?
+        add_post_route(mut b,"/api/mesh/updates/all",UPDATE_ALL)?
+        add_post_route(mut b,"/api/mesh/updates/cancel",UPDATE_CANCEL)?
         worker_get(mut b,"/api/telemetry/local",179)?
         worker_get(mut b,"/api/telemetry/fleet",180)?
         add_post_route(mut b,"/api/feedback/draft",ROUTE_FEEDBACK_DRAFT)?
@@ -275,7 +279,7 @@ fn dispatch(
         if rid >= ROUTE_OPT_BASE {
             return protected_response(http.Response.no_content())
         }
-        if rid != ROUTE_ATTACH_UPLOAD && !task_with_files(rid) && req.body_bytes().len() > 1048576u64 {
+        if rid != ROUTE_ATTACH_UPLOAD && !task_with_files(rid) && rid!=175 && rid!=177 && req.body_bytes().len() > 1048576u64 {
             return protected_response(http.Response.error_json(413u16, "body_too_large", "Request exceeds 1 MiB"))
         }
         let method_str = if req.method() == http.Method.Get { "GET" } else { "POST" }
@@ -300,20 +304,31 @@ fn dispatch(
                     std.sync.Shared.with_mutex(state, { o => lookup_run(o, token, now) })
                 } else { Option.None }
                 let .Some(scope) = move verified else {
+                    if rid==ROUTE_HEAVY && req.header("X-Flesh-Proxy").is_none() {
+                        return heavy_route(state,cursor,base_env,caller,req,auth.port)
+                    }
                     return protected_response(http.Response.error_json(401u16, "owner_required", "Owner or valid MCP run authentication required"))
                 }
                 caller = move scope
             }
         }
-        if rid==ROUTE_HEAVY { return heavy_route(state,cursor,base_env,caller,req) }
+        if rid==ROUTE_HEAVY { return heavy_route(state,cursor,base_env,caller,req,auth.port) }
         if rid==ROUTE_MCP && is_control_call(req) {
             return control_tool(fleet,gate,base_env,cursor,state,mesh,cancel_gen,wakeup,web_root,auth,caller,std.text.from_utf8_lossy(req.body_bytes()))
         }
         if rid==179 || rid==180 { return fleet_response(fleet,rid==180,flesh.mesh.mesh_access_rank(access)) }
         if rid>=ROUTE_FEEDBACK_DRAFT && rid<=ROUTE_FEEDBACK_AUTO { return feedback_route(state,mesh,web_root,req,rid,base_env) }
+        if rid>=UPDATE_CHECK && rid<=UPDATE_CANCEL {
+            let args = flesh.a2ui.parse_json_val(std.text.from_utf8_slice(req.body_bytes()) ?? "") ?? return db_response(db_error(400,"invalid JSON"))
+            let id = arg(args,"environment_id")
+            return db_response(std.sync.Shared.with_mutex(mesh,{ mut m => update_request(mut m,rid,id) }))
+        }
         if rid>=170 && rid<=178 {
             let args = if rid<=171 { query_args(req) } else {
                 flesh.a2ui.parse_json_val(std.text.from_utf8_slice(req.body_bytes()) ?? "") ?? return db_response(db_error(400,"invalid JSON"))
+            }
+            if rid==177 && req.body_bytes().len()>1048576u64 && arg(args,"action")!="project-copy" && arg(args,"action")!="project-seed" {
+                return protected_response(http.Response.error_json(413u16,"body_too_large","Request exceeds 1 MiB"))
             }
             return db_response(distributed(state,mesh,wakeup,base_env,web_root,rid,peer_id,args))
         }
@@ -1361,9 +1376,19 @@ fn legacy(
             }
         }
         if rid == ROUTE_MESH_PING {
+            let busy = Store.call(DbCommand { op: "busy" }).json!="0"
+            let installing = std.sync.Shared.with_mutex(state,{ o => !o.installer.is_empty() })
             let reply = std.sync.Shared.with_mutex(mesh, { m =>
+                let rollback = ""
+                for j in m.updates {
+                    if j.id==m.local.machine_id && j.phase=="failed" { rollback = j.target.clone() }
+                }
                 flesh.mesh.PingResp {
-                    caps: ["query_sig","sse","tasks1","handoff1","self_update1","task_files1"]
+                    rollback_target: if installing { "" } else { rollback }
+                    update_restricted: flesh.mesh.mesh_access_rank(access)<5
+                    install: m.local_install.clone()
+                    agents_busy: busy
+                    caps: ["query_sig","sse","tasks1","handoff1","self_update1","task_files1","projects1"]
                     version: flesh.agents.DAEMON_VERSION
                     ok: true
                     machine_id: m.local.machine_id.clone()
@@ -1453,6 +1478,8 @@ fn legacy(
                 flesh.mesh.mesh_snapshot(m)
             })
             check_peer_streams(mesh,cursor)
+            settle_unpaired(mesh)
+            let _ = wakeup.try_send(1u64)
             if sp_opt is .Some(sp) {
                 let nbody = std.json.encode(flesh.mesh.PeerIdReq { machine_id: local_id.clone() })
                 let _ = send_signed_mesh_post(local_id, sp, "/api/mesh/revoke-notify", nbody)
@@ -1461,6 +1488,8 @@ fn legacy(
         }
         if rid == ROUTE_MESH_REVOKE_NOTIFY {
             std.sync.Shared.with_mutex(mesh, { mut m => flesh.mesh.mesh_revoke_peer(mut m, peer_id) })
+            settle_unpaired(mesh)
+            let _ = wakeup.try_send(1u64)
             return protected_response(http.Response.text(200u16, r#"{"ok":true}"#).with_content_type("application/json"))
         }
         if rid == ROUTE_MESH_SETTINGS_GET {

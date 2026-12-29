@@ -185,6 +185,7 @@ pub enum Msg {
     AddAttachment(flesh.agents.AttachmentRef)
     RemoveAttachment(str)
     ClearAttachments
+    AttachmentPage(u64)
     InsertAttachmentRef(str)
     ToggleAttachmentZoom(str)
     AddCitation(flesh.agents.CitationRef)
@@ -322,9 +323,7 @@ pub enum Msg {
     SetInteractionMode(str)
     SetRuntimeMode(str)
     SetModelOption { key: str, value: str }
-    SelfUpdateOpen(SelfUpdateTarget)
-    SelfUpdateCancel
-    SelfUpdateConfirm
+    MachineUpdate { action: str, id: str }
     RequestPickFolder
 }
 
@@ -472,6 +471,7 @@ pub struct FleshState {
     pub prompt_text: str = ""
     pub prompt_height: f32 = 38.0f32
     pub prompt_rev: u64 = 0u64
+    pub attachment_first: u64 = 0
     pub pending_attachments: Vec<flesh.agents.AttachmentRef> = []
     /// Reference tokens the web composer should insert at its caret on the next frame
     pub pending_inline_insert: str = ""
@@ -528,6 +528,12 @@ pub struct FleshState {
     pub team_wait_ms: f32 = 0.0
     pub team_text: str = ""
     pub team_last: Vec<TeamRow> = []
+    /// Height of the opened preview in the activity bar while it rested, as the page measured it
+    pub bar_extra_h: f32 = 0.0
+    /// What agents do that this page has not open, and when an icon in the sidebar last changed (`step_icon.blood`)
+    pub steps: Vec<StepNews> = []
+    pub steps_at_ms: f32 = 0.0
+    pub steps_wait_ms: f32 = 0.0
     pub show_feedback: bool = false
     pub feedback_t: f32 = 0.0
     /// Height of the form, following `feedback_goal_h`, which the form reports itself
@@ -536,6 +542,8 @@ pub struct FleshState {
     pub glyph_widths: Vec<f32> = []
     /// The page animates running marks (`flesh_status_mark`). Off without a page, and when the user wants less motion.
     pub marks_move: bool = false
+    /// The user asked for less motion: the bar above the composer is there or it is not
+    pub less_motion: bool = false
     /// The attached image shown large in the composer. The id stays while it folds back.
     pub zoom_id: str = ""
     pub zoom_open: bool = false
@@ -655,6 +663,12 @@ pub struct FleshState {
     pub new_thread_last: str = ""
     pub new_thread_title_field: ui.TextField = ui.TextField {}
     pub new_thread_worktree: bool = false
+    /// The open project as one row with its only thread (0) or as a heading over several (1): see `split_step`
+    pub split_t: f32 = 0.0
+    /// The project `split_t` belongs to, whether its threads had arrived, and what they were
+    pub split_for: str = ""
+    pub split_ready: bool = false
+    pub split_rows: Vec<ThreadSummary> = []
     // Split panes (Workspace | Chat | Diff | File | Terminal)
     pub viewport_w: f32 = 1280.0
     pub pane_layout: PaneLayout = PaneLayout {}
@@ -716,9 +730,6 @@ pub struct FleshState {
     pub attn_sound: bool = false
     pub attn_notify: bool = false
     pub attn_perm: str = "default"
-    pub self_update_modal: Option<SelfUpdateTarget> = .None
-    pub self_update_busy: str = ""
-    pub update_unsupported_peers: Vec<str> = []
     pub can_pick_folder: bool = false
 }
 
@@ -1978,7 +1989,7 @@ fn draw_theme_card(s: FleshState, mut v: ui.View<Msg>, th: Theme, act: flesh.age
         "card_theme",
         "Theme & Visual Style",
         if is_mobile { "" } else { "Color mode and visual style across every FLESH surface" },
-        { mut v => flesh_badge(mut v, th, "th_now", now_lbl, "muted") },
+        { mut v => v.text("th_now", now_lbl, muted_st) },
     ) { mut v =>
         v.row("tm_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
             v.col("tm_l", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
@@ -2378,7 +2389,8 @@ fn draw_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
 
             // Right settings content pane
             let content_pad = if is_mobile { ui.Insets.all(12.0) } else { ui.Insets.all(22.0) }
-            v.scroll("s_content", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: content_pad }) { mut v =>
+            // Each tab has its own place, so a new one starts at its top
+            v.scroll("s_content_$stab", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: content_pad }) { mut v =>
                 let act_settings = settings_read_active(s)
                 let act_agents = settings_agents_active(s)
                 if stab == 0u64 {
@@ -3258,7 +3270,7 @@ fn rows_height(count: u64, row_h: f32, gap: f32, room: f32) -> f32 {
 }
 
 fn quote_rows_height(s: FleshState, window_h: f32) -> f32 {
-    rows_height(s.pending_citations.len(), composer_chip_height(false), QUOTE_GAP, window_h * 0.17f32)
+    rows_height(s.pending_citations.len(), composer_chip_height(), QUOTE_GAP, window_h * 0.17f32)
 }
 
 /// The queue gets less room when there are quotes too, and least when questions wait above it or the scheduled messages are open.
@@ -3286,12 +3298,9 @@ fn popup_reveal(mut v: ui.View<Msg>, key: str, slot: u32, t: f32, open: bool, fu
 }
 
 fn attachment_strip_height(s: FleshState) -> f32 {
-    let row = if s.pending_attachments.is_empty() { 0.0f32 } else { composer_chip_height(has_thumbs(s)) + 6.0f32 }
+    let row = if s.pending_attachments.is_empty() { 0.0f32 } else { composer_chip_height() + 6.0f32 }
     row + zoom_height(s)
 }
-
-/// Whether a chip in the composer shows a picture.
-fn has_thumbs(s: FleshState) -> bool { !s.native_mode && s.pending_attachments.any { a => a.is_image } }
 
 /// How far the form is open, 0 to 1000, plus 65536 while it is meant to be open.
 pub fn feedback_progress(s: FleshState) -> u32 {
@@ -3408,7 +3417,6 @@ fn draw_agent_tree(
     is_mobile: bool,
 ) {
     let body_st = style_body(mut v, th)
-    let muted_st = style_muted(mut v, th)
     let quiet_st = v.style(ui.Style { color: .Some(th.fg_muted), font: ui.Font.sized(13.0, FACE_BODY_REG) })
     // Fingers need more room than a pointer
     let base_h = if is_mobile { 36.0f32 } else { TREE_ROW_H }
@@ -3421,6 +3429,8 @@ fn draw_agent_tree(
             let .Some(ag) = found else { continue }
             let ag_id = ag.id.clone()
             let build = build_phase(s,ag.id)
+            let step = sidebar_step(s, ag)
+            let tip = step.1.clone()
             let row_h = if build.is_empty() { base_h } else { base_h + BUILD_LINE_H }
             let ag_key = "ag:${ag.id}"
             let is_exp = is_tree_expanded(s.expanded_tree_keys, ag_key)
@@ -3442,7 +3452,7 @@ fn draw_agent_tree(
                     let mark = agent_mark(ag.status, below)
                     let draft = has_draft(s, ag.id)
                     let description = status_described("@${ag.handle}", mark, below)
-                    v.describe(0u8, draft_described(if build.is_empty() { description } else { "$description, $build" }, draft))
+                    v.describe(0u8, draft_described(if tip.is_empty() { description } else { "$description, $tip" }, draft))
                     let row_id = v.scope_id()
                     flesh_status_mark(mut v, th, "mark", mark, s.marks_move)
                     if build.is_empty() {
@@ -3467,6 +3477,7 @@ fn draw_agent_tree(
                             Msg.ToggleTreeExpand(ag_key.clone()),
                         )
                     }
+                    if is_run { draw_step_icon(mut v, th, step.0) }
                     if is_mobile {
                         flesh_icon_button(mut v, th, "smore", "more", "Agent menu", false, "ghost", 22.0, Msg.OpenSubagentMenu { id: ag_id.clone(), x: 195i64, y: 300i64 })
                     }
@@ -3487,13 +3498,13 @@ fn draw_agent_tree(
                                 x: (ev.rect.x + ev.x).to_i64()
                                 y: (ev.rect.y + ev.y).to_i64()
                             })
-                        } else if !build.is_empty() {
-                            ui.Reply.Send(Msg.TooltipShow { text: build.clone(), x: ev.rect.x + ev.rect.w * 0.5f32, y: ev.rect.y })
+                        } else if !tip.is_empty() {
+                            ui.Reply.Send(Msg.TooltipShow { text: tip.clone(), x: ev.rect.x + ev.rect.w * 0.5f32, y: ev.rect.y })
                         } else {
                             ui.Reply.Pass
                         }
                     }
-                    ui.InputKind.Leave if !build.is_empty() => ui.Reply.Send(Msg.TooltipHide)
+                    ui.InputKind.Leave if !tip.is_empty() => ui.Reply.Send(Msg.TooltipHide)
                     ui.InputKind.Up { .. } => {
                         if sub_rad_open {
                             ui.Reply.Send(Msg.RadialRelease {
@@ -3624,8 +3635,13 @@ fn draw_project_browser(s: FleshState, mut v: ui.View<Msg>, th: Theme, prefix: s
                     continue
                 }
                 shown += 1u64
-                let is_sel = !s.show_settings && !s.show_fleet && s.active_subagent_id.is_empty() && i == s.orch.active_idx
-                let item_st = style_nav_item(mut v, th, is_sel)
+                // Only a project without links says so, because then its agents miss something
+                let hint = if flesh.agents.orchestrator_project_config_for(s.orch, p.clone()).links.is_empty() { "No links · Manage -> Settings" } else { "" }
+                if i == s.orch.active_idx && !s.show_settings && !s.show_fleet {
+                    v.col_ix(i, ui.Box { gap: 0.0 }) { mut v => draw_open_project(s, mut v, th, agents, i, hint, is_arch, prefix, is_mobile) }
+                    continue
+                }
+                let item_st = style_nav_item(mut v, th, false)
                 let idx_copy = i
                 let proj_key = "proj:${p.path}"
                 // The open project lists its agents under the thread that started them
@@ -3634,13 +3650,10 @@ fn draw_project_browser(s: FleshState, mut v: ui.View<Msg>, th: Theme, prefix: s
                 let is_exp = is_tree_expanded(s.expanded_tree_keys, proj_key)
                 let below = if has_subs { flesh.agents.work_in_project(s.orch.subagents, s.orch.user_prompts, p.path) } else { flesh.agents.WorkBelow {} }
                 let mark = project_status_mark(s, p)
-                // The mark stands as far from the edge as in the thread rows below, so the tree lines meet it
                 let card_st = v.style(ui.Style { pad: ui.Insets { left: 7.0, right: 7.0, top: 7.0, bottom: 7.0 }, ..v.lookup_style(item_st) })
-                v.col_ix(i, ui.Box { gap: 4.0 }) { mut v =>
-                    // Only a project without links says so, because then its agents miss something
-                    let hint = if flesh.agents.orchestrator_project_config_for(s.orch, p.clone()).links.is_empty() { "No links · Manage -> Settings" } else { "" }
+                v.col_ix(i, ui.Box { gap: 0.0 }) { mut v =>
                     let spoken = status_described(p.name, mark, below)
-                    // As high as with its buttons, so that nothing moves when they come. A little higher than the threads below it.
+                    // As high as with its buttons, so that nothing moves when they come
                     v.row("pcard", ui.Box { align: .Center, gap: 5.0, min_h: if is_mobile { 40.0f32 } else { 36.0f32 }, style: card_st }) { mut v =>
                         v.on_click(Msg.SelectProject(idx_copy))
                         let draft = !is_open && project_has_draft(s, p)
@@ -3654,8 +3667,6 @@ fn draw_project_browser(s: FleshState, mut v: ui.View<Msg>, th: Theme, prefix: s
                                     if draft { flesh_inline_icon(mut v, "pdr", "pen", th.fg_dim) }
                                     if is_arch {
                                         flesh_badge(mut v, th, "arch", "ARCH", "muted")
-                                    } else if is_sel && s.raw_chat_mode {
-                                        flesh_badge(mut v, th, "chat", "CHAT", "accent")
                                     }
                                     if has_subs {
                                         draw_working_count(mut v, th, "srun", mark, below.working)
@@ -3696,47 +3707,13 @@ fn draw_project_browser(s: FleshState, mut v: ui.View<Msg>, th: Theme, prefix: s
                             v.rect("th_add_room", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0) })
                         }
                     }
-                    let proj_rad_open = s.ctx_menu_open || s.sub_ctx_open
-                    v.on_input({ move ev =>
-                        match ev.kind {
-                            ui.InputKind.Down { button: ui.Button.Right, .. } => {
-                                ui.Reply.Send(Msg.OpenProjectMenu {
-                                    idx: idx_copy
-                                    x: (ev.rect.x + ev.x).to_i64()
-                                    y: (ev.rect.y + ev.y).to_i64()
-                                })
-                            }
-                            ui.InputKind.Move => {
-                                if proj_rad_open {
-                                    ui.Reply.Send(Msg.RadialDrag {
-                                        x: (ev.rect.x + ev.x).to_i64()
-                                        y: (ev.rect.y + ev.y).to_i64()
-                                    })
-                                } else {
-                                    ui.Reply.Pass
-                                }
-                            }
-                            ui.InputKind.Up { .. } => {
-                                if proj_rad_open {
-                                    ui.Reply.Send(Msg.RadialRelease {
-                                        x: (ev.rect.x + ev.x).to_i64()
-                                        y: (ev.rect.y + ev.y).to_i64()
-                                    })
-                                } else {
-                                    ui.Reply.Pass
-                                }
-                            }
-                            _ => ui.Reply.Pass
-                        }
-                    })
-                    if is_open && !s.show_settings && !s.show_fleet {
-                        draw_project_threads(s, mut v, th, agents, p.clone(), prefix.clone(), is_mobile)
-                    } else {
-                        draw_new_thread(s, mut v, th, p)
-                    }
+                    project_menu_input(mut v, s, idx_copy)
+                    draw_new_thread(s, mut v, th, p)
                     if has_subs && is_exp {
                         let roots = flesh.agents.project_agent_ids(agents, p.path)
-                        draw_agent_tree(s, mut v, th, agents, roots, prefix.clone(), is_mobile)
+                        v.col("ptree", ui.Box { w: .Fill, pad: ui.Insets { top: 4.0, bottom: 0.0, left: 0.0, right: 0.0 } }) { mut v =>
+                            draw_agent_tree(s, mut v, th, agents, roots, prefix.clone(), is_mobile)
+                        }
                     }
                 }
             }
@@ -3799,7 +3776,11 @@ fn active_radial_slices(s: FleshState) -> Vec<RadialSlice> {
         let is_arch = flesh.agents.orchestrator_is_project_archived(s.orch, prof.path)
         let can_remove = s.orch.projects.len() > 1u64
         let has_goal = flesh.agents.orchestrator_goal_for_project(s.orch, prof.path).is_some()
-        return radial_project_slices(is_active_raw, is_arch, can_remove, has_goal)
+        let thread_subs = if s.show_settings || s.show_fleet { [] } else if shared_thread(s, idx) is .Some(t) {
+            radial_thread_subs(t, t.status == "running" || flesh.agents.work_goes_on(thread_below(s, prof, t.id)))
+        } else { [] }
+        let thread_name = if shared_thread(s, idx) is .Some(t) { thread_label(t, prof.name) } else { "" }
+        return radial_project_slices(is_active_raw, is_arch, can_remove, has_goal, thread_name, thread_subs)
     }
     if s.sub_ctx_open && !s.sub_ctx_id.is_empty() {
         if flesh.agents.find_agent_idx(s.orch.subagents, s.sub_ctx_id) is .Some(idx) {
@@ -4578,6 +4559,7 @@ fn draw_project_settings_view(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
 pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
     let th = theme_from_settings(s.orch.settings)
     th.glyph_widths = s.glyph_widths.clone()
+    th.agent_handles = agent_handles(s)
     let rail_st = style_rail(mut v, th)
     let sep_st = style_hairline(mut v, th)
     let brand_st = style_brand(mut v, th)
@@ -4945,7 +4927,8 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 let is_dying = s.active_die_t > 0.001f32 && s.active_die_t < 1.0f32
                 let want_bar = match subject { .None => is_dying, _ => true }
                 // How much of the bar is there. A page that has not ticked yet shows it at once.
-                let bar_e = anim_ease_panel(s.activity_bar_t, want_bar)
+                let bar_dying = is_dying && (match subject { .None => true, _ => false })
+                let (bar_e, bar_alpha) = bar_state(s, th, bar_dying, !has_queue)
                 let has_bar = s.activity_bar_t > 0.006f32
                 let pad_has_goal = flesh.agents.orchestrator_active_goal(s.orch).is_some()
                 let vp_h = if v.height() > 1.0f32 { v.height() } else { 820.0f32 }
@@ -5053,9 +5036,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                             let is_run = ag.status == "running"
                                             let meta = "${provider_name(s.orch, ag.harness, false)} · ${ag.model} · ${ag.effort}"
                                             v.row("sub_top", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-                                                v.row("sub_tl", ui.Box { w: if is_run { .Fill } else { .Hug }, align: .Center, gap: 8.0 }) { mut v =>
+                                                v.row("sub_tl", ui.Box { w: if is_run || is_mobile { .Fill } else { .Hug }, align: .Center, gap: 8.0 }) { mut v =>
                                                     flesh_status_mark(mut v, th, "sub_st", agent_mark(flesh.agents.agent_state(s.orch.user_prompts, ag), page_below(s)), marks_move)
-                                                    if is_mobile && is_run {
+                                                    if is_mobile {
                                                         build_row(mut v, th, "@${ag.handle}", meta)
                                                     } else {
                                                         v.text("sub_hdl", "@${ag.handle}", body_st)
@@ -5069,7 +5052,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                     } else if is_run {
                                                         flesh_button(mut v, th, "sub_stop", "Stop", "danger", Msg.SubagentCancel(ag.id.clone()))
                                                     }
-                                                    flesh_button(mut v, th, "sub_back", if is_mobile && is_run { "Back" } else { "Back to Workspace" }, "ghost", Msg.ExitSubagentView)
+                                                    flesh_button(mut v, th, "sub_back", if is_mobile { "Back" } else { "Back to Workspace" }, "ghost", Msg.ExitSubagentView)
                                                 }
                                             }
                                             let sub_w = if is_mobile {
@@ -5115,14 +5098,14 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                                 flesh_queue_select_box(mut v, th, "sq_chk_${sqi}", sel_ord, Msg.SubQueueToggleSelect(smid))
                                                                 v.row("sq_drag", ui.Box { w: .Fill, align: .Center, gap: 7.0, style: sqclip_st }) { mut v =>
                                                                     flesh_grip_icon(mut v, th, "sqgrip", is_sdrag)
-                                                                    if !sm.from_handle.is_empty() && sm.from_handle != "user" {
-                                                                        let fh_lbl = if sm.from_handle.starts_with("@") { sm.from_handle.clone() } else { "@${sm.from_handle}" }
-                                                                        flesh_badge(mut v, th, "sq_au", fh_lbl, "accent")
+                                                                    let sent = flesh.agents.message_sender(sm.from_handle, sm.typed_by, sm.body)
+                                                                    if sent is .Some(m) {
+                                                                        draw_queue_pill(mut v, th, "sq_au", m, is_mobile, menu_row, s.drag_sub_queue_id != 0u64, wheel_chat)
                                                                     } else {
                                                                         flesh_badge(mut v, th, "sq_au", "#${sqi + 1}", "muted")
                                                                     }
                                                                     if !sm.attachments.is_empty() { flesh_badge(mut v, th, "sq_att", "+${sm.attachments.len()} att", "bone") }
-                                                                    v.text("sq_txt", cut_line_text(flesh.agents.strip_msg_sender_prefix(sm.body)), muted_st)
+                                                                    v.text("sq_txt", cut_line_text(if sent is .Some(m) { m.body.clone() } else { flesh.agents.strip_msg_sender_prefix(sm.body) }), muted_st)
                                                                 }
                                                                 let dragging_sq = s.drag_sub_queue_id != 0u64
                                                                 v.on_input({ move ev =>
@@ -5383,20 +5366,18 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     //   clicking expands into Raw Chat.
                     let bar_shows = has_bar || is_dying
                     // On a page without the live card, the bar can show it
-                    let has_live_act = bar_shows && !is_chat_viewport && s.orch.is_running
+                    let has_live_act = bar_shows && !is_chat_viewport && (s.orch.is_running && !(s.activity_bar_t < 0.994f32 && want_bar) || s.bar_extra_h > 0.0f32 && !want_bar)
                     let show_tray = !hide_trays && (bar_shows || has_queue)
                     // From the tray to the composer. The tray brings its own space below, so that it can fold away completely.
                     let lower = v.open_col("footer_lower", ui.Box { w: .Fill, h: .Hug, pad: footer_side })
                     if show_tray {
-                        let die_fade = if is_dying {
+                        let die_fade = if bar_dying && !th.no_gore {
                             let d = 1.0f32 - s.active_die_t
                             d * d
                         } else {
                             1.0f32
                         }
-                        let tray_bg = if is_dying && th.no_gore && !has_queue {
-                            ui.Color.with_alpha(th.bg_overlay, 0.96f32 * die_fade)
-                        } else if is_dying && !has_queue {
+                        let tray_bg = if bar_dying && !th.no_gore && !has_queue {
                             ui.Color.with_alpha(
                                 ui.Color.over_srgb(th.bg_panel, th.accent_deep, 0.42f32 * die_fade),
                                 0.96f32 * die_fade,
@@ -5406,8 +5387,8 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                         } else {
                             th.bg_overlay
                         }
-                        let tray_border = if is_dying && !has_queue {
-                            ui.Color.with_alpha(if th.no_gore { th.border } else { th.accent_bright }, 0.85f32 * die_fade)
+                        let tray_border = if bar_dying && !th.no_gore && !has_queue {
+                            ui.Color.with_alpha(th.accent_bright, 0.85f32 * die_fade)
                         } else if s.orch.is_running || s.activity_pill_hover {
                             th.border_accent
                         } else {
@@ -5431,36 +5412,35 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             pad: ui.Insets { top: 6.0, bottom: 6.0, left: 6.0, right: 6.0 }
                         })
                         let act_idx_open = s.orch.active_idx
-                        // Alone, the bar folds away with the tray around it. Over queued messages it folds inside the tray.
+                        // Alone, the bar slides behind the composer in one piece. Over queued messages it fades, then its place closes.
                         let alone = !has_queue
-                        let folding = has_bar && bar_e < 0.994f32
-                        let fold_st = v.style(ui.Style { clip_children: true })
+                        let folding = has_bar && bar_e < 0.999f32 || bar_alpha < 0.999f32
+                        let bar_h = bar_full_height(s, th, bar_dying, alone)
+                        let faded_st = v.style(ui.Style { opacity: if folding { bar_alpha } else { 1.0f32 } })
                         let still_st = v.style(ui.Style {})
-                        let tray_size = v.open_stack("tray_size", ui.Box { w: .Fill, h: .Hug })
+                        let tray_size = v.open_stack("tray_size", ui.Box { w: .Fill, h: if alone && folding { .Fixed(bar_h * bar_e) } else { .Hug } })
                         if alone { v.surface("size", BAR_SLOT, .Fill, .Fill) }
                         let tray_fold = v.open_col("tray_fold", ui.Box {
                             w: .Fill
-                            h: .Hug
-                            max_h: if alone && folding { std.f32.max(48.0f32 * bar_e, 1.0f32) } else { 0.0f32 }
+                            h: if alone && folding { .Fixed(bar_h) } else { .Hug }
                             pad: ui.Insets { top: 0.0, bottom: FOOTER_GAP, left: 0.0, right: 0.0 }
-                            style: if alone && folding { fold_st } else { still_st }
+                            style: if alone && folding { faded_st } else { still_st }
                         })
                         v.col("queue_tray", ui.Box { style: tray_st }) { mut v =>
                             if bar_shows {
-                                let bar_size = v.open_stack("bar_size", ui.Box { w: .Fill, h: .Hug })
+                                let bar_size = v.open_stack("bar_size", ui.Box { w: .Fill, h: if !alone && folding { .Fixed(bar_h * bar_e) } else { .Hug } })
                                 if !alone { v.surface("size", BAR_SLOT, .Fill, .Fill) }
                                 let bar_fold = v.open_col("bar_fold", ui.Box {
                                     w: .Fill
-                                    h: .Hug
+                                    h: if !alone && folding { .Fixed(bar_h) } else { .Hug }
                                     gap: 6.0
-                                    max_h: if !alone && folding { std.f32.max(41.0f32 * bar_e, 1.0f32) } else { 0.0f32 }
                                     pad: ui.Insets { top: 0.0, bottom: if alone { 0.0f32 } else { 6.0f32 }, left: 0.0, right: 0.0 }
-                                    style: if !alone && folding { fold_st } else { still_st }
+                                    style: if !alone && folding { faded_st } else { still_st }
                                 })
                                 // Hover-expanded live activity & stream preview (smoothly unfolds upward, snug height, zero double border!)
-                                if has_live_act && (s.activity_pill_hover || s.activity_pill_t > 0.004f32) {
+                                if has_live_act && (s.activity_pill_hover || s.activity_pill_t > 0.004f32 || !want_bar) {
                                     let est_h = flesh_estimate_live_activity_height(s, pill_w - 16.0f32)
-                                    flesh_anim_reveal(mut v, "act_pill_exp", s.activity_pill_t, s.activity_pill_hover, est_h + 10.0f32, true) { mut v, _e =>
+                                    flesh_anim_reveal(mut v, "act_pill_exp", if want_bar { s.activity_pill_t } else { 1.0f32 }, s.activity_pill_hover || !want_bar, est_h + 10.0f32, true) { mut v, _e =>
                                         if est_h >= 216.0f32 {
                                             v.scroll("act_pill_sc", ui.Box { w: .Fill, h: .Fixed(220.0), gap: 4.0 }) { mut v =>
                                                 flesh_render_live_activity(mut v, th, s, "ws_pill_live", pill_w - 16.0f32, true)
@@ -5471,7 +5451,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                         v.rect("act_pill_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
                                     }
                                 }
-                                if is_dying && (match subject { .None => true, _ => false }) {
+                                if bar_dying {
                                     flesh_dying_active_bar(mut v, th, "dying_run", s.dying_prompt.clone(), s.active_die_t)
                                 } else {
                                     let ar_clip_st = v.style(ui.Style { clip_children: true })
@@ -5486,12 +5466,12 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                     let now_txt = bar_text(s, subject)
                                     let bar_txt = if now_txt.is_empty() { s.bar_last.clone() } else { now_txt }
                                     v.row("active_run_row", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, justify: .SpaceBetween, gap: 10.0, style: ar_row_st }) { mut v =>
-                                        if !is_chat_viewport {
+                                        if !is_chat_viewport && want_bar {
                                             v.on_click(Msg.ProjectOpenRawChat(act_idx_open))
                                         }
                                         v.row("ar_l", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 8.0, style: ar_clip_st }) { mut v =>
                                             let ar_mark = match subject { .Agent(_) => if queued_page_agent(s).is_some() { StatusMark.Queued } else { StatusMark.Running }, _ => open_thread_mark(s) }
-                                            flesh_status_mark(mut v, th, "ar_mark", ar_mark, marks_move)
+                                            flesh_status_mark(mut v, th, "ar_mark", ar_mark, marks_move && !folding)
                                             v.text("ar_txt", bar_txt, body_st)
                                         }
                                         v.row("ar_r", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
@@ -5512,11 +5492,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             }
                             if has_queue {
                                 let queue_box = v.open_col("queue_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0 })
-                                let count = flesh.agents.main_waiting(s.orch)
-                                let q_title = if s.orch.queue_paused { "QUEUED ($count) · PAUSED" } else { "QUEUED FOLLOW-UPS ($count)" }
-                                folding_card(s, mut v, th, "queue:${active_thread_id(s)}", q_title, "", "", queue_h + 38.0f32) { mut v =>
-                                    draw_queue_body(s, mut v, th, queue_h)
-                                }
+                                draw_queue_card(s, mut v, th, queue_h, pill_w)
                                 v.end(move queue_box)
                             }
                         }
@@ -5524,8 +5500,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                         v.end(move tray_size)
                         // Block pointer hover/click pass-through to scrolled canvas behind queue_tray while keeping hover expansion
                         let pill_hov_now = s.activity_pill_hover
-                        let can_pill_hov = has_live_act && !is_mobile
-                        v.on_input({ move ev =>
+                        let can_pill_hov = has_live_act && want_bar && !is_mobile
+                        // On its way out it takes nothing from the chat behind it
+                        if want_bar || has_queue { v.on_input({ move ev =>
                             match ev.kind {
                                 ui.InputKind.Wheel { .. } => ui.Reply.Pass
                                 ui.InputKind.Move => {
@@ -5544,7 +5521,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                 }
                                 _ => ui.Reply.Take
                             }
-                        })
+                        }) }
                     }
 
                     let rest = v.open_col("footer_rest", ui.Box { w: .Fill, h: .Hug, gap: FOOTER_GAP })
@@ -5622,7 +5599,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     // Persistent Goal strip (smooth animated glide open/close directly above composer)
                     let live_goal_opt = flesh.agents.orchestrator_active_goal(s.orch)
                     let has_live_goal = live_goal_opt.is_some()
-                    let g_failed = s.orch.project_goals.any { g => g.status == "failed" && g.project_id == flesh.agents.orchestrator_active_profile(s.orch).id }
+                    let g_again = if live_goal_opt is .Some(g) { goal_again(g) } else { "" }
                     if !hide_trays && (has_live_goal || (s.goal_strip_t > 0.006f32 && !s.last_goal_text.is_empty())) {
                         let (g_is_pursue, g_head_lbl, g_preview) = match live_goal_opt {
                             .Some(ag_goal) => {
@@ -5631,11 +5608,11 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             .None => (s.last_goal_pursuing, s.last_goal_head.clone(), s.last_goal_text.clone())
                         }
                         let gs_t = if has_live_goal && s.goal_strip_t < 0.04f32 { 0.04f32 } else { s.goal_strip_t }
-                        flesh_anim_reveal(mut v, "goal_strip_rev", gs_t, has_live_goal, 34.0f32, true) { mut v, alpha =>
+                        flesh_slide_behind(mut v, "goal_strip_rev", gs_t, 34.0f32) { mut v =>
                             let g_clip_st = v.style(ui.Style { clip_children: true })
                             let g_bar_st = v.style(ui.Style {
-                                bg: .Some(ui.Color.with_alpha(th.bg_overlay, 0.92f32 * alpha))
-                                border: .Some(ui.Color.with_alpha(if g_is_pursue { th.border_primary } else { th.border_soft }, 0.55f32 * alpha))
+                                bg: .Some(ui.Color.with_alpha(th.bg_overlay, 0.92f32))
+                                border: .Some(ui.Color.with_alpha(if g_is_pursue { th.border_primary } else { th.border_soft }, 0.55f32))
                                 border_w: 1.0
                                 radius: 10.0
                                 pad: ui.Insets { top: 6.0, bottom: 6.0, left: 12.0, right: 8.0 }
@@ -5654,7 +5631,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                     v.text("gs_h", g_head_lbl.clone(), g_head_st)
                                     v.text("gs_t", g_preview.clone(), g_txt_st)
                                 }
-                                if g_failed { flesh_flat_button(mut v, th, "gs_again", "Try again", false, Msg.RetryGoal) }
+                                if !g_again.is_empty() { flesh_flat_button(mut v, th, "gs_again", g_again, false, Msg.RetryGoal) }
                                 flesh_flat_button(mut v, th, "gs_clr", "Clear", false, Msg.ClearGoal)
                             }
                         }
@@ -5716,29 +5693,62 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                         if !s.pending_citations.is_empty() {
                             let n_cit = s.pending_citations.len()
                             // When they do not all fit, the newest is on top: a list opens at its start
-                            let newest_first = quotes_h + 1.0f32 < rows_height(n_cit, composer_chip_height(false), QUOTE_GAP, 1.0e9f32)
+                            let newest_first = quotes_h + 1.0f32 < rows_height(n_cit, composer_chip_height(), QUOTE_GAP, 1.0e9f32)
                             v.scroll("cit_strip", ui.Box { w: .Fill, h: .Hug, gap: QUOTE_GAP, max_h: quotes_h }) { mut v =>
                                 for i in 0..n_cit {
                                     let ci = if newest_first { n_cit - 1u64 - i } else { i }
                                     let cit = s.pending_citations[ci].clone()
                                     let cid = cit.id.clone()
-                                    flesh_citation_chip(mut v, th, "cit_${ci}", cit, Msg.InsertCitationRef(cid.clone()), Msg.RemoveCitation(cid))
+                                    flesh_citation_chip(mut v, th, "cit_${ci}", cit, main_w - (if is_mobile { 36.0f32 } else { 56.0f32 }), Msg.InsertCitationRef(cid.clone()), Msg.RemoveCitation(cid))
                                 }
                             }
                         }
                         if !s.pending_attachments.is_empty() {
-                            let chip_h = composer_chip_height(has_thumbs(s))
+                            let chip_h = composer_chip_height()
+                            // A crowded strip pages through complete chips, keeping the picture and remove target together.
+                            let total = s.pending_attachments.len()
+                            let room = main_w - (if is_mobile { 36.0f32 } else { 56.0f32 })
+                            let full = -6.0f32
+                            let tight = -6.0f32
+                            for item in s.pending_attachments {
+                                let thumb = item.is_image && !s.native_mode
+                                full += attachment_width(mut v, item, thumb, false) + 6.0f32
+                                tight += attachment_width(mut v, item, thumb, true) + 6.0f32
+                            }
+                            let control = chip_h + 8.0f32
+                            let small = total > 1u64 && full + 86.0f32 > room
+                            let pages = total > 1u64 && tight + control > room
+                            let first = if pages && s.attachment_first < total { s.attachment_first } else { 0u64 }
+                            let last = total
+                            let compact = small && full + control > room
+                            if pages {
+                                let used = control * 2.0f32 - 6.0f32
+                                let sized = used
+                                for i in first..total {
+                                    let item = s.pending_attachments[i].clone()
+                                    let thumb = item.is_image && !s.native_mode
+                                    used += attachment_width(mut v, item, thumb, true) + 6.0f32
+                                    if i > first && used > room { last = i; break }
+                                    sized += attachment_width(mut v, item, thumb, false) + 6.0f32
+                                }
+                                compact = sized > room
+                            }
                             v.row("att_strip", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                                 v.row("att_list", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-                                    for ai in 0..s.pending_attachments.len() {
+                                    for ai in first..last {
                                         let att = s.pending_attachments[ai].clone()
                                         let aid = att.id.clone()
                                         let thumb = if att.is_image && !s.native_mode { attachment_slot(att.id, THUMB_SLOT_BASE) } else { 0u32 }
-                                        let compact = s.pending_attachments.len() > (if is_mobile { 1u64 } else { 3u64 })
                                         flesh_attachment_chip(mut v, th, "att_${ai}", att, thumb, s.zoom_open && s.zoom_id == aid, compact, chip_h, Msg.RemoveAttachment(aid))
                                     }
                                 }
-                                if s.pending_attachments.len() > 1u64 {
+                                if pages {
+                                    let next = if last == total { 0u64 } else { last }
+                                    flesh_icon_button(mut v, th, "att_next", "chevron_right", "Next attachments ($total total)", false, "ghost_round", chip_h, Msg.AttachmentPage(next))
+                                }
+                                if small {
+                                    flesh_icon_button(mut v, th, "att_clear", "remove", "Clear ($total)", false, "ghost_round", chip_h, Msg.ClearAttachments)
+                                } else if total > 1u64 {
                                     flesh_chip_row_button(mut v, th, "att_clr", "Clear (${s.pending_attachments.len()})", chip_h, Msg.ClearAttachments)
                                 }
                             }
@@ -5985,9 +5995,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
     draw_settings_machine_menu_overlay(s, mut v, th)
     draw_mesh_link_drag_overlay(s, mut v, th)
     draw_import_notice(s, mut v, th)
-    if s.self_update_modal.is_some() {
-        draw_self_update_modal(s, mut v, th)
-    } else if s.show_palette {
+    if s.show_palette {
         draw_command_palette(s, mut v, th)
     } else if s.show_import {
         draw_import_modal(s, mut v, th)
@@ -6039,7 +6047,7 @@ priv fn draw_mesh_link_drag_overlay(s: FleshState, mut v: ui.View<Msg>, th: Them
 
 /// Whether a tooltip shows. In the browser the page draws it (`tooltip.js`), above its own text fields.
 pub fn tooltip_shows(s: FleshState) -> bool {
-    !s.tip_text.is_empty() && !s.mesh_link_drag && !is_any_radial_open(s) && s.self_update_modal.is_none() && !s.show_palette && !s.show_import
+    !s.tip_text.is_empty() && !s.mesh_link_drag && !is_any_radial_open(s) && !s.show_palette && !s.show_import
 }
 
 /// Crisp floating obsidian + Boney White hover tooltip rendered above all views (never clipped by cards).
@@ -6683,6 +6691,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                     }
                     handle_msg(mut s, Msg.ToggleGoalEditor, mut _cmds)
                 }
+                "th_fork" | "th_pin" | "th_settle" => handle_msg(mut s, thread_menu_action(s, act), mut _cmds)
                 "proj_arch" => handle_msg(mut s, Msg.ProjectToggleArchive(proj_idx), mut _cmds)
                 "proj_rm" => handle_msg(mut s, Msg.ProjectRemove(proj_idx), mut _cmds)
                 "sb_toggle" => handle_msg(mut s, Msg.ToggleSidebarCollapse, mut _cmds)
@@ -7169,10 +7178,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         Msg.GlobalEscape => {
             // Strict top-down universal dismissal stack: peels one transient layer per Escape
             // until the user is back at the clean base Workspace surface.
-            if s.self_update_modal.is_some() {
-                s.self_update_modal = .None
-                s.self_update_busy = ""
-            } else if s.show_palette {
+            if s.show_palette {
                 s.show_palette = false
                 s.palette_field.set("")
                 s.palette_selected = 0u64
@@ -8036,7 +8042,9 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                 "${s.pending_attachments.len()} attachment(s) ready"
             }
         }
+        Msg.AttachmentPage(first) => { s.attachment_first = first }
         Msg.ClearAttachments => {
+            s.attachment_first = 0u64
             for f in s.pending_attachments.clone() { attachment_remove(mut s, f.id) }
             s.status_banner = "Cleared pending attachments"
         }
@@ -9228,20 +9236,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             flesh.agents.orchestrator_update_settings(mut s.orch, move next)
             s.status_banner = "$key -> $value"
         }
-        Msg.SelfUpdateOpen(target) => {
-            s.self_update_busy = ""
-            s.self_update_modal = .Some(move target)
-        }
-        Msg.SelfUpdateCancel => {
-            s.self_update_modal = .None
-            s.self_update_busy = ""
-        }
-        Msg.SelfUpdateConfirm => {
-            if s.self_update_modal is .Some(t) {
-                s.self_update_busy = t.machine_id.clone()
-                s.status_banner = "Requesting self-update on ${t.hostname} -> v${t.target_version}..."
-            }
-        }
+        Msg.MachineUpdate { .. } => {}
         Msg.RequestPickFolder => {
             s.status_banner = "Opening native folder picker..."
         }
@@ -9489,7 +9484,15 @@ fn draw_user_prompts_tray(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobi
     }
 }
 
-fn draw_queue_body(s: FleshState, mut v: ui.View<Msg>, th: Theme, queue_h: f32) {
+priv fn draw_queue_card(s: FleshState, mut v: ui.View<Msg>, th: Theme, queue_h: f32, pill_w: f32) {
+    let count = flesh.agents.main_waiting(s.orch)
+    let q_title = if s.orch.queue_paused { "QUEUED ($count) · PAUSED" } else { "QUEUED FOLLOW-UPS ($count)" }
+    folding_card(s, mut v, th, "queue:${active_thread_id(s)}", q_title, "", "", queue_h + 38.0f32) { mut v =>
+        draw_queue_body(s, mut v, th, queue_h, pill_w)
+    }
+}
+
+fn draw_queue_body(s: FleshState, mut v: ui.View<Msg>, th: Theme, queue_h: f32, pill_w: f32) {
     let muted_st = style_muted(mut v, th)
     if !s.selected_queue_ids.is_empty() || s.orch.queue_paused {
         v.row("q_hdr_r", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
@@ -9534,15 +9537,13 @@ fn draw_queue_body(s: FleshState, mut v: ui.View<Msg>, th: Theme, queue_h: f32) 
                     flesh_grip_icon(mut v, th, "qgrip", is_qdrag)
                     let tag = if is_qedit { "EDITING" } else if qm.mode == "steer" { "STEER" } else { "#${qi + 1}" }
                     flesh_badge(mut v, th, "qi_b", tag, if is_qedit || qm.mode == "steer" { "accent" } else { "muted" })
-                    if !qm.from_handle.is_empty() && qm.from_handle != "user" {
-                        let qfh_lbl = if qm.from_handle.starts_with("@") { qm.from_handle.clone() } else { "@${qm.from_handle}" }
-                        flesh_badge(mut v, th, "qi_au", qfh_lbl, "accent")
-                    }
+                    let sent = flesh.agents.message_sender(qm.from_handle, qm.typed_by, qm.prompt)
+                    if sent is .Some(m) { draw_queue_pill(mut v, th, "qi_au", m, pill_w < 560.0f32, menu_row, s.drag_queue_id != 0u64, false) }
                     if !qm.attachments.is_empty() {
                         flesh_badge(mut v, th, "qi_att", "+${qm.attachments.len()} att", "bone")
                     }
                     // One line, cut off at the end: a `text_box` here grows with the whole prompt
-                    v.text("qi_txt", cut_line_text(flesh.agents.strip_msg_sender_prefix(qm.prompt)), muted_st)
+                    v.text("qi_txt", cut_line_text(if sent is .Some(m) { m.body.clone() } else { flesh.agents.strip_msg_sender_prefix(qm.prompt) }), muted_st)
                 }
                 let dragging_q = s.drag_queue_id != 0u64
                 v.on_input({ move ev =>

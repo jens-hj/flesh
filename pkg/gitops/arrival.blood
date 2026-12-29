@@ -1,0 +1,58 @@
+namespace flesh.gitops
+
+pub fn mesh_has_commit(repo: Repo,id: str) -> bool needs { std.sys.Process } {
+    mesh_oid(id) && (git(repo,["cat-file","-t",id.clone()]) ?? "").trim()=="commit"
+}
+
+// Unbundle bypasses fetch.fsckObjects. Verify connectivity and the actual
+// fetched ref in a disposable repository before importing into the user's.
+fn checked_fetch(repo: Repo,file: str,id: str) -> bool needs { std.sys.Process,std.sys.Fs } {
+    if !mesh_oid(id) || (git(repo,["bundle","list-heads",file.clone()]) ?? "").trim()!="$id HEAD" { return false }
+    let objects = (git(repo,["rev-parse","--path-format=absolute","--git-path","objects"]) ?? return false).trim()
+    if objects.is_empty() || objects.contains("\n") { return false }
+    let dir = provide { std.sys.Env.Empty } { std.r#test.TempDir.with_prefix("verify") ?? return false }
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let check = Repo { root: dir.path(),env: repo.env.clone() }
+    let format = if id.len()==64 { "sha256" } else { "sha1" }
+    if git(check,["init","--bare","--template=","--object-format=$format","-q"]).is_none()
+        || (try std.sys.write_text("${check.root}/objects/info/alternates","$objects\n")).is_err() { return false }
+    let fetch: Vec<str> = ["-c","fetch.fsckObjects=true","-c","protocol.file.allow=always","fetch","--no-tags","--no-write-fetch-head",
+        "--no-recurse-submodules","--no-auto-maintenance",file.clone()]
+    let verify = fetch.clone()
+    verify.push("HEAD:refs/heads/verify")
+    if git(check,verify).is_none() || (git(check,["rev-parse","refs/heads/verify"]) ?? "").trim()!=id || !mesh_has_commit(check,id) { return false }
+    fetch.push("HEAD")
+    git(repo,fetch).is_some() && mesh_has_commit(repo,id)
+}
+
+// Bound expanded bytes, counting a blob once per path, before writing files.
+pub fn checkout_problem(repo: Repo,id: str) -> str needs { std.sys.Process } {
+    let invalid = "Could not verify the Git checkout"
+    if !mesh_has_commit(repo,id) { return invalid }
+    let sizes = git(repo,["ls-tree","-r","--format=%(objectsize)",id.clone()]) ?? return invalid
+    let total = 0u64
+    let count = 0u64
+    for size in sizes.lines() {
+        count += 1
+        if count>50000 { return "The project exceeds the checkout limit of 50,000 files" }
+        if size=="-" { continue }
+        let bytes = std.num.parse_u64(size.trim()) ?? return invalid
+        if bytes>536870912-total { return "The project exceeds the checkout limit of 512 MiB" }
+        total += bytes
+    }
+    ""
+}
+
+// A peer's attributes may select a driver installed by the receiving user.
+// Disable both local and global drivers, including required process filters.
+fn arrival(repo: Repo,args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let keys = git(repo,["config","--name-only","--list","-z"]) ?? return .None
+    let safe: Vec<str> = []
+    for key in keys.split("\u{0}") {
+        if !key.starts_with("filter.") { continue }
+        safe.push("-c")
+        safe.push(if key.ends_with(".required") { "$key=false" } else { "$key=" })
+    }
+    for a in args { safe.push(a.clone()) }
+    git(repo,safe)
+}

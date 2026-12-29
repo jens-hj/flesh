@@ -27,24 +27,97 @@ fn enqueue(task: str,path: str,payload: str,now: i64) needs { sql.Db } fails { s
 fn pending_delivery(now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply
     needs { sql.Db,std.sys.Fs,std.sys.Random } fails { sql.Error } {
     let dead = sql"SELECT * FROM remote_tasks WHERE direction='out' AND id IN (SELECT task FROM mesh_outbox WHERE expires<=$now)".query_as<RemoteTask>()?
-    for row in dead { fail_task(row,"Gave up after 7 days without a delivery. ${row.detail}".trim(),now,state)? }
+    let back: Vec<str> = []
+    for row in dead { if fail_task(row,"Gave up after 7 days without a delivery. ${row.detail}".trim(),now,state)? { back.push(row.agent.clone()) } }
     if !dead.is_empty() { let _ = sync_state(DbCommand { op: "sync" },state,now)? }
     let _ = sql"UPDATE remote_tasks SET state='failed',detail='' WHERE direction='in' AND id IN (SELECT task FROM mesh_outbox WHERE expires<=$now)".exec()?
     let _ = sql"DELETE FROM mesh_outbox WHERE expires<=$now".exec()?
     let rows = sql"SELECT o.id,o.task,t.peer,o.path,o.payload,o.attempts FROM mesh_outbox o JOIN remote_tasks t ON o.task=t.id WHERE o.due<=$now AND o.id IN (SELECT min(id) FROM mesh_outbox GROUP BY task) ORDER BY o.due LIMIT 8".query_as<Delivery>()?
-    DbReply { json: std.json.encode(rows) }
+    DbReply { json: std.json.encode(rows),drafts: back }
+}
+
+/// Puts messages that the user wrote and the other machine did not take back into the agent's chat, as unsent text.
+/// What an agent wrote is not the user's to send again.
+fn give_back(row: RemoteTask,refused: Vec<Delivery>,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    let dir = std.sync.Shared.with_mutex(state,{ o => o.attachment_dir.clone() })
+    let text = flesh.agents.ComposerDraft {}
+    let line = ""
+    for d in refused {
+        if d.path!=CONTROL_PATH { continue }
+        let w = std.json.decode<TaskWire>(d.payload) ?? continue
+        if w.action!="message" || (!w.sender.is_empty() && w.sender!="user") { continue }
+        let one = flesh.agents.ComposerDraft { text: w.message.clone(),citations: w.citations.clone() }
+        for f in w.files {
+            let a = f.attachment.clone()
+            a.path = "$dir/${a.id}-${flesh.agents.sanitize_filename(a.name)}"
+            one.attachments.push(a)
+        }
+        text = if line.is_empty() { one } else { flesh.agents.drafts_join(text,one) }
+        line = "refused-${d.id}"
+    }
+    !line.is_empty() && draft_return(row.agent,line,text,now)?
+}
+
+fn waiting_deliveries(task: str) -> Vec<Delivery> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT o.id,o.task,t.peer,o.path,o.payload,o.attempts FROM mesh_outbox o JOIN remote_tasks t ON o.task=t.id WHERE o.task=$task ORDER BY o.id".query_as<Delivery>()?
+}
+
+/// Tasks given to machines that are no longer paired. Nothing more is heard of them, so their agents stop looking busy.
+/// `payload` lists the paired machines.
+fn peers_gone(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply
+    needs { sql.Db,std.sys.Fs,std.sys.Random } fails { sql.Error } {
+    let paired = std.json.decode<Vec<str>>(c.payload) ?? return db_error(400,"expected the paired machines")
+    let out = DbReply {}
+    let touched = false
+    for row in sql"SELECT * FROM remote_tasks WHERE direction='out' ORDER BY updated".query_as<RemoteTask>()? {
+        if paired.contains(row.peer) { continue }
+        let (busy,below) = std.sync.Shared.with_mutex(state,{ o =>
+            let i = flesh.agents.find_agent_idx(o.subagents,row.agent) ?? return (false,false)
+            let n = o.subagents[i]
+            (n.status=="queued" || n.status=="running" || n.status=="waiting",n.below!=flesh.agents.WorkBelow {})
+        })
+        if busy {
+            touched = true
+            if fail_task(row,"The machine of this agent is no longer paired",now,state)? { out.drafts.push(row.agent.clone()) }
+        } else {
+            let left = waiting_deliveries(row.id)?
+            if left.is_empty() && !below { continue }
+            touched = true
+            if give_back(row,left,now,state)? { out.drafts.push(row.agent.clone()) }
+            let _ = sql"DELETE FROM mesh_outbox WHERE task=${row.id}".exec()?
+        }
+        std.sync.Shared.with_mutex(state,{ mut o =>
+            if flesh.agents.find_agent_idx(o.subagents,row.agent) is .Some(i) {
+                o.subagents[i].below = flesh.agents.WorkBelow {}
+                o.subagents[i].started_unix = 0
+            }
+            // Nobody is there to hear the answer
+            o.user_prompts = o.user_prompts.filter { p => p.source!="remote" || p.agent_id!=row.agent }
+            flesh.agents.save_agents_disk(o.home_dir,o.subagents)
+        })
+    }
+    if touched { let _ = sync_state(DbCommand { op: "sync" },state,now)? }
+    out
+}
+
+fn settle_unpaired(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>) needs { Store } {
+    let paired = std.sync.Shared.with_mutex(mesh,{ m => m.stored_peers.map { p => p.peer.machine_id.clone() } })
+    let _ = Store.call(DbCommand { op: "remote_unpaired",payload: std.json.encode(paired) })
 }
 
 /// A task cancelled before its peer reported anything. Late events must not revive it.
 fn withdrawn(row: RemoteTask) -> bool { row.state=="canceled" && row.seq==0 }
 
-/// Drops everything still queued for a task and reports the failure to the agent's parent.
-fn fail_task(row: RemoteTask,reason: str,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>)
+/// Drops everything still queued for a task and reports the failure to the agent's parent. True when the user got text back.
+fn fail_task(row: RemoteTask,reason: str,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> bool
     needs { sql.Db,std.sys.Fs } fails { sql.Error } {
+    let back = give_back(row,waiting_deliveries(row.id)?,now,state)?
     let _ = sql"DELETE FROM mesh_outbox WHERE task=${row.id}".exec()?
-    if withdrawn(row) { return }
+    if withdrawn(row) { return back }
     let _ = sql"UPDATE remote_tasks SET state='failed',detail=$reason,updated=$now WHERE id=${row.id}".exec()?
     std.sync.Shared.with_mutex(state,{ mut o => flesh.agents.orchestrator_fail_remote_agent(mut o,row.agent,reason) })
+    back
 }
 
 /// Whether repeating the same request can never succeed. An event is always retried, since a gap would block later ones.
@@ -70,11 +143,13 @@ fn delivery_failed(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<f
     let row = rows[0]
     let submit = d.path==SUBMIT_PATH
     let reason = c.payload
+    let back = false
     if c.op=="remote_reject" {
         let action = (std.json.decode<TaskWire>(d.payload) ?? TaskWire {}).action
         let over = action=="cancel" && (row.state=="archived" || row.state=="settled" || row.state=="failed")
-        if (submit || c.route==404) && !over { fail_task(row,reason,now,state)? }
+        if (submit || c.route==404) && !over { back = fail_task(row,reason,now,state)? }
         else {
+            back = give_back(row,[d.clone()],now,state)?
             let _ = sql"DELETE FROM mesh_outbox WHERE id=${d.id}".exec()?
             note_delivery(row,"[$action not applied] $reason",false,state)
         }
@@ -85,7 +160,9 @@ fn delivery_failed(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<f
         if submit { let _ = sql"UPDATE remote_tasks SET detail=$reason,updated=$now WHERE id=${row.id}".exec()? }
         note_delivery(row,reason,submit,state)
     }
-    sync_state(DbCommand { op: "sync" },state,now)?
+    let out = sync_state(DbCommand { op: "sync" },state,now)?
+    if back { out.drafts.push(row.agent.clone()) }
+    out
 }
 
 /// Logs a delivery problem on the agent once, and shows it as the summary while the task has not started.
@@ -100,8 +177,10 @@ fn note_delivery(row: RemoteTask,text: str,summary: bool,state: std.sync.Shared<
     })
 }
 
-fn outbox_loop(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,stop: std.sync.Channel<u64>)
-    needs { Store,http.Client,flesh.mesh.Crypto } {
+fn outbox_loop(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,stop: std.sync.Channel<u64>,env: Vec<(str,str)>)
+    needs { Store,http.Client,flesh.mesh.Crypto,std.sys.Fs,std.sys.Process } {
+    // Also those that were unpaired while this was not running, or by an older FLESH
+    settle_unpaired(mesh)
     loop {
         if stop.recv_timeout(1000000000) is .Err(.Closed) { break }
         let _ = Store.call(DbCommand { op: "remote_poll" })
@@ -113,8 +192,22 @@ fn outbox_loop(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,stop: std
             let reason = "Not delivered yet, retrying: ${row.peer} is not paired"
             if peer is .Some(sp) {
                 let host = sp.peer.hostname
-                if send_signed_mesh_post(local,sp,row.path,row.payload) is .Some(resp) {
+                let share = row.path=="/api/mesh/task/event" && transport_ok(sp.peer.endpoint,false) && std.sync.Shared.with_mutex(mesh,{ m =>
+                    flesh.mesh.mesh_access_rank(flesh.mesh.mesh_peer_access_to_local(m,row.peer))>=5 })
+                let body = attach_commits(row,env,share)
+                let sent = send_signed_mesh_post(local,sp,row.path,body)
+                if sent is .Some(first) && first.status==413 && share && body!=row.payload {
+                    sent = send_signed_mesh_post(local,sp,row.path,without_commits(row.payload))
+                }
+                if sent is .Some(resp) {
                     status = resp.status
+                    if status==200 && share && body!=row.payload {
+                        let ack = flesh.a2ui.parse_json_val(resp.text() ?? "") ?? .Null
+                        let head = arg(ack,"returned_head")
+                        if !head.is_empty() && (std.json.decode<TaskWire>(body) ?? TaskWire {}).commits is .Some(bundle) && bundle.head_oid==head {
+                            record_return(row.peer,row.task,"in",head)
+                        }
+                    }
                     let error = if status>=200 && status<300 { "" } else { refusal(status,resp.text() ?? "") }
                     reason = if permanent_rejection(row.path,status) { "$host refused: $error" } else { "Not delivered yet, retrying: $host answered $error" }
                 } else { reason = "Not delivered yet, retrying: $host is unreachable" }

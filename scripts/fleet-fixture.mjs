@@ -6,7 +6,7 @@ export function machines(count = 9, linked = true) {
     fingerprint: '0123456789abcdef'.repeat(4), pubkey_b64: '', os_arch: 'macOS / arm64',
     transport: i ? 'Tailscale' : 'LAN', status: !i ? 'in_use' : i % 2 ? 'offline' : 'standby',
     version: i ? '0.1.1' : '0.1.2', available_agents: ['Claude Code', 'Codex', 'OpenCode', 'Antigravity'],
-    is_local: !i, links_out: linked && i % 2 === 0 && i < count - 2 ? 1 : 0,
+    projects_ready: i === 2, is_local: !i, links_out: linked && i % 2 === 0 && i < count - 2 ? 1 : 0,
   }))
   const links = peers.filter(p => p.links_out).map((p, i) => ({
     from_id: p.machine_id, to_id: peers[2*i+2].machine_id,
@@ -42,4 +42,24 @@ export function switchTab(page, tab) {
   if (!r) throw Error('Missing Fleet tab ' + tab)
   page.tap(r.x + r.w / 2, r.y + r.h / 2)
   return page.draw()
+}
+
+// A mixed mesh, including a long name and a result for each stage of an update.
+export function updateMachines() {
+  const mesh = machines()
+  const phases = [
+    ['blocked', 'Own build · update from source'], ['blocked', 'Offline'], ['ready', ''],
+    ['waiting', 'Updates when its agents are done'], ['failed', 'Restarted with v0.2.0'],
+    ['queued', 'Waiting to update'], ['updating', 'Updating to v0.2.1…'],
+    ['restarting', 'Restarting…'], ['done', 'Updated to v0.2.1'],
+  ]
+  mesh.peers.forEach((p, i) => {
+    const [phase, note] = phases[i]
+    if (i > 1) p.status = 'standby'
+    if (i > 0) p.hostname = i === 2 ? 'desk-01' : 'node-' + i
+    p.version = i === 8 ? '0.2.1' : '0.2.0'
+    p.install = i ? 'managed' : 'source'
+    p.update = { target: '0.2.1', phase, note, available: ['ready', 'failed'].includes(phase) }
+  })
+  return mesh
 }

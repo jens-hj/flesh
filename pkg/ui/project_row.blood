@@ -1,0 +1,206 @@
+namespace flesh.ui
+
+// The open project in the sidebar. With one thread, both share one row: "flesh / Main". With more, the project is a
+// quiet heading without a box, and only the open thread below it has a frame. `split_t` leads from one to the other.
+
+/// The words on a row for the project and its only thread
+const SHARED_SEP: f32 = 7.0
+/// A shorter piece of the thread's name says nothing, so the project's name gets the room
+const SHARED_TITLE_MIN: f32 = 30.0
+
+/// What the sidebar calls a thread. The daemon names the main thread after its project.
+pub fn thread_label(t: ThreadSummary, project_name: str) -> str {
+    let title = t.title.trim()
+    if t.id == default_thread_id_for_project(t.project_id) && (title.is_empty() || title == project_name) { return "Main" }
+    if title.is_empty() { t.id.clone() } else { title }
+}
+
+/// The only thread of the open project, which shares its row.
+pub fn shared_thread(s: FleshState, project_idx: u64) -> Option<ThreadSummary> {
+    if project_idx != s.orch.active_idx || project_idx >= s.orch.projects.len() { return .None }
+    let list = threads_for_project(s, s.orch.projects[project_idx].id)
+    if list.len() == 1u64 { .Some(list[0].clone()) } else { .None }
+}
+
+/// How far the open project is split into a heading and its threads: 0 one row, 1 a heading. Only a thread that comes
+/// or goes while the project is open moves it.
+fn split_now(s: FleshState, project_id: str, many: bool) -> f32 {
+    if s.split_for != project_id || !s.split_ready || s.less_motion { return if many { 1.0f32 } else { 0.0f32 } }
+    s.split_t
+}
+
+/// Moves the split by `dt` ms and says whether it moved. Keeps the threads of the open project, so that one that left
+/// can fold away with its row.
+pub fn split_step(mut s: FleshState, dt: f32) -> bool {
+    let id = flesh.agents.orchestrator_active_profile(s.orch).id
+    let list = threads_for_project(s, id)
+    let many = list.len() > 1u64
+    let before = s.split_t
+    s.split_t = split_now(s, id, many)
+    let (next, moves) = remote_step_panel(s.split_t, many, dt, 200.0f32, 170.0f32)
+    s.split_t = next
+    let same = s.split_for == id && s.split_ready
+    s.split_for = id
+    s.split_ready = !s.threads.is_empty()
+    if many { s.split_rows = move list } else if next <= 0.004f32 && !s.split_rows.is_empty() { s.split_rows = [] }
+    moves || same && before != next
+}
+
+/// Threads of the open project as the sidebar draws them: while the split closes, also those that just left.
+fn split_threads(s: FleshState, project_id: str, t: f32) -> (Vec<ThreadSummary>, Vec<str>) {
+    let list = threads_for_project(s, project_id)
+    if list.len() != 1u64 || t <= 0.004f32 || !(s.split_rows.any { r => r.id == list[0].id }) { return (list, []) }
+    let out: Vec<ThreadSummary> = []
+    let gone: Vec<str> = []
+    for r in s.split_rows {
+        if r.id == list[0].id { out.push(list[0].clone()) } else { gone.push(r.id.clone()); out.push(r.clone()) }
+    }
+    (out, gone)
+}
+
+/// Opens the project's menu with the right button, and hands the pointer to a menu that is open. Call it right after the row.
+fn project_menu_input(mut v: ui.View<Msg>, s: FleshState, idx: u64) {
+    let menu_open = s.ctx_menu_open || s.sub_ctx_open
+    v.on_input({ move ev =>
+        let (x, y) = ((ev.rect.x + ev.x).to_i64(), (ev.rect.y + ev.y).to_i64())
+        match ev.kind {
+            ui.InputKind.Down { button: ui.Button.Right, .. } => ui.Reply.Send(Msg.OpenProjectMenu { idx, x, y })
+            ui.InputKind.Move if menu_open => ui.Reply.Send(Msg.RadialDrag { x, y })
+            ui.InputKind.Up { .. } if menu_open => ui.Reply.Send(Msg.RadialRelease { x, y })
+            _ => ui.Reply.Pass
+        }
+    })
+}
+
+/// What the entries for the thread in the menu of a shared row do.
+pub fn thread_menu_action(s: FleshState, act: str) -> Msg {
+    let .Some(t) = shared_thread(s, s.ctx_menu_idx) else { return Msg.EditNoop }
+    let id = t.id.clone()
+    match act {
+        "th_fork" => Msg.ForkThread(id)
+        "th_pin" => Msg.OrganizeThread { thread_id: id, action: if t.pinned { "unpin" } else { "pin" } }
+        _ => Msg.OrganizeThread { thread_id: id, action: if t.settled { "unsettle" } else { "settle" } }
+    }
+}
+
+/// Draws the open project with its threads and their agents.
+fn draw_open_project(
+    s: FleshState,
+    mut v: ui.View<Msg>,
+    th: Theme,
+    agents: Vec<flesh.agents.AgentNode>,
+    idx: u64,
+    hint: str,
+    is_arch: bool,
+    prefix: str,
+    is_mobile: bool,
+) {
+    let p = s.orch.projects[idx].clone()
+    let now = threads_for_project(s, p.id)
+    let many = now.len() > 1u64
+    let t = split_now(s, p.id, many)
+    let split = t > 0.004f32
+    let main_id = default_thread_id_for_project(p.id)
+    let item = now[0].clone()
+    for n in now { if n.id == main_id { item = n.clone() } }
+    // 0 one row, 1 a heading
+    let e = slide_state(t).0
+    let one = 1.0f32 - e
+
+    let title = thread_label(item, p.name)
+    let is_sel = !s.show_usage && s.active_subagent_id.is_empty() && item.id == active_thread_id(s)
+    let below = thread_below(s, p, item.id)
+    let mark = project_status_mark(s, p)
+    // The project does not say that its only thread is settled or has failed
+    if !many && mark == .Idle { mark = status_mark_for(thread_own_state(s, item), item.unread && !is_sel, item.settled, below) }
+    let tree = tree_of_thread(s, agents, p, item.id)
+    let is_exp = is_tree_expanded(s.expanded_tree_keys, "thread:${item.id}")
+    let build = if split { "" } else { build_phase(s, item.id) }
+    let draft = !split && (has_draft(s, item.id) || !is_exp && (tree.any { a => has_draft(s, a) }))
+    let raw = is_sel && !split && s.raw_chat_mode
+
+    let fill = if is_sel { th.bg_selected } else { th.bg_panel }
+    let edge = if is_sel { th.border_primary } else { th.border_soft }
+    let row_st = v.style(ui.Style {
+        bg: if one > 0.004f32 { .Some(ui.Color.with_alpha(fill, fill.a * one)) } else { .None }
+        hover_bg: .Some(ui.Color.with_alpha(th.bg_elevated, 0.58))
+        pressed_bg: .Some(ui.Color.with_alpha(th.bg_selected, 0.66))
+        border: if one > 0.004f32 { .Some(ui.Color.with_alpha(edge, edge.a * one)) } else { .None }
+        border_w: if one > 0.004f32 { 1.0 } else { 0.0 }
+        radius: 8.0
+        // The mark stands as far from the edge as in a row for a thread, so the lines of the tree meet it
+        pad: ui.Insets.all(7.0)
+    })
+    let name_font = ui.Font.sized(13.0, FACE_BODY_SEMI)
+    let name_st = v.style(ui.Style { color: .Some(th.fg_primary), font: name_font })
+    let title_st = v.style(ui.Style { color: .Some(ui.Color.with_alpha(th.fg_primary, one)), font: ui.Font.sized(13.0, FACE_BODY_REG) })
+    let sep_st = v.style(ui.Style { color: .Some(ui.Color.with_alpha(th.fg_dim, one)), font: ui.Font.sized(13.0, FACE_BODY_REG) })
+    let small_st = v.style(ui.Style { color: .Some(th.fg_muted), font: ui.Font.sized(11.0, FACE_BODY_REG) })
+    let muted_st = style_muted(mut v, th)
+    let base_h = if is_mobile { 40.0f32 } else { 36.0f32 - 2.0f32 * e }
+
+    v.row("pcard", ui.Box { align: .Center, gap: 5.0, min_h: if build.is_empty() { base_h } else { base_h + BUILD_LINE_H }, style: row_st }) { mut v =>
+        v.on_click(Msg.SelectProject(idx))
+        let spoken = if split { status_described(p.name, mark) } else { status_described("${p.name}, $title", mark, below) }
+        if raw { spoken = "$spoken, chat open" }
+        if !build.is_empty() { spoken = "$spoken, $build" }
+        spoken = draft_described(spoken, draft)
+        v.describe(0u8, if hint.is_empty() { spoken } else { "$spoken, $hint" })
+        let row_id = v.scope_id()
+        flesh_status_mark(mut v, th, "mark", mark, s.marks_move)
+
+        // What the names leave room for. The buttons for the thread come only where they cut no name; the menu always has them.
+        let row_w = if is_mobile { v.width() - 28.0f32 } else { std.f32.min(std.f32.max(s.sidebar_width, 200.0f32), 520.0f32) - 28.0f32 }
+        let room = row_w - 14.0f32 - STATUS_MARK_SIZE - 10.0f32 - 22.0f32
+        if is_mobile { room -= 27.0f32 }
+        if is_arch { room -= 48.0f32 }
+        if draft { room -= 17.0f32 }
+        if !split && !tree.is_empty() { room -= 25.0f32 }
+        if !split && below.working > 0u64 {
+            room -= md_text_width(th, "${below.working}", FACE_BODY_REG, 13.0f32) + 3.0f32
+            if mark != .AgentsWorking { room -= STATUS_MARK_SIZE + 3.0f32 }
+        }
+        let name_w = md_text_width(th, p.name, FACE_BODY_SEMI, 13.0f32) + 2.0f32
+        let sep_w = md_text_width(th, "/", FACE_BODY_REG, 13.0f32) + 1.0f32 + 2.0f32 * SHARED_SEP
+        let title_w = md_text_width(th, title, FACE_BODY_REG, 13.0f32) + 1.0f32
+        let left = room - name_w - sep_w
+        let show_title = one > 0.01f32 && left >= std.f32.min(title_w, SHARED_TITLE_MIN)
+        let is_run = item.status == "running" || flesh.agents.work_goes_on(below)
+        let acts_w = if is_run { 23.0f32 } else { 46.0f32 }
+        let acts = !split && !is_mobile && v.hover_within(row_id) && left - title_w >= acts_w - (if draft { 17.0f32 } else { 0.0f32 })
+
+        v.col("info", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+            v.row("names", ui.Box { w: .Fill, align: .Center, gap: SHARED_SEP }) { mut v =>
+                if show_title {
+                    let clip = v.style(ui.Style { clip_children: true })
+                    v.row("name", ui.Box { w: .Fixed(name_w), h: .Fixed(18.0), align: .Center, style: clip }) { mut v => v.text("t", cut_line_text(p.name), name_st) }
+                    v.text("sep", "/", sep_st)
+                    flesh_cut_line(mut v, "title", title, 18.0f32, title_st)
+                } else {
+                    flesh_cut_line(mut v, "name", p.name, 18.0f32, name_st)
+                }
+            }
+            if !build.is_empty() { flesh_cut_line(mut v, "phase", build_phase(s, item.id, true), BUILD_LINE_H - 2.0f32, small_st) }
+            if !split && (item.isolation == "worktree" || !item.branch.is_empty()) { draw_thread_branch(mut v, th, item) }
+            if !hint.is_empty() { flesh_cut_line(mut v, "hint", hint, 15.0f32, muted_st) }
+        }
+        v.row("end", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+            if draft && !acts { flesh_inline_icon(mut v, "pdr", "pen", th.fg_dim) }
+            if is_arch { flesh_badge(mut v, th, "arch", "ARCH", "muted") }
+            if acts {
+                flesh_icon_button(mut v, th, "tfk", "fork", "Fork thread", false, "ghost", 20.0, Msg.ForkThread(item.id.clone()))
+                if !is_run { settle_button(mut v, th, item) }
+            }
+            if !split {
+                draw_working_count(mut v, th, "tarun", mark, below.working)
+                if !tree.is_empty() { fold_button(mut v, th, "thread:${item.id}", is_exp) }
+            }
+            if is_mobile {
+                flesh_icon_button(mut v, th, "pmore", "more", "Project menu", s.ctx_menu_open && s.ctx_menu_idx == idx, "ghost", 24.0, Msg.OpenProjectMenu { idx, x: 195i64, y: 300i64 })
+            }
+            new_thread_button(mut v, th, s, p)
+        }
+    }
+    project_menu_input(mut v, s, idx)
+    draw_project_threads(s, mut v, th, agents, p, prefix, is_mobile, t)
+}

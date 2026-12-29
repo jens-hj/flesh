@@ -120,6 +120,20 @@ function drawRadialIcon(ctx, icon, cx, cy, size, color) {
       ctx.moveTo(r * 0.18, -r * 0.14); ctx.lineTo(r * 0.14, r * 0.42)
       ctx.stroke()
       break
+    // The strokes of these three are those of `flesh_draw_icon`, around the middle of its 14 px box
+    case 'fork':
+    case 'pin':
+    case 'check': {
+      const at = (x, y) => [(x - 7) / 5 * r * 0.86, (y - 7) / 5 * r * 0.86]
+      const lines = { pin: [[6.2, 2.2, 11.8, 7.8], [7.6, 3.6, 4.4, 6.8], [10.4, 6.4, 7.2, 9.6], [3.8, 6.2, 7.8, 10.2], [5.8, 8.2, 2.2, 11.8]], check: [[3.2, 7.4, 5.8, 10], [5.8, 10, 10.8, 4.2]], fork: [[7, 7.2, 7, 9.15]] }[icon]
+      for (const [x0, y0, x1, y1] of lines) { ctx.moveTo(...at(x0, y0)); ctx.lineTo(...at(x1, y1)) }
+      if (icon === 'fork') {
+        for (const x of [4, 10]) { ctx.moveTo(...at(x, 4.85)); ctx.quadraticCurveTo(...at(x, 7.2), ...at(7, 7.2)) }
+        for (const [x, y] of [[4, 3.5], [10, 3.5], [7, 10.5]]) { const [cx, cy] = at(x, y), q = 1.35 / 5 * r * 0.86; ctx.moveTo(cx + q, cy); ctx.arc(cx, cy, q, 0, Math.PI * 2) }
+      }
+      ctx.stroke()
+      break
+    }
     case 'goal':
       ctx.arc(0, 0, r * 0.74, 0, Math.PI * 2); ctx.stroke()
       ctx.beginPath(); ctx.arc(0, 0, r * 0.36, 0, Math.PI * 2); ctx.stroke()

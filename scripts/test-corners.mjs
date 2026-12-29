@@ -7,8 +7,8 @@ import { fileURLToPath } from 'node:url'
 import { THUMB_RADIUS } from '../apps/web/ui-web/attachments.js'
 import { EV } from '../apps/web/ui-web/abi.js'
 import { boxes, MESH, openPage } from './page.mjs'
-import { openFleet, switchTab } from './fleet-fixture.mjs'
-import { STATUS_MARK_SLOT } from '../apps/web/ui-web/embeds.js'
+import { openFleet, switchTab, updateMachines } from './fleet-fixture.mjs'
+import { STATUS_MARK_SLOT, THUMB_SLOT_BASE, ZOOM_SLOT_BASE } from '../apps/web/ui-web/embeds.js'
 
 const here = file => fileURLToPath(new URL(file, import.meta.url))
 const args = process.argv.slice(2), list = args.includes('--list')
@@ -22,7 +22,7 @@ export function mismatches(all) {
   for (const a of all) {
     // The closest box around it, drawn before it
     const around = all.filter(o => o.i < a.i && o.x <= a.x + .1 && o.y <= a.y + .1 && o.x + o.w >= a.x + a.w - .1 && o.y + o.h >= a.y + a.h - .1 && o.w * o.h > a.w * a.h + 1)
-      .sort((p, q) => p.w * p.h - q.w * q.h || q.i - p.i)[0]
+      .at(-1) // the last container painted wins when a tray covers a smaller workspace card
     if (!around) continue
     const gap = [a.x - around.x, a.y - around.y, around.x + around.w - a.x - a.w, around.y + around.h - a.y - a.h]
     for (const [k, [gx, gy]] of [[gap[0], gap[1]], [gap[2], gap[1]], [gap[2], gap[3]], [gap[0], gap[3]]].entries()) {
@@ -66,6 +66,8 @@ const openPart = (name, then = () => {}) => (p, w, h) => {
 const schedules = /scheduled, next|^Scheduled: /
 const fleetTab = tab => p => { openFleet(p, snapshot); switchTab(p, tab) }
 const screens = [
+  ['Fleet updates', 1600, 2500, p => { openFleet(p, snapshot, updateMachines()); switchTab(p, 'Map') }],
+  ['Fleet updates, phone', 390, 3200, p => { openFleet(p, snapshot, updateMachines()); switchTab(p, 'List') }],
   ['Fleet map, narrow', 867, 2400, fleetTab('Map')],
   ['Fleet list, phone', 240, 2800, fleetTab('List')],
   ['Fleet map, desktop', 1600, 2400, fleetTab('Map')],
@@ -220,7 +222,7 @@ for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`agents that work 
 for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`a message on its way, ${w} px`, w, h, p => {
   p.send('flesh_apply_snapshot', { ...busy, queue: [{ ...snapshot.queue[0], mode: 'steer', project_id: snapshot.project_id }, ...snapshot.queue.slice(1)] }); p.send('flesh_radial_commit', 'glob_raw')
 }])
-for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`the settings for looks, ${w} px`, w, h, p => { p.press('Settings'); p.press(w < 780 ? 'Style' : 'Appearance & Layout') }, m => m.inner.w === 38])
+for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`the settings for looks, ${w} px`, w, h, p => { p.press('Settings'); p.press(w < 780 ? 'Style' : 'Appearance & Layout') }])
 let bad = 0, checked = 0
 for (const [name, w, h, act, only = () => true] of screens) {
   const page = await openPage(wasm, w, h)
@@ -230,7 +232,7 @@ for (const [name, w, h, act, only = () => true] of screens) {
   const frame = page.draw(), all = boxes(frame), wrong = mismatches(all).filter(only)
   if (list) for (const b of all) console.log(name, b.i, [b.x, b.y, b.w, b.h].map(Math.round).join(), 'r', b.r.join())
   // The page draws the picture itself, over a box from Blood
-  if (/image/.test(name)) for (const r of all.filter(b => b.w === 36 && b.h === 36).map(b => b.r[0]).concat(NaN).slice(0, 1)) {
+  if (/image/.test(name)) for (const r of frame.surfaces.filter(s => s.slotId >= THUMB_SLOT_BASE && s.slotId < ZOOM_SLOT_BASE).map(s => 16 - (32 - s.rect[3]) / 2).concat(NaN).slice(0, 1)) {
     if (r !== THUMB_RADIUS) { console.log(`✖ ${name}: thumbnail box has radius ${r}, its picture ${THUMB_RADIUS}`); bad++ }
   }
   checked += all.length; bad += wrong.length

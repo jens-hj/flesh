@@ -1416,6 +1416,7 @@ test('fleet: CSS sizes match the numbers the wires are computed from', () => {
   const css = cssAt(read('fleet.css'))
   const height = (sel, prop = 'height') => Number(new RegExp(`${sel.replace(/[.]/g, '\\.')} \\{[^}]*?[ ;]${prop}: (\\d+)px`).exec(css)[1])
   assert.equal(height('.flesh-fleet .ff-head'), fl.SIZE.header)
+  assert.equal(height('.ff-progress'), fl.SIZE.progress)
   assert.equal(height('\n.ff-meters'), fl.SIZE.meters)
   assert.equal(height('\n.ff-port'), fl.SIZE.port * 2)
   assert.match(css, /\.ff-machine \{[^}]*border-radius: 28px[^}]*box-shadow: 0 6px 0 2px/)
@@ -1438,6 +1439,12 @@ function fleetRig(width, snapshot = FLEET) {
   sync(width)
   return { view, events, sync, root: view.el, byKey: k => view.el.querySelectorAll('[data-key]').find(x => x.dataset.key === k) }
 }
+test('fleet: a full-access machine can take a project before it has workloads', () => {
+  const { view, byKey } = fleetRig(1200, { machines: [{ ...FLEET.machines[0], is_local: false, projects_ready: true, workloads: [] }] })
+  assert.equal(byKey('x|a').querySelector('.ff-state').textContent, 'READY')
+  view.destroy()
+})
+
 test('fleet view: draws every state, expands idle rows, jumps and pins', () => {
   const { view, events, root, byKey } = fleetRig(1200)
   assert.equal(layoutReads, 0)
@@ -1455,6 +1462,22 @@ test('fleet view: draws every state, expands idle rows, jumps and pins', () => {
   assert.ok(byKey('w|c|8').classList.contains('is-on') && !byKey('w|a|1').classList.contains('is-on'))
   root.fire('keydown', { key: 'Escape' })
   assert.deepEqual(events.at(-1), { type: 'pin', key: '' })
+  view.destroy()
+})
+
+test('fleet view: an update click only affects its machine and can be taken back while waiting', () => {
+  const mesh = structuredClone(FLEET)
+  const first = mesh.machines[0]
+  Object.assign(first, { version: '0.2.0', hostname: 'desk-01', update: { phase: 'ready', available: true, target: '0.2.1' } })
+  const { view, events, byKey } = fleetRig(1200, mesh)
+  const button = byKey('x|a').querySelector('.ff-update')
+  assert.equal(button.getAttribute('title'), 'Update desk-01 to v0.2.1')
+  button.fire('click')
+  first.update = { phase: 'waiting', note: 'Updates when its agents are done' }
+  view.update(structuredClone(mesh))
+  assert.equal(button.textContent, 'Cancel')
+  button.fire('click')
+  assert.deepEqual(events, [{ type: 'one', machine_id: 'a' }, { type: 'cancel', machine_id: 'a' }])
   view.destroy()
 })
 
@@ -1843,4 +1866,14 @@ test('a terminal fits as many cells at every interface size, in larger letters',
 test('an HTML preview keeps its own sizes', () => {
   const style = { getPropertyValue: k => (k === '--cite-shadow' ? '0 calc(4px * 1.5) 0 calc(2px * 1.5) rgba(0, 0, 0, 0.42)' : '') }
   assert.match(R.html.themeCss(style, false), /--cite-shadow:0 4px 0 2px rgba\(0, 0, 0, 0\.42\)/)
+})
+
+test('fleet: idle placeholders from older peers never create a provider or inflate counts', () => {
+  const g = fl.buildFleetGraph({ machines: [{ ...FLEET.machines[0], workloads: [
+    work('empty', '', '', 'idle'), work('old', 'claude', '', 'archived'),
+    work('idle', 'codex', '', 'idle'), work('busy', '', '', 'running'),
+  ] }] }, { expanded: ['a'] })
+  assert.equal(g.rows.size, 2)
+  assert.ok(g.rows.has('w|a|busy') && g.rows.has('w|a|idle'))
+  assert.equal(g.machines[0].total, 2)
 })

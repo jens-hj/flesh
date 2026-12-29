@@ -14,30 +14,44 @@ fn transfer_file(path: str) -> Option<str> needs { std.sys.Fs } {
     .Some(std.enc.base64_str(b.view_of(),.Standard))
 }
 
-pub fn export_transfer(repo: Repo) -> Option<Transfer> needs { std.sys.Fs,std.sys.Process } {
-    if !is_checkout(repo) { return .None }
-    let dir = provide { std.sys.Env.Empty } { std.r#test.TempDir.with_prefix("transfer") ?? return .None }
+pub fn export_transfer(repo: Repo,known: Option<str> = .None,changes: bool = true) -> Option<Transfer> needs { std.sys.Fs,std.sys.Process } {
+    match tracked_transfer(repo,known,changes) { .Ok(x) => .Some(x)
+        .Err(_) => .None }
+}
+
+fn tracked_transfer(repo: Repo,known: Option<str>,changes: bool) -> Result<Transfer,str> needs { std.sys.Fs,std.sys.Process } {
+    let error = "Cannot share this checkout. Check Git or reduce the transfer to 8 MiB"
+    if (git(repo,["rev-parse","--is-shallow-repository"]) ?? "").trim()!="false" { return .Err("Cannot send a shallow repository") }
+    if !is_checkout(repo) { return .Err(error) }
+    let dir = provide { std.sys.Env.Empty } { std.r#test.TempDir.with_prefix("transfer") ?? return .Err(error) }
     defer std.r#test.TempDir.close_quiet(move dir)
     let top = head(repo)
-    if top.is_empty() { return .None }
-    let base = (git(repo,["merge-base","HEAD","@{upstream}"]) ?? "").trim()
+    if top.is_empty() { return .Err(error) }
+    let base = known.clone() ?? (git(repo,["merge-base","HEAD","@{upstream}"]) ?? "").trim()
     let x = Transfer { head_oid: top.clone(),base,branch: (git(repo,["branch","--show-current"]) ?? "").trim() }
     let bundle = "${dir.path()}/commits"
     if top!=x.base {
         let args: Vec<str> = ["bundle","create",bundle.clone(),"HEAD"]
         if !x.base.is_empty() { args.push("^${x.base}") }
-        if git(repo,args).is_none() { return .None }
-        x.bundle = transfer_file(bundle) ?? return .None
+        if git(repo,args).is_none() { return .Err(error) }
+        x.bundle = transfer_file(bundle) ?? return .Err(error)
     }
-    // A scratch index includes untracked files without modifying staging in the source.
+    if !changes { return .Ok(x) }
+    // Start from the tracked index, including staged additions. Never add untracked files.
     let scratch = repo.clone()
     scratch.index = "${dir.path()}/index"
     let patch = "${dir.path()}/changes"
-    if git(scratch,["read-tree",top.clone()]).is_none() || git(scratch,["add","-A","--","."]).is_none() ||
-        git(scratch,["diff","--cached","--binary","--full-index","--no-ext-diff","--no-textconv","--output=$patch",top.clone(),"--"]).is_none() ||
-        head(repo)!=top { return .None }
-    x.patch = transfer_file(patch) ?? return .None
-    .Some(x)
+    let index = (git(repo,["rev-parse","--path-format=absolute","--git-path","index"]) ?? return .Err(error)).trim()
+    let data = std.sys.Fs.read_regular_bounded_nofollow(index,67108864) ?? return .Err(error)
+    if (try std.sys.Fs.write(scratch.index,std.bytes.Bytes.into_vec(move data))).is_err() || git(scratch,["add","-u","--","."]).is_none() { return .Err(error) }
+    if known.is_some() {
+        let reason = screen_index(scratch,top)
+        if !reason.is_empty() { return .Err(reason) }
+    }
+    if git(scratch,["diff","--src-prefix=a/","--dst-prefix=b/","--cached","--binary","--full-index","--no-ext-diff","--no-textconv","--output=$patch",top.clone(),"--"]).is_none() ||
+        head(repo)!=top { return .Err(error) }
+    x.patch = transfer_file(patch) ?? return .Err(error)
+    .Ok(x)
 }
 
 pub fn remove_transfer(repo: Repo,path: str,id: str) needs { std.sys.Process } {
@@ -45,7 +59,7 @@ pub fn remove_transfer(repo: Repo,path: str,id: str) needs { std.sys.Process } {
     let _ = git(repo,["branch","-D","flesh/handoff-$id"])
 }
 
-pub fn import_transfer(repo: Repo,path: str,id: str,x: Transfer) -> bool needs { std.sys.Fs,std.sys.Process } {
+pub fn import_transfer(repo: Repo,path: str,id: str,x: Transfer,seed: bool = false) -> bool needs { std.sys.Fs,std.sys.Process } {
     if !is_checkout(repo) || !std.enc.is_lower_hex(id) || id.len()!=32 || (std.sys.Fs.exists(path) ?? true) { return false }
     if !std.enc.is_lower_hex(x.head_oid) || (x.head_oid.len()!=40 && x.head_oid.len()!=64) { return false }
     let dir = provide { std.sys.Env.Empty } { std.r#test.TempDir.with_prefix("import") ?? return false }
@@ -53,17 +67,20 @@ pub fn import_transfer(repo: Repo,path: str,id: str,x: Transfer) -> bool needs {
     if !x.bundle.is_empty() {
         let bundle = "${dir.path()}/bundle"
         let bytes = std.enc.base64_decode_vec(x.bundle,.Standard) ?? return false
-        if (try std.sys.Fs.write(bundle,bytes)).is_err() || git(repo,["bundle","verify",bundle.clone()]).is_none() ||
-            git(repo,["bundle","unbundle",bundle]).is_none() { return false }
+        if (try std.sys.Fs.write(bundle,bytes)).is_err() || !checked_fetch(repo,bundle,x.head_oid) { return false }
+    }
+    if !checkout_problem(repo,x.head_oid).is_empty() { return false }
+    if seed {
+        return git(repo,["update-ref","refs/flesh/mesh/$id",x.head_oid.clone(),""]).is_some()
     }
     let patch = "${dir.path()}/patch"
     if !x.patch.is_empty() {
         let bytes = std.enc.base64_decode_vec(x.patch,.Standard) ?? return false
         if (try std.sys.Fs.write(patch,bytes)).is_err() { return false }
     }
-    if git(repo,["worktree","add","-b","flesh/handoff-$id",path.clone(),x.head_oid.clone()]).is_none() { return false }
+    if arrival(repo,["worktree","add","-b","flesh/handoff-$id",path.clone(),x.head_oid.clone()]).is_none() { return false }
     let work = Repo { root: path.clone(),env: repo.env.clone() }
-    if !x.patch.is_empty() && (git(work,["apply","--index","--binary",patch]).is_none() || git(work,["reset","--mixed","HEAD"]).is_none()) {
+    if !x.patch.is_empty() && (arrival(work,["apply","--index","--binary",patch]).is_none() || arrival(work,["reset","--mixed","HEAD"]).is_none()) {
         remove_transfer(repo,path,id)
         return false
     }

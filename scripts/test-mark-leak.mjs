@@ -54,16 +54,16 @@ const work = { generated_ms: 1800000000000, machines: [{ machine_id: 'node-0', h
 const chat = page => { page.send('flesh_resume', { project_id: 'alpha', raw_chat: true }) }
 /** Place, width, how to get there, how many marks it adds at least, and the part of the window they are in: x and y from, to */
 const places = [
-  ['the project card and its thread', 1300, p => state(p, {}, true), 2, [0, 260, 100, 200]],
+  ['the row of the project and its thread', 1300, p => state(p, {}, true), 1, [0, 260, 100, 200]],
   ['the agents below a thread', 1300, p => { state(p, { subagents: four }); p.press('Expand subagents') }, 4, [0, 260, 150, 320]],
   ['the bar over the raw chat', 1300, p => { state(p, {}, true); chat(p) }, 1, [260, 1300, 0, 50]],
   ['the bar above the composer', 1300, p => state(p, {}, true), 1, [260, 1300, 600, 860]],
-  ['the page of an agent: its head and what it does', 1300, p => { state(p, { subagents: four }); p.press('Expand subagents'); p.press('@a, Running') }, 2, [260, 1300, 0, 860]],
+  ['the page of an agent: its head and what it does', 1300, p => { state(p, { subagents: four }); p.press('Expand subagents'); p.press(/^@a, Running(, .+)?$/) }, 2, [260, 1300, 0, 860]],
   ['a live card', 1300, p => state(p, { subagents: four, a2ui_jsonl: LIVE }), 4, [260, 1300, 0, 600]],
   ['the template editor', 1300, p => { state(p, { templates: [own], subagents: [agent('t', 'running', { title: 'Template editor', no_report: true })] }); p.tap(230, 830); p.press('Templates'); p.press('Try the template Mine') }, 1, [260, 1300, 0, 860]],
   ['the machines as cards', 800, p => { openFleet(p, fixture, machines(1)); p.motion(true); p.send('flesh_apply_fleet', work); switchTab(p, 'Live') }, 1, [0, 800, 0, 860]],
   ['the top bar of a phone', 400, p => state(p, {}, true), 1, [200, 400, 0, 50]],
-  ['the menu of a phone', 400, p => { state(p, { subagents: four }, true); p.press('Open menu'); p.press('Expand subagents') }, 6, [0, 330, 60, 400]],
+  ['the menu of a phone', 400, p => { state(p, { subagents: four }, true); p.press('Open menu'); p.press('Expand subagents') }, 5, [0, 330, 60, 400]],
 ]
 for (const [what, w, open, least, [x0, x1, y0, y1]] of places) for (const scale of [1, 1.5]) {
   const page = await openPage(wasm, w, 860)
@@ -90,7 +90,7 @@ for (const [what, w, open, least, [x0, x1, y0, y1]] of places) for (const scale 
 const blood = readFileSync(here('../pkg/ui/status_mark.blood'), 'utf8')
 say(blood.match(/v\.surface\([^)]*STATUS_MARK_SLOT/g)?.length === 1 && /if moves && m == \.Running/.test(blood), 'running marks are no longer drawn by flesh_status_mark alone')
 
-say(/statusMarks\?\.follow\(frame\)\s+paint\(frame\)/.test(readFileSync(here('../apps/web/ui-web/host.js'), 'utf8')), 'host.js looks for the leaks after other calls into WASM: the panels of the frame may be gone')
+say(/statusMarks\?\.follow\(frame\)\s+usageBleed\?\.follow\(frame, uiScale\)\s+paint\(frame\)/.test(readFileSync(here('../apps/web/ui-web/host.js'), 'utf8')), 'host.js looks for the leaks after other calls into WASM: the panels of the frame may be gone')
 
 // ---- a use nobody has thought of yet: any slot in any frame
 const slot = (x, y, more) => ({ slotId: STATUS_MARK_SLOT, visible: true, overlay: false, rect: [x, y, 14, 14], clip: [0, 0, 0, 0], ...more })
@@ -177,6 +177,11 @@ say(leakShare(4, 0) === 0 && leakShare(4, 2) < leakShare(4, 5) && leakShare(4, 5
   fluid.setConfig({ seepPct: 5 }); steps(3)
   const [none] = steps(); count = 1; const [one] = steps(); count = 4; const [few] = steps(); count = 40; const [many] = steps()
   say(one === none + 2 && few === one && many === one, `drawing passes for 0, 1, 4 and 40 marks: ${none}, ${one}, ${few}, ${many}`)
+  let bars = 1
+  const marks = () => { asked++; return Array.from({ length: count }, (_, i) => ({ x: 40, y: 100 + i * 28, size: 1, amount: 1 })) }
+  fluid.setLeaks(marks, () => Array.from({ length: bars }, (_, i) => ({ from: 400, to: 700, y: 100 + i * 80, size: 1, strength: 1, amount: 1 })))
+  const [bar] = steps(); bars = 30; const [full] = steps()
+  say(bar === none + 4 && full === bar, `drawing passes with 1 and 30 usage bars: ${bar}, ${full}`)
   fluid.setConfig({ seepPct: 0 })
   say(steps()[1] === 0, 'at 0 % seep the marks still leak')
   fluid.setConfig({ seepPct: 5 })
