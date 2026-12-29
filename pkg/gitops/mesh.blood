@@ -24,32 +24,37 @@ fn private_path(path: str) -> bool {
     false
 }
 
-// Git narrows the candidate list. Only actual assignments and known
-// credential formats count, never identifiers or calls in ordinary code.
-const PRIVATE_PATTERN: str = r#"-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----|(^|[^[:alnum:].])sk-([a-z0-9_]{16,}|[a-z0-9_-]{30,})|(^|[^[:alnum:]])((sk_live_|github_pat_|xox[baprs]-|AKIA|AIza|glpat-|npm_)[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9]{20,}|eyJ[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}\.[a-z0-9_-]{6,})|Bearer[[:blank:]]+[a-z0-9_./+-]{16,}|Authorization:[[:blank:]]*Basic[[:blank:]]+[a-z0-9+/=]{8,}|[a-z][a-z0-9+.-]*://[^ /:@]+:[^ /@]+@[a-z0-9.-]*|https://hooks.slack.com/services/[a-z0-9_/+-]{12,}|(token|password|passwd|_pass|api[_-]?key|secret|secret[_-]?access[_-]?key|encryption[_-]?key|accountkey|_auth)["']?[[:blank:]]*[:=][[:blank:]]*(process\.env\.[a-z0-9_]+[[:blank:]]*\|\|[[:blank:]]*)?("[a-z0-9_./+!@%#&*?=:-]{12,}"|'[a-z0-9_./+!@%#&*?=:-]{12,}')|<password>[^<]{12,}</password>|^[[:blank:]]*[a-z0-9_]*(token|password|passwd|_pass|api[_-]?key|secret|secret[_-]?access[_-]?key|encryption[_-]?key|accountkey|_auth)[[:blank:]]*=[[:blank:]]*[^[:space:]'"]*[0-9][^[:space:]'"]*[[:blank:]]*$"#
+// Keep recognizable credential formats separate: they do not have to
+// satisfy the letter-and-digit heuristic used for ordinary assignments.
+const KNOWN_SECRET: str = r#"-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY( BLOCK)?-----|(^|[^[:alnum:].])sk-([a-z0-9_]{16,}|[a-z0-9_-]{30,})|(^|[^[:alnum:]])((sk_live_|sk_test_|hf_|GOCSPX-|xapp-|github_pat_|xox[baprs]-|AKIA|AIza|glpat-|npm_)[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9]{20,}|SG\.[a-z0-9_-]{16,}\.[a-z0-9_-]{20,}|[0-9]{6,12}:[a-z0-9_-]{30,}|eyJ[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}\.[a-z0-9_-]{6,})|Bearer[[:blank:]]+[a-z0-9_./+-]{16,}|Authorization:[[:blank:]]*Basic[[:blank:]]+[a-z0-9+/=]{8,}|[a-z][a-z0-9+.-]*://[^ /:@]+:[^ /@]+@[a-z0-9.-]*|https://hooks.slack.com/services/[a-z0-9_/+-]{12,}"#
+const SECRET_ASSIGNMENT: str = r#"(token|password|passwd|_pass|api[_-]?key|private[_-]?key|secret([_-]?(access[_-]?)?key)?|encryption[_-]?key|accountkey|_auth)["']?[[:blank:]]*(:[[:blank:]]*string[[:blank:]]*)?(:=|=>|=|:)[[:blank:]]*(process\.env\.[a-z0-9_]+[[:blank:]]*\|\|[[:blank:]]*)?("[^"]{12,}"|'[^']{12,}'|[^[:space:]'";,#]{12,})|<password>[^<]{12,}</password>"#
 
-fn private_hit(hit: str) -> bool {
+fn private_hit(hit: str,known: bool) -> bool {
     let v = hit.lower()
-    if v.contains("://") {
-        if (v.starts_with("https://user:") && v.ends_with("@example.com") && v.len()<=31)
-            || v.ends_with("://user:pass@localhost")
-            || (v.starts_with("http://127.0.0.1:") && v.ends_with("@example.org") && v.len()<=34) { return false }
-        return true
+    if known {
+        if v.starts_with("bearer ") { return !v.ends_with("your_access_token_here") }
+        return !((v.starts_with("https://user:") && v.ends_with("@example.com") && v.len()<=31)
+            || v.ends_with("://user:pass@localhost") || v.ends_with("://postgres:postgres@localhost")
+            || (v.starts_with("http://127.0.0.1:") && v.ends_with("@example.org") && v.len()<=34))
     }
-    if v.starts_with("bearer ") { return !v.ends_with("your_access_token_here") }
-    if v.starts_with("authorization:") || v.contains("-----begin ") { return true }
     let quoted = v.ends_with("\"") || v.ends_with("'")
-    if !quoted && (!v.contains("=") || v.starts_with("=")) && !v.starts_with("<password>") { return true }
-    let value = v.clone()
+    let value = ""
     if quoted {
         let parts = v.split(v[v.len()-1..v.len()])
         value = parts[parts.len()-2].clone()
-        // Recognize repeated counting sequences used as dummy hex values.
         for unit in ["0123456789abcdef","1234567890abcdef"] {
             if value=="$unit$unit" || value=="$unit$unit$unit$unit" { return false }
         }
+        if value=="openai_api_key_v2" { return false }
     } else if v.starts_with("<password>") { value = v[10..v.len()-11].clone() }
-    else { value = v.split("=")[1].trim() }
+    else {
+        let start = 0u64
+        while start<v.len() && v.byte(start)!=61 && v.byte(start)!=58 { start += 1 }
+        while start<v.len() && (v.byte(start)==61 || v.byte(start)==58 || v.byte(start)==62) { start += 1 }
+        value = v[start..v.len()].trim()
+        if value.contains("(") || value.contains("[") || value.contains(".") { return false }
+    }
+    if value.len()<12 { return false }
     let digit = false
     let letter = false
     for i in 0..value.len() {
@@ -57,7 +62,11 @@ fn private_hit(hit: str) -> bool {
         if c>=48 && c<=57 { digit = true }
         if c>=97 && c<=122 { letter = true }
     }
-    digit && (!quoted || letter)
+    digit && letter
+}
+
+fn credential_refusal(where: str,setting: str) -> str {
+    "Possible credential in $where. Inspect the flagged line locally first. Only if it contains no real secret, run git config --local --add $setting in the sending project."
 }
 
 // Only additions in zero-context hunks travel in a patch. An old fixture
@@ -84,40 +93,70 @@ fn added_line(repo: Repo,id: str,index: bool,name: str,line: u64) -> bool needs 
     false
 }
 
-fn screen_file(repo: Repo,id: str,index: bool,name: str,allow: Vec<str>) -> str needs { std.sys.Process } {
+// Git returns NUL-separated name and line number followed by only the
+// matched text. Never include a match in an error or in the command line.
+fn screen_hits(repo: Repo,id: str,index: bool,name: str,message: bool) -> str needs { std.sys.Process } {
     let at = if index { "tracked changes at $id" } else { id.clone() }
-    if private_path(name) { return "Private file $name in $at" }
-    if allow.contains(name) { return "" }
-    let args: Vec<str> = ["--literal-pathspecs","grep","--threads=1","--no-color","--no-textconv","-a","-z","-n","-o","-i","-E","-e",PRIVATE_PATTERN]
-    args.push(if index { "--cached" } else { id.clone() })
-    args.push("--")
-    args.push(name.clone())
-    let .Some(hits) = git(repo,args.clone()) else {
-        if git(repo,args,1).is_some() { return "" }
-        return "Cannot check $name in $at"
-    }
-    for hit in hits.lines() {
-        let fields = hit.split("\u{0}")
-        if fields.len()!=3 { return "Cannot check $name in $at" }
-        if !private_hit(fields[2]) { continue }
-        let line = std.num.parse_u64(fields[1]) ?? return "Cannot check $name in $at"
-        if added_line(repo,id,index,name,line) {
-            let quoted = name.replace("'","'\\''")
-            return "Possible credential in $name ($at). For a verified false alarm, run git config --local --add flesh.allowPaths '$quoted' in the sending project."
+    for known in [true,false] {
+        let args: Vec<str> = ["--literal-pathspecs","grep","--threads=1","--no-color","--no-textconv","-a","-z","-n","-o","-i","-E","-e"]
+        args.push(if known { KNOWN_SECRET.clone() } else { SECRET_ASSIGNMENT.clone() })
+        args.push(if message { "--no-index" } else if index { "--cached" } else { id.clone() })
+        args.push("--")
+        args.push(name.clone())
+        let .Some(hits) = git(repo,args) else {
+            if git(repo,args,1).is_some() { continue }
+            return "Cannot check $name in $at"
+        }
+        for hit in hits.lines() {
+            let fields = hit.split("\u{0}")
+            if fields.len()!=3 { return "Cannot check $name in $at" }
+            if !private_hit(fields[2],known) { continue }
+            let line = std.num.parse_u64(fields[1]) ?? return "Cannot check $name in $at"
+            if message { return credential_refusal("commit message $id, line $line","flesh.allowCommits $id") }
+            if added_line(repo,id,index,name,line) {
+                let quoted = name.replace("'","'\\''")
+                return credential_refusal("$name, line $line ($at)","flesh.allowPaths '$quoted'")
+            }
         }
     }
     ""
 }
 
-// Only exact paths from the local repository config. No globs, inherited
-// settings, or exceptions for private filenames or commit messages.
-fn allowed_files(repo: Repo) -> Vec<str> needs { std.sys.Process } {
-    (git(repo,["config","--local","--no-includes","-z","--get-all","flesh.allowPaths"]) ?? "").split("\u{0}")
+fn screen_file(repo: Repo,id: str,index: bool,name: str,allow: Vec<str>) -> str needs { std.sys.Process } {
+    if private_path(name) { return "Private file $name in $id" }
+    if allow.contains(name) { return "" }
+    screen_hits(repo,id,index,name,false)
+}
+
+// Only exact local paths or full commit ids. A message exception never
+// exempts the contents of that commit, and paths cannot exempt private names.
+fn mesh_exceptions(repo: Repo,key: str) -> Vec<str> needs { std.sys.Process } {
+    (git(repo,["config","--local","--no-includes","-z","--get-all",key.clone()]) ?? "").split("\u{0}")
+}
+
+fn screen_messages(repo: Repo,range: str,pattern: str) -> str needs { std.sys.Process,std.sys.Fs } {
+    let error = "Cannot check commit messages"
+    let ids = git(repo,["log","-i","-E","--format=%H","--grep=$pattern",range.clone(),"--"]) ?? return error
+    if ids.is_empty() { return "" }
+    let allow = mesh_exceptions(repo,"flesh.allowCommits")
+    let dir = provide { std.sys.Env.Empty } { std.r#test.TempDir.with_prefix("mesh-message") ?? return error }
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let scratch = Repo { root: "${dir.path()}/private",env: repo.env.clone() }
+    if (try std.sys.Fs.create_dir_mode(scratch.root,448u32)).is_err() { return error }
+    for id in ids.lines() {
+        if !mesh_oid(id) { return error }
+        if allow.contains(id) { continue }
+        let body = git(repo,["log","-1","--format=%B",id.clone(),"--"]) ?? return error
+        if (try std.sys.write_text("${scratch.root}/message",body)).is_err() { return error }
+        let reason = screen_hits(scratch,id,false,"message",true)
+        if !reason.is_empty() { return reason }
+    }
+    ""
 }
 
 fn screen_index(repo: Repo,top: str) -> str needs { std.sys.Process } {
     let names = git(repo,["diff","--cached","--no-renames","--name-only","--diff-filter=AMT","-z",top.clone(),"--"]) ?? return "Cannot check tracked changes"
-    let allow = allowed_files(repo)
+    let allow = mesh_exceptions(repo,"flesh.allowPaths")
     for name in names.split("\u{0}") {
         if name.is_empty() { continue }
         let reason = screen_file(repo,top,true,name,allow)
@@ -126,20 +165,21 @@ fn screen_index(repo: Repo,top: str) -> str needs { std.sys.Process } {
     ""
 }
 
-fn screen_history(repo: Repo,top: str,base: str) -> str needs { std.sys.Process } {
+fn screen_history(repo: Repo,top: str,base: str) -> str needs { std.sys.Process,std.sys.Fs } {
     if base==top { return "" }
     let range = if base.is_empty() { top.clone() } else { "$base..$top" }
     let error = "Cannot check Git history at $top"
-    let allow = allowed_files(repo)
-    let messages = git(repo,["log","-i","-E","--format=%H","--grep=$PRIVATE_PATTERN",range.clone(),"--"]) ?? return error
-    for commit in messages.lines() { return "Possible credential in commit message $commit" }
+    let allow = mesh_exceptions(repo,"flesh.allowPaths")
+    let pattern = "$KNOWN_SECRET|$SECRET_ASSIGNMENT"
+    let refusal = screen_messages(repo,range,pattern)
+    if !refusal.is_empty() { return refusal }
     // NUL separates paths and an extra NUL marks commit boundaries.
     for contents in [false,true] {
         let args: Vec<str> = ["log","--full-history","-m","--root","--no-renames","--format=%x00%H%x00","--name-only","-z","--no-ext-diff","--no-textconv"]
         if contents {
             args.push("-i")
             args.push("--text")
-            args.push("-G$PRIVATE_PATTERN")
+            args.push("-G$pattern")
         }
         args.push(range.clone())
         args.push("--")
