@@ -26,22 +26,23 @@ async function open(w, h, agent, view = 'glob_raw', running = true) {
   return page
 }
 /** Where the rows and what surrounds them are. */
-function places(page) {
+function places(page, phone = false) {
   const f = page.draw(), rows = f.runs.filter(r => /^Waiting \d/.test(r.text)).map(r => ({ text: r.text, x: r.x, y: r.y + r.h / 2 }))
-  const buttons = i => f.controls.filter(c => c.rect[2] < 30 && Math.abs(c.rect[1] + c.rect[3] / 2 - rows[i].y) < 4).map(c => ({ name: c.name || c.value, x: c.rect[0], y: c.rect[1] + c.rect[3] / 2, w: c.rect[2] })).sort((a, b) => a.x - b.x)
+  // On a phone the buttons are in the line above the text
+  const buttons = i => f.controls.filter(c => c.rect[2] < 30 && Math.abs(c.rect[1] + c.rect[3] / 2 - rows[i].y + (phone ? 14 : 0)) < (phone ? 18 : 4)).map(c => ({ name: c.name || c.value, x: c.rect[0], y: c.rect[1] + c.rect[3] / 2, w: c.rect[2] })).sort((a, b) => a.x - b.x)
   const all = boxes(f), around = all.filter(b => b.y < rows[0].y - 20 && b.y + b.h > rows[2].y + 10 && b.x < rows[0].x && b.w > 200 && b.h < 500).sort((a, b) => a.w * a.h - b.w * b.h)[0]
   return { rows, buttons, around, composer: all.filter(b => b.r[0] === 24).at(-1) }
 }
 
 for (const agent of [false, true]) for (const [w, h] of [[1300, 860], [400, 820]]) for (const view of agent ? ['agent'] : ['glob_raw', '']) {
   const where = `${agent ? "a subagent's queue" : view ? 'the queue in the chat' : 'the queue in the workspace'}, ${w}×${h}`
-  const page = await open(w, h, agent, view), at = places(page)
+  const page = await open(w, h, agent, view), phone = w < 780, at = places(page, phone)
   if (at.rows.length !== 3 || !at.around) throw Error(`${where}: the test data does not show`)
   for (const [i, row] of at.rows.entries()) {
     const b = at.buttons(i), first = b[0], last = b.at(-1)
-    const spots = { 'the text': [row.x + 10, row.y], 'the grip': [row.x - 40, row.y], 'the checkbox': [first.x + 9, row.y], 'the edge before the checkbox': [first.x - 2, row.y], 'the gap after the checkbox': [first.x + first.w + 3, row.y],
+    const spots = phone ? { 'the text': [row.x + 10, row.y], 'the checkbox': [first.x + 14, first.y], 'the end of the text': [last.x + 20, row.y], 'the place above the text': [row.x + 6, last.y] } : { 'the text': [row.x + 10, row.y], 'the grip': [row.x - 40, row.y], 'the checkbox': [first.x + 9, row.y], 'the edge before the checkbox': [first.x - 2, row.y], 'the gap after the checkbox': [first.x + first.w + 3, row.y],
       'the padding above the checkbox': [first.x + 9, row.y - 12], 'the edge after the buttons': [last.x + last.w + 2, row.y], 'the gap before the buttons': [b[1].x - 4, row.y] }
-    for (const [k, x] of b.slice(1).entries()) { spots[`"${x.name}"`] = [x.x + 13, row.y]; if (k) spots[`the gap before "${x.name}"`] = [x.x - 2.5, row.y] }
+    for (const [k, x] of b.slice(1).entries()) { spots[`"${x.name}"`] = [x.x + 13, x.y]; if (k) spots[`the gap before "${x.name}"`] = [x.x - 2.5, x.y] }
     say(b.length === 4, `${where}: row ${i + 1} has ${b.length} controls`)
     for (const [name, spot] of Object.entries(spots)) {
       const menu = page.menuAt(...spot)
@@ -49,7 +50,7 @@ for (const agent of [false, true]) for (const [w, h] of [[1300, 860], [400, 820]
     }
   }
   const { x, y, w: bw, h: bh } = at.around, mid = x + bw / 2
-  const none = { 'between two rows': [mid, (at.rows[0].y + at.rows[1].y) / 2], 'the title': [x + 60, at.rows[0].y - 28], 'the left edge': [x + 1, at.rows[1].y], 'the right edge': [x + bw - 1, at.rows[1].y], 'the top edge': [mid, y + 1], 'the bottom edge': [mid, y + bh - 1] }
+  const none = { 'between two rows': [mid, phone ? at.rows[0].y + 13 : (at.rows[0].y + at.rows[1].y) / 2], 'the title': [x + 60, at.rows[0].y - (phone ? 52 : 28)], 'the left edge': [x + 1, at.rows[1].y], 'the right edge': [x + bw - 1, at.rows[1].y], 'the top edge': [mid, y + 1], 'the bottom edge': [mid, y + bh - 1] }
   if (!agent) Object.assign(none, { 'the strip above the composer': [mid, at.composer.y - 4], 'the strip above the composer, left': [x + 3, at.composer.y - 7], 'beside the queue': [x - 5, at.rows[1].y], 'beside the queue, right': [x + bw + 5, at.rows[1].y], 'beside the strip': [x - 5, at.composer.y - 4], 'the composer': [mid, at.composer.y + 5] })
   for (const [name, spot] of Object.entries(none)) {
     const menu = page.menuAt(...spot)

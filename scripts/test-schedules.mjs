@@ -66,11 +66,14 @@ for (const w of [390, 1300]) for (const provider of long) for (const n of [1, 3,
   const f = page.draw(), composer = boxes(f).filter(b => b.r[0] === 24).at(-1), goal = control(f, /persistent goal/)
   const row = f.controls.filter(c => goal && Math.abs(c.rect[1] + c.rect[3] / 2 - goal.rect[1] - 16) < 2 && c.rect[0] >= composer.x).map(c => c.rect).sort((a, b) => a[0] - b[0])
   const what = `${w} px, ${provider}, ${n} scheduled${running ? ', running' : ''}`
-  say(row.length >= (w < 780 && running ? 7 : 6), `${what}: ${row.length} buttons in the toolbar`)
-  say(row.every((r, i) => !i || r[0] >= row[i - 1][0] + row[i - 1][2] - .1), `${what}: buttons overlap: ${row.map(r => `${Math.round(r[0])}-${Math.round(r[0] + r[2])}`).join(' ')}`)
-  say(Math.max(...row.map(r => r[0] + r[2])) <= composer.x + composer.w - 7, `${what}: the toolbar runs out of the composer`)
+  // On a phone the harness, the pen and +Queue get a row above the others when they do not all fit in one
+  const top = row.length < 5 ? f.controls.map(c => c.rect).filter(r => row[0] && Math.abs(r[1] + r[3] / 2 - row[0][1] + 20) < 6 && r[1] > composer.y && r[3] < 36 && r[2] < 300).sort((a, b) => a[0] - b[0]) : []
+  say(!top.length || w < 780, `${what}: the toolbar has two rows`)
+  say(row.length + top.length >= (w < 780 && running ? 7 : 6), `${what}: ${row.length + top.length} buttons in the toolbar`)
+  for (const line of [row, top]) say(line.every((r, i) => !i || r[0] >= line[i - 1][0] + line[i - 1][2] - .1), `${what}: buttons overlap: ${line.map(r => `${Math.round(r[0])}-${Math.round(r[0] + r[2])}`).join(' ')}`)
+  say(Math.max(...[...row, ...top].map(r => r[0] + r[2])) <= composer.x + composer.w - 7, `${what}: the toolbar runs out of the composer`)
   // The model selector is not squeezed: its text is as wide as it is while nothing runs
-  const pick = row[row.length - (w < 780 && running ? 4 : 3)] ?? [0, 0, 0, 0]
+  const pick = top[0] ?? row[row.length - (w < 780 && running ? 4 : 3)] ?? [0, 0, 0, 0]
   for (const r of f.runs.filter(r => r.x >= pick[0] && r.x < pick[0] + pick[2] && Math.abs(r.y + r.h / 2 - pick[1] - pick[3] / 2) < 12)) {
     const full = running ? widths.get(w + r.text) : r.w
     widths.set(w + r.text, full)

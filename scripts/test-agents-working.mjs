@@ -139,7 +139,7 @@ for (const [w, h] of [[1300, 860], [400, 820]]) for (const mode of ['steer', 'qu
   const said = page.draw().runs.map(r => r.text)
   say(said.includes('Starts when an agent is done'), `${what}: its page does not say what it waits for`)
   say(said.includes('+2 attached') || said.some(t => /\+2 att/.test(t)), `${what}: its page does not name the files`)
-  say(said.includes('+1 att'), `${what}: the second message does not name its file`)
+  say(said.some(t => /\+1 att/.test(t)), `${what}: the second message does not name its file`)
   page.close()
 }
 
@@ -220,7 +220,7 @@ for (const [w, h] of [[1300, 860], [400, 820], [267, 547]]) {
   show('pursuing')
   say(texts().includes('Pursuing goal · #3') && !names(page).includes('Try again'), `${what}: while it goes on`)
   show('failed')
-  const said = texts(), again = control(page.draw(), 'Try again'), clear = control(page.draw(), 'Clear')
+  const said = texts(), again = control(page.draw(), 'Try again'), clear = control(page.draw(), /^Clear/)
   say(said.includes('Goal stopped by an error') && !said.some(t => /^Pursuing goal/.test(t)), `${what}: ${said.filter(t => /goal/i.test(t))}`)
   say(again && clear && again.rect[0] + again.rect[2] <= clear.rect[0] && clear.rect[0] + clear.rect[2] <= w, `${what}: the buttons do not fit`)
   say((w < 780) || said.includes('Try again, or send a message to go on'), `${what}: it does not say how to go on`)
