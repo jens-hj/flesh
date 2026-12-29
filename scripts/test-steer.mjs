@@ -28,7 +28,7 @@ const base = { ...snapshot, queue: [], schedules: [], user_prompts: [], subagent
 const state = (logs, more) => ({ ...base, a2ui_jsonl: chat(logs), ...more })
 const live = { is_thinking: false, active_phase: 'Running command', live_activities: [tool], live_stream_text: 'I had begun to write' }
 const none = { is_thinking: true, active_phase: 'Thinking', live_activities: [], live_stream_text: '' }
-const settings = { settings: { ...snapshot.settings, models_claude: 'claude-opus-5-6' } }
+const settings = { settings: snapshot.settings }
 const queueView = s => { const { queue, queue_paused, is_running, subagents, turn_id, active_prompt, live_activities, live_stream_text, active_phase, is_thinking } = s; return { queue, queue_paused, is_running, subagents, turn_id, active_prompt, live_activities, live_stream_text, active_phase, is_thinking, finishing: false, waits_for: '', logs: s.logs } }
 const event = (type, d) => ({ type, thread_id: `main/${snapshot.project_id}`, run_id: 'r', d })
 
