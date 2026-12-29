@@ -38,24 +38,28 @@ pub struct ComponentInfo {
     pub inputs: Vec<ComponentInput> = []
     pub height: u64 = 240
     pub hash: str = ""
-    /// Why it does not run: "drawing" | "running" | "again" (see `ComponentStop`), or ""
-    pub paused: str = ""
+    /// Projects in which it waits for a start, see `ComponentPause`
+    pub paused_in: Vec<str> = []
 }
 
-/// A version that was running when a page of FLESH froze or crashed. It waits until someone starts it again.
+/// What waits in one project since FLESH stopped there without a goodbye. Nobody knows which component was to blame, so
+/// all of them wait, and each is started by itself. Versions are named by their hash.
 @derive(std.Json, Eq)
-pub struct ComponentStop {
-    pub hash: str = ""
-    pub name: str = ""
-    /// "drawing": it was. "running": it may have been this one. "again": earlier versions did it too often
-    pub why: str = ""
-    pub paused: bool = true
-    /// Unix time of every time it happened
-    pub at: Vec<u64> = []
+pub struct ComponentPause {
+    pub project_id: str = ""
+    /// Unix time of the last times it happened
+    pub ends: Vec<u64> = []
+    pub paused: Vec<str> = []
+    /// Started again since then
+    pub started: Vec<str> = []
+    /// The last one of those, and when: until it has run for a while, no other may start
+    pub trying: str = ""
+    pub trying_at: u64 = 0
 }
 
-/// `action`: save | delete | take_out | restore | promote | demote | start | pause. When saving, empty fields keep what
-/// is there. `take_out` removes a component that is gone from the templates too. `pause` comes from the page after a crash.
+/// `action`: save | delete | take_out | restore | promote | demote | start | ended. When saving, empty fields keep what
+/// is there. `take_out` removes a component that is gone from the templates too. `ended` comes from a page that found out
+/// that the one before it, which showed components of this project, ended without a goodbye.
 @derive(std.Json, Eq)
 pub struct ComponentReq {
     pub action: str = ""
@@ -70,16 +74,15 @@ pub struct ComponentReq {
     pub height: u64 = 0
     pub script: str = ""
     pub style: str = ""
-    /// Which version to start or pause, and why it is paused
+    /// Which version to start
     pub hash: str = ""
-    pub why: str = ""
     /// When deleting: out of the templates as well
     pub templates: bool = false
 }
 
 /// Who asks: the user and agents with full access may do everything.
 pub struct ComponentCaller {
-    /// An agent, whatever its access: it may not start what keeps stopping FLESH
+    /// An agent, whatever its access: it may not start anything while FLESH keeps stopping
     pub agent: bool = false
     pub full: bool = true
     pub now_unix: u64 = 0
@@ -120,9 +123,12 @@ const COMPONENT_DEFAULT_BYTES: u64 = 4096
 const COMPONENTS_PER_PROJECT: u64 = 40
 const COMPONENTS_KEPT: u64 = 400
 const COMPONENTS_REMOVED_KEPT: u64 = 20
-const COMPONENT_STOPS_KEPT: u64 = 100
-/// An agent may start a component again, but not one that stopped FLESH this often within an hour
-const COMPONENT_STOPS_MAX: u64 = 3
+/// After this many ends within an hour, new code waits too, and agents cannot start anything until one of them is older
+const COMPONENT_ENDS_MAX: u64 = 3
+/// Two pages may report the same end
+const COMPONENT_END_ONCE: u64 = 10
+/// How long a started component has to run before the next one may start
+const COMPONENT_TRIED: u64 = 20
 
 // ---- Format -----------------------------------------------------------------------------------------------------
 
@@ -352,11 +358,11 @@ pub fn load_removed_components(home_dir: str) -> Vec<str> needs { std.sys.Fs } {
     std.json.decode<Vec<str>>(raw) ?? []
 }
 
-pub fn load_component_stops(home_dir: str) -> Vec<ComponentStop> needs { std.sys.Fs } {
+pub fn load_component_pauses(home_dir: str) -> Vec<ComponentPause> needs { std.sys.Fs } {
     let base = components_dir(home_dir)
     if base.is_empty() { return [] }
-    let raw = try_read_text(std.path.join(base, "stopped.json")) ?? return []
-    std.json.decode<Vec<ComponentStop>>(raw) ?? []
+    let raw = try_read_text(std.path.join(base, "paused.json")) ?? return []
+    std.json.decode<Vec<ComponentPause>>(raw) ?? []
 }
 
 fn write_component(home_dir: str, c: CustomComponent) -> bool needs { std.sys.Fs } {
@@ -397,54 +403,78 @@ pub fn component_infos(o: Orchestrator) -> Vec<ComponentInfo> {
     let out: Vec<ComponentInfo> = []
     for c in o.components { out.push(component_info(c.project_id, c)) }
     for t in o.templates { for part in t.parts { if component_from_json(part) is .Ok(c) { out.push(component_info("template:${t.id}", c)) } } }
-    for i in mut out { i.paused = component_paused(o, i.hash) }
+    for i in mut out { for p in o.component_pauses { if (p.paused.any { x => x == i.hash }) { i.paused_in.push(p.project_id.clone()) } } }
     out
 }
 
-// ---- Paused after a crash ---------------------------------------------------------------------------------------
+// ---- Paused after an end without a goodbye -----------------------------------------------------------------------
 
-/// Why this version does not run, or "".
-pub fn component_paused(o: Orchestrator, hash: str) -> str {
-    for x in o.component_stops { if x.hash == hash && x.paused { return x.why.clone() } }
-    ""
+fn component_pause_at(o: Orchestrator, project_id: str) -> Option<u64> {
+    for i in 0..o.component_pauses.len() { if o.component_pauses[i].project_id == project_id { return .Some(i) } }
+    .None
 }
 
-/// How often any version of this name stopped FLESH within the last hour, and when the first of those was.
-fn component_stops_lately(o: Orchestrator, name: str, now_unix: u64) -> (u64, u64) {
-    let (n, first) = (0u64, now_unix)
-    for x in o.component_stops { if x.name == name { for t in x.at { if t + 3600u64 > now_unix { n += 1u64; first = std.num.min(first, t) } } } }
-    (n, first)
-}
-
-fn save_component_stops(mut o: Orchestrator) needs { std.sys.Fs } {
-    while o.component_stops.len() > COMPONENT_STOPS_KEPT { let _ = o.component_stops.remove(0u64) ?? break }
+fn save_component_pauses(mut o: Orchestrator) needs { std.sys.Fs } {
     let base = components_dir(o.home_dir)
     if base.is_empty() { return }
-    let ok = try_make_dir_all(base) && try_write_text(std.path.join(base, "stopped.json"), std.json.encode(o.component_stops))
+    let ok = try_make_dir_all(base) && try_write_text(std.path.join(base, "paused.json"), std.json.encode(o.component_pauses))
     record_save(mut o.logs, "paused components", ok)
 }
 
-fn pause_component(mut o: Orchestrator, name: str, hash: str, why: str, at: Option<u64>) needs { std.sys.Fs } {
-    let times: Vec<u64> = []
-    for x in o.component_stops { if x.hash == hash { times = x.at.clone() } }
-    if at is .Some(t) { times.push(t) }
-    if times.len() > 10u64 { times = times[(times.len() - 10u64)..times.len()].to_vec() }
-    o.component_stops = o.component_stops.filter { x => x.hash != hash }
-    o.component_stops.push(ComponentStop { hash: hash.clone(), name: name.clone(), why: why.clone(), at: times })
-    save_component_stops(mut o)
+/// How often FLESH ended without a goodbye in this project within the last hour, and when the first of those was.
+fn component_ends_lately(p: ComponentPause, now_unix: u64) -> (u64, u64) {
+    let (n, first) = (0u64, now_unix)
+    for t in p.ends { if t + 3600u64 > now_unix { n += 1u64; first = std.num.min(first, t) } }
+    (n, first)
 }
 
-fn start_component(mut o: Orchestrator, name: str, hash: str, who: ComponentCaller) -> Result<ComponentDone, str> needs { std.sys.Fs } {
-    if component_paused(o, hash).is_empty() { return .Ok(ComponentDone { text: "$name is not paused" }) }
-    if who.agent {
-        let (n, first) = component_stops_lately(o, name, who.now_unix)
-        if n >= COMPONENT_STOPS_MAX {
-            let left = (first + 3600u64 - who.now_unix + 59u64) / 60u64
-            return .Err("$name stopped FLESH $n times within an hour. Make its drawing simpler, and start it again in $left minutes. The user can start it at any time with the button in its place")
-        }
+/// True if this version may not run in this project until someone starts it. While FLESH keeps stopping, that is so for
+/// every version that was not started since, whatever it is called. Ask it before handing out code.
+pub fn component_waits(mut o: Orchestrator, project_id: str, hash: str, now_unix: u64) -> bool needs { std.sys.Fs } {
+    let i = component_pause_at(o, project_id) ?? return false
+    let p = o.component_pauses[i].clone()
+    if (p.paused.any { x => x == hash }) { return true }
+    if component_ends_lately(p, now_unix).0 < COMPONENT_ENDS_MAX || (p.started.any { x => x == hash }) { return false }
+    o.component_pauses[i].paused.push(hash.clone())
+    save_component_pauses(mut o)
+    true
+}
+
+/// Everything that can run in this project waits from now on. Nothing ever leaves the list to make room.
+fn components_ended(mut o: Orchestrator, project_id: str, now_unix: u64) needs { std.sys.Fs } {
+    if component_pause_at(o, project_id).is_none() { o.component_pauses.push(ComponentPause { project_id: project_id.clone() }) }
+    let i = component_pause_at(o, project_id) ?? return
+    let p = o.component_pauses[i].clone()
+    if !(p.ends.any { t => t + COMPONENT_END_ONCE > now_unix }) { p.ends.push(now_unix) }
+    if p.ends.len() > COMPONENT_ENDS_MAX { p.ends = p.ends[(p.ends.len() - COMPONENT_ENDS_MAX)..p.ends.len()].to_vec() }
+    for c in component_infos(o) {
+        if (c.owner.is_empty() || c.owner == project_id || c.owner.starts_with("template:")) && !(p.paused.any { x => x == c.hash }) { p.paused.push(c.hash.clone()) }
     }
-    for x in mut o.component_stops { if x.hash == hash { x.paused = false } }
-    save_component_stops(mut o)
+    p.started = []
+    p.trying = ""
+    p.trying_at = 0
+    o.component_pauses[i] = p
+    save_component_pauses(mut o)
+}
+
+fn start_component(mut o: Orchestrator, project_id: str, name: str, hash: str, who: ComponentCaller) -> Result<ComponentDone, str> needs { std.sys.Fs } {
+    if !component_waits(mut o, project_id, hash, who.now_unix) { return .Ok(ComponentDone { text: "$name is not paused" }) }
+    let i = component_pause_at(o, project_id) ?? return .Err("Unknown project")
+    let p = o.component_pauses[i].clone()
+    let (n, first) = component_ends_lately(p, who.now_unix)
+    if who.agent && n >= COMPONENT_ENDS_MAX {
+        let left = (first + 3600u64 - who.now_unix + 59u64) / 60u64
+        return .Err("FLESH stopped $n times within an hour while custom components were running. Make them simpler, and start $name again in $left minutes. The user can start it at any time with the button in its place")
+    }
+    if !p.trying.is_empty() && p.trying != hash && p.trying_at <= who.now_unix && who.now_unix < p.trying_at + COMPONENT_TRIED {
+        return .Err("Another component was started a moment ago. Start $name in ${p.trying_at + COMPONENT_TRIED - who.now_unix} seconds, so that it is clear which one it was if FLESH stops again")
+    }
+    p.paused = p.paused.filter { x => x != hash }
+    p.started.push(hash.clone())
+    p.trying = hash.clone()
+    p.trying_at = who.now_unix
+    o.component_pauses[i] = p
+    save_component_pauses(mut o)
     .Ok(ComponentDone { text: "$name runs again" })
 }
 
@@ -672,9 +702,7 @@ fn save_component(mut o: Orchestrator, project_id: str, req: ComponentReq, uses:
     refresh_parts(mut o, project_id, next)
     let how = if over_shared { ". The one for all projects is unchanged; components.promote replaces it" } else { "" }
     let hash = component_info(project_id, next).hash
-    let (n, _first) = component_stops_lately(o, next.name, who.now_unix)
-    if n >= COMPONENT_STOPS_MAX && !(o.component_stops.any { x => x.hash == hash }) { pause_component(mut o, next.name, hash, "again", .None) }
-    if !component_paused(o, hash).is_empty() { how.push(". It is paused, because it stopped FLESH; components.start runs it again") }
+    if component_waits(mut o, project_id, hash, who.now_unix) { how.push(". It is paused, because FLESH stopped unexpectedly while custom components were running; components.start runs it") }
     .Ok(ComponentDone { text: "Saved ${next.name} version ${next.version}$how" })
 }
 
@@ -687,20 +715,17 @@ pub fn orchestrator_component_request(mut o: Orchestrator, req: ComponentReq, us
     let shared = owned_component(o.components, "", req.name)
     match req.action {
         "save" => save_component(mut o, pid, req, uses, who)
-        "pause" => {
-            // Only what is here, and never code: the page knows the version by its hash
-            for i in component_infos(o) { if i.hash == req.hash {
-                let known = false
-                for x in o.component_stops { if x.hash == i.hash && x.paused && (x.at.any { t => t + 5u64 > who.now_unix }) { known = true } }
-                if !known { pause_component(mut o, i.name, i.hash, if req.why == "drawing" { "drawing" } else { "running" }, .Some(who.now_unix)) }
-                return .Ok(ComponentDone { text: "${i.name} is paused" })
-            } }
-            .Err("Unknown component")
+        "ended" => {
+            // The page names the project, and never "the one on screen"
+            if req.project_id != pid { return .Err("Unknown project") }
+            components_ended(mut o, pid, who.now_unix)
+            .Ok(ComponentDone { text: "The components of this project are paused" })
         }
         "start" => {
-            for i in component_infos(o) { if !req.hash.is_empty() && i.hash == req.hash { return start_component(mut o, i.name, i.hash, who) } }
+            // Only what is here: the page knows the version by its hash
+            for i in component_infos(o) { if !req.hash.is_empty() && i.hash == req.hash { return start_component(mut o, pid, i.name, i.hash, who) } }
             let c = find_component(o.components, pid, req.name) ?? return .Err("Unknown component")
-            start_component(mut o, c.name, component_info(c.project_id, c).hash, who)
+            start_component(mut o, pid, c.name, component_info(c.project_id, c).hash, who)
         }
         "take_out" => {
             let titles = match take_out(mut o, if req.shared { "" } else { pid }, req.name) { .Ok(list) => list, .Err(why) => return .Err(why) }

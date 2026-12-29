@@ -373,39 +373,79 @@ fn hash_of(o: Orchestrator, name: str) -> str {
     ""
 }
 
-fn state_of(o: Orchestrator, name: str) -> str { component_paused(o, hash_of(o, name)) }
+fn waits(o: Orchestrator, name: str) -> bool {
+    let here = orchestrator_active_profile(o).id
+    for i in component_infos(o) { if i.name == name { return i.paused_in.any { x => x == here } } }
+    false
+}
 
-test "a component that stopped FLESH waits for a start, which an agent can give, but not in a loop" {
+fn ended_at(mut o: Orchestrator, at: u64) -> bool needs { std.sys.Fs, AgentRunner } {
+    orchestrator_component_request(mut o, ComponentReq { action: "ended", project_id: orchestrator_active_profile(o).id }, [], ComponentCaller { now_unix: at }).is_ok()
+}
+
+fn start_at(mut o: Orchestrator, name: str, at: u64, agent: bool) -> Result<ComponentDone, str> needs { std.sys.Fs, AgentRunner } {
+    orchestrator_component_request(mut o, ask_for("start", name), [], ComponentCaller { full: true, agent, now_unix: at })
+}
+
+test "after an end without a goodbye all components of the project wait, and start one at a time" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        std.sys.Fs.make_dir_all("/work/beta")?
+        let o = orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me")
+        assert ask_components(mut o, save_req("bad")).is_ok() && ask_components(mut o, ComponentReq { action: "save", name: "good", description: "Test", height: 90, script: "$TEST_SCRIPT//good" }).is_ok()
+        assert !waits(o, "bad") && !(orchestrator_component_request(mut o, ComponentReq { action: "ended", project_id: "nope" }, [], ComponentCaller { now_unix: 9_000 }).is_ok())
+        // Two pages that report the same end count once
+        assert ended_at(mut o, 10_000) && ended_at(mut o, 10_003) && o.component_pauses[0].ends.len() == 1
+        assert waits(o, "bad") && waits(o, "good")
+        // Only there, and still after the daemon starts again
+        assert o.component_pauses.len() == 1
+        assert waits(orchestrator_new_with_home(["/work/alpha", "/work/beta"], "/home/me"), "bad")
+        // One at a time, for everyone
+        assert start_at(mut o, "good", 10_010, true).is_ok() && !waits(o, "good") && waits(o, "bad")
+        assert refused(start_at(mut o, "bad", 10_020, false), "in 10 seconds") && refused(start_at(mut o, "bad", 10_020, true), "in 10 seconds")
+        assert start_at(mut o, "bad", 10_031, false).is_ok() && !waits(o, "bad")
+        // Code that is new runs, as long as it does not keep happening
+        let next = ComponentReq { action: "save", name: "other", description: "Test", height: 90, script: "$TEST_SCRIPT//3" }
+        assert said(orchestrator_component_request(mut o, next, [], ComponentCaller { agent: true, now_unix: 10_040 }), "Saved") && !waits(o, "other")
+        assert ended_at(mut o, 10_100) && waits(o, "bad") && waits(o, "good") && waits(o, "other")
+    }
+}
+
+test "while FLESH keeps stopping, new code waits too, and only the user can start something" {
     provide { std.sys.MemFs, AgentRunner.Stub } {
         std.sys.Fs.make_dir_all("/work/alpha")?
         let o = orchestrator_new_with_home(["/work/alpha"], "/home/me")
-        assert ask_components(mut o, save_req("bad")).is_ok() && ask_components(mut o, ComponentReq { action: "save", name: "good", description: "Test", height: 90, script: "$TEST_SCRIPT//good" }).is_ok()
-        // The same code under another name is the same risk
-        assert ask_components(mut o, save_req("twin")).is_ok()
+        assert ask_components(mut o, save_req("bad")).is_ok()
+        for at in [10_000u64, 10_100u64, 10_200u64] { assert ended_at(mut o, at) }
+        // Another name and one more space are no way around it
+        let sly = ComponentReq { action: "save", name: "nice", description: "Test", height: 90, script: "$TEST_SCRIPT " }
+        assert said(orchestrator_component_request(mut o, sly, [], ComponentCaller { agent: true, now_unix: 10_300 }), "paused") && waits(o, "nice")
+        // Neither is full access
+        assert refused(start_at(mut o, "nice", 10_300, true), "3 times within an hour") && waits(o, "nice")
+        assert start_at(mut o, "nice", 10_300, false).is_ok() && !waits(o, "nice")
+        let here = orchestrator_active_profile(o).id
+        assert !component_waits(mut o, here, hash_of(o, "nice"), 10_310)
+        // Whatever else turns up is stopped when a page asks for its code
+        assert component_waits(mut o, here, "from-a-template", 10_310) && !component_waits(mut o, "elsewhere", "from-a-template", 10_310)
+        // Nobody has to come for that to end
+        assert start_at(mut o, "bad", 13_650, true).is_ok() && !component_waits(mut o, here, "newer", 13_650)
+    }
+}
+
+test "nothing pushes a pause out" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        let o = orchestrator_new_with_home(["/work/alpha"], "/home/me")
+        assert ask_components(mut o, save_req("bad")).is_ok()
         let bad = hash_of(o, "bad")
-        let stop = ComponentReq { action: "pause", name: "bad", hash: bad.clone(), why: "drawing" }
-        assert ask_components(mut o, ComponentReq { action: "pause", hash: "nope" }).is_err()
-        assert ask_as_agent(mut o, stop, 10_000).is_ok() && ask_as_agent(mut o, stop, 10_001).is_ok()
-        assert state_of(o, "bad") == "drawing" && state_of(o, "twin") == "drawing" && state_of(o, "good").is_empty() && o.component_stops[0].at.len() == 1
-        // It stays so after the daemon starts again
-        let o2 = orchestrator_new_with_home(["/work/alpha"], "/home/me")
-        assert state_of(o2, "bad") == "drawing"
-        for at in [10_100u64, 10_200u64] {
-            assert ask_as_agent(mut o, ask_for("start", "bad"), at).is_ok() && state_of(o, "bad").is_empty()
-            assert ask_as_agent(mut o, stop, at + 50u64).is_ok()
+        for at in [10_000u64, 10_100u64, 10_200u64] { assert ended_at(mut o, at) }
+        for i in 0u64..150u64 {
+            let r = ComponentReq { action: "save", name: "pad", description: "Test", height: 90, script: "$TEST_SCRIPT//$i" }
+            assert orchestrator_component_request(mut o, r, [], ComponentCaller { agent: true, now_unix: 10_300u64 + i }).is_ok()
         }
-        assert refused(ask_as_agent(mut o, ask_for("start", "bad"), 10_300), "3 times within an hour") && !state_of(o, "bad").is_empty()
-        // Full access is no way around it either
-        let trusted = orchestrator_component_request(mut o, ask_for("start", "bad"), [], ComponentCaller { full: true, agent: true, now_unix: 10_300 })
-        assert trusted.is_err() && !state_of(o, "bad").is_empty()
-        // New code does not get around it, but time does, and the user always can
-        assert said(ask_as_agent(mut o, ComponentReq { action: "save", name: "bad", height: 90, script: "$TEST_SCRIPT//2" }, 10_310), "paused")
-        assert state_of(o, "bad") == "again" && refused(ask_as_agent(mut o, ask_for("start", "bad"), 10_320), "within an hour")
-        assert ask_components(mut o, ComponentReq { action: "start", hash: hash_of(o, "bad") }).is_ok() && state_of(o, "bad").is_empty()
-        // What is no longer here cannot be paused
-        assert ask_components(mut o, ask_for("delete", "twin")).is_ok() && ask_as_agent(mut o, stop, 10_400).is_err()
-        let next = ComponentReq { action: "pause", hash: hash_of(o, "bad"), why: "x" }
-        assert ask_as_agent(mut o, next, 10_400).is_ok() && state_of(o, "bad") == "running"
-        assert ask_as_agent(mut o, ask_for("start", "bad"), 20_000).is_ok()
+        // Also not taking it away and writing it again
+        assert ask_components(mut o, ask_for("delete", "bad")).is_ok() && ask_components(mut o, save_req("bad")).is_ok()
+        assert hash_of(o, "bad") == bad && waits(o, "bad") && waits(orchestrator_new_with_home(["/work/alpha"], "/home/me"), "bad")
+        assert component_waits(mut o, orchestrator_active_profile(o).id, bad, 99_999)
     }
 }

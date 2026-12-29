@@ -9,11 +9,16 @@ const ROUTE_MESH_COMPONENT: u32 = 115
 const COMPONENT_GUIDE: str = r#"Draw with one call: flesh.render(({ inputs, live, theme, state }) => html`<h2>${inputs.title}</h2><button data-press>Go</button>`). html escapes every ${value}; a list of html`...` parts may be a value.
 FLESH draws again when an input, the live data or the theme changes. flesh.on('filter', (value, ctx) => { ctx.state.q = value }) gets clicks and input from elements with data-on="filter". flesh.update() draws again by itself, for example from setInterval.
 data-press on an element runs the action that the workspace placed on the component, as a Button does. The component cannot choose or change that action.
-Allowed: HTML and inline SVG without scripts, links, forms, frames, on* attributes and outside addresses. Images only as <img src="data:..."> with png, jpeg, gif or webp, not from CSS. Fields: text, number, range, checkbox, radio, search and textarea; no lists to choose from, dates or colours: use buttons with data-on. There is no network, storage or access to the page, so data comes in through inputs and live. The code has no fetch, typed arrays or canvas.
-Limits of one drawing: 100 KB, 2000 elements and texts, 16 levels. Grid and flex work in the first 6 levels inside #root; further in every element has its usual display, so hide things there with the hidden attribute. There is no filter, blur, mask, blend mode, columns, pattern or clipPath. Style sheet: at most 40 times ~, :has() or :nth-child(... of ...) together. A component that draws too much or too slowly is stopped and says why on its card.
-FLESH pauses a component when the page or the app ended while it ran. Its entry in components.list then has "paused" with the reason: read the code, fix it with components.save, or start it with components.start. After three pauses in an hour only the user can start it, also when its code changed.
+Only what is listed here works; everything else is left out without a message, so look at the result.
+Elements: text and layout tags, lists, tables, button, img, progress, meter, label, input (text number range checkbox radio search), textarea, and SVG with svg g path rect circle ellipse line polyline polygon text tspan defs linearGradient radialGradient stop. No links, forms, select, details, scripts, on* attributes, dashed SVG lines, pathLength, or a table in a table. Draw rings and arcs as paths. Images: <img src="data:image/png;base64,..."> or jpeg (not progressive), 1 million pixels together.
+CSS properties: display (block inline inline-block flex inline-flex grid inline-grid none), sizes, margin, padding, gap, flex and grid placement, position (relative absolute) with offsets, z-index, overflow (hidden visible; the card itself scrolls), color, background (colours and linear-, radial-, conic-gradient), border, border-radius, outline, box-shadow (always without blur), opacity, visibility, font and text properties, list-style, cursor, fill, stroke, transform (translate scale rotate), transition, animation. Lengths up to 2000px; calc() with + and -, min(), max(), clamp(); grids up to 24 columns; repeat(auto-fit, minmax(80px, 1fr)) works.
+CSS rules: tags, .class, #id, [data-x="y"], descendants, > and +, :hover :active :focus :first-child :last-child :nth-child() :not(.x) :disabled :empty. Rules with :hover, :active, :focus or :checked may change colours, opacity, transform, outline and box-shadow, not the layout. @media with widths and heights, and @keyframes. No ::before, ::after, nested rules, own variables, url(), or fonts other than the three below; write a computed size into style="width:40%".
+Motion: only transform, opacity and colours can move, in at most 40 elements. Let a bar grow with transform: scaleX().
+Limits of one drawing: 100 KB, 1200 elements and texts, 20,000 characters, 12 levels (flex and grid in the first 6), and not many large things on top of each other. A component that goes over them is stopped and says why on its card.
+There is no network, storage or access to the page, so data comes in through inputs and live. The code has no fetch, typed arrays or canvas.
+When FLESH stopped unexpectedly while components were running, all components of that project wait: "paused_in" of an entry in components.list then names the project. Start them one at a time with components.start, and wait 20 seconds in between. After three times within an hour, new code waits too and agents have to wait until the hour is over; the user can always start one.
 live is what a Live card shows: {headline, tone, note, text, rows:[{label, value, percent, tone}], error, waiting}, or null.
-Colours: var(--fg) var(--muted) var(--dim) var(--bg) var(--card) var(--raised) var(--line) var(--accent) var(--good) var(--warn) var(--bad). Fonts: var(--font) var(--mono). theme is {mode, style}. It sits in a card with 16px padding (#root); the placement sets the height.
+Colours: var(--fg) var(--muted) var(--dim) var(--bg) var(--card) var(--raised) var(--line) var(--accent) var(--good) var(--warn) var(--bad). Fonts: var(--font) var(--display) var(--mono). theme is {mode, style}. It sits in a card with 16px padding (#root); the placement sets the height.
 Place it with {"id":"x","component":"Custom","props":{"name":"NAME","inputs":{"title":"Hi","done":{"path":"/done"}},"live":{"source":"command","command":"./x.sh","every":60}},"height":220,"text":"Shown where the component cannot run","action":{"name":"..."}}."#
 
 /// For the page and `components.list`: what the snapshot does not say.
@@ -33,7 +38,8 @@ struct ComponentCode {
     hash: str = ""
     script: str = ""
     style: str = ""
-    paused: str = ""
+    /// It waits for a start in the project that asks
+    paused: bool = false
 }
 
 @derive(std.Json)
@@ -90,17 +96,19 @@ fn component_list(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrato
 }
 
 fn component_read(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
-    req: http.Request, rid: u32) -> http.Response needs { std.sys.Fs, Store } {
+    wakeup: std.sync.Sink<u64>, req: http.Request, rid: u32) -> http.Response needs { std.sys.Fs, Store, flesh.mesh.Crypto } {
     if rid==ROUTE_COMPONENTS { return json_ok(component_list(state,mesh)) }
     let a = query_args(req)
-    let (owner,name) = (arg(a,"owner"),arg(a,"name"))
-    std.sync.Shared.with_mutex(state,{ o => match flesh.agents.component_code(o,owner,name) {
-        .Some(c) => {
-            let hash = flesh.agents.component_info(owner,c).hash
-            json_ok(ComponentCode { paused: flesh.agents.component_paused(o,hash), hash, owner, name, script: c.script, style: c.style })
-        }
-        .None => db_response(db_error(404,"unknown component"))
-    } })
+    let (owner,name,project,now) = (arg(a,"owner"),arg(a,"name"),arg(a,"project"),flesh.mesh.Crypto.now_unix_sec())
+    let (found,news) = std.sync.Shared.with_mutex(state,{ mut o =>
+        let c = flesh.agents.component_code(o,owner,name) ?? return (Option<ComponentCode>.None,false)
+        let hash = flesh.agents.component_info(owner,c).hash
+        let before = o.component_pauses.clone()
+        let paused = flesh.agents.component_waits(mut o,project,hash,now)
+        (.Some(ComponentCode { paused, hash, owner: owner.clone(), name: name.clone(), script: c.script, style: c.style }),before!=o.component_pauses)
+    })
+    if news { component_event(wakeup) }
+    if found is .Some(code) { json_ok(code) } else { db_response(db_error(404,"unknown component")) }
 }
 
 /// Why a paired machine kept what it has.
@@ -179,7 +187,15 @@ fn component_tool(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrato
     let name = arg(args,"name")
     if action=="components.list" {
         let all = component_list(state,mesh)
-        return .Ok("{\"components\":${std.json.encode(all.components)},\"uses\":${std.json.encode(all.uses)},\"removed\":${std.json.encode(all.removed)},\"how_to_write_one\":${std.json.encode(COMPONENT_GUIDE)}}")
+        // Other projects are not its business
+        let here = std.sync.Shared.with_mutex(state,{ o => if flesh.agents.project_index(o,project) is .Some(i) && i<o.projects.len() { o.projects[i].id.clone() } else { "" } })
+        let mine: Vec<flesh.agents.ComponentInfo> = []
+        for c in all.components {
+            let one = c.clone()
+            one.paused_in = one.paused_in.filter { x => x==here }
+            mine.push(one)
+        }
+        return .Ok("{\"components\":${std.json.encode(mine)},\"uses\":${std.json.encode(all.uses)},\"removed\":${std.json.encode(all.removed)},\"how_to_write_one\":${std.json.encode(COMPONENT_GUIDE)}}")
     }
     if action=="components.read" {
         return std.sync.Shared.with_mutex(state,{ o =>
