@@ -349,6 +349,8 @@ pub struct FleshState {
     pub rad_surf_id: str = ""
     pub rad_comp_id: str = ""
     pub rad_queue_id: u64 = 0
+    /// The agent whose queue holds that message; empty for the chat
+    pub rad_sub_id: str = ""
     pub radial_px: i64 = 0
     pub radial_py: i64 = 0
     pub radial_slice: i64 = -1
@@ -3707,9 +3709,14 @@ fn active_radial_slices(s: FleshState) -> Vec<RadialSlice> {
             return radial_element_slices(pref == "locked", pref == "liked")
         }
         if s.rad_kind == "queue" {
-            let is_sel = queue_selection_order(s.selected_queue_ids, s.rad_queue_id) > 0u64
-            let mine = s.orch.message_queue.any { m => m.id == s.rad_queue_id && queue_may_edit(s, m.typed_by) }
-            return radial_queue_slices(is_sel, s.orch.queue_paused, mine)
+            let of_agent = !s.rad_sub_id.is_empty()
+            let is_sel = queue_selection_order(if of_agent { s.selected_sub_queue_ids.clone() } else { s.selected_queue_ids.clone() }, s.rad_queue_id) > 0u64
+            let mine = if of_agent {
+                s.orch.subagents.any { a => a.id == s.rad_sub_id && a.message_queue.any { m => m.id == s.rad_queue_id && queue_may_edit(s, m.typed_by) } }
+            } else {
+                s.orch.message_queue.any { m => m.id == s.rad_queue_id && queue_may_edit(s, m.typed_by) }
+            }
+            return radial_queue_slices(is_sel, s.orch.queue_paused, mine, of_agent)
         }
         if s.rad_kind == "chat" {
             let has_goal = flesh.agents.orchestrator_active_goal(s.orch).is_some()
@@ -4966,6 +4973,8 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                     for sqi in 0..ag.message_queue.len() {
                                                         let sm = ag.message_queue[sqi].clone()
                                                         let smid = sm.id
+                                                        let menu_row = QueueRow { id: smid, place: sqi + 1u64, agent: ag_id_q.clone() }
+                                                        let wheel_chat = chat_wheel_active(s)
                                                         let sel_ord = queue_selection_order(s.selected_sub_queue_ids, smid)
                                                         let is_sel = sel_ord > 0u64
                                                         let is_sdrag = s.drag_sub_queue_id == smid && smid != 0u64
@@ -4991,9 +5000,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                                     v.text("sq_txt", cut_line_text(flesh.agents.strip_msg_sender_prefix(sm.body)), muted_st)
                                                                 }
                                                                 let dragging_sq = s.drag_sub_queue_id != 0u64
-                                                                let wheel_chat = chat_wheel_active(s)
                                                                 v.on_input({ move ev =>
                                                                     match ev.kind {
+                                                                        ui.InputKind.Down { button: ui.Button.Right, .. } => ui.Reply.Send(queue_menu(menu_row, ev))
                                                                         ui.InputKind.Wheel { dy, .. } => chat_wheel_reply(wheel_chat, dy)
                                                                         ui.InputKind.Down { button: ui.Button.Left, .. } => {
                                                                             ui.Reply.Send(Msg.SubQueueDragStart { id: smid, y: (ev.rect.y + ev.y).to_i64() })
@@ -5010,12 +5019,19 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                             }
                                                             v.row("sq_r", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
                                                                 if queue_may_edit(s, sm.typed_by) && s.queue_edit.id != smid {
-                                                                    flesh_icon_button(mut v, th, "sq_ed1_${sqi}", "edit", "Edit queued message", false, "ghost", 26.0, Msg.QueueEditStart { id: smid, target: ag_id_q.clone() })
+                                                                    queue_icon_button(mut v, th, "sq_ed1_${sqi}", "edit", "Edit queued message", menu_row, Msg.QueueEditStart { id: smid, target: ag_id_q.clone() })
                                                                 }
-                                                                flesh_icon_button(mut v, th, "sq_fs1_${sqi}", "send", "Steer now", false, "ghost", 26.0, Msg.SubQueueForceSend { target: ag_id_q.clone(), ids: [smid] })
-                                                                flesh_icon_button(mut v, th, "sq_rm1_${sqi}", "close", "Cancel queued message", false, "ghost", 26.0, Msg.SubQueueCancel { target: ag_id_q.clone(), ids: [smid] })
+                                                                queue_icon_button(mut v, th, "sq_fs1_${sqi}", "send", "Steer now", menu_row, Msg.SubQueueForceSend { target: ag_id_q.clone(), ids: [smid] })
+                                                                queue_icon_button(mut v, th, "sq_rm1_${sqi}", "close", "Cancel queued message", menu_row, Msg.SubQueueCancel { target: ag_id_q.clone(), ids: [smid] })
                                                             }
                                                         }
+                                                        v.on_input({ move ev =>
+                                                            match ev.kind {
+                                                                ui.InputKind.Down { button: ui.Button.Right, .. } => ui.Reply.Send(queue_menu(menu_row, ev))
+                                                                ui.InputKind.Wheel { dy, .. } => chat_wheel_reply(wheel_chat, dy)
+                                                                _ => ui.Reply.Pass
+                                                            }
+                                                        })
                                                     }
                                                     if !s.selected_sub_queue_ids.is_empty() {
                                                         let sel_n = s.selected_sub_queue_ids.len()
@@ -5033,6 +5049,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                         }
                                                     }
                                                 }
+                                                // Beside and between the rows a right-click opens nothing
+                                                let wheel_card = chat_wheel_active(s)
+                                                v.on_input({ move ev => queue_edge_input(ev, wheel_card) })
                                             }
                                             flesh_card(mut v, th, "sub_log_card", "Agent Transcript (${ag.logs.len()})", "Sending a message below routes directly to @${ag.handle} and auto-unarchives if archived") { mut v =>
                                                 flesh_render_chat_stream_ex(mut v, th, "sl_md", ag.logs.clone(), sub_w, s.expanded_agent_msgs.clone())
@@ -5195,9 +5214,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 }
 
                 // Floating bottom composer & popups layered ON TOP of full-height canvas & DOM embeds (`overlay: true`)
-                let footer_pad = if is_mobile { ui.Insets.xy(10.0, 8.0) } else { ui.Insets.xy(20.0, 14.0) }
+                let footer_side = ui.Insets.xy(if is_mobile { 10.0f32 } else { 20.0f32 }, 0.0)
                 let footer_ov_st = v.style(ui.Style { overlay: true, blocks_input: false })
-                v.col("footer", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: footer_pad, gap: FOOTER_GAP, style: footer_ov_st }) { mut v =>
+                v.col("footer", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.xy(0.0, if is_mobile { 8.0f32 } else { 14.0f32 }), gap: FOOTER_GAP, style: footer_ov_st }) { mut v =>
                     // Floating "Scroll to bottom" button when scrolled up past threshold in chat views
                     let chat_max_s = if s.chat_content_h > s.chat_viewport_h { s.chat_content_h - s.chat_viewport_h } else { 0.0f32 }
                     let chat_dist_bot = if chat_max_s > s.chat_scroll_y { chat_max_s - s.chat_scroll_y } else { 0.0f32 }
@@ -5218,8 +5237,10 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     }
                     v.surface("footer_top", FOOTER_TOP_SLOT, .Fixed(1.0), .Fixed(1.0))
                     // Pending Human-in-the-Loop prompts (Secret Vault, Plan Mode Questionnaires, Async Questions)
-                    if show_prompts {
-                        draw_user_prompts_tray(s, mut v, th, is_mobile, prompts_h)
+                    if show_prompts && has_pending_prompt {
+                        v.row("prompts_wrap", ui.Box { w: .Fill, h: .Hug, pad: footer_side }) { mut v =>
+                            draw_user_prompts_tray(s, mut v, th, is_mobile, prompts_h)
+                        }
                     }
 
                     // Unified Floating Live Activity Pill + Queued Follow-ups tray above the composer:
@@ -5228,7 +5249,10 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     //   clicking expands into Raw Chat.
                     let is_dying = s.active_die_t > 0.001f32 && s.active_die_t < 1.0f32
                     let has_live_act = !is_chat_viewport && (s.orch.is_running || !s.orch.live_activities.is_empty() || !s.orch.live_stream_text.trim().is_empty())
-                    if !hide_trays && (s.orch.is_running || is_dying || has_live_act || !s.orch.message_queue.is_empty()) {
+                    let show_tray = !hide_trays && (s.orch.is_running || is_dying || has_live_act || !s.orch.message_queue.is_empty())
+                    // From the tray to the composer, with the gaps between them and the space beside them
+                    let lower = v.open_col("footer_lower", ui.Box { w: .Fill, h: .Hug, pad: footer_side, gap: FOOTER_GAP })
+                    if show_tray {
                         let die_fade = if is_dying {
                             let d = 1.0f32 - s.active_die_t
                             d * d
@@ -5361,6 +5385,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                 for qi in 0..s.orch.message_queue.len() {
                                     let qm = s.orch.message_queue[qi].clone()
                                     let qid = qm.id
+                                    let menu_row = QueueRow { id: qid, place: qi + 1u64 }
                                     let sel_ord = queue_selection_order(s.selected_queue_ids, qid)
                                     let is_qsel = sel_ord > 0u64
                                     let is_qdrag = s.drag_queue_id == qid && qid != 0u64
@@ -5393,19 +5418,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                             let dragging_q = s.drag_queue_id != 0u64
                                             v.on_input({ move ev =>
                                                 match ev.kind {
-                                                    ui.InputKind.Down { button: ui.Button.Right, .. } => {
-                                                        ui.Reply.Send(Msg.OpenRadialMenu {
-                                                            kind: "queue"
-                                                            title: "Queue #${qi + 1}"
-                                                            x: (ev.rect.x + ev.x).to_i64()
-                                                            y: (ev.rect.y + ev.y).to_i64()
-                                                            proj_idx: s.orch.active_idx
-                                                            sub_id: ""
-                                                            surf_id: ""
-                                                            comp_id: ""
-                                                            queue_id: qid
-                                                        })
-                                                    }
+                                                    ui.InputKind.Down { button: ui.Button.Right, .. } => ui.Reply.Send(queue_menu(menu_row, ev))
                                                     ui.InputKind.Down { button: ui.Button.Left, .. } => {
                                                         ui.Reply.Send(Msg.QueueDragStart {
                                                             id: qid
@@ -5432,12 +5445,20 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                         }
                                         v.row("qi_r", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
                                             if queue_may_edit(s, qm.typed_by) && !is_qedit {
-                                                flesh_icon_button(mut v, th, "q_edit_${qi}", "edit", "Edit queued message", false, "ghost", 26.0, Msg.QueueEditStart { id: qm.id, target: "" })
+                                                queue_icon_button(mut v, th, "q_edit_${qi}", "edit", "Edit queued message", menu_row, Msg.QueueEditStart { id: qm.id, target: "" })
                                             }
-                                            flesh_icon_button(mut v, th, "q_prom_${qi}", "send", "Steer now", false, "ghost", 26.0, Msg.QueuePromote(qm.id))
-                                            flesh_icon_button(mut v, th, "q_del_${qi}", "close", "Remove queued message", false, "ghost", 26.0, Msg.QueueRemove(qm.id))
+                                            queue_icon_button(mut v, th, "q_prom_${qi}", "send", "Steer now", menu_row, Msg.QueuePromote(qm.id))
+                                            queue_icon_button(mut v, th, "q_del_${qi}", "close", "Remove queued message", menu_row, Msg.QueueRemove(qm.id))
                                         }
                                     }
+                                    // The rest of the row. A press goes to the nearest handler only.
+                                    v.on_input({ move ev =>
+                                        match ev.kind {
+                                            ui.InputKind.Down { button: ui.Button.Right, .. } => ui.Reply.Send(queue_menu(menu_row, ev))
+                                            ui.InputKind.Down { .. } => ui.Reply.Take
+                                            _ => ui.Reply.Pass
+                                        }
+                                    })
                                 }
                                 v.end(move q_rows)
                             }
@@ -5833,6 +5854,11 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             _ => ui.Reply.Take
                         }
                     })
+                    v.end(move lower)
+                    if show_tray {
+                        let wheel_chat = chat_wheel_active(s)
+                        v.on_input({ move ev => queue_edge_input(ev, wheel_chat) })
+                    }
                 }
                 }
             }
@@ -6161,6 +6187,15 @@ fn chat_wheel_reply(active: bool, dy: f32) -> ui.Reply<Msg> {
         ui.Reply.Send(Msg.ChatScrollWheel(dy))
     } else {
         ui.Reply.Pass
+    }
+}
+
+/// Around the rows of a queue: a right-click there opens no menu.
+fn queue_edge_input(ev: ui.InputEvent, wheel_chat: bool) -> ui.Reply<Msg> {
+    match ev.kind {
+        ui.InputKind.Down { button: ui.Button.Right, .. } => ui.Reply.Take
+        ui.InputKind.Wheel { dy, .. } => chat_wheel_reply(wheel_chat, dy)
+        _ => ui.Reply.Pass
     }
 }
 
@@ -8554,7 +8589,6 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         }
         Msg.OpenRadialMenu { kind, title, x, y, proj_idx, sub_id, surf_id, comp_id, queue_id } => {
             let _ = proj_idx
-            let _ = sub_id
             s.ctx_menu_open = false
             s.sub_ctx_open = false
             s.rad_open = true
@@ -8565,6 +8599,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.rad_surf_id = surf_id
             s.rad_comp_id = comp_id
             s.rad_queue_id = queue_id
+            s.rad_sub_id = sub_id
             s.radial_px = x
             s.radial_py = y
             s.radial_slice = -1i64

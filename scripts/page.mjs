@@ -24,6 +24,8 @@ export function boxes({ quads, count, clips }) {
 /** The first control with this text, or whose text matches this pattern. */
 export const control = (frame, name) => frame.controls.find(c => name instanceof RegExp ? name.test(c.name || c.value) : c.name === name || c.value === name)
 
+const RIGHT = 1 << 16 // the right button in an event's modifiers
+
 /** Opens FLESH without a browser: sends it events and data, and returns what it draws. */
 export async function openPage(wasm, width, height) {
   globalThis.window = globalThis.window ?? {}
@@ -63,6 +65,20 @@ export async function openPage(wasm, width, height) {
     },
     /** One event in window points, and the frame it leads to. */
     event: (kind, mods, ...at) => ui.step(now += 16, kind, mods, ...at.map(v => Math.round(v * 16))),
+    /** Reads what an export writes into a buffer. */
+    read(name) {
+      const cap = 65536, ptr = e.blood_alloc(cap, 16) >>> 0, n = e[name](handle, ptr, cap) >>> 0
+      const got = new TextDecoder().decode(new Uint8Array(e.memory.buffer, ptr, n))
+      e.blood_free(ptr, cap)
+      return got
+    },
+    /** Presses the right button, picks `action` from the menu that opens or nothing, and returns the menu or null. */
+    menuAt(x, y, action = '') {
+      page.event(EV.move, 0, x, y); page.event(EV.down, RIGHT, x, y)
+      const menu = JSON.parse(page.read('flesh_get_radial_state') || 'null')
+      page.send('flesh_radial_commit', action); page.event(EV.up, RIGHT, x, y)
+      return menu
+    },
     close: () => ui.close(),
   }
   ui.step(0, EV.resize, 0, width * 16, height * 16)

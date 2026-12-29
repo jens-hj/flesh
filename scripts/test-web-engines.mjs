@@ -121,7 +121,7 @@ class Element extends Node {
   getContext() {
     const log = this.painted ??= []
     return new Proxy({}, {
-      get: (t, k) => (k in t ? t[k] : k === 'measureText' ? s => ({ width: s.length * 8 }) : (...a) => { log.push([k, ...a]) }),
+      get: (t, k) => (k in t ? t[k] : k === 'measureText' ? s => ({ width: s.length * 8 }) : /^create\w+Gradient$/.test(k) ? () => ({ addColorStop() {} }) : (...a) => { log.push([k, ...a]) }),
       set: (t, k, v) => { t[k] = v; return true },
     })
   }
@@ -1438,4 +1438,32 @@ test('feedback: names the app and browser', async () => {
   assert.equal(describeClient(win(safari)), 'browser, Safari 18, on iPhone, 390×800')
   assert.equal(describeClient(win('Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0')), 'browser, Firefox 140, on Linux, 390×800')
   assert.equal(describeClient(win('', { webkit: { messageHandlers: {} } })), 'desktop app, 390×800')
+})
+
+test('a menu that opens beside the pointer picks nothing until the pointer moves', async () => {
+  const win = globalThis.window, memory = new WebAssembly.Memory({ initial: 1 })
+  const slices = ['Steer now', 'Edit', 'Select', 'Remove'].map(label => ({ label, action: label, danger: false, icon: 'edit', confirm: false, subs: [] }))
+  const state = new TextEncoder().encode(JSON.stringify({ open: true, title: 'Queue #2', cx: 1257, cy: 400, px: 1257, py: 400, slices }))
+  const read = (_, ptr) => { new Uint8Array(memory.buffer, ptr).set(state); return state.length }
+  globalThis.window = {
+    innerWidth: 1300, innerHeight: 860, addEventListener() {}, removeEventListener() {},
+    __fleshWasm: { handle: 1, exports: { memory, blood_alloc: () => 16, blood_free() {}, flesh_get_radial_state: read, flesh_is_radial_open: () => 1 } },
+  }
+  try {
+    const { createRadialOverlay } = await import(new URL('radial_overlay.js', DIR))
+    const surface = new Element('canvas')
+    const pick = (...moves) => {
+      const menu = createRadialOverlay(surface)
+      menu.sync()
+      assert.ok(menu.isOpen())
+      for (const at of moves) menu.onMove(...at)
+      const got = menu.commit(...(moves.at(-1) ?? [1257, 400]))
+      menu.destroy()
+      return got
+    }
+    assert.equal(pick(), '')
+    assert.equal(pick([1260, 402]), '')
+    assert.equal(pick([1267, 400]), 'Edit')
+    assert.equal(pick([1267, 400], [1257, 400]), 'Edit')
+  } finally { globalThis.window = win; frames.length = 0 }
 })
