@@ -213,6 +213,25 @@ for (const [w, h] of [[1300, 860], [400, 820]]) for (const goes of [true, false]
   say(page.draw().runs.filter(r => r.text.includes('OpenAI refused this task')).length >= 1, `${what}: its page does not say why`)
   page.close()
 }
+// A resting goal uses the same words on the goal and the team line.
+for (const w of [400, 1300]) {
+  const page = await openPage(wasm, w, 860)
+  const label = 'Waiting for @elm and @ash'
+  const waiting = { label, since: 1000, provider: 'claude', model: '', ceiling: 'plan' }
+  page.send('flesh_apply_snapshot', snap({ goals: [{ project_id: 'alpha', text: 'Release', iteration: 2, active: true, status: 'pursuing', waiting }],
+    subagents: [agent('elm', 'running'), agent('ash', 'idle', waits)] }))
+  page.send('flesh_apply_threads', { threads: [thread('main/alpha')] })
+  page.send('flesh_radial_commit', 'glob_raw')
+  const frame = page.draw()
+  const at = control(frame, label + ', show who')?.rect
+  const lines = frame.runs.filter(r => r.text === label)
+  const clear = control(frame, /^Clear( goal)?$/)?.rect
+  say(clear && lines.some(r => !r.cut && Math.abs(r.y - clear[1]) < 22), `${w}: waiting goal above the composer`)
+  say(at && lines.some(r => r.y >= at[1] && r.y <= at[1] + at[3]), `${w}: waiting team line`)
+  say(!names(page).some(t => /Try again|Go on|Waiting for you/.test(t)), `${w}: a resting goal needs no intervention`)
+  page.close()
+}
+
 // A goal that an error stopped says so and starts again; before and after it is pursued
 for (const [w, h] of [[1300, 860], [400, 820], [267, 547]]) {
   const page = await openPage(wasm, w, h), what = `a goal, ${w} px`, texts = () => page.draw().runs.filter(r => !r.cut).map(r => r.text)
