@@ -1,0 +1,102 @@
+namespace flesh.desktop
+
+priv fn chat_draw(c: flesh.ui.RemoteClientState, mut v: ui.View<flesh.ui.Msg>) {
+    flesh.ui.draw(c.state, mut v)
+}
+
+priv fn chat_on(mut c: flesh.ui.RemoteClientState, move msg: flesh.ui.Msg, move cmds: ui.Cmds<flesh.ui.Msg>) -> ui.Cmds<flesh.ui.Msg> {
+    flesh.ui.remote_handle_msg(mut c, move msg, mut cmds)
+    cmds
+}
+
+priv fn chat_frame(mut w: ui.Scene<flesh.ui.Msg>, mut c: flesh.ui.RemoteClientState) {
+    let sh = ui.FakeShell {}
+    for _i in 0..5u64 {
+        w.invalidate()
+        let _ = w.step_with(c, mut sh, ui.OutlineText {}, chat_draw)
+        c.dirty = false
+        measure_chat(w, mut c)
+        if !c.dirty { return }
+    }
+    assert false
+}
+
+// AppKit sends a move to the logical hit point, then signed sixteenths of a point.
+priv fn wheel(mut w: ui.Scene<flesh.ui.Msg>, mut c: flesh.ui.RemoteClientState, delta: i32, phase: ui.ScrollPhase, momentum: ui.ScrollPhase) {
+    let .Some(vp) = w.surface(9001u32) else { assert false; return }
+    let x = vp.rect.x + vp.rect.w * 0.5f32
+    let y = vp.rect.y + vp.rect.h * 0.3f32
+    let at = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: (x * 16.0f32).to_i32(), b: (y * 16.0f32).to_i32(), t_ns: FRAME_NS }
+    let .Some(point) = at.input(0.0, 0.0) else { assert false; return }
+    w.input_with(mut c, point, chat_draw, chat_on)
+    let mods = ui.engine.pack_wheel_mods(ui.Mods {}, phase, momentum, true)
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods, a: 0, b: delta, t_ns: FRAME_NS }
+    let .Some(input) = ev.input(w.eph.pointer_x, w.eph.pointer_y) else { assert false; return }
+    w.input_with(mut c, input, chat_draw, chat_on)
+}
+
+priv fn check_chat(width: f32, streaming: bool) {
+    let s = flesh.ui.state_demo()
+    s.native_mode = true
+    s.raw_chat_mode = width >= 780.0f32
+    s.pane_layout.left = flesh.ui.PaneKind.Chat
+    s.orch.is_running = streaming
+    let logs: Vec<str> = []
+    for i in 0..100u64 { logs.push("> Example message $i") }
+    flesh.ui.chat_log_set(mut s, logs)
+    let c = flesh.ui.RemoteClientState { state: move s, outbound: [], dirty: true }
+    let w = ui.Scene.open<flesh.ui.Msg>(2048, width, 900.0)
+    w.set_pixel_scale(2.0)
+    chat_frame(mut w, mut c)
+    let start = c.state.chat_scroll_y
+    assert start > 100.0f32
+    let snapshot = flesh.agents.orchestrator_snapshot(c.state.orch)
+    let .Some(top) = w.surface(9002u32) else { assert false; return }
+    let steps: [(i32, ui.ScrollPhase, ui.ScrollPhase); 7] = [
+        (1, .Began, .None), (16, .Changed, .None), (160, .Changed, .None), (0, .Ended, .None),
+        (80, .None, .Began), (8, .None, .Changed), (0, .None, .Ended)
+    ]
+    let expected = start
+    for i in 0..7u64 {
+        let (delta, phase, momentum) = steps[i]
+        wheel(mut w, mut c, delta, phase, momentum)
+        // The native loop drains the worker after the input batch.
+        measure_chat(w, mut c)
+        if streaming {
+            snapshot.live_stream_text = "Example paragraph $i\n\n${snapshot.live_stream_text}"
+            flesh.ui.remote_apply_snapshot_value(mut c.state, snapshot)
+        }
+        expected -= delta.to_f32() / 16.0f32
+        chat_frame(mut w, mut c)
+        assert !c.state.chat_pinned_bottom
+        assert c.state.chat_scroll_y == expected
+        let .Some(moved) = w.surface(9002u32) else { assert false; return }
+        assert moved.rect.y == top.rect.y + (start - expected)
+    }
+    if streaming { assert c.state.chat_has_unread }
+
+    let cmds = ui.Cmds.new<flesh.ui.Msg>()
+    flesh.ui.remote_handle_msg(mut c, flesh.ui.Msg.ChatScrollToBottom, mut cmds)
+    assert flesh.ui.remote_tick_fx(mut c.state, 16.0f32)
+    let gliding = c.state.chat_scroll_y
+    assert gliding > expected && c.state.chat_scroll_anim
+    chat_frame(mut w, mut c)
+    wheel(mut w, mut c, 16, .Began, .None)
+    let _ = flesh.ui.remote_tick_fx(mut c.state, 16.0f32)
+    assert !c.state.chat_scroll_anim && !c.state.chat_pinned_bottom
+    assert c.state.chat_scroll_y == gliding - 1.0f32
+
+    wheel(mut w, mut c, -160000, .Changed, .None)
+    chat_frame(mut w, mut c)
+    assert c.state.chat_pinned_bottom
+    assert c.state.chat_scroll_y == c.state.chat_content_h - c.state.chat_viewport_h
+}
+
+test "native chat takes precise wheel and momentum at rest" {
+    check_chat(1440.0, false)
+}
+
+test "native chat keeps the reading position through streaming frames" {
+    check_chat(1440.0, true)
+    check_chat(720.0, true)
+}
