@@ -213,7 +213,7 @@ export function createTextSelectionOverlay(surface, afterNode, getFrame, onCiteA
   pill.type = 'button'
   pill.className = 'flesh-cite-pill'
   pill.style.display = 'none'
-  pill.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6.6 3.5H3.2C2.54 3.5 2 4.04 2 4.7V8.1C2 8.76 2.54 9.3 3.2 9.3H5.2V10.1C5.2 11.15 4.45 11.9 3.3 12.1L3.7 13.4C5.65 13 6.8 11.65 6.8 9.6V4.7C6.8 4.04 6.26 3.5 6.6 3.5ZM13.8 3.5H10.4C9.74 3.5 9.2 4.04 9.2 4.7V8.1C9.2 8.76 9.74 9.3 10.4 9.3H12.4V10.1C12.4 11.15 11.65 11.9 10.5 12.1L10.9 13.4C12.85 13 14 11.65 14 9.6V4.7C14 4.04 13.46 3.5 13.8 3.5Z" fill="currentColor"/></svg><span>Cite</span>`
+  pill.innerHTML = `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6.6 3.5H3.2C2.54 3.5 2 4.04 2 4.7V8.1C2 8.76 2.54 9.3 3.2 9.3H5.2V10.1C5.2 11.15 4.45 11.9 3.3 12.1L3.7 13.4C5.65 13 6.8 11.65 6.8 9.6V4.7C6.8 4.04 6.26 3.5 6.6 3.5ZM13.8 3.5H10.4C9.74 3.5 9.2 4.04 9.2 4.7V8.1C9.2 8.76 9.74 9.3 10.4 9.3H12.4V10.1C12.4 11.15 11.65 11.9 10.5 12.1L10.9 13.4C12.85 13 14 11.65 14 9.6V4.7C14 4.04 13.46 3.5 13.8 3.5Z" fill="currentColor"/></svg><span>Cite</span>`
 
   const mountAfter = afterNode && afterNode.parentNode === surface ? afterNode.nextSibling : null
   if (mountAfter) {
@@ -274,12 +274,11 @@ export function createTextSelectionOverlay(surface, afterNode, getFrame, onCiteA
     if (showPill && activeSel.anchorRect) {
       const sw = surface.clientWidth || 1280
       const ar = activeSel.anchorRect
-      const pillW = 74
-      const pillH = 30
+      const pillW = 74 * s, pillH = 30 * s, gap = 8 * s
       let px = (ar.x + ar.w) * s - pillW * 0.5
-      let py = ar.y * s - pillH - 8
-      if (py < 8) py = (ar.y + ar.h) * s + 8
-      px = Math.max(8, Math.min(sw - pillW - 8, px))
+      let py = ar.y * s - pillH - gap
+      if (py < gap) py = (ar.y + ar.h) * s + gap
+      px = Math.max(gap, Math.min(sw - pillW - gap, px))
       pill.style.transform = `translate3d(${Math.round(px)}px,${Math.round(py)}px,0)`
       pill.style.display = 'inline-flex'
     } else {
