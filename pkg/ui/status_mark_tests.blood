@@ -1,0 +1,102 @@
+namespace flesh.ui
+
+fn mark_state(threads: Vec<ThreadSummary>) -> FleshState {
+    let s = state_demo()
+    s.threads = threads.clone()
+    let pid = s.orch.projects[s.orch.active_idx].id.clone()
+    for t in mut s.threads { t.project_id = pid.clone() }
+    s
+}
+
+test "every thread status has its own mark" {
+    assert status_mark_for("running") == .Running
+    assert status_mark_for("waiting") == .Waiting
+    assert status_mark_for("failed") == .Failed
+    assert status_mark_for("idle") == .Idle
+    assert status_mark_for("queued") == .Idle
+    assert status_mark_for("archived") == .Settled
+    assert status_mark_for("idle", true) == .Unread
+    assert status_mark_for("idle", true, true) == .Unread
+    assert status_mark_for("idle", false, true) == .Settled
+    // Work and questions show even in a settled thread; settling clears a failure
+    assert status_mark_for("running", true, true) == .Running
+    assert status_mark_for("waiting", true, true) == .Waiting
+    assert status_mark_for("failed", true) == .Failed
+    assert status_mark_for("failed", false, true) == .Settled
+    assert status_mark_label(.Running) == "Running"
+    assert status_mark_label(.Waiting) == "Waiting for you"
+}
+
+fn mark_of(threads: Vec<ThreadSummary>) -> StatusMark {
+    let s = mark_state(threads)
+    project_status_mark(s, s.orch.projects[s.orch.active_idx].id)
+}
+
+test "a project shows its most urgent thread, also while it is open" {
+    let quiet = ThreadSummary { id: "a" }
+    let running = ThreadSummary { id: "b", status: "running" }
+    let waiting = ThreadSummary { id: "c", status: "waiting" }
+    let fresh = ThreadSummary { id: "d", unread: true }
+    let failed = ThreadSummary { id: "e", status: "failed", unread: true }
+    let hidden = ThreadSummary { id: "f", status: "waiting", archived: true }
+    assert mark_of([quiet.clone()]) == .Idle
+    assert mark_of([quiet.clone(), fresh.clone()]) == .Unread
+    assert mark_of([fresh.clone(), failed.clone()]) == .Failed
+    assert mark_of([failed.clone(), running.clone(), fresh.clone()]) == .Running
+    assert mark_of([running.clone(), waiting.clone()]) == .Waiting
+    assert mark_of([waiting.clone(), running.clone()]) == .Waiting
+    assert mark_of([running.clone(), hidden.clone()]) == .Running
+    // A failure the user has seen says nothing new
+    assert mark_of([ThreadSummary { id: "g", status: "failed" }]) == .Idle
+}
+
+test "running and failed differ without colour or motion" {
+    for business in [false, true] {
+        let all: Vec<Vec<MarkStroke>> = []
+        for m in [StatusMark.Running, .Waiting, .Failed, .Unread, .Settled, .Idle] {
+            let strokes = status_mark_strokes(m, .None, business)
+            for k in strokes {
+                for n in [k.x0, k.y0, k.cx, k.cy, k.x1, k.y1] { assert n >= 1.0f32 && n <= 13.0f32 }
+            }
+            for other in all { assert other != strokes }
+            all.push(strokes)
+        }
+        // Three quills that all lean to the right, against two lines that cross
+        assert all[0].len() == 9
+        for k in all[0] { assert k.x1 > k.x0 && k.y1 < k.y0 }
+        assert all[2].len() == 2
+        assert all[2][0].x1 > all[2][0].x0 && all[2][1].x1 < all[2][1].x0
+    }
+}
+
+test "quills fill one after the other and stay rooted" {
+    let empty = status_mark_strokes(.Running, .Some(0.0f32), false)
+    let full = status_mark_strokes(.Running, .Some(0.5f32), false)
+    assert full[1].y1 < empty[1].y1 - 3.0f32
+    assert full[1].x0 == empty[1].x0 && full[1].y0 == empty[1].y0
+    assert full[0] == empty[0]
+    assert quill_level(0.5f32, 0u64) > quill_level(0.5f32, 1u64)
+    assert quill_level(0.67f32, 1u64) > 0.99f32
+}
+
+test "only a page that animates marks gets a slot for them" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let s = mark_state([ThreadSummary { id: "b", status: "running" }])
+        s.orch.settings.no_gore = true
+        let w = ui.Scene.open<Msg>(256, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.surface(STATUS_MARK_SLOT).is_none()
+        s.marks_move = true
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.surface(STATUS_MARK_SLOT).is_some()
+        // Nothing runs: nothing to animate
+        s.threads[0].status = "idle"
+        s.orch.is_running = false
+        for a in mut s.orch.subagents { a.status = "idle" }
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.surface(STATUS_MARK_SLOT).is_none()
+    }
+}

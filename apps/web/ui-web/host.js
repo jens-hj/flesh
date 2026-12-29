@@ -11,6 +11,7 @@ import { createEmbedHost, isEmbedTarget } from './embeds.js'
 import { createFleetView } from './fleet.js'
 import { createFeedbackView } from './feedback.js'
 import { createAttachmentImages } from './attachments.js'
+import { createStatusMarks } from './status_marks.js'
 
 // Browsers wrap `setTimeout` delays past signed 32-bit int max to 1 ms.
 export const MAX_TIMEOUT_MS = 2_147_483_647
@@ -953,6 +954,19 @@ export async function start(opts = {}) {
   let fleetView = null
   let feedbackView = null
   let attachedImages = null
+  let statusMarks = null
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
+  const MARK_CAP = 128
+  let markPtr = 0
+  /** Ink and strokes of a status mark; see `status_mark_numbers` in Blood. */
+  function readStatusMark(mark, phase) {
+    const br = window.__fleshWasm
+    if (tornDown || ui.dead || typeof br?.exports?.flesh_status_mark !== 'function') return null
+    markPtr ||= br.exports.blood_alloc(MARK_CAP * 4, 16) >>> 0
+    if (!markPtr) return null
+    const n = br.exports.flesh_status_mark(br.handle, mark, phase, markPtr, MARK_CAP) >>> 0
+    return n ? new Float32Array(br.exports.memory.buffer, markPtr, n) : null
+  }
   let lastEmbedsRev = -1
   let cachedEmbedDescriptors = []
   let lastFleetRev = -1
@@ -1128,6 +1142,7 @@ export async function start(opts = {}) {
     if (attachedImages && typeof br?.exports?.flesh_zoom_progress === 'function') {
       attachedImages.sync(frame, uiScale, br.exports.flesh_zoom_progress(br.handle) >>> 0)
     }
+    statusMarks?.sync(frame, uiScale)
   }
   let lastClickClient = {
     x: typeof window !== 'undefined' ? window.innerWidth * 0.72 : 900,
@@ -1223,6 +1238,8 @@ export async function start(opts = {}) {
     feedbackView = null
     attachedImages?.destroy()
     attachedImages = null
+    statusMarks?.destroy()
+    statusMarks = null
     mdPrompt?.destroy()
     mdPrompt = null
     sync?.destroy()
@@ -1520,8 +1537,23 @@ export async function start(opts = {}) {
           window.__fleshOnStep?.()
         }),
       })
+      const markLayer = id => Object.assign(document.createElement('div'), { id, ariaHidden: 'true' })
+      const marksUnder = markLayer('marks'), marksOver = markLayer('marks-over')
+      embedsLayer.after(marksUnder)
+      accessOverlay.before(marksOver)
+      statusMarks = createStatusMarks({
+        under: marksUnder, over: marksOver, still: () => reducedMotion.matches, read: readStatusMark,
+      })
+      const setMotion = () => {
+        const br = window.__fleshWasm
+        if (tornDown || ui.dead || typeof br?.exports?.flesh_set_motion !== 'function') return
+        if ((br.exports.flesh_set_motion(br.handle, reducedMotion.matches ? 0 : 1) >>> 0) === 1) window.__fleshRedraw?.()
+      }
+      listen(reducedMotion, 'change', setMotion)
+      setMotion()
       fleetView = createFleetView({
         container: embedsLayer,
+        marks: statusMarks,
         onEvent: evObj => {
           if (pushWasmJson('flesh_fleet_event', evObj) === 1 && !tornDown && !ui.dead) {
             send(EV.tick, 0, 0, 0)
@@ -1910,7 +1942,6 @@ export async function start(opts = {}) {
     })
     listen(surface, 'lostpointercapture', onPointerCancel)
     listen(surface, 'pointercancel', onPointerCancel)
-    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
     let lastFineWheelMs = -Infinity
     const tickSmoothScroll = now => {
       smoothRaf = 0

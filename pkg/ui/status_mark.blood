@@ -1,0 +1,194 @@
+namespace flesh.ui
+
+// ============================================================================
+// STATUS MARKS — what a thread or agent is doing, as one 14x14 mark to the left of its name.
+// Every state has its own shape, so it reads without colour or motion: running is three quills leaning
+// the same way, failed is a cross. Lists, cards and headers all draw the mark from here.
+// ============================================================================
+
+pub const STATUS_MARK_SIZE: f32 = 14.0
+/// Where the page draws a running mark itself (`status_marks.js`), so that its motion never redraws the window
+pub const STATUS_MARK_SLOT: u32 = 0xF0003u32
+/// How full the three quills are when nothing moves
+const QUILLS_STILL: [f32; 3] = [0.2f32, 1.0f32, 0.48f32]
+
+@derive(Eq, Copy)
+pub enum StatusMark { Running, Waiting, Failed, Unread, Settled, Idle }
+
+/// The words for screen readers; the mark itself carries none.
+pub fn status_mark_label(m: StatusMark) -> str {
+    match m {
+        .Running => "Running"
+        .Waiting => "Waiting for you"
+        .Failed => "Failed"
+        .Unread => "Unread"
+        .Settled => "Settled"
+        .Idle => "Idle"
+    }
+}
+
+/// What a row reads out: its own text would leave the state out. `v.describe` replaces that text.
+pub fn status_described(name: str, m: StatusMark) -> str { "$name, ${status_mark_label(m)}" }
+
+/// The mark for the status of a thread or agent. An archived agent has finished its work.
+pub fn status_mark_for(status: str, unread: bool = false, settled: bool = false) -> StatusMark {
+    if status == "waiting" { return .Waiting }
+    if status == "running" { return .Running }
+    if unread && status != "failed" { return .Unread }
+    if settled || status == "settled" || status == "archived" { return .Settled }
+    if status == "failed" { return .Failed }
+    .Idle
+}
+
+/// The mark of a whole project. A thread that waits for the user comes first, also in the open project.
+/// A failed thread counts until the user has seen it.
+pub fn project_status_mark(s: FleshState, project_id: str) -> StatusMark {
+    let out = StatusMark.Idle
+    let rank = 0u64
+    let open_id = active_thread_id(s)
+    for t in threads_for_project(s, project_id) {
+        if t.archived { continue }
+        let unread = t.unread && t.id != open_id
+        let m = status_mark_for(t.status, unread, t.settled)
+        let r = match m {
+            .Waiting => 4u64
+            .Running => 3u64
+            .Failed => if unread { 2u64 } else { 0u64 }
+            .Unread => 1u64
+            _ => 0u64
+        }
+        if r > rank { rank = r; out = m }
+    }
+    out
+}
+
+/// The mark of the thread that is open.
+pub fn open_thread_mark(s: FleshState) -> StatusMark {
+    let id = active_thread_id(s)
+    for t in s.threads { if t.id == id && t.status == "waiting" { return .Waiting } }
+    if s.orch.is_running { .Running } else { .Idle }
+}
+
+/// Whether marks beside the sidebar move. The phone's menu slides over them, and what the page draws would show through.
+pub fn page_marks_move(s: FleshState) -> bool { s.marks_move && !s.show_mobile_drawer && s.mobile_drawer_t < 0.006f32 }
+
+/// 0xRRGGBB. The red of a running thread is brighter than the accent, or 1.35 px lines would sink into the sidebar.
+pub fn status_mark_ink(th: Theme, m: StatusMark) -> u32 {
+    let (flesh_dark, flesh_light, business_dark, business_light) = match m {
+        .Running => (0xF05467u32, 0xAF1833u32, 0x8FC5FFu32, 0x1D4ED8u32)
+        .Waiting => (0xE0A86Cu32, 0x884B07u32, 0xFBBF24u32, 0x92400Eu32)
+        .Failed => (0xFF7F8Eu32, 0x9B1B30u32, 0xF87171u32, 0xB91C1Cu32)
+        .Unread => (0xEFE8DFu32, 0x171314u32, 0xF0F4F8u32, 0x111827u32)
+        _ => (0x918785u32, 0x6D605Fu32, 0x96A3B2u32, 0x4B5563u32)
+    }
+    if th.no_gore { if th.light { business_light } else { business_dark } } else if th.light { flesh_light } else { flesh_dark }
+}
+
+/// One stroke with round ends (flat ones with `flat`), from `x0,y0` to `x1,y1`, bent towards `cx,cy`.
+@derive(Copy, Eq)
+pub struct MarkStroke {
+    pub x0: f32
+    pub y0: f32
+    pub cx: f32
+    pub cy: f32
+    pub x1: f32
+    pub y1: f32
+    pub w: f32 = 1.35
+    pub flat: bool = false
+}
+
+fn mark_line(x0: f32, y0: f32, x1: f32, y1: f32, w: f32 = 1.35, flat: bool = false) -> MarkStroke {
+    MarkStroke { x0, y0, cx: (x0 + x1) / 2.0f32, cy: (y0 + y1) / 2.0f32, x1, y1, w, flat }
+}
+
+/// How full quill `i` is at `phase` (0 to 1) of the cycle. Each one follows the one before it.
+pub fn quill_level(phase: f32, i: u64) -> f32 {
+    0.5f32 - 0.5f32 * std.f32.cos(6.2831853f32 * (phase - i.to_f32() * 0.17f32))
+}
+
+/// The strokes of a mark. `phase` moves the quills of a running one; `.None` is the still pose.
+pub fn status_mark_strokes(m: StatusMark, phase: Option<f32>, business: bool) -> Vec<MarkStroke> {
+    let out: Vec<MarkStroke> = []
+    match m {
+        .Running => {
+            for i in 0u64..3u64 {
+                let a = if phase is .Some(p) { quill_level(p, i) } else { QUILLS_STILL[i] }
+                let x = 2.95f32 + i.to_f32() * 3.18f32
+                let (y, h) = if i == 1u64 { (11.1f32, 9.0f32) } else { (10.35f32, 7.25f32) }
+                let lean = 0.26f32
+                out.push(mark_line(x, y, x + lean * h, y - h))
+                // The fill rises to a flat edge from a round root, which stays where it is
+                let top = h * (0.16f32 + 0.69f32 * a)
+                let (rx, ry) = (x + lean * 0.2f32, y - 0.2f32)
+                out.push(mark_line(rx, ry, x + lean * top, y - top, 2.43f32, true))
+                out.push(mark_line(rx, ry, rx + 0.01f32, ry - 0.04f32, 2.43f32))
+            }
+        }
+        .Waiting => {
+            out.push(MarkStroke { x0: 4.0, y0: 5.0, cx: 4.3, cy: 2.75, x1: 7.0, y1: 2.75 })
+            out.push(MarkStroke { x0: 7.0, y0: 2.75, cx: 9.7, cy: 2.75, x1: 10.0, y1: 5.0 })
+            out.push(MarkStroke { x0: 10.0, y0: 5.0, cx: 10.0, cy: 6.2, x1: 8.0, y1: 7.2 })
+            out.push(MarkStroke { x0: 8.0, y0: 7.2, cx: 7.0, cy: 7.6, x1: 7.0, y1: 8.4 })
+            if business {
+                out.push(mark_line(7.0f32, 11.0f32, 7.0f32, 11.3f32))
+            } else {
+                // A drop: a point that swells into the bead
+                out.push(mark_line(7.0f32, 9.85f32, 7.0f32, 10.6f32, 0.45f32))
+                out.push(mark_line(7.0f32, 10.45f32, 7.0f32, 11.0f32, 1.1f32))
+                out.push(mark_line(7.0f32, 11.0f32, 7.0f32, 11.05f32, 1.9f32))
+            }
+        }
+        .Failed => {
+            out.push(mark_line(3.0f32, 3.0f32, 11.0f32, 11.0f32))
+            out.push(mark_line(11.0f32, 3.0f32, 3.0f32, 11.0f32))
+        }
+        .Unread => {
+            out.push(mark_line(7.0f32, 2.0f32, 11.5f32, 7.0f32))
+            out.push(mark_line(11.5f32, 7.0f32, 7.0f32, 12.0f32))
+            out.push(mark_line(7.0f32, 12.0f32, 2.5f32, 7.0f32))
+            out.push(mark_line(2.5f32, 7.0f32, 7.0f32, 2.0f32))
+        }
+        .Settled => {
+            if business {
+                out.push(mark_line(3.2f32, 7.4f32, 5.8f32, 10.0f32))
+                out.push(mark_line(5.8f32, 10.0f32, 10.8f32, 4.2f32))
+            } else {
+                out.push(mark_line(3.0f32, 6.0f32, 3.0f32, 9.0f32))
+                out.push(mark_line(3.0f32, 9.0f32, 11.0f32, 9.0f32))
+                out.push(mark_line(11.0f32, 9.0f32, 11.0f32, 6.0f32))
+            }
+        }
+        .Idle => out.push(mark_line(4.6f32, 7.0f32, 9.4f32, 7.0f32))
+    }
+    out
+}
+
+/// Draws the mark in its fixed slot, so names beside it stay in line whatever the state. The page only reads out
+/// buttons, so a row that is one also says it (`status_described`).
+/// `moves` lets the page animate a running one; pass `false` where something else can lie on top of it.
+pub fn flesh_status_mark(mut v: ui.View<Msg>, th: Theme, key: str, m: StatusMark, moves: bool) {
+    v.row(key, ui.Box { w: .Fixed(STATUS_MARK_SIZE), h: .Fixed(STATUS_MARK_SIZE) }) { mut v =>
+        v.describe(0u8, status_mark_label(m))
+        if moves && m == .Running {
+            v.surface("live", STATUS_MARK_SLOT, .Fixed(STATUS_MARK_SIZE), .Fixed(STATUS_MARK_SIZE))
+        } else {
+            let ink = ui.Color.from_rgb(status_mark_ink(th, m), 1.0)
+            let strokes = status_mark_strokes(m, .None, th.no_gore)
+            v.canvas_static("ink", ui.Size { w: STATUS_MARK_SIZE, h: STATUS_MARK_SIZE }, { mut ctx =>
+                for k in strokes {
+                    let st = ui.canvas.StrokeStyle { width: k.w, ink, caps: if k.flat { 0u32 } else { 1u32 } }
+                    ctx.quad_bezier(ui.canvas.Pt.new(k.x0, k.y0), ui.canvas.Pt.new(k.cx, k.cy), ui.canvas.Pt.new(k.x1, k.y1), st)
+                }
+            })
+        }
+    }
+}
+
+/// What the page needs to draw a mark itself: the ink, then eight numbers for each stroke.
+pub fn status_mark_numbers(th: Theme, m: StatusMark, phase: Option<f32>) -> Vec<f32> {
+    let out: Vec<f32> = [status_mark_ink(th, m).to_f32()]
+    for k in status_mark_strokes(m, phase, th.no_gore) {
+        for n in [k.x0, k.y0, k.cx, k.cy, k.x1, k.y1, k.w, if k.flat { 1.0f32 } else { 0.0f32 }] { out.push(n) }
+    }
+    out
+}
