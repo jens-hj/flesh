@@ -24,7 +24,11 @@ pub struct StreamParserState {
     pub active_block_kind: str = ""
     pub active_tool_idx: i64 = -1
     pub active_tool_json: str = ""
+    /// What the harness called the tool of the open block. Its step gets a readable title instead.
+    pub active_tool_name: str = ""
     pub next_act_seq: u64 = 1
+    /// The newest step under each id that the harness gave. A harness can use one twice, so a step has its own.
+    names: Map<str, str> = Map.new()
     pub final_result_text: str = ""
     pub session_id: str = ""
     pub usage_delta: RunUsageDelta = RunUsageDelta { provider: "" }
@@ -42,12 +46,17 @@ pub struct StreamParserState {
     pub thinking_id: str = ""
     /// The harness said its last message is complete. The run itself can still go on, with a Stop hook for example.
     pub reply_done: bool = false
+    /// Values that must not show. They come out of a text before it is cut, because half of one would not be found.
+    pub secrets: Vec<str> = []
+    /// For `live_step`. The steps themselves go to more readers than this may.
+    pub notes: Vec<StepNote> = []
 }
 
 /// Parser for the harness `req` actually launches.
 pub fn stream_parser_for(req: AgentRequest) -> StreamParserState {
     let p = stream_parser_new(req.kind)
     p.driver = request_driver(req)
+    p.secrets = run_secrets(req)
     if !req.provider_id.is_empty() { p.usage_delta.provider = req.provider_id.clone() }
     p
 }
@@ -137,6 +146,8 @@ fn short_path_label(raw: str) -> str {
 pub fn classify_tool_kind(raw_name: str) -> str {
     // "flesh_pr_read" reads no file
     if !flesh_tool_id(raw_name).is_empty() { return "tool" }
+    // "Task" starts an agent, and neither it nor waiting for one is a list of tasks
+    if own_tool_label(raw_name) is "Starting an agent" | "Waiting" { return "tool" }
     let n = raw_name.lower()
     if n.contains("bash") || n.contains("command") || n.contains("shell") || n == "exec" || n.contains("terminal") {
         "command"
@@ -234,6 +245,53 @@ fn maybe_capture_plan_questions(mut p: StreamParserState, tname: str, inp: flesh
     }
 }
 
+/// `v` without the secrets in its texts.
+fn hide_in_json(v: flesh.a2ui.JsonVal, values: Vec<str>) -> flesh.a2ui.JsonVal {
+    if values.is_empty() { return v.clone() }
+    match v {
+        flesh.a2ui.JsonVal.Str(s) => flesh.a2ui.JsonVal.Str(hide_values(s, values))
+        flesh.a2ui.JsonVal.Arr(items) => {
+            let out: Vec<flesh.a2ui.JsonVal> = []
+            for i in 0..items.len() { out.push(hide_in_json(items[i], values)) }
+            flesh.a2ui.JsonVal.Arr(move out)
+        }
+        flesh.a2ui.JsonVal.Obj(entries) => {
+            let out = entries.clone()
+            for i in 0..out.len() { out[i].val = hide_in_json(entries[i].val, values) }
+            flesh.a2ui.JsonVal.Obj(move out)
+        }
+        _ => v.clone()
+    }
+}
+
+/// Notes the tool and purpose of a running step. Of an earlier note, what is not known now stays.
+fn note_step(mut p: StreamParserState, idx: u64, tool: str, about: str) {
+    if idx >= p.activities.len() || (tool.is_empty() && about.is_empty()) { return }
+    let id = p.activities[idx].id.clone()
+    let note = StepNote { id: id.clone() }
+    let kept: Vec<StepNote> = []
+    for n in p.notes {
+        if n.id == id { note = n.clone() } else if p.activities.any({ a => a.id == n.id && a.status == "running" }) { kept.push(n.clone()) }
+    }
+    if !tool.is_empty() { note.tool = tool.clone() }
+    if !about.is_empty() { note.about = about.clone() }
+    kept.push(note)
+    p.notes = move kept
+}
+
+fn note_call(mut p: StreamParserState, idx: u64, name: str, kind: str, input: flesh.a2ui.JsonVal) {
+    let tool = tool_id(name, input, p.secrets)
+    note_step(mut p, idx, tool, if kind == "command" { command_about(input, command_of(input)) } else { "" })
+}
+
+fn command_of(input: flesh.a2ui.JsonVal) -> str {
+    for key in ["command", "CommandLine", "cmd"] {
+        let cmd = jv_obj_str(input, key)
+        if !cmd.is_empty() { return cmd }
+    }
+    ""
+}
+
 fn summarize_tool_call(name: str, kind: str, input: flesh.a2ui.JsonVal) -> (str, str) {
     if flesh_tool_call(name, input) is .Some(title) { return (title, "") }
     let summary_hint = jv_obj_str(input, "toolSummary")
@@ -311,15 +369,10 @@ fn summarize_tool_call(name: str, kind: str, input: flesh.a2ui.JsonVal) -> (str,
     (title, detail)
 }
 
-fn find_activity_idx(acts: Vec<ActivityItem>, id: str) -> Option<u64> {
-    if id.is_empty() {
-        return .None
-    }
-    for i in 0..acts.len() {
-        if acts[i].id == id {
-            return .Some(i)
-        }
-    }
+/// The newest step that the harness calls `name`.
+fn find_step(p: StreamParserState, name: str) -> Option<u64> {
+    let .Some(id) = p.names.lookup(name) else { return .None }
+    for i in 0..p.activities.len() { if p.activities[i].id == id { return .Some(i) } }
     .None
 }
 
@@ -327,20 +380,19 @@ priv fn upsert_activity(
     mut p: StreamParserState,
     item: ActivityItem,
 ) -> u64 {
-    let real_id = if item.id.is_empty() {
-        let n = p.next_act_seq
-        p.next_act_seq += 1u64
-        "act-$n"
-    } else {
-        item.id.clone()
-    }
-    if find_activity_idx(p.activities, real_id) is .Some(idx) {
+    let known = find_step(p, item.id)
+    // A step that is over does not run again: this is another one with its id. Only the entry of a plan can be taken up again.
+    if known is .Some(i) { if item.status == "running" && item.kind != "task" && p.activities[i].status != "running" { known = .None } }
+    if known is .Some(idx) {
         if !item.title.is_empty() { p.activities[idx].title = item.title.clone() }
         if !item.detail.is_empty() { p.activities[idx].detail = truncate_str_safe(item.detail, 2400u64) }
         if !item.status.is_empty() { p.activities[idx].status = item.status.clone() }
         p.dirty = true
         return idx
     }
+    let own_id = "${p.next_act_seq}"
+    p.next_act_seq += 1u64
+    if !item.id.is_empty() { let _ = p.names.insert(item.id.clone(), own_id.clone()) }
     if p.activities.len() >= MAX_ACTIVITIES {
         let trimmed: Vec<ActivityItem> = []
         for i in 1..p.activities.len() {
@@ -354,7 +406,7 @@ priv fn upsert_activity(
     // Every frame carries the whole list, so only recent steps keep their output
     if idx >= MAX_DETAILED_ACTIVITIES { p.activities[idx - MAX_DETAILED_ACTIVITIES].detail = "" }
     p.activities.push(ActivityItem {
-        id: real_id
+        id: own_id
         kind: item.kind.clone()
         title: item.title.clone()
         detail: truncate_str_safe(item.detail, 2400u64)
@@ -374,7 +426,7 @@ fn append_thinking_chunk(mut p: StreamParserState, chunk: str) {
         p.thinking_text.push(chunk)
     }
     // Extract concise first meaningful sentence/line for the preview
-    let clean = p.thinking_text.trim()
+    let clean = hide_values(p.thinking_text, p.secrets).trim()
     let preview = truncate_str_safe(clean.replace("\n", " "), 140u64)
     // Update the latest thinking activity if it is currently running, else create one
     let last_i = if !p.activities.is_empty() { p.activities.len() - 1u64 } else { 0u64 }
@@ -426,7 +478,7 @@ fn append_stream_text(mut p: StreamParserState, chunk: str) {
 }
 
 fn mark_tool_done(mut p: StreamParserState, tool_id: str, output: str, is_err: bool) {
-    let target_idx: Option<u64> = find_activity_idx(p.activities, tool_id)
+    let target_idx: Option<u64> = find_step(p, tool_id)
     if target_idx is .None {
         // Fallback: latest running non-thinking tool activity
         let i = p.activities.len()
@@ -440,7 +492,7 @@ fn mark_tool_done(mut p: StreamParserState, tool_id: str, output: str, is_err: b
     }
     if target_idx is .Some(idx) {
         p.activities[idx].status = if is_err { "error" } else { "done" }
-        let out_t = output.trim()
+        let out_t = hide_values(output, p.secrets).trim()
         if !out_t.is_empty() {
             let prev = p.activities[idx].detail.clone()
             let combined = if prev.is_empty() {
@@ -508,13 +560,15 @@ fn handle_claude_stream_event(mut p: StreamParserState, ev: flesh.a2ui.JsonVal, 
                 let tkind = classify_tool_kind(tname)
                 p.active_phase = phase_for_tool_kind(tkind)
                 p.active_tool_json = ""
+                p.active_tool_name = tname.clone()
                 let idx = upsert_activity(mut p, ActivityItem {
                     id: tid
                     kind: tkind
-                    title: if tname.is_empty() { "Using tool" } else { tname }
+                    title: if tname.is_empty() { "Using tool" } else { tname.clone() }
                     detail: ""
                     status: "running"
                 })
+                note_call(mut p, idx, p.active_tool_name.clone(), "", flesh.a2ui.JsonVal.Null)
                 p.active_tool_idx = idx.to_i64()
             } else if ctype == "text" {
                 finish_running_thinking(mut p)
@@ -555,13 +609,14 @@ fn handle_claude_stream_event(mut p: StreamParserState, ev: flesh.a2ui.JsonVal, 
             let idx = p.active_tool_idx.to_u64()
             if idx < p.activities.len() && !p.active_tool_json.is_empty() {
                 if try { flesh.a2ui.parse_json_val(p.active_tool_json)? } catch { flesh.a2ui.ParseError { .. } => flesh.a2ui.JsonVal.Null } is flesh.a2ui.JsonVal.Obj(entries) {
-                    let inp = flesh.a2ui.JsonVal.Obj(move entries)
+                    let inp = hide_in_json(flesh.a2ui.JsonVal.Obj(move entries), p.secrets)
                     let cur_name = p.activities[idx].title.clone()
                     let cur_kind = p.activities[idx].kind.clone()
                     maybe_capture_plan_questions(mut p, cur_name, inp)
                     let (t, d) = summarize_tool_call(cur_name, cur_kind, inp)
                     p.activities[idx].title = t
                     if !d.is_empty() { p.activities[idx].detail = truncate_str_safe(d, 2400u64) }
+                    note_call(mut p, idx, p.active_tool_name.clone(), cur_kind, inp)
                     p.dirty = true
                 }
             }
@@ -581,6 +636,7 @@ fn handle_assistant_content_blocks(mut p: StreamParserState, content: flesh.a2ui
                 if btype == "thinking" {
                     let th = jv_obj_str(b, "thinking")
                     if th.is_empty() { th = jv_obj_str(b, "text") }
+                    th = hide_values(th, p.secrets)
                     if !th.is_empty() && p.thinking_text.is_empty() {
                         let prev = truncate_str_safe(th.trim().replace("\n", " "), 140u64)
                         let _ = upsert_activity(mut p, ActivityItem { id: "", kind: "thinking", title: prev, detail: th.trim(), status: "done" })
@@ -591,10 +647,11 @@ fn handle_assistant_content_blocks(mut p: StreamParserState, content: flesh.a2ui
                     let tid = jv_obj_str(b, "id")
                     let tkind = classify_tool_kind(tname)
                     p.active_phase = phase_for_tool_kind(tkind)
-                    let inp = jv_obj_get(b, "input") ?? flesh.a2ui.JsonVal.Null
+                    let inp = hide_in_json(jv_obj_get(b, "input") ?? flesh.a2ui.JsonVal.Null, p.secrets)
                     maybe_capture_plan_questions(mut p, tname, inp)
                     let (title, detail) = summarize_tool_call(tname, tkind, inp)
-                    let _ = upsert_activity(mut p, ActivityItem { id: tid, kind: tkind, title, detail, status: "running" })
+                    let idx = upsert_activity(mut p, ActivityItem { id: tid, kind: tkind.clone(), title, detail, status: "running" })
+                    note_call(mut p, idx, tname, tkind, inp)
                 } else if btype == "text" {
                     let txt = jv_obj_str(b, "text")
                     if !txt.is_empty() && !p.saw_text_delta {
@@ -628,6 +685,7 @@ fn handle_codex_item(mut p: StreamParserState, ev_type: str, item: flesh.a2ui.Js
     if itype == "reasoning" {
         let txt = jv_obj_str(item, "text")
         if txt.is_empty() { txt = jv_obj_str(item, "summary") }
+        txt = hide_values(txt, p.secrets)
         let prev = if txt.is_empty() { "Thinking" } else { truncate_str_safe(txt.trim().replace("\n", " "), 140u64) }
         p.is_thinking = !is_done
         p.active_phase = "Thinking"
@@ -636,13 +694,14 @@ fn handle_codex_item(mut p: StreamParserState, ev_type: str, item: flesh.a2ui.Js
     }
     if itype == "command_execution" {
         finish_running_thinking(mut p)
-        let cmd = jv_obj_str(item, "command")
-        let out = jv_obj_str(item, "aggregated_output")
+        let cmd = hide_values(jv_obj_str(item, "command"), p.secrets)
+        let out = hide_values(jv_obj_str(item, "aggregated_output"), p.secrets)
         let verb = if is_done { "Ran" } else { "Running" }
         let title = if cmd.is_empty() { "$verb command" } else { "$verb `${truncate_str_safe(cmd.replace("\n", " ").trim(), 64u64)}`" }
         let detail = if out.is_empty() { "$ $cmd" } else { "$ $cmd\n\n$out" }
         p.active_phase = "Running command"
-        let _ = upsert_activity(mut p, ActivityItem { id: iid, kind: "command", title, detail, status })
+        let idx = upsert_activity(mut p, ActivityItem { id: iid, kind: "command", title, detail, status })
+        note_step(mut p, idx, "", program_name(cmd))
         return
     }
     if itype == "file_change" {
@@ -665,9 +724,10 @@ fn handle_codex_item(mut p: StreamParserState, ev_type: str, item: flesh.a2ui.Js
     }
     if itype == "web_search" {
         finish_running_thinking(mut p)
-        let q = jv_obj_str(item, "query")
+        let q = hide_values(jv_obj_str(item, "query"), p.secrets)
         p.active_phase = "Searching"
-        let _ = upsert_activity(mut p, ActivityItem { id: iid, kind: "search", title: "Search `${truncate_str_safe(q, 54u64)}`", detail: q, status })
+        let idx = upsert_activity(mut p, ActivityItem { id: iid, kind: "search", title: "Search `${truncate_str_safe(q, 54u64)}`", detail: q, status })
+        note_step(mut p, idx, "web_search", "")
         return
     }
     if itype == "mcp_tool_call" {
@@ -675,11 +735,14 @@ fn handle_codex_item(mut p: StreamParserState, ev_type: str, item: flesh.a2ui.Js
         let tool = jv_obj_str(item, "tool")
         let srv = jv_obj_str(item, "server")
         let ours: Option<str> = .None
-        if srv.is_empty() || srv.lower() == "flesh" { ours = flesh_tool_call(tool, jv_obj_get(item, "arguments") ?? flesh.a2ui.JsonVal.Null) }
+        let args = hide_in_json(jv_obj_get(item, "arguments") ?? flesh.a2ui.JsonVal.Null, p.secrets)
+        if srv.is_empty() || srv.lower() == "flesh" { ours = flesh_tool_call(tool, args) }
         let tkind = if ours.is_some() { "tool" } else { classify_tool_kind(tool) }
-        let title = if ours is .Some(t) { t } else if !srv.is_empty() && !tool.is_empty() { "$srv.$tool" } else if !tool.is_empty() { tool } else { "Tool call" }
+        let title = if ours is .Some(t) { t.clone() } else if !srv.is_empty() && !tool.is_empty() { "$srv.$tool" } else if !tool.is_empty() { tool.clone() } else { "Tool call" }
         p.active_phase = phase_for_tool_kind(tkind)
-        let _ = upsert_activity(mut p, ActivityItem { id: iid, kind: tkind, title, detail: "", status })
+        let id = server_tool_id(srv, tool, args, p.secrets)
+        let idx = upsert_activity(mut p, ActivityItem { id: iid, kind: tkind, title, detail: "", status })
+        note_step(mut p, idx, id, "")
         return
     }
     if itype == "agent_message" {
@@ -763,8 +826,10 @@ fn handle_agy_event(mut p: StreamParserState, ev_name: str, obj: flesh.a2ui.Json
             ?? flesh.a2ui.JsonVal.Null
         let tkind = classify_tool_kind(name)
         p.active_phase = phase_for_tool_kind(tkind)
+        inp = hide_in_json(inp, p.secrets)
         let (title, detail) = summarize_tool_call(name, tkind, inp)
-        let _ = upsert_activity(mut p, ActivityItem { id: tid, kind: tkind, title, detail, status: "running" })
+        let idx = upsert_activity(mut p, ActivityItem { id: tid, kind: tkind.clone(), title, detail, status: "running" })
+        note_call(mut p, idx, name, tkind, inp)
         return
     }
 
@@ -831,7 +896,7 @@ fn finish_all_activities(mut p: StreamParserState) {
 fn record_run_error(mut p: StreamParserState, msg: str) {
     let text = if msg.trim().is_empty() { "The harness reported an error" } else { msg.trim() }
     p.run_error = text.clone()
-    let _ = upsert_activity(mut p, ActivityItem { id: "err-final", kind: "error", title: truncate_str_safe(text, 96u64), detail: text, status: "error" })
+    let _ = upsert_activity(mut p, ActivityItem { id: "err-final", kind: "error", title: truncate_str_safe(hide_values(text, p.secrets), 96u64), detail: hide_values(text, p.secrets), status: "error" })
 }
 
 fn handle_pi_event(mut p: StreamParserState, ev: flesh.a2ui.JsonVal) {
@@ -880,8 +945,10 @@ fn handle_pi_event(mut p: StreamParserState, ev: flesh.a2ui.JsonVal) {
             let name = jv_obj_str(ev, "toolName")
             let kind = classify_tool_kind(name)
             p.active_phase = phase_for_tool_kind(kind)
-            let (title, detail) = summarize_tool_call(name, kind, jv_obj_get(ev, "args") ?? flesh.a2ui.JsonVal.Null)
-            let _ = upsert_activity(mut p, ActivityItem { id: jv_obj_str(ev, "toolCallId"), kind, title, detail, status: "running" })
+            let input = hide_in_json(jv_obj_get(ev, "args") ?? flesh.a2ui.JsonVal.Null, p.secrets)
+            let (title, detail) = summarize_tool_call(name, kind, input)
+            let idx = upsert_activity(mut p, ActivityItem { id: jv_obj_str(ev, "toolCallId"), kind: kind.clone(), title, detail, status: "running" })
+            note_call(mut p, idx, name, kind, input)
         }
         "tool_execution_end" => {
             let result = jv_obj_get(ev, "result") ?? flesh.a2ui.JsonVal.Null
@@ -934,12 +1001,13 @@ fn handle_roo_event(mut p: StreamParserState, ev: flesh.a2ui.JsonVal) {
             let kind = if sub == "command" { "command" } else { classify_tool_kind(name) }
             p.active_phase = phase_for_tool_kind(kind)
             // Partial tool input is a fragment, so wait for the full call before showing details
-            let input = if done { jv_obj_get(tool, "input") ?? flesh.a2ui.JsonVal.Null } else { flesh.a2ui.JsonVal.Null }
+            let input = if done { hide_in_json(jv_obj_get(tool, "input") ?? flesh.a2ui.JsonVal.Null, p.secrets) } else { flesh.a2ui.JsonVal.Null }
             let (title, detail) = summarize_tool_call(name, kind, input)
             // Only commands and MCP calls send a separate `tool_result`
             let status = if done && sub == "tool" { "done" } else { "running" }
             let idx = upsert_activity(mut p, ActivityItem { id: "roo-$id", kind: kind.clone(), title, detail, status })
-            p.activities[idx].kind = kind
+            p.activities[idx].kind = kind.clone()
+            note_call(mut p, idx, name, kind, input)
         }
         "tool_result" => {
             let result = jv_obj_get(ev, "tool_result") ?? flesh.a2ui.JsonVal.Null
@@ -948,8 +1016,8 @@ fn handle_roo_event(mut p: StreamParserState, ev: flesh.a2ui.JsonVal) {
             let key = if id.is_empty() { "" } else { "roo-$id" }
             if done || id.is_empty() {
                 mark_tool_done(mut p, key, out, failed)
-            } else if find_activity_idx(p.activities, key) is .Some(idx) {
-                p.activities[idx].detail = truncate_str_safe("${p.activities[idx].detail}\n$out", 2400u64)
+            } else if find_step(p, key) is .Some(idx) {
+                p.activities[idx].detail = truncate_str_safe("${p.activities[idx].detail}\n${hide_values(out, p.secrets)}", 2400u64)
                 p.dirty = true
             }
         }
@@ -1328,13 +1396,16 @@ pub fn stream_parser_feed_line(mut p: StreamParserState, raw_line: str) {
         if tid.is_empty() { tid = jv_obj_str(part, "id") }
         let st_obj = jv_obj_get(part, "state") ?? flesh.a2ui.JsonVal.Null
         let inp = jv_obj_get(st_obj, "input") ?? jv_obj_get(part, "input") ?? flesh.a2ui.JsonVal.Null
+        inp = hide_in_json(inp, p.secrets)
         let st_str = jv_obj_str(st_obj, "status")
-        let out_str = jv_obj_str(st_obj, "output")
+        let out_str = hide_values(jv_obj_str(st_obj, "output"), p.secrets)
         let tkind = classify_tool_kind(name)
+        p.active_phase = phase_for_tool_kind(tkind)
         let (title, detail) = summarize_tool_call(name, tkind, inp)
         let full_detail = if out_str.is_empty() { detail } else if detail.is_empty() { out_str } else { "$detail\n\n$out_str" }
         let status = if st_str == "completed" { "done" } else if st_str == "error" { "error" } else { "running" }
-        let _ = upsert_activity(mut p, ActivityItem { id: tid, kind: tkind, title, detail: full_detail, status })
+        let idx = upsert_activity(mut p, ActivityItem { id: tid, kind: tkind.clone(), title, detail: full_detail, status })
+        note_call(mut p, idx, name, tkind, inp)
         return
     }
 

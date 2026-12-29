@@ -135,21 +135,27 @@ fn redact_display(req: AgentRequest,mut p: StreamParserState) {
     }
 }
 
+/// The id of a step outside its parser. No other step of any run has it, whatever the harness calls them.
+fn step_id(req: AgentRequest, own: str) -> str { "${req.run_id}/$own" }
+
 fn emit_frame(req: AgentRequest,io: RunIo, p: StreamParserState, text: str, final_frame: bool) {
     let activities = p.activities.clone()
     for a in mut activities {
         a.title = redact_run(req,a.title)
         a.detail = redact_run(req,a.detail)
-        a.id = redact_run(req,a.id)
+        a.id = step_id(req,a.id)
     }
+    let secrets = run_secrets(req)
+    let live = if final_frame { LiveStep {} } else { live_step(p.activities, p.notes, secrets) }
+    if !live.id.is_empty() { live.id = step_id(req,live.id) }
     if p.reply_done && !final_frame {
         // Unlike a frame this must arrive: nothing repeats it
         let _ = io.sink.send(.Reply { text: redact_run(req,text), activities })
         return
     }
     let msg = RunMsg.Frame {
-        text: redact_run(req,text), activities, phase: redact_run(req,p.active_phase),
-        thinking: p.is_thinking, final_frame, settled: false
+        text: redact_run(req,text), activities, phase: redact_run(req,general_phase(p.activities,p.active_phase)),
+        thinking: p.is_thinking, final_frame, settled: false, live
     }
     if final_frame {
         let _ = io.sink.send(move msg)
@@ -186,6 +192,9 @@ fn run_streaming_turn(
         let started = std.sys.Clock.now()
         let steps: Vec<ActivityItem> = []
         let done = HandedOver {}
+        let clock = StepClock {}
+        // A frame that came too soon after the last one. Nothing repeats it when the agent then goes quiet for minutes.
+        let held: Option<RunMsg> = .None
         loop {
             if !io.cancelled() && (superseded() || RunObserver.cancelled(req)) {
                 // The durable queue owns the replacement prompt until the interrupted run
@@ -205,29 +214,42 @@ fn run_streaming_turn(
                 std.sync.Shared.with(io.cancel_gen, { a => a.store(1, std.sync.Ordering.Release) })
             }
             let msg = ch.recv_timeout(25_000_000) catch {
-                std.sync.RecvTimeoutError.Timeout => continue
+                std.sync.RecvTimeoutError.Timeout => {
+                    let .Some(late) = held.take() else { continue }
+                    last = 0
+                    late
+                }
                 std.sync.RecvTimeoutError.Closed => break
             }
             if msg is .Reply { text, activities } {
+                held = .None
                 steps = activities.clone()
                 hand_over(req, orch, agent_id, project, mut done, text, activities, started, "")
                 continue
             }
-            if msg is .Frame { text, activities, phase, thinking, final_frame, .. } {
+            if msg is .Frame { text, activities, phase, thinking, final_frame, live, .. } {
+                time_steps(mut clock, activities, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
                 if !activities.is_empty() { steps = activities.clone() }
                 let now = std.sys.Clock.now()
-                if !final_frame && now - last < 33_000_000 { continue }
+                if !final_frame && now - last < 33_000_000 { held = .Some(msg.clone()); continue }
+                held = .None
                 last = now
+                let shown = activities.clone()
+                let general = phase.clone()
+                let said = text.clone()
+                let settled = false
                 if !done.text.is_empty() {
                     // Only what came after the reply is still live
-                    let rest = text[shown_len(text, done.text)..text.len()].trim()
-                    let fresh = unseen_steps(activities, done)
-                    let settled = rest.is_empty() && fresh.is_empty() && !thinking
-                    msg = .Frame { text: rest, activities: fresh, phase: if settled { "" } else { phase.clone() }, thinking, final_frame, settled }
+                    said = text[shown_len(text, done.text)..text.len()].trim()
+                    shown = unseen_steps(activities, done)
+                    settled = said.is_empty() && shown.is_empty() && !thinking
+                    if settled { general = "" }
                 }
+                let timed = timed_step(clock, live, shown)
+                msg = .Frame { text: said, activities: shown, phase: general, thinking, final_frame, settled, live: timed }
             }
             match msg {
-                .Frame { text, activities, phase, thinking, final_frame, settled } => {
+                .Frame { text, activities, phase, thinking, final_frame, settled, .. } => {
                     let p = stream_parser_new(req.kind)
                     p.activities = move activities
                     p.is_thinking = thinking

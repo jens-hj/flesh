@@ -64,6 +64,9 @@ struct AcpTool {
     id: str
     kind: str = ""
     title: str = ""
+    /// For `live_step`, like `about`
+    tool: str = ""
+    about: str = ""
     command: str = ""
     output: str = ""
     /// Title of the step when this is one of FLESH's own tools
@@ -723,12 +726,21 @@ fn acp_note_tool(mut t: AcpTurn, call: flesh.a2ui.JsonVal) -> AcpTool {
     let kind = jv_obj_str(call, "kind")
     if !kind.is_empty() { t.tools[idx].kind = kind }
     let title = jv_obj_str(call, "title").replace("\n", " ").trim()
-    if !title.is_empty() { t.tools[idx].title = title }
-    let command = acp_tool_command(call, t.tools[idx].kind)
+    // Cut only after the secrets are out, or a cut one would no longer be found
+    title = hide_values(title, t.parser.secrets)
+    if !title.is_empty() { t.tools[idx].title = title.clone() }
+    let input = hide_in_json(acp_sub(call, "rawInput"), t.parser.secrets)
+    // Claude's title is made of the arguments, and its name stands beside it
+    let name = jv_obj_str(acp_sub(acp_sub(call, "_meta"), "claudeCode"), "toolName")
+    let tool = if name.is_empty() { titled_tool_id(title, t.parser.secrets) } else { tool_id(name, input, t.parser.secrets) }
+    if !tool.is_empty() { t.tools[idx].tool = tool }
+    let command = hide_values(acp_tool_command(call, t.tools[idx].kind), t.parser.secrets)
     if !command.is_empty() { t.tools[idx].command = command }
+    let about = command_about(input, t.tools[idx].command)
+    if !about.is_empty() && (t.tools[idx].about.is_empty() || !jv_obj_str(input, "description").is_empty()) { t.tools[idx].about = about }
     // A later update can come without the arguments, and then says less
-    if flesh_tool_call(t.tools[idx].title, acp_sub(call, "rawInput")) is .Some(ours) && ours.len() > t.tools[idx].ours.len() { t.tools[idx].ours = ours }
-    let output = acp_tool_output(call)
+    if flesh_tool_call(t.tools[idx].title, input) is .Some(ours) && ours.len() > t.tools[idx].ours.len() { t.tools[idx].ours = ours }
+    let output = hide_values(acp_tool_output(call), t.parser.secrets)
     if !output.is_empty() { t.tools[idx].output = output }
     t.tools[idx].clone()
 }
@@ -737,14 +749,17 @@ fn acp_on_tool(mut t: AcpTurn, call: flesh.a2ui.JsonVal) {
     if jv_obj_str(call, "toolCallId").is_empty() { return }
     finish_running_thinking(mut t.parser)
     t.new_text_block = true
+    let known = find_step(t.parser, jv_obj_str(call, "toolCallId"))
+    if known is .Some(i) {
+        if t.parser.activities[i].status != "running" {
+            // A repeated final update must not append its output again. A call that begins is another one with the same id.
+            if jv_obj_str(call, "sessionUpdate") != "tool_call" || jv_obj_str(call, "status") is "completed" | "failed" { return }
+            t.tools = t.tools.filter { x => x.id != jv_obj_str(call, "toolCallId") }
+        }
+    }
     let tool = acp_note_tool(mut t, call)
     let ours = !tool.ours.is_empty()
     let kind = if ours { "tool" } else { acp_activity_kind(tool.kind, tool.title) }
-    let known = find_activity_idx(t.parser.activities, tool.id)
-    if known is .Some(i) {
-        // A repeated final update must not append its output again
-        if t.parser.activities[i].status != "running" { return }
-    }
     t.parser.active_phase = phase_for_tool_kind(kind)
     let idx = upsert_activity(mut t.parser, ActivityItem {
         id: tool.id.clone()
@@ -753,7 +768,8 @@ fn acp_on_tool(mut t: AcpTurn, call: flesh.a2ui.JsonVal) {
         detail: if ours { "" } else if kind == "command" && !tool.command.is_empty() { "$$ ${tool.command}" } else { tool.command.clone() }
         status: "running"
     })
-    t.parser.activities[idx].kind = kind
+    t.parser.activities[idx].kind = kind.clone()
+    note_step(mut t.parser, idx, tool.tool, if kind == "command" { tool.about.clone() } else { "" })
     let status = jv_obj_str(call, "status")
     if status == "completed" || status == "failed" {
         let out = if tool.output.is_empty() { extract_tool_result_text(acp_sub(call, "rawOutput")) } else { tool.output }
@@ -770,7 +786,7 @@ fn acp_on_plan(mut t: AcpTurn, update: flesh.a2ui.JsonVal) {
         let _ = upsert_activity(mut t.parser, ActivityItem {
             id: "acp-plan-$i"
             kind: "task"
-            title: truncate_str_safe(content, 160u64)
+            title: truncate_str_safe(hide_values(content, t.parser.secrets), 160u64)
             status: if jv_obj_str(entries[i], "status") == "completed" { "done" } else { "running" }
         })
     }
@@ -918,13 +934,15 @@ pub fn acp_child_env(base: Vec<(str, str)>, extra: Vec<AcpEnvVar>) -> Option<Vec
 
 /// Hides configured secret values an agent may print in its errors.
 fn acp_redact(text: str, env: Vec<AcpEnvVar>) -> str {
-    let out = text.clone()
+    hide_values(text, env_secrets(env))
+}
+
+fn env_secrets(env: Vec<AcpEnvVar>) -> Vec<str> {
+    let out: Vec<str> = []
     for i in 0..env.len() {
         if (env[i].sensitive || env_name_is_sensitive(env[i].name)) && env[i].value.len() >= 4u64 {
-            out = out.replace(env[i].value, "[redacted]")
-            if env[i].value.starts_with("Bearer ") && env[i].value.len()>=11 {
-                out = out.replace(env[i].value[7..env[i].value.len()],"[redacted]")
-            }
+            out.push(env[i].value.clone())
+            if env[i].value.starts_with("Bearer ") && env[i].value.len()>=11 { out.push(env[i].value[7..env[i].value.len()].clone()) }
         }
     }
     out

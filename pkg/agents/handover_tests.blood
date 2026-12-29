@@ -28,6 +28,23 @@ for line in sys.stdin:
     send(x)
     ask=x["message"]["content"][-1]["text"]
     done={"type":"result","subtype":"success","session_id":"abc","total_cost_usd":0.5,"usage":{"input_tokens":7,"output_tokens":3}}
+    if ask=="busy":
+        # A search and a command at once, the search ends first. Then a reply, and a hook that goes on.
+        def call(i,name,arg):
+            event({"type":"content_block_start","content_block":{"type":"tool_use","id":i,"name":name}})
+            event({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":json.dumps(arg)}})
+            event({"type":"content_block_stop"})
+        def ends(i): send({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":i,"content":"x"}]}})
+        call("a","Grep",{"pattern":"x"}); time.sleep(.1)
+        call("b","Bash",{"command":"make all","description":"Build the site"}); time.sleep(.1)
+        ends("a"); time.sleep(.1)
+        ends("b")
+        # The same second, the same kind
+        call("c","Bash",{"command":"make all","description":"Check the site"}); time.sleep(.1)
+        ends("c"); time.sleep(.1)
+        words("All done."); time.sleep(.2)
+        send(done)
+        continue
     tool()
     if ask=="page": words('All done.\n{"deleteSurface":{"surfaceId":"gone"}}\nBye.')
     else: words("All done.")
@@ -44,6 +61,9 @@ struct Watched {
     replies: Vec<str> = []
     at: Vec<u64> = []
     live: Vec<str> = []
+    /// What the open chat got, and all that others got at the same moment
+    steps: Vec<(LiveStep, str, bool)> = []
+    others: str = ""
     logs: Vec<str> = []
     finishing: bool = false
     busy: bool = false
@@ -63,7 +83,14 @@ layer WatchTurn(seen: std.sync.Shared<std.sync.Mutex<Watched>>, orch: std.sync.S
                     w.busy = busy
                 })
             }
-            .Frame { text, .. } => std.sync.Shared.with_mutex(seen, { mut w => if !w.replies.is_empty() { w.live.push(text.trim()) } })
+            .Frame { text, activities, phase, live, .. } => {
+                let others = std.sync.Shared.with_mutex(orch, { o => "${std.json.encode(orchestrator_snapshot(o).live_activities)}${std.json.encode(mesh_snapshot(o))}" })
+                std.sync.Shared.with_mutex(seen, { mut w =>
+                    if !w.replies.is_empty() { w.live.push(text.trim()) }
+                    w.others.push("$others${std.json.encode(activities)}")
+                    w.steps.push((live.clone(), phase.clone(), !w.replies.is_empty()))
+                })
+            }
             _ => {}
         }
     }
@@ -193,4 +220,30 @@ test "only the last message of the agent itself ends a reply" {
     stream_parser_feed_line(mut agy, r#"{"event":"result","result":{"response":"Hi"}}"#)
     assert agy.reply_done
     assert shown_len("héllo", "hé") == 3 && shown_len("hé", "hè") == 1 && shown_len("", "x") == 0
+}
+
+@timeout(ms: 60000)
+test "the open chat follows one step at a time, and nobody else hears of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, AgentRunner.Stub, SessionCache.Off } {
+        if std.os.windows() { return }
+        let state = std.sync.Shared.new_mutex(orchestrator_new(["/demo"]))
+        defer std.sync.Shared.release_mutex(move state)
+        let seen = std.sync.Shared.new_mutex(Watched {})
+        defer std.sync.Shared.release_mutex(move seen)
+        provide { WatchTurn(seen, state) } {
+            let (w, res, _) = slow_turn("busy", state, seen)?
+            assert res.ok && w.replies.len() == 1
+            let got: Vec<str> = []
+            for (l, phase, replied) in w.steps {
+                let one = "${l.id} ${l.about} $phase"
+                if !l.id.is_empty() { assert l.since > 1700000000u64 && !replied }
+                if !l.id.is_empty() && (got.is_empty() || got[got.len() - 1u64] != one) { got.push(one) }
+            }
+            // The end of the search changes nothing, and two commands of one second are two steps
+            assert std.text.join(got, "|").ends_with("r1/2 Build the site Running command|r1/3 Check the site Running command") && got[0].starts_with("r1/1 ") && got[0].ends_with("Searching")
+            // Nothing is left after the reply
+            assert w.steps[w.steps.len() - 1u64].0 == LiveStep {}
+            for key in ["\"about\"", "\"tool\"", "\"active_tool\"", "\"step_since\""] { assert !w.others.contains(key) && !res.work.contains(key) }
+        }
+    }
 }

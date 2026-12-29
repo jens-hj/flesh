@@ -1,0 +1,256 @@
+namespace flesh.agents
+
+fn json(raw: str) -> flesh.a2ui.JsonVal { try { flesh.a2ui.parse_json_val(raw)? } catch { flesh.a2ui.ParseError { .. } => flesh.a2ui.JsonVal.Null } }
+
+fn said_as(name: str, input: str = "{}", secret: str = "") -> str { tool_label(tool_id(name, json(input), if secret.is_empty() { [] } else { [secret.clone()] })) }
+
+test "a tool has a readable name in every spelling" {
+    for (name, want) in [
+        ("mcp__flesh__flesh_message_agent", "Message Agent"), ("flesh.flesh_pr_create", "PR Create"), ("flesh_flesh_list_agents", "List Agents")
+        ("mcp__draftbench__measure", "Measure · draftbench"), ("mcp__github__create_issue", "Create Issue · github"), ("mcp__github__search_code", "Search Code · github")
+        ("mcp__claude_ai_Notes__read_file", "Read File · Notes"), ("mcp__plugin_acme_acme__docs", "Docs · acme"), ("mcp__github__github_star", "Star · github")
+        ("mcp_draftbench_measure", "Draftbench Measure"), ("draftbench_measure", "Draftbench Measure"), ("CronCreate", "Cron Create"), ("save-memory", "Save Memory")
+        ("ToolSearch", "Loading tools"), ("WebSearch", "Searching the web"), ("google_web_search", "Searching the web"), ("WebFetch", "Reading a web page")
+        ("AskUserQuestion", "Asking you"), ("request_user_input", "Asking you"), ("Task", "Starting an agent"), ("Agent", "Starting an agent"), ("TaskOutput", "Waiting"), ("Skill", "Using a skill")
+        // The general words say as much
+        ("Bash", ""), ("Read", ""), ("Edit", ""), ("Grep", ""), ("TaskCreate", ""), ("", "")
+    ] { assert said_as(name) == want }
+    // Two harnesses call every MCP tool through one of theirs. Only a tool that FLESH has is taken from the arguments.
+    assert said_as("call_mcp_tool", r#"{"ServerName":"flesh","ToolName":"flesh_message_agent","Arguments":{"q":"private"}}"#) == "Message Agent"
+    assert said_as("use_mcp_tool", r#"{"server_name":"flesh","tool_name":"flesh_pr_read","arguments":"{\"number\":7}"}"#) == "PR Read"
+    for (name, input) in [("call_mcp_tool", r#"{"ServerName":"draftbench","ToolName":"flesh_pr_read"}"#), ("call_mcp_tool", r#"{"ServerName":"flesh","ToolName":"flesh_private_demo"}"#), ("use_mcp_tool", r#"{"tool_name":"flesh_pr_read"}"#), ("use_mcp_tool", "{}")] {
+        assert said_as(name, input) == ""
+    }
+    // Any other name with "mcp" in it is a tool of its own, whatever its arguments say
+    assert said_as("mcp__draftbench__measure", r#"{"tool":"flesh_pr_read","server":"flesh"}"#) == "Measure · draftbench"
+}
+
+test "the id of a tool is a name that the harness sent, and never holds a secret" {
+    for name in ["Deploy private demo", "Fetch: https://x.test/?key=s3cret", "login user=s3cret", "a/b/c", "x`y`", "Open /home/s3cret/a.txt", "ünit", "a b (c MCP Server)", "${"long_".repeat(9)}x", "mcp__${"long_".repeat(9)}__x"
+        // Not a tool of FLESH, only called like one
+        "flesh_private_demo", "mcp__flesh__flesh_private_demo", "mcp__flesh__private_demo"] {
+        assert tool_id(name, flesh.a2ui.JsonVal.Null, []) == ""
+    }
+    // A title can hold anything
+    for title in ["Deploy", "s3cret", "mcp__draftbench__measure", "measure (draftbench MCP Server)", "flesh_private_demo", "Tool: draftbench/measure"] { assert titled_tool_id(title, []) == "" }
+    assert titled_tool_id("flesh_message_agent (flesh MCP Server)", []) == "flesh/message_agent"
+    for (server, tool, want) in [("draftbench", "measure", "draftbench/measure"), ("flesh", "flesh_pr_read", "flesh/pr_read"), ("flesh", "pr_read", "flesh/pr_read"), ("flesh", "private_demo", ""), ("a title", "x", ""), ("", "Whatever", "Whatever")] {
+        assert server_tool_id(server, tool, flesh.a2ui.JsonVal.Null, []) == want
+    }
+    // A secret that looks like a name
+    for name in ["mcp__k3yw1th16__measure", "mcp__draftbench__k3yw1th16", "k3yw1th16", "run_k3yw1th16_now", "mcp__flesh__flesh_pr_read_k3yw1th16"] {
+        assert said_as(name, "{}", "k3yw1th16") == ""
+    }
+    assert server_tool_id("k3yw1th16", "x", flesh.a2ui.JsonVal.Null, ["k3yw1th16"]) == "" && server_tool_id("x", "k3yw1th16", flesh.a2ui.JsonVal.Null, ["k3yw1th16"]) == ""
+    // The secret can also be made by joining the two
+    assert server_tool_id("k3y", "w1th", flesh.a2ui.JsonVal.Null, ["k3y/w1th"]) == ""
+    for raw in ["a b", "a/b/c", "<b>", "x".repeat(41u64), "a/", "/b", "flesh/private_demo", "Flesh/private_demo"] { assert tool_label(raw) == "" }
+}
+
+test "what a command is for comes from its description, or is the name of its program" {
+    for (command, want) in [
+        ("npm test -- --token s3cret", "npm"), ("cd /srv/site && make all", "make"), ("cd /a; /usr/local/bin/cargo build", "cargo")
+        ("TOKEN=s3cret ./deploy.sh now", "deploy.sh"), ("env A=1 sudo timeout 60 npm ci", "npm"), ("# note\ncd /a\nnode x.js", "node")
+        ("bash -lc 'cd /a && npm test'", "npm"), ("/bin/zsh -lc \"git status\"", "git"), ("bash -lc \"rg 'a b'\"", "rg"), ("/usr/bin/g++ a.cc", "g++")
+        // Nothing but a folder, and then what it printed must not count
+        ("cd /srv/site", ""), ("", ""), ("A=1", "")
+        // Not certain: an option can take a value, and the shell can put anything in
+        ("sudo -u s3cret npm test", ""), ("env --chdir=/tmp/s3cret make", ""), ("env -C /tmp/s3cret make", ""), ("sudo --user=s3cret/x make", ""), ("--s3cret/x", ""), ("env -i s3cret", ""), ("timeout -k 5 60 s3cret", ""), ("A=$(cat s3cret here) npm", ""), ("$(s3cret)", ""), ("`s3cret`", "")
+        ("cd \"$(s3cret && s3cret)\" && s3cret", ""), ("bash s3cret.sh", ""), ("bash -c 'bash -c s3cret'", ""), ("curl's s3cret", ""), ("for s3cret in a b", ""), ("cat<s3cret", "")
+        ("A=\\ s3cret", ""), ("'s3cret word' x", "")
+        // Quotes hide an option, or are a part of the name
+        ("env \"--chdir=\"/tmp/s3cret pwd", ""), ("env '--chdir=/tmp/s3cret' pwd", ""), ("env -\"C\" /tmp/s3cret pwd", ""), ("\"/opt/s3cret\"", ""), ("KEY='a s3cret b' make", ""), ("cd \"/a b\" && make", ""), ("set -eu; make", "")
+        ("$$HOME/s3cret", ""), ("s3cret@host", ""), ("cd /a && bash -lc 's3cret'", ""), ("bash -lc 'env \"--chdir=\"/tmp/s3cret pwd'", ""), ("bash -lc 'a' 's3cret'", "")
+    ] {
+        assert program_name(command) == want
+        assert command_about(json("{}"), command) == want
+    }
+    assert command_about(json(r#"{"description":"Build\nthe site"}"#), "make") == "Build the site"
+    // The title that one harness makes of a call is no description
+    assert command_about(json(r#"{"toolSummary":"s3cret plan"}"#), "make") == "make"
+    assert command_about(json("{\"description\":\"${"word ".repeat(60)}\"}"), "make").len() < 90u64
+}
+
+fn at_work(kind: str, title: str, id: str, status: str = "running") -> ActivityItem { ActivityItem { id: id.clone(), kind: kind.clone(), title: title.clone(), status: status.clone() } }
+
+fn about_step(id: str, tool: str, about: str, since: u64) -> LiveStep { LiveStep { id: id.clone(), tool: tool.clone(), about: about.clone(), since } }
+
+test "words, icon and time come from one step, and only from what was said about that one" {
+    let search = at_work("search", "Search `x`", "a")
+    let build = at_work("command", "Run `make`", "b")
+    let of_build = about_step("b", "", "Build it", 140)
+    assert chat_step([search.clone(), build.clone()], "Running command", false, of_build, []) == ("Running command · Build it", "command", 140u64)
+    // What the page heard is about another step
+    for live in [LiveStep {}, about_step("a", "web_search", "", 100), about_step("c", "", "Other", 100)] {
+        assert chat_step([search.clone(), build.clone()], "Running command", false, live, []) == ("Running command", "command", 0u64)
+    }
+    let built = at_work("command", "Run `make`", "b", "done")
+    assert chat_step([search.clone(), built.clone()], "Searching", false, of_build, []) == ("Searching", "search", 0u64)
+    assert chat_step([search.clone(), built.clone()], "Searching", false, about_step("a", "web_search", "", 100), []) == ("Searching the web", "search", 100u64)
+    // Nothing runs
+    assert chat_step([built.clone()], "Running command", false, of_build, []) == ("Thinking", "thinking", 0u64)
+    let thought = at_work("thinking", "Hm", "t")
+    assert chat_step([thought.clone()], "Thinking", true, about_step("t", "", "", 170), []) == ("Thinking", "thinking", 170u64)
+    assert chat_step([thought], "Thinking", true, of_build, []) == ("Thinking", "thinking", 0u64)
+    assert chat_step([], "Responding", false, of_build, []) == ("Responding", "thinking", 0u64) && chat_step([], "Using tool", false, LiveStep {}, []) == ("Using tool", "tool", 0u64)
+    let ours = at_work("tool", "mcp__flesh__flesh_message_agent · ag-5", "m")
+    assert chat_step([ours.clone()], "Using tool", false, about_step("m", "flesh/message_agent", "", 1), [("ag-5", "ship")]).0 == "Message Agent · @ship"
+    assert chat_step([ours], "Using tool", false, LiveStep {}, []).0 == "Using tool"
+}
+
+test "the general phase is that of the newest step that still runs" {
+    let p = fed(.Codex, [
+        r#"{"type":"item.started","item":{"id":"a","type":"web_search","query":"x"}}"#
+        r#"{"type":"item.started","item":{"id":"b","type":"command_execution","command":"make"}}"#
+        r#"{"type":"item.completed","item":{"id":"a","type":"web_search","query":"x"}}"#
+    ])
+    assert p.active_phase == "Searching" && general_phase(p.activities, p.active_phase) == "Running command"
+    assert general_phase([], "Responding") == "Responding"
+}
+
+test "each step of a run has its own start" {
+    let c = StepClock {}
+    let a = at_work("command", "x", "a")
+    let b = at_work("command", "x", "b")
+    time_steps(mut c, [a.clone()], 100)
+    time_steps(mut c, [a.clone(), b.clone()], 130)
+    let of_a = about_step("a", "", "", 0)
+    let of_b = about_step("b", "", "", 0)
+    assert timed_step(c, of_a, [a.clone(), b.clone()]).since == 100u64 && timed_step(c, of_b, [a.clone(), b.clone()]).since == 130u64
+    let over = at_work("command", "x", "a", "done")
+    time_steps(mut c, [over.clone(), b.clone()], 150)
+    assert timed_step(c, of_a, [over.clone(), b.clone()]) == LiveStep {} && timed_step(c, of_b, [over, b]).since == 130u64
+    // After a reply the steps before it are not shown any more
+    assert timed_step(c, of_b, []) == LiveStep {}
+}
+
+fn fed(kind: AgentKind, lines: Vec<str>, secret: str = "") -> StreamParserState {
+    let p = stream_parser_new(kind)
+    if !secret.is_empty() { p.secrets = [secret.clone()] }
+    for l in lines { stream_parser_feed_line(mut p, l) }
+    p
+}
+
+fn live_of(p: StreamParserState) -> LiveStep { live_step(p.activities, p.notes, p.secrets) }
+
+fn line_of(p: StreamParserState) -> (str, str) { let l = chat_step(p.activities, p.active_phase, p.is_thinking, live_of(p), []); (l.0, l.1) }
+
+test "every harness names its tool to the open chat, and others only hear the general phase" {
+    let start = r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"mcp__flesh__flesh_message_agent","input":{}}}}"#
+    let input = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"target\":\"@ship\",\"message\":\"hello\"}"}}}"#
+    let stop = r#"{"type":"stream_event","event":{"type":"content_block_stop","index":1}}"#
+    let one = fed(.Claude, [start.clone()])
+    assert line_of(one) == ("Message Agent", "tool") && one.active_phase == "Using tool"
+    let all = fed(.Claude, [start, input, stop])
+    assert line_of(all) == ("Message Agent · @ship", "tool") && all.active_phase == "Using tool"
+    assert live_of(all).tool == "flesh/message_agent"
+    for (kind, line, want, phase) in [
+        (AgentKind.Claude, r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":"make","description":"Build the site"}}]}}"#, ("Running command · Build the site", "command"), "Running command")
+        (AgentKind.Codex, r#"{"type":"item.started","item":{"id":"a","type":"mcp_tool_call","server":"draftbench","tool":"measure","arguments":{"q":"x"}}}"#, ("Measure · draftbench", "tool"), "Using tool")
+        (AgentKind.Codex, r#"{"type":"item.started","item":{"id":"a","type":"mcp_tool_call","server":"flesh","tool":"flesh_pr_read","arguments":{"number":7}}}"#, ("PR Read · #7", "tool"), "Using tool")
+        (AgentKind.Codex, r#"{"type":"item.started","item":{"id":"a","type":"mcp_tool_call","server":"a private title","tool":"run it","arguments":{}}}"#, ("Using tool", "tool"), "Using tool")
+        (AgentKind.Codex, r#"{"type":"item.started","item":{"id":"a","type":"web_search","query":"x"}}"#, ("Searching the web", "search"), "Searching")
+        (AgentKind.Codex, r#"{"type":"item.started","item":{"id":"a","type":"command_execution","command":"bash -lc 'npm test --key x'"}}"#, ("Running command · npm", "command"), "Running command")
+        (AgentKind.Antigravity, r#"{"event":"tool_call","id":"a","name":"mcp_flesh_flesh_pr_read","input":{"number":12}}"#, ("PR Read · #12", "tool"), "Using tool")
+        (AgentKind.Antigravity, r#"{"event":"tool_call","id":"a","input":{}}"#, ("Using tool", "tool"), "Using tool")
+        (AgentKind.OpenCode, r#"{"type":"tool_use","part":{"tool":"draftbench_measure","callID":"a","state":{"status":"running","input":{}}}}"#, ("Draftbench Measure", "tool"), "Using tool")
+    ] {
+        let p = fed(kind, [line.clone()])
+        assert line_of(p) == want && p.active_phase == phase
+    }
+}
+
+test "ACP names the tool, but never shows its title as one" {
+    for (first, want, id) in [
+        (r#""title":"flesh_message_agent (flesh MCP Server)","kind":"other","rawInput":{"target":"@ship"}"#, "Message Agent · @ship", "flesh/message_agent")
+        (r#""title":"x","kind":"other","_meta":{"claudeCode":{"toolName":"mcp__draftbench__measure"}}"#, "Measure · draftbench", "draftbench/measure")
+        (r#""title":"mcp__draftbench__measure","kind":"other""#, "Using tool", "")
+        (r#""title":"flesh_private_demo","kind":"other""#, "Using tool", "")
+        (r#""title":"Look for private","kind":"think","_meta":{"claudeCode":{"toolName":"Task"}}"#, "Starting an agent", "Task")
+        (r#""title":"Deploy private demo","kind":"other""#, "Using tool", "")
+        (r#""title":"rm -rf private","kind":"execute""#, "Running command", "")
+        (r#""title":"x","kind":"execute","rawInput":{"command":"make private","description":"Build it"}"#, "Running command · Build it", "")
+        (r#""kind":"other""#, "Using tool", "")
+    ] {
+        let t = acp_prompting("full-access")
+        for u in ["{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c1\",\"status\":\"pending\",$first}", r#"{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"in_progress"}"#] {
+            let _ = acp_talk(mut t, ["{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":$u}}"])
+        }
+        assert line_of(t.parser).0 == want
+        assert live_of(t.parser).tool == id && !t.parser.active_phase.contains("private")
+    }
+}
+
+fn codex_command(kind: str, command: str, out: str) -> str { "{\"type\":\"item.$kind\",\"item\":{\"id\":\"a\",\"type\":\"command_execution\",\"command\":\"$command\",\"aggregated_output\":\"$out\"}}" }
+
+/// The steps of a run as "id kind status", the newest last
+fn rows_of(p: StreamParserState) -> str { std.text.join(p.activities.map { a => "${a.id} ${a.kind} ${a.status}" }, "|") }
+
+fn acp_call(mut t: AcpTurn, kind: str, rest: str) { let _ = acp_talk(mut t, ["{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"$kind\",\"toolCallId\":\"c1\"$rest}}}"]) }
+
+test "an id that a harness uses twice names two steps" {
+    // Nothing says what the second command is for, so the first one must not
+    let once: Vec<str> = [codex_command("started", "make", ""), codex_command("completed", "make", "")]
+    let p = fed(.Codex, once)
+    let first = live_of(fed(.Codex, [once[0].clone()]))
+    // All of it can come in one read, with no frame between the two
+    stream_parser_feed_line(mut p, codex_command("started", "cd /tmp", ""))
+    assert rows_of(p) == "1 command done|2 command running" && p.activities[0].title.contains("make") && first.about == "make"
+    assert live_of(p) == LiveStep { id: "2" } && line_of(p) == ("Running command", "command")
+    // What the page still has from the first is not about the second
+    assert chat_step(p.activities, p.active_phase, false, LiveStep { id: "1", about: "make", since: 100 }, []) == ("Running command", "command", 0u64)
+    let c = StepClock {}
+    time_steps(mut c, fed(.Codex, [once[0].clone()]).activities, 100)
+    time_steps(mut c, p.activities, 160)
+    assert timed_step(c, live_of(p), p.activities).since == 160u64
+    // Its end is the end of the newest
+    stream_parser_feed_line(mut p, codex_command("completed", "cd /tmp", ""))
+    assert rows_of(p) == "1 command done|2 command done"
+
+    // While another command goes on, the one that began last counts
+    let b = r#"{"type":"item.started","item":{"id":"b","type":"command_execution","command":"npm test"}}"#
+    let both = fed(.Codex, [once[0].clone(), b, once[1].clone(), codex_command("started", "node x.js", "")])
+    assert rows_of(both) == "1 command done|2 command running|3 command running" && live_of(both).id == "3" && live_of(both).about == "node"
+
+    // The same in ACP, where a repeated end is no new step
+    let t = acp_prompting("full-access")
+    acp_call(mut t, "tool_call", r#","title":"x","kind":"execute","status":"pending","rawInput":{"command":"make","description":"Build it"}"#)
+    acp_call(mut t, "tool_call_update", r#","status":"completed""#)
+    acp_call(mut t, "tool_call_update", r#","status":"completed""#)
+    acp_call(mut t, "tool_call", r#","kind":"execute","status":"completed""#)
+    assert rows_of(t.parser) == "1 command done"
+    acp_call(mut t, "tool_call", r#","title":"y","kind":"execute","status":"pending""#)
+    assert rows_of(t.parser) == "1 command done|2 command running" && live_of(t.parser) == LiveStep { id: "2" }
+}
+
+test "a step keeps the shape and the sizes it had" {
+    assert std.json.encode(ActivityItem { id: "a", kind: "command", title: "t" }) == r#"{"id":"a","kind":"command","title":"t","detail":"","status":"running","done_count":0,"total_count":0}"#
+    // The output of a running command comes with its command, as one text
+    let p = fed(.Codex, [codex_command("started", "make", ""), codex_command("updated", "make", "half way")])
+    assert p.activities[0].detail == "$ make\n\nhalf way" && live_of(p).about == "make"
+    let open = fed(.OpenCode, [r#"{"type":"tool_use","part":{"tool":"bash","callID":"a","state":{"status":"running","output":"half way"}}}"#])
+    assert open.activities[0].detail == "half way"
+    let long = fed(.Codex, [codex_command("updated", "x ".repeat(2000u64), "y ".repeat(2000u64))])
+    assert long.activities[0].detail.len() <= 2410u64
+    // The folder is all there is to the command, and its output is not a part of it
+    assert live_of(fed(.Codex, [codex_command("started", "cd /srv/site", "s3cret line")])).about == ""
+}
+
+test "a secret at the place of a cut leaves nothing behind" {
+    let key = "k3y-w1th-16chars"
+    let shown: Vec<str> = []
+    // A title ends after 64 bytes, a description after 80, a detail after 2400
+    for n in [50u64, 56u64, 70u64, 2388u64] {
+        let text = "${"b".repeat(n)}$key"
+        for l in [codex_command("started", text, ""), codex_command("completed", text, text)] { for a in fed(.Codex, [l.clone()], key.clone()).activities { shown.push("${a.title}|${a.detail}") }
+            shown.push(live_of(fed(.Codex, [l.clone()], key.clone())).about.clone()) }
+        for name in ["Bash", "Grep", "Whatever", "mcp__flesh__flesh_pr_create"] {
+            let p = fed(.Claude, ["{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"$name\",\"input\":{\"command\":\"$text\",\"description\":\"$text\",\"pattern\":\"$text\",\"title\":\"$text\"}}]}}"], key.clone())
+            shown.push("${p.activities[0].title}|${p.activities[0].detail}|${live_of(p).about}")
+        }
+        let thought = fed(.Claude, ["{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"${"c".repeat(130u64)}$key\"}]}}"], key.clone())
+        shown.push(thought.activities[0].title.clone())
+    }
+    assert shown.len() == 36u64
+    for text in shown { assert !text.contains("k3y") && !text.contains("chars") && !text.contains("w1th") }
+}

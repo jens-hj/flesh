@@ -1483,10 +1483,10 @@ function measureCapHeight(ink, fontStr, size) {
 // Ends a run whose long text is cut off with "…" instead of shrunk to fit (`cut_line_text` in Blood)
 const CUT_MARK = '\u200B'
 
-export const FACE_PHASE = 27 // pkg/ui/activity.blood
+export const FACE_PHASE = 27, FACE_STEP_TIME = 28 // pkg/ui/activity.blood
 
 export function paintRun(ink, r, scale) {
-  if (r.face === FACE_PHASE) return // painted by activity_pulse.js
+  if (r.face === FACE_PHASE || r.face === FACE_STEP_TIME) return // painted by activity_pulse.js and step_time.js
   if (!hasRunBox(r)) return
   const { text, face, size, scaleY = 1, align, ink: fill, x, y, w, h, bounds, radii } = r
   ink.save()

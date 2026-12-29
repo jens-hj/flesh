@@ -1860,6 +1860,7 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
         sess.app.state.orch.is_running = snap.is_running
         sess.app.state.orch.finishing = snap.finishing
         sess.app.state.orch.active_run_id = snap.active_run_id
+        if snap.turn_id != sess.app.state.orch.turn_id { let _ = flesh.ui.live_turn(mut sess.app.state) }
         sess.app.state.orch.turn_id = snap.turn_id
         sess.app.state.orch.waits_for = snap.waits_for.clone()
         sess.app.state.orch.active_prompt = snap.active_prompt.clone()
@@ -1868,6 +1869,7 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
         sess.app.state.orch.active_phase = snap.active_phase.clone()
         sess.app.state.orch.live_stream_text = snap.live_stream_text.clone()
         sess.app.state.orch.live_activities = snap.live_activities.clone()
+        if !snap.is_running { flesh.ui.live_over(mut sess.app.state) }
         sess.app.state.orch.queue_paused = snap.queue_paused
         if sess.app.state.drag_queue_id == 0u64 {
             sess.app.state.orch.message_queue = snap.queue.clone()
@@ -2015,7 +2017,9 @@ pub fn flesh_apply_mesh_snapshot(handle: u64, data: [u8]) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     let ok = try {
         let msnap = std.json.decode_bytes<flesh.mesh.Snapshot>(data)?
+        let from = flesh.ui.draft_machine(sess.app.state)
         sess.app.state.mesh = move msnap
+        flesh.ui.live_moved(mut sess.app.state, from)
         flesh.ui.fleet_rebuild_view_json(mut sess.app.state)
         sess.app.state.drafts.ready = true
         if !sess.app.state.mesh.active_invite_uri.is_empty() {
@@ -2981,7 +2985,15 @@ pub fn flesh_apply_event(handle: u64, data: [u8]) -> u32 {
         let cur_tid = flesh.ui.active_thread_id(sess.app.state)
         let foreign_thread = !ev_tid.is_empty() && !cur_tid.is_empty() && ev_tid != cur_tid
         let d_opt = cur.get_field("d")?
-        if kind == "stream_delta" {
+        if !foreign_thread { if kind is "stream_delta" | "activity_patch" | "live_step" { if !flesh.ui.live_heard(mut sess.app.state, cur_tid, cur.str_or("run_id", "")?) { foreign_thread = true } } }
+        if kind == "live_step" {
+            if foreign_thread {
+                false
+            } else if d_opt is .Some(dc) {
+                let raw_l = std.text.from_utf8_slice(dc.raw()?) ?? "{}"
+                flesh.ui.live_step_arrived(mut sess.app.state, std.json.decode<flesh.agents.LiveStep>(raw_l) ?? flesh.agents.LiveStep {})
+            } else { false }
+        } else if kind == "stream_delta" {
             if foreign_thread {
                 false
             } else if d_opt is .Some(dc) {
@@ -3046,8 +3058,9 @@ pub fn flesh_apply_event(handle: u64, data: [u8]) -> u32 {
                     if ts_opt is .Some(ts) {
                         let is_act = ts.id == flesh.ui.active_thread_id(sess.app.state)
                         if is_act {
+                            if ts.status == "running" { flesh.ui.live_started(mut sess.app.state, ts.id, cur.str_or("run_id", "")?) }
                             sess.app.state.orch.is_running = ts.status == "running"
-                            if ts.status != "running" { sess.app.state.orch.finishing = false }
+                            if ts.status != "running" { sess.app.state.orch.finishing = false; flesh.ui.live_ended(mut sess.app.state) }
                         }
                         flesh.ui.threads_upsert(mut sess.app.state, move ts)
                         true
@@ -3061,6 +3074,7 @@ pub fn flesh_apply_event(handle: u64, data: [u8]) -> u32 {
         } else if kind == "hello" {
             // What was said before may be out of date. The state that follows is not.
             sess.app.state.steps = []
+            sess.app.state.live_news.bound = false
             false
         } else if kind == "notify" {
             if d_opt is .Some(dc) {
@@ -3125,12 +3139,15 @@ pub fn flesh_apply_queue(handle: u64, data: [u8]) -> u32 {
             } else {
                 sess.app.state.orch.turn_id = view.turn_id
                 sess.app.state.orch.finishing = view.finishing
-                sess.app.state.orch.live_stream_text = view.live_stream_text.clone()
-                sess.app.state.orch.live_activities = view.live_activities.clone()
-                sess.app.state.orch.active_phase = view.active_phase.clone()
-                // An extra thread's steps only come as events
-                sess.app.state.orch.is_thinking = view.is_thinking || view.active_phase.is_empty()
+                // An extra thread's steps only come as events. The first ones of this turn can be here already.
+                if !flesh.ui.live_turn(mut sess.app.state) {
+                    sess.app.state.orch.live_stream_text = view.live_stream_text.clone()
+                    sess.app.state.orch.live_activities = view.live_activities.clone()
+                    sess.app.state.orch.active_phase = view.active_phase.clone()
+                    sess.app.state.orch.is_thinking = view.is_thinking || view.active_phase.is_empty()
+                }
             }
+            if !view.is_running { flesh.ui.live_over(mut sess.app.state) }
             flesh.ui.queue_edit_check(mut sess.app.state)
             flesh.ui.arriving_sync(mut sess.app.state, ran || view.is_running)
             true
