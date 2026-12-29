@@ -175,3 +175,5 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
 - **Canvas stroke cap:** `v.canvas_static` caps at 256 strokes and 128 triangles per canvas.
 - **HTTP routing & security:** `http.RouterBuilder` only supports single-segment params (not `/{*file}`), and every `POST` route needs a matching `OPTIONS` CORS route. Keep `http.ClientFetchConfig { allow_http: true, allow_private_ips: true }` for LAN/Tailscale mesh peers, and use `MeshCrypto.Live` (OpenSSL), never unaudited `std.crypto`.
 - **Headless WASM testing in Node:** `EV.resize` and pointer events use **1/16 px** coordinates (`px * 16`). Import wire constants (`EV`, `A11Y`, `RUN`, `STRIDE`, `ROLE`, `EDIT_OP`, `HEADER`, `HEADER_WORDS`) from `apps/web/ui-web/abi.js`. Import `scripts/quiet-exit.mjs` (`page.mjs` does it): without it Node sometimes hangs in `process.exit()`.
+
+- Multi-row cards above the composer use `folding_card`. Folding is local to this window and preserves answers. Keep a waiting label on folded blocking requests and leave desktop workspace tabs visible.
