@@ -86,7 +86,8 @@ const parts = {
     await a.block('/api/agent/prompt', 0, 2500); await a.send(); await a.shows(''); await a.type('typed since')
     say(await a.shows('typed since') && await until(() => a.find(OTHER)), 'the text that was not sent is lost behind a newer one')
     await a.blur(); await a.block(''); await sleep(1500)
-    say((await saved(m)).others[0]?.draft.text.trim() === 'keep me' || (await saved(m)).shown.draft.text.trim() === 'keep me', 'the text that was not sent is not kept')
+    const kept = async () => { const d = await saved(m); return [d.others[0]?.draft, d.shown.draft].some(x => x?.text.trim() === 'keep me') }
+    say(await until(kept, 8000), 'the text that was not sent is not kept')
   },
 
   /** Reloads, no connection, restarts, other chats. */
@@ -279,9 +280,10 @@ const parts = {
     const turn = re => m.turns().find(t => re.test(t) && !/Result from subagent/.test(t)), agent = async () => (await m.api('/api/workspace')).subagents[0]
     await m.api('/api/agents/spawn', { task: 'say hi', name: 'eye', harness: 'claude' })
     await until(async () => (await agent())?.status === 'archived')
-    if (!await a.find('eye')) await a.press('^Show archived')
-    if (!await until(() => a.find('eye'), 1000)) await a.press('^Expand subagents')
-    await a.press('eye'); await a.shows('')
+    // Its row: the bar above the composer names it too while its result arrives
+    if (!await a.find('^@eye')) await a.press('^Show archived')
+    if (!await until(() => a.find('^@eye'), 1000)) await a.press('^Expand subagents')
+    await a.press('^@eye'); await a.shows('')
     await a.type('at rest '); await a.attach(dot); await a.shows(/IMG/); await a.send()
     say(await until(() => turn(/at rest/)) && /att-\d+-dot\.png/.test(turn(/at rest/)), `to an agent at rest: ${m.turns().at(-1)?.slice(-300)}`)
     await a.shows(''); await a.type('stay busy'); await a.send(); await until(() => turn(/stay busy/))
