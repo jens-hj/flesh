@@ -17,6 +17,7 @@ pub struct AgentMessage {
     pub mode: str = "steer"
     pub prev_prompt: str = ""
     pub delivered: bool = false
+    pub attachments: Vec<AttachmentRef> = []
     pub citations: Vec<CitationRef> = []
 }
 
@@ -65,6 +66,10 @@ pub struct AgentNode {
     pub worker_busy: bool = false
     /// The main chat does not hear about its results
     pub no_report: bool = false
+    /// When the current turn began, in Unix seconds
+    pub started_unix: u64 = 0
+    /// For an agent on another machine: what the agents it started there are doing
+    pub below: WorkBelow = WorkBelow {}
 }
 
 @derive(std.Json, Eq)
@@ -78,6 +83,7 @@ pub struct SpawnAgentReq {
     pub effort: str = ""
     pub permission_mode: str = ""
     pub isolation: str = "shared"
+    pub attachments: Vec<AttachmentRef> = []
 }
 
 @derive(std.Json, Eq)
@@ -88,6 +94,7 @@ pub struct MessageAgentReq {
     pub from_id: str = ""
     pub from_handle: str = ""
     pub mode: str = "steer"
+    pub attachments: Vec<AttachmentRef> = []
     pub citations: Vec<CitationRef> = []
 }
 
@@ -256,9 +263,9 @@ pub fn thread_agent_ids(agents: Vec<AgentNode>, project_path: str, thread_id: st
     out
 }
 
-/// The agents the sidebar lists, without their transcripts. Archived ones are left out unless `show_archived`;
+/// The agents the sidebar lists, without their transcripts and with `agent_state` as their status. Archived ones are left out unless `show_archived`;
 /// what they started moves up to the nearest agent still listed, or to the thread itself.
-pub fn sidebar_agents(agents: Vec<AgentNode>, show_archived: bool) -> Vec<AgentNode> {
+pub fn sidebar_agents(agents: Vec<AgentNode>, show_archived: bool, prompts: Vec<UserPromptItem> = []) -> Vec<AgentNode> {
     let out: Vec<AgentNode> = []
     for a in agents {
         if a.status == "archived" && !show_archived { continue }
@@ -280,7 +287,7 @@ pub fn sidebar_agents(agents: Vec<AgentNode>, show_archived: bool) -> Vec<AgentN
         }
         out.push(AgentNode {
             id: a.id.clone(), handle: a.handle.clone(), title: a.title.clone(), project_id: a.project_id.clone()
-            project_path: a.project_path.clone(), parent_id: move parent, workspace_thread_id: move thread, status: a.status.clone()
+            project_path: a.project_path.clone(), parent_id: move parent, workspace_thread_id: move thread, status: agent_state(prompts, a)
         })
     }
     out
@@ -314,36 +321,6 @@ fn push_tree_rows(mut out: Vec<TreeRow>, agents: Vec<AgentNode>, ids: Vec<str>, 
             push_tree_rows(mut out, agents, kids, open, below)
         }
     }
-}
-
-/// `(total, running)` over the agents in `ids` and everything they started.
-pub fn agent_tree_counts(agents: Vec<AgentNode>, ids: Vec<str>) -> (u64, u64) {
-    let seen = ids.clone()
-    let running: u64 = 0u64
-    let at: u64 = 0u64
-    while at < seen.len() {
-        let id = seen[at].clone()
-        at += 1u64
-        for a in agents {
-            if a.id == id && a.status == "running" { running += 1u64 }
-            if a.parent_id == id && !seen.contains(a.id) { seen.push(a.id.clone()) }
-        }
-    }
-    (seen.len(), running)
-}
-
-pub fn project_subagent_counts(agents: Vec<AgentNode>, project_path: str) -> (u64, u64) {
-    let total: u64 = 0u64
-    let running: u64 = 0u64
-    for i in 0..agents.len() {
-        if agents[i].project_path == project_path {
-            total += 1u64
-            if agents[i].status == "running" {
-                running += 1u64
-            }
-        }
-    }
-    (total, running)
 }
 
 fn agents_disk_path(home_dir: str) -> str {
@@ -551,6 +528,7 @@ pub fn orchestrator_spawn_for_provider(mut o: Orchestrator, req: SpawnAgentReq, 
         body: task.clone()
         mode: "queue"
         delivered: false
+        attachments: req.attachments.clone()
     }
     let node = AgentNode {
         id: id.clone()
@@ -572,7 +550,7 @@ pub fn orchestrator_spawn_for_provider(mut o: Orchestrator, req: SpawnAgentReq, 
         task: task.clone()
         result_summary: ""
         result_details: ""
-        logs: ["[spawned @$handle · ${prof.name} · $harness/$model] $task"]
+        logs: ["[spawned @$handle · ${prof.name} · $harness/$model] $task${attachment_note(req.attachments)}"]
         inbox: []
         message_queue: [move init_msg]
         active_prompt: ""
@@ -706,7 +684,7 @@ pub fn orchestrator_finish_subagent_worktree(
 /// Automatically unarchives the target if it is currently archived.
 /// Returns `(updated_agent, should_interrupt_running)`.
 pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typed_by: str = "") -> Result<(AgentNode, bool), str> needs { std.sys.Fs } {
-    let body = if req.citations.is_empty() { req.message.trim() } else { text_or_default(req.message.trim(), req.citations) }
+    let body = if req.citations.is_empty() && req.attachments.is_empty() { req.message.trim() } else { text_or_default(req.message.trim(), req.citations) }
     if body.is_empty() {
         return .Err("message_agent requires a non-empty message")
     }
@@ -759,6 +737,7 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
             model: model.clone()
             mode: mode.clone()
             from_handle: sender_handle.clone()
+            attachments: req.attachments.clone()
             citations: req.citations.clone()
             prev_prompt: if !is_q && o.is_running && prof.id == o.active_job_project_id { o.active_prompt.clone() } else { "" }
         }
@@ -800,6 +779,8 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
     let .Some(idx) = find_agent_idx(o.subagents, req.target) else {
         return .Err("agent not found: ${req.target}")
     }
+    // Nothing here would ever read its queue
+    if !o.subagents[idx].remote_id.is_empty() { return .Err("@${o.subagents[idx].handle} runs on another machine") }
 
     let was_archived = o.subagents[idx].status == "archived"
     if was_archived {
@@ -823,9 +804,10 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
         mode: mode.clone()
         prev_prompt: prev_p
         delivered: false
+        attachments: req.attachments.clone()
         citations: req.citations.clone()
     }
-    let shown = agent_message_shown(formatted, req.citations)
+    let shown = agent_message_shown(msg_item)
     o.subagents[idx].inbox.push(msg_item.clone())
 
     if mode == "steer" {
@@ -854,8 +836,9 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
 }
 
 /// A message in an agent's log. The quotes come after it, since the line has to start with how it was sent.
-fn agent_message_shown(body: str, citations: Vec<CitationRef>) -> str {
-    if citations.is_empty() { body.clone() } else { "$body\n${quote_lines(citations)}" }
+fn agent_message_shown(m: AgentMessage) -> str {
+    let text = "${m.body}${attachment_note(m.attachments)}"
+    if m.citations.is_empty() { text } else { "$text\n${quote_lines(m.citations)}" }
 }
 
 pub fn is_workspace_target(target: str) -> bool {
@@ -886,6 +869,7 @@ pub fn orchestrator_get_agent_queue(o: Orchestrator, target: str) -> Result<Vec<
                 mode: m.mode
                 prev_prompt: m.prev_prompt
                 delivered: false
+                attachments: m.attachments
                 citations: m.citations
             })
         }
@@ -900,7 +884,7 @@ pub fn orchestrator_get_agent_queue(o: Orchestrator, target: str) -> Result<Vec<
 /// Changes a message waiting for a subagent. `who` must be the person who typed it.
 pub fn orchestrator_edit_agent_queued(mut o: Orchestrator, req: QueueEditReq, who: str) -> Result<(), str> needs { std.sys.Fs } {
     let .Some(idx) = find_agent_idx(o.subagents, req.target) else { return .Err("agent not found: ${req.target}") }
-    let text = if req.citations.is_empty() { req.prompt.trim() } else { text_or_default(req.prompt.trim(), req.citations) }
+    let text = if req.citations.is_empty() && req.attachments.is_empty() { req.prompt.trim() } else { text_or_default(req.prompt.trim(), req.citations) }
     if text.is_empty() { return .Err("Write something, or remove the message") }
     for qi in 0..o.subagents[idx].message_queue.len() {
         let old = o.subagents[idx].message_queue[qi].clone()
@@ -909,11 +893,14 @@ pub fn orchestrator_edit_agent_queued(mut o: Orchestrator, req: QueueEditReq, wh
         let head = old.body[0u64..old.body.len() - strip_msg_sender_prefix(old.body).len()].clone()
         let body = "$head$text"
         o.subagents[idx].message_queue[qi].body = body.clone()
-        if take_message_line(mut o.subagents[idx].logs, old.body).is_some() { o.subagents[idx].logs.push("+ [QUEUED] ${agent_message_shown(body, req.citations)}") }
+        o.subagents[idx].message_queue[qi].attachments = req.attachments.clone()
         o.subagents[idx].message_queue[qi].citations = req.citations.clone()
+        let shown = agent_message_shown(o.subagents[idx].message_queue[qi])
+        if take_message_line(mut o.subagents[idx].logs, old.body).is_some() { o.subagents[idx].logs.push("+ [QUEUED] $shown") }
         for m in mut o.subagents[idx].inbox {
             if m.id == req.id {
                 m.body = body.clone()
+                m.attachments = req.attachments.clone()
                 m.citations = req.citations.clone()
             }
         }
@@ -975,6 +962,8 @@ pub fn orchestrator_merge_agent_queue(
             body: m.prompt
             mode: m.mode
             delivered: false
+            attachments: m.attachments
+            citations: m.citations
         })
     }
     let .Some(idx) = find_agent_idx(o.subagents, target) else {
@@ -1010,8 +999,10 @@ pub fn orchestrator_merge_agent_queue(
     }
     let parts: Vec<str> = []
     let citations: Vec<CitationRef> = []
+    let files: Vec<AttachmentRef> = []
     for pi in 0..picked.len() {
         let m = picked[pi].clone()
+        add_attachments(mut files, m.attachments)
         let text = if same_author { strip_msg_sender_prefix(m.body) } else { m.body.trim() }
         parts.push(join_quotes(mut citations, std.text.join(parts, sep), text, m.citations))
     }
@@ -1032,6 +1023,7 @@ pub fn orchestrator_merge_agent_queue(
         mode: "queue"
         prev_prompt: ""
         delivered: false
+        attachments: move files
         citations: move citations
     }
     let next_q: Vec<AgentMessage> = []
@@ -1082,6 +1074,8 @@ pub fn orchestrator_force_send_agent_queue(
             mode: "steer"
             prev_prompt: top.prev_prompt
             delivered: false
+            attachments: top.attachments
+            citations: top.citations
         }, out.interrupt_active))
     }
     let .Some(idx) = find_agent_idx(o.subagents, target) else {
@@ -1126,7 +1120,7 @@ pub fn orchestrator_force_send_agent_queue(
     insert_agent_steer(mut o.subagents[idx], promoted.clone())
     o.subagents[idx].pending_prompt = promoted.body.clone()
     let _ = take_message_line(mut o.subagents[idx].logs, promoted.body)
-    let display = if promoted.private_delivery { "[Private reply]" } else { agent_message_shown(promoted.body, promoted.citations) }
+    let display = if promoted.private_delivery { "[Private reply]" } else { agent_message_shown(promoted) }
     o.subagents[idx].logs.push(">> [STEER] $display")
     record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
     .Ok((move promoted, is_running))
@@ -1269,6 +1263,7 @@ fn queue_agent_result(mut o: Orchestrator, idx: u64) {
 pub fn orchestrator_fail_remote_agent(mut o: Orchestrator, target: str, reason: str) needs { std.sys.Fs } {
     let .Some(idx) = find_agent_idx(o.subagents, target) else { return }
     finish_subagent_activity(mut o.subagents[idx])
+    o.subagents[idx].below = WorkBelow {}
     o.subagents[idx].status = "failed"
     o.subagents[idx].result_summary = reason.clone()
     o.subagents[idx].result_details = ""
@@ -1358,7 +1353,7 @@ You are FLESH subagent @${node.handle} (id: ${node.id}) working in $dir_note for
 
 Prefer native flesh_* MCP tools on $daemon_url/mcp. For direct MCP calls use FLESH_DAEMON_URL and the Authorization Bearer header from FLESH_RUN_TOKEN. Never display the token or forward it elsewhere.
 - Use flesh_return_result(agent_id, summary, details) to finish and auto-archive.
-- Use flesh_spawn_agent, flesh_message_agent, flesh_list_agents and flesh_read_agent within this project.
+- Use flesh_spawn_agent, flesh_message_agent, flesh_list_agents and flesh_read_agent within this project. Pass the user's files on with their attachments argument.
 - Use flesh_control(action, args) to change FLESH itself (projects, settings, theme, models, machines) when the task asks for it.
 - Register each new clone, worktree, external directory or document with flesh_add_project_link(kind, label, target, note).
 
@@ -1405,6 +1400,7 @@ pub fn orchestrator_begin_next_subagent_job(
             o.subagents[i].permission_mode = mode
             let prompt = ""
             let quotes: Vec<CitationRef> = []
+            let files: Vec<AttachmentRef> = []
             let private_delivery = has_q && o.subagents[i].message_queue[0].private_delivery
             if has_q {
                 let first = o.subagents[i].message_queue[0].clone()
@@ -1416,6 +1412,7 @@ pub fn orchestrator_begin_next_subagent_job(
                     first.body.clone()
                 }
                 quotes = first.citations.clone()
+                files = first.attachments.clone()
                 o.subagents[i].pending_prompt = if o.subagents[i].message_queue.is_empty() {
                     ""
                 } else {
@@ -1431,8 +1428,10 @@ pub fn orchestrator_begin_next_subagent_job(
             o.subagents[i].active_prompt = if private_delivery { "[Private reply]" } else { prompt.clone() }
             o.subagents[i].status = "running"
             o.subagents[i].worker_busy = true
+            o.subagents[i].started_unix = 0u64
             let kind = provider_legacy_kind(def.id)
-            if kind != AgentKind.Shell { prompt = join_prompt_blocks(format_citations_block(quotes, prompt), prompt) }
+            if kind != AgentKind.Shell { prompt = join_prompt_blocks(join_prompt_blocks(format_citations_block(quotes, prompt), prompt), format_attachments_block(files)) }
+            else if !files.is_empty() { o.subagents[i].logs.push(shell_without_files(files)) }
             o.subagents[i].active_quotes = move quotes
             o.subagents[i].is_thinking = kind != AgentKind.Shell
             o.subagents[i].active_phase = if kind == AgentKind.Shell { "Running command" } else { "Thinking" }
@@ -1452,7 +1451,7 @@ pub fn orchestrator_begin_next_subagent_job(
                 permission_mode: node.permission_mode.clone()
                 pipe_slash_commands: o.settings.pipe_slash_commands
                 timeout_ms: project_timeout_ms(o, node.project_id)
-                attachments: []
+                attachments: move files
                 session_id: node.session_id.clone()
             })
             record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))

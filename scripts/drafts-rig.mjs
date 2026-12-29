@@ -145,7 +145,7 @@ async function start(root, end, { daemon, web, browser = process.env.BROWSER_BIN
       },
       move: (x, y) => mouse('mouseMoved', x, y),
       quote: (text, source = 'agent') => d.js(`(()=>{const {exports:e,handle}=window.__fleshWasm,b=new TextEncoder().encode(JSON.stringify({id:'',source:${JSON.stringify(source)},text:${JSON.stringify(text)},context:''})),p=e.blood_alloc(b.length,16)>>>0;new Uint8Array(e.memory.buffer,p,b.length).set(b);e.flesh_add_citation(handle,p,b.length);e.blood_free(p,b.length);window.__fleshRedraw()})()`),
-      async attach(file) { const { root: r } = await c('DOM.getDocument'), { nodeId } = await c('DOM.querySelector', { nodeId: r.nodeId, selector: '#attach-input' }); await c('DOM.setFileInputFiles', { files: [file], nodeId }) },
+      async attach(file) { await d.js(`document.getElementById('attach-input').value=''`); const { root: r } = await c('DOM.getDocument'), { nodeId } = await c('DOM.querySelector', { nodeId: r.nodeId, selector: '#attach-input' }); await c('DOM.setFileInputFiles', { files: [file], nodeId }) },
       async shot(file) { writeFileSync(file, Buffer.from((await c('Page.captureScreenshot', { format: 'png' })).data, 'base64')) },
       size: (w, h, s = 1) => c('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: s, mobile: false }),
       copies: () => d.js(`Object.keys(localStorage).filter(k=>k.startsWith('flesh.draft:')).length`),

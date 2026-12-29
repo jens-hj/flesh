@@ -1,0 +1,214 @@
+namespace flesh.ui
+
+// "4 agents working": the line at the end of a chat whose own turn is over while agents it started are not done. It stands
+// where "Thinking" stood, and unfolds into who works on what.
+
+/// A turn often begins as soon as the last one ends, or when an agent is done. The line waits that long before it comes
+/// and before it goes, so that it does not flash up in between.
+const TEAM_WAIT_MS: f32 = 700.0
+
+/// One agent in the unfolded line.
+@derive(Eq)
+pub struct TeamRow {
+    pub id: str
+    pub handle: str
+    pub mark: StatusMark
+    /// Provider and what it does
+    pub text: str
+    pub started_unix: u64 = 0
+}
+
+/// The agents below this page: a thread, or an agent.
+fn page_roots(s: FleshState) -> Vec<str> {
+    if !s.active_subagent_id.is_empty() { return flesh.agents.agent_child_ids(s.orch.subagents, s.active_subagent_id) }
+    thread_roots(s, flesh.agents.orchestrator_active_profile(s.orch), active_thread_id(s))
+}
+
+/// What goes on below this page.
+pub fn page_below(s: FleshState) -> flesh.agents.WorkBelow {
+    if s.active_subagent_id.is_empty() { flesh.agents.work_below(s.orch.subagents, s.orch.user_prompts, page_roots(s)) }
+    else { flesh.agents.work_below_agent(s.orch.subagents, s.orch.user_prompts, s.active_subagent_id) }
+}
+
+/// The open questions that belong to this page: its own and those of the agents below it. The main chat also has those
+/// whose thread is gone.
+pub fn page_prompts(s: FleshState) -> Vec<flesh.agents.UserPromptItem> {
+    let pending = flesh.agents.orchestrator_pending_prompts(s.orch)
+    if pending.is_empty() { return pending }
+    let project = flesh.agents.orchestrator_active_profile(s.orch)
+    let thread = active_thread_id(s)
+    let below = flesh.agents.with_agents_below(s.orch.subagents, thread_roots(s, project, thread))
+    pending.filter { p =>
+        let owner = flesh.agents.prompt_owner(p)
+        if owner == thread || below.contains(owner) || below.contains(p.agent_id) { return true }
+        if !p.project_id.is_empty() && p.project_id != project.id || !thread.starts_with("main/") { return false }
+        !(s.threads.any { t => t.id == owner }) && !(s.orch.subagents.any { a => a.id == owner })
+    }
+}
+
+fn team_rows(s: FleshState) -> Vec<TeamRow> {
+    let out: Vec<TeamRow> = []
+    for id in flesh.agents.busy_agents(s.orch.subagents, s.orch.user_prompts, page_roots(s)) {
+        let .Some(i) = flesh.agents.find_agent_idx(s.orch.subagents, id) else { continue }
+        let ag = s.orch.subagents[i].clone()
+        let state = flesh.agents.agent_state(s.orch.user_prompts, ag)
+        let there = flesh.agents.work_text(ag.below)
+        let does = match state {
+            "running" => subagent_phase(ag)
+            "waiting" => "Waiting for you"
+            "queued" => flesh.agents.queued_text(s.orch.subagents, ag)
+            _ => there.clone()
+        }
+        let where_ = if ag.environment_id.is_empty() { "" } else { " on ${machine_name(s, ag.environment_id)}" }
+        out.push(TeamRow { id: ag.id.clone(), handle: ag.handle.clone(), mark: agent_mark(state, ag.below)
+            text: "${provider_name(s.orch, ag.harness, true)}$where_ · $does", started_unix: if state == "running" { ag.started_unix } else { 0u64 } })
+    }
+    out
+}
+
+fn machine_name(s: FleshState, id: str) -> str {
+    for p in s.mesh.peers { if p.machine_id == id && !p.hostname.is_empty() { return p.hostname.clone() } }
+    "another machine"
+}
+
+/// "3 min", without seconds, so that the page is drawn again once a minute at most.
+fn team_time(now: u64, since: u64) -> str {
+    if since == 0u64 || now == 0u64 { return "" }
+    // The page hears the time every 20 seconds, so an agent can have started after `now`
+    let min = if now > since { (now - since) / 60u64 } else { 0u64 }
+    if min == 0u64 { "<1 min" } else if min < 60u64 { "$min min" } else { "${min / 60u64} h ${min % 60u64} min" }
+}
+
+/// Whether a time in the open list changed between two readings of the clock.
+pub fn team_time_changed(s: FleshState, before: u64, now: u64) -> bool {
+    s.team_open && s.team_line_t > 0.0f32 && (s.team_last.any { r => team_time(before, r.started_unix) != team_time(now, r.started_unix) })
+}
+
+/// The live card stands in the place of the line.
+fn team_hidden(s: FleshState) -> bool { page_runs(s) || arriving_any(s) || s.orch.finishing && s.active_subagent_id.is_empty() }
+
+/// How much of the line and of its list to draw. A page that just opened has its own line at once, even before the first
+/// `team_tick`, and never the list of the page before.
+fn team_shown(s: FleshState) -> (f32, f32, bool) {
+    if team_hidden(s) { return (0.0f32, 0.0f32, false) }
+    if s.team_place == sent_place(s) { return (s.team_line_t, s.team_t, s.team_open) }
+    (if flesh.agents.work_goes_on(page_below(s)) { 1.0f32 } else { 0.0f32 }, 0.0f32, false)
+}
+
+/// What the line says, or "" without one.
+fn team_line_text(s: FleshState) -> str {
+    if team_shown(s).0 <= 0.006f32 { return "" }
+    // What it showed last stays while it folds away
+    let work = page_below(s)
+    if flesh.agents.work_goes_on(work) { flesh.agents.work_text(work) } else { s.team_text.clone() }
+}
+
+/// Moves the line and its list. `(still going on, something to draw)`
+pub fn team_tick(mut s: FleshState, dt: f32) -> (bool, bool) {
+    let place = sent_place(s)
+    let busy = team_hidden(s)
+    let work = if busy { flesh.agents.WorkBelow {} } else { page_below(s) }
+    let has = flesh.agents.work_goes_on(work)
+    let was = s.team_line_t
+    if place != s.team_place {
+        // Another chat: its line is there at once
+        s.team_place = place
+        s.team_open = false
+        s.team_t = 0.0f32
+        s.team_wait_ms = 0.0f32
+        s.team_line_t = if has { 1.0f32 } else { 0.0f32 }
+        if has { s.team_last = team_rows(s); s.team_text = flesh.agents.work_text(work) }
+        return (false, was != s.team_line_t)
+    }
+    if busy {
+        // The live card stands in its place
+        s.team_line_t = 0.0f32
+        s.team_wait_ms = 0.0f32
+        return (false, was > 0.0f32)
+    }
+    if has { s.team_last = team_rows(s); s.team_text = flesh.agents.work_text(work) }
+    let there = s.team_line_t > 0.0f32
+    let going = false
+    let want = has
+    if has == there {
+        s.team_wait_ms = 0.0f32
+    } else if s.team_wait_ms < TEAM_WAIT_MS {
+        s.team_wait_ms += dt
+        going = true
+        want = there
+    }
+    let (line, line_moves) = remote_step_panel(s.team_line_t, want, dt, 165.0f32, 125.0f32)
+    s.team_line_t = line
+    let (list, list_moves) = remote_step_panel(s.team_t, s.team_open, dt, 190.0f32, 140.0f32)
+    s.team_t = list
+    if line <= 0.0f32 { s.team_open = false; s.team_t = 0.0f32 }
+    let moves = line_moves || list_moves
+    (going || moves, moves && dt > 0.0f32)
+}
+
+/// The line itself. Draw it at the end of the chat.
+fn draw_team_line(s: FleshState, mut v: ui.View<Msg>, th: Theme, key: str, is_mobile: bool) {
+    let text = team_line_text(s)
+    if text.is_empty() { return }
+    let (line_t, list_t, open) = team_shown(s)
+    let rows = if flesh.agents.work_goes_on(page_below(s)) { team_rows(s) } else { s.team_last.clone() }
+    let row_h = if is_mobile { 40.0f32 } else { 30.0f32 }
+    let list_h = rows.len().to_f32() * row_h + 3.0f32
+    let head_st = v.style(ui.Style {
+        bg: .None
+        hover_bg: .Some(ui.Color.with_alpha(th.fg_primary, 0.055f32))
+        pressed_bg: .Some(ui.Color.with_alpha(th.fg_primary, 0.09f32))
+        radius: 7.0
+        pad: ui.Insets.xy(ACT_ROW_PAD_X, 0.0)
+    })
+    let line_st = v.style(ui.Style { color: .Some(th.fg_muted), font: ui.Font.sized(13.0, FACE_BODY_MED) })
+    let quiet_st = v.style(ui.Style { color: .Some(th.fg_muted), font: ui.Font.sized(12.5, FACE_BODY_REG) })
+    let name_st = style_body(mut v, th)
+    // Only those that wait for the user: then the mark says so
+    let mark = if (rows.any { r => r.mark != .Waiting }) { StatusMark.AgentsWorking } else { StatusMark.Waiting }
+    let moves = page_marks_move(s)
+    let now = s.clock_unix
+    flesh_anim_reveal(mut v, "${key}_rev", line_t, true, row_h + list_h * list_t, true) { mut v, _e =>
+        v.col(key, ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: .Fixed(row_h), align: .Center, justify: .SpaceBetween, gap: 8.0, style: head_st }) { mut v =>
+                v.on_click(Msg.ToggleTeam)
+                v.describe(0u8, "$text, ${if open { "hide" } else { "show" }} who")
+                v.row("l", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    flesh_status_mark(mut v, th, "mark", mark, false)
+                    flesh_cut_line(mut v, "t", text, 18.0f32, line_st)
+                }
+                act_small_chevron(mut v, th, "c", open)
+            }
+            if open || list_t > 0.006f32 {
+                flesh_anim_reveal(mut v, "list", list_t, open, list_h, true) { mut v, _e =>
+                    v.col("rows", ui.Box { w: .Fill, gap: 0.0, pad: ui.Insets { top: 3.0, bottom: 0.0, left: 0.0, right: 0.0 } }) { mut v =>
+                        for i in 0..rows.len() {
+                            let r = rows[i].clone()
+                            let time = team_time(now, r.started_unix)
+                            // The names take what they need, up to a third of the line
+                            let name_w = std.f32.min(md_text_width(th, "@${r.handle}", FACE_BODY_REG, 13.0f32) + 2.0f32, if is_mobile { 120.0f32 } else { 200.0f32 })
+                            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(row_h), align: .Center, gap: 8.0, style: head_st }) { mut v =>
+                                v.on_click(Msg.SelectSubagent(r.id.clone()))
+                                v.describe(0u8, "@${r.handle}, ${r.text}${if time.is_empty() { "" } else { ", $time" }}, open its chat")
+                                v.rect("in", ui.Box { w: .Fixed(14.0), h: .Fixed(1.0) })
+                                flesh_status_mark(mut v, th, "mark", r.mark, moves)
+                                v.row("n", ui.Box { w: .Fixed(name_w), align: .Center }) { mut v => flesh_cut_line(mut v, "t", "@${r.handle}", 18.0f32, name_st) }
+                                flesh_cut_line(mut v, "d", r.text, 18.0f32, quiet_st)
+                                if !time.is_empty() { v.text("s", time, quiet_st) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// On the page of an agent whose turn has not started: why.
+fn draw_queued_line(s: FleshState, mut v: ui.View<Msg>, th: Theme, ag: flesh.agents.AgentNode) {
+    if arriving_any(s) || flesh.agents.agent_state(s.orch.user_prompts, ag) != "queued" { return }
+    v.row("sub_queued", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(ACT_ROW_PAD_X, 0.0) }) { mut v =>
+        flesh_status_mark(mut v, th, "mark", .Queued, false)
+        flesh_cut_line(mut v, "t", flesh.agents.queued_text(s.orch.subagents, ag), 18.0f32, style_muted(mut v, th))
+    }
+}

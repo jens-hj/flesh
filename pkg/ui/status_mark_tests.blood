@@ -13,7 +13,8 @@ test "every thread status has its own mark" {
     assert status_mark_for("waiting") == .Waiting
     assert status_mark_for("failed") == .Failed
     assert status_mark_for("idle") == .Idle
-    assert status_mark_for("queued") == .Idle
+    assert status_mark_for("queued") == .Queued
+    assert status_mark_for("paused") == .Paused
     assert status_mark_for("archived") == .Settled
     assert status_mark_for("idle", true) == .Unread
     assert status_mark_for("idle", true, true) == .Unread
@@ -27,9 +28,162 @@ test "every thread status has its own mark" {
     assert status_mark_label(.Waiting) == "Waiting for you"
 }
 
+test "what goes on below shows after an agent's own turn and before its rest" {
+    let busy = flesh.agents.WorkBelow { working: 2u64 }
+    let lined = flesh.agents.WorkBelow { queued: 1u64 }
+    let asks = flesh.agents.WorkBelow { working: 1u64, asking: 1u64 }
+    for w in [busy, lined, asks] {
+        assert agent_mark("running", w) == .Running
+        assert agent_mark("waiting", w) == .Waiting
+        assert agent_mark("queued", w) == .Queued
+    }
+    for w in [busy, lined] {
+        assert agent_mark("idle", w) == .AgentsWorking
+        assert agent_mark("paused", w) == .AgentsWorking
+        // Done means done
+        assert status_mark_for("idle", false, true, w) == .AgentsWorking
+        assert agent_mark("archived", w) == .AgentsWorking
+        assert agent_mark("settled", w) == .AgentsWorking
+        // A reply to read and a failure stay in sight
+        assert status_mark_for("idle", true, false, w) == .Unread
+        assert agent_mark("failed", w) == .Failed
+    }
+    for state in ["idle", "paused", "failed", "archived", "settled"] { assert status_mark_for(state, true, false, asks) == .Waiting }
+    assert status_described("Main", .AgentsWorking, busy) == "Main, 2 agents working"
+    assert status_described("Main", .Running, busy) == "Main, Running, 2 agents working"
+    assert status_described("Main", .Idle) == "Main, Idle"
+}
+
+fn mark_agent(s: FleshState, id: str, parent: str, thread: str, status: str) -> flesh.agents.AgentNode {
+    let p = s.orch.projects[s.orch.active_idx]
+    flesh.agents.AgentNode { id: id.clone(), handle: id.clone(), title: id.clone(), project_id: p.id.clone(), project_path: p.path.clone()
+        parent_id: parent.clone(), workspace_thread_id: thread.clone(), status: status.clone() }
+}
+
+test "work below goes up to its thread and its project, and to no other thread" {
+    let s = mark_state([ThreadSummary { id: "t1" }, ThreadSummary { id: "t2", settled: true }])
+    s.orch.is_running = false
+    s.orch.user_prompts = []
+    let p = s.orch.projects[s.orch.active_idx].clone()
+    let main = default_thread_id_for_project(p.id)
+    s.orch.subagents = [mark_agent(s, "a", "", "t2", "archived"), mark_agent(s, "b", "a", "a", "idle"), mark_agent(s, "c", "b", "b", "running")]
+    assert thread_below(s, p, "t2") == flesh.agents.WorkBelow { working: 1u64 }
+    assert thread_below(s, p, "t1") == flesh.agents.WorkBelow {}
+    assert thread_below(s, p, main) == flesh.agents.WorkBelow {}
+    assert project_status_mark(s, p) == .AgentsWorking
+    assert open_thread_mark(s) == .Idle
+    // The chat of the project itself works: that comes first
+    s.threads[0].status = "running"
+    assert project_status_mark(s, p) == .Running
+    // A question anywhere comes before all, on the card and on the thread that is free
+    s.orch.user_prompts = [flesh.agents.UserPromptItem { id: "q", kind: "question", title: "?", agent_id: "c", thread_id: "c", project_id: p.id.clone() }]
+    assert project_status_mark(s, p) == .Waiting
+    assert status_mark_for(thread_own_state(s, s.threads[1]), false, true, thread_below(s, p, "t2")) == .Waiting
+    // It stands where the user can answer it: in the thread above the agent
+    assert page_prompts(s).is_empty()
+    s.active_thread_id = "t2"
+    assert page_prompts(s).len() == 1
+    s.orch.user_prompts = []
+    s.orch.subagents[2].status = "idle"
+    s.threads[0].status = "idle"
+    assert project_status_mark(s, p) == .Idle
+}
+
+test "a stopped chat shows that its queue is paused" {
+    let s = mark_state([])
+    s.orch.subagents = []
+    s.orch.user_prompts = []
+    s.orch.is_running = false
+    let p = s.orch.projects[s.orch.active_idx].clone()
+    s.orch.message_queue = [flesh.agents.QueuedMessage { id: 1, prompt: "next", agent: "claude", model: "", project_id: p.id.clone() }]
+    s.orch.queue_paused = true
+    assert open_thread_mark(s) == .Paused && project_status_mark(s, p) == .Paused
+    s.orch.subagents = [mark_agent(s, "a", "", "", "running")]
+    assert open_thread_mark(s) == .AgentsWorking
+}
+
+fn team_run(mut s: FleshState, ms: u64) { for _i in 0u64..ms / 20u64 { let _ = team_tick(mut s, 20.0f32) } }
+
+test "the line about agents comes after the turn, waits, and never flashes" {
+    let s = mark_state([])
+    s.orch.user_prompts = []
+    s.orch.message_queue = []
+    s.orch.subagents = [mark_agent(s, "a", "", "", "running")]
+    s.orch.is_running = false
+    // Opening the chat shows it at once
+    let _ = team_tick(mut s, 0.0f32)
+    assert s.team_line_t == 1.0f32 && s.team_text == "1 agent working" && s.team_last.len() == 1
+    s.orch.is_running = true
+    assert team_tick(mut s, 20.0f32) == (false, true)
+    assert s.team_line_t == 0.0f32
+    // Between two turns nothing comes up
+    s.orch.is_running = false
+    team_run(mut s, 600u64)
+    assert s.team_line_t == 0.0f32
+    s.orch.is_running = true
+    team_run(mut s, 40u64)
+    s.orch.is_running = false
+    team_run(mut s, 600u64)
+    assert s.team_line_t == 0.0f32
+    team_run(mut s, 400u64)
+    assert s.team_line_t == 1.0f32
+    assert team_tick(mut s, 20.0f32) == (false, false)
+    s.team_open = true
+    team_run(mut s, 300u64)
+    assert s.team_t == 1.0f32
+    // The agent is done. Its result starts a turn a moment later: the line stands until then
+    s.orch.subagents[0].status = "archived"
+    team_run(mut s, 500u64)
+    assert s.team_line_t == 1.0f32
+    s.orch.is_running = true
+    team_run(mut s, 40u64)
+    assert s.team_line_t == 0.0f32
+    // Without a turn it folds away, with its list
+    s.orch.is_running = false
+    s.orch.subagents[0].status = "running"
+    team_run(mut s, 1000u64)
+    s.orch.subagents[0].status = "archived"
+    team_run(mut s, 1000u64)
+    assert s.team_line_t == 0.0f32 && !s.team_open
+    assert team_tick(mut s, 20.0f32) == (false, false)
+}
+
+test "the open list says who works on what, and counts whole minutes" {
+    let s = mark_state([])
+    s.orch.user_prompts = []
+    s.orch.is_running = false
+    let far = mark_agent(s, "far", "", "", "archived")
+    far.environment_id = "m9"
+    far.below = flesh.agents.WorkBelow { working: 2u64 }
+    let queued = mark_agent(s, "next", "", "", "idle")
+    queued.message_queue = [flesh.agents.AgentMessage { id: 1, body: "go" }]
+    let one = mark_agent(s, "one", "", "", "running")
+    one.active_phase = "Editing files"
+    one.started_unix = 1000u64
+    s.orch.subagents = [one.clone(), queued.clone(), far.clone()]
+    let _ = team_tick(mut s, 0.0f32)
+    assert s.team_text == "3 agents working, 1 queued"
+    assert s.team_last[0].text.ends_with(" · Editing files") && s.team_last[0].mark == .Running
+    assert s.team_last[1].text.ends_with(" · About to start") && s.team_last[1].mark == .Queued
+    assert s.team_last[2].text.ends_with(" on another machine · 2 agents working") && s.team_last[2].mark == .AgentsWorking
+    assert team_time(990u64, 1000u64) == "<1 min" && team_time(1000u64, 0u64) == ""
+    assert team_time(1030u64, 1000u64) == "<1 min" && team_time(1185u64, 1000u64) == "3 min" && team_time(8500u64, 1000u64) == "2 h 5 min"
+    assert !team_time_changed(s, 1000u64, 1300u64)
+    s.team_open = true
+    // The page of an agent never shows the list of the page before, also when no time has passed since
+    assert team_shown(s).2 && team_line_text(s) == "3 agents working, 1 queued"
+    s.active_subagent_id = "next"
+    assert team_shown(s) == (0.0f32, 0.0f32, false) && team_line_text(s) == ""
+    s.active_subagent_id = "far"
+    assert team_shown(s) == (1.0f32, 0.0f32, false) && team_line_text(s) == "2 agents working"
+    s.active_subagent_id = ""
+    assert team_time_changed(s, 1030u64, 1061u64) && !team_time_changed(s, 1061u64, 1100u64)
+}
+
 fn mark_of(threads: Vec<ThreadSummary>) -> StatusMark {
     let s = mark_state(threads)
-    project_status_mark(s, s.orch.projects[s.orch.active_idx].id)
+    s.orch.subagents = []
+    project_status_mark(s, s.orch.projects[s.orch.active_idx])
 }
 
 test "a project shows its most urgent thread, also while it is open" {
@@ -53,7 +207,7 @@ test "a project shows its most urgent thread, also while it is open" {
 test "running and failed differ without colour or motion" {
     for business in [false, true] {
         let all: Vec<Vec<MarkStroke>> = []
-        for m in [StatusMark.Running, .Waiting, .Failed, .Unread, .Settled, .Idle] {
+        for m in [StatusMark.Running, .Waiting, .Failed, .Unread, .Settled, .Idle, .AgentsWorking, .Queued, .Paused] {
             let strokes = status_mark_strokes(m, .None, business)
             for k in strokes {
                 for n in [k.x0, k.y0, k.cx, k.cy, k.x1, k.y1] { assert n >= 1.0f32 && n <= 13.0f32 }
@@ -64,6 +218,9 @@ test "running and failed differ without colour or motion" {
         // Three quills that all lean to the right, against two lines that cross
         assert all[0].len() == 9
         for k in all[0] { assert k.x1 > k.x0 && k.y1 < k.y0 }
+        // Agents working: the same quills without anything in them, so three thin lines beside three thick ones
+        assert all[6].len() == 3
+        for i in 0u64..3u64 { assert all[6][i] == all[0][i * 3u64] && all[6][i].w < 1.5f32 }
         assert all[2].len() == 2
         assert all[2][0].x1 > all[2][0].x0 && all[2][1].x1 < all[2][1].x0
     }

@@ -3,6 +3,8 @@ import workspace from './fixtures/workspace.json' with { type: 'json' }
 import { center } from './driver.mjs'
 import { ROLE } from '../../apps/web/ui-web/abi.js'
 
+const SEARCH = /^Search (harnesses and )?models/
+
 export const viewports = [
   [375, 667, 'iPhone SE'], [390, 844, 'iPhone 15 Pro'], [412, 915, 'Pixel 8'],
   [844, 390, 'landscape'], [390, 480, 'keyboard'], [260, 563, '150% scale', 1.5],
@@ -10,7 +12,7 @@ export const viewports = [
 
 const tabs = [
   [/^(Mesh|Environments \d+)/, /This device/],
-  [/^Models/, /Providers/],
+  [/^Models/, /Harnesses/],
   [/^Skills/, /Commands & A2UI/],
   [/^(Style|Appearance)/, /Interface Scale/],
   [/^Flesh$/, /Seepage/],
@@ -23,7 +25,7 @@ export function walk(d, check) {
   d.apply(projects)
   const drawer = d.find('Open menu')
   if (drawer) d.tap('Open menu')
-  check('drawer', ['Search projects...', 'Usage', 'Environments', 'Settings', 'Close menu'], {
+  check('drawer', ['Search projects...', 'Usage', 'Environments & Fleet', 'Settings', 'Close menu'], {
     list: projects.projects.map(p => p.name + ','), x: drawer ? d.width / 2 : 100,
   })
   if (drawer) d.tap('Close menu')
@@ -45,7 +47,7 @@ export function walk(d, check) {
   d.tap('Settings')
   for (const [i, [tab, title]] of tabs.entries()) {
     d.tap(tab)
-    if (i === 3 && !d.find('100% Default')) d.scroll(d.width * 0.75, d.height - 60, -200)
+    for (let k = 0; i === 3 && k < 60 && !d.find('100% Default'); k++) d.scroll(d.width * 0.75, d.height - 60, -100)
     check('settings-' + i, [tab, /^Back/], { title })
     if (i >= 3) {
       // Canvas sliders are input groups, not ABI buttons. Probe a down + cancel
@@ -70,14 +72,14 @@ export function walk(d, check) {
     if (i && d.find('All Machines') && !d.find('Studio')) check.issue('scope', 'Studio')
   }
   d.tap(/^Back/)
-  d.tap(/Astra.*High/i)
-  check('picker', [/^Search models/, 'Claude', 'Codex', /^★/, /^Opus/])
+  d.tap(/^Codex.* Plan/)
+  check('picker', [SEARCH, 'Claude Code', 'Codex', /^★/, /^Opus/])
   for (const [provider, tab, model] of [
-    ['claude', 'Claude', /^Sonnet/], ['codex', 'Codex', /^GPT-6-Luna/],
+    ['claude', 'Claude Code', /^Sonnet/], ['codex', 'Codex', /^GPT-6-Luna/],
     ['antigravity', /^(AGY|Antigravity)$/, /^Gemini 4 Neon/],
     ['opencode', /^(OC|OpenCode)$/, /^DeepSeek/], ['shell', /^(Sh|Shell)$/, /^POSIX sh/],
   ]) {
     d.tap(tab)
-    check('picker-' + provider, [/^Search models/, tab, model])
+    check('picker-' + provider, [SEARCH, tab, model])
   }
 }

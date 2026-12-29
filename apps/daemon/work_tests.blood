@@ -1,0 +1,128 @@
+namespace flesh.daemon
+
+fn work_agent(id: str, parent: str, status: str) -> flesh.agents.AgentNode {
+    flesh.agents.AgentNode { id: id.clone(), handle: id.clone(), title: id.clone(), project_id: "demo", project_path: "", parent_id: parent.clone(), workspace_thread_id: "main/demo", status: status.clone() }
+}
+
+fn work_set(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, path: str, status: str) {
+    std.sync.Shared.with_mutex(state,{ mut cur =>
+        let a = work_agent("ag-1","","idle")
+        let b = work_agent("ag-2","ag-1",status)
+        a.project_path = path.clone()
+        b.project_path = path.clone()
+        cur.subagents = [a.clone(),b.clone()]
+    })
+}
+
+fn work_sent() -> str needs { sql.Db } fails { sql.Error } { sql.scalar_opt<str>("SELECT detail FROM remote_tasks",[])? ?? "" }
+
+fn work_count() -> i64 needs { sql.Db } fails { sql.Error } { sql.scalar_opt<i64>("SELECT count(*) FROM mesh_outbox",[])? ?? 0 }
+
+fn work_look(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> (str,flesh.agents.WorkBelow,u64) {
+    std.sync.Shared.with_mutex(state,{ cur =>
+        (cur.subagents[0].status.clone(),flesh.agents.work_in_project(cur.subagents,cur.user_prompts,cur.projects[0].path),cur.subagents[0].started_unix) })
+}
+
+test "a thread is done only when the agents below it are, in the list, the fleet and events" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("work-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        std.sys.Fs.make_dir_all("$home/demo")?
+        let o = flesh.agents.orchestrator_new(["$home/demo"])
+        let path = o.projects[0].path.clone()
+        let state = std.sync.Shared.new_mutex(move o)
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(home)?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let args = flesh.a2ui.json_obj_set(flesh.a2ui.json_empty_obj(),"thread_id",.Str("main/demo"))
+            let settle = DbCommand { route: ROUTE_THREAD_ORGANIZE,args: flesh.a2ui.json_obj_set(args.clone(),"action",.Str("settle")) }
+            let list = DbCommand { route: ROUTE_THREADS,args: flesh.a2ui.json_empty_obj() }
+            work_set(state,path,"running")
+            let _ = db_apply(DbCommand { op: "sync" },epoch,2,state)?
+            let json = db_apply(list,epoch,3,state)?.json
+            assert json.contains("\"state\":\"idle\",\"queue_state\":\"\",\"agents_working\":1,\"agents_queued\":0")
+            assert db_apply(settle,epoch,4,state)?.status==409
+            let shown = db_apply(DbCommand { op: "fleet" },epoch,5,state)?.machine.workloads
+            for w in shown { assert w.status==(if w.id=="ag-2" { "running" } else { "agents_working" }) }
+            assert shown.len()==3
+            // Every update of the thread says it too, so that the page knows whether to call a turn finished
+            let out = db_apply(DbCommand { op: "sync",thread: "main/demo",event: "thread_update" },epoch,6,state)?
+            assert out.data.contains("\"agents_working\":1")
+            // The filter knows what is derived as well as what is saved
+            std.sync.Shared.with_mutex(state,{ mut cur => cur.subagents[1].status = "idle"
+                cur.subagents[1].message_queue = [flesh.agents.AgentMessage { id: 1,body: "go" }] })
+            list.args = flesh.a2ui.json_obj_set(flesh.a2ui.json_empty_obj(),"status",.Str("queued"))
+            let queued = db_apply(list,epoch,7,state)?.json
+            assert queued.contains("\"id\":\"ag-2\"") && !queued.contains("\"id\":\"main/demo\"")
+            assert db_apply(settle,epoch,8,state)?.status==409
+            work_set(state,path,"idle")
+            assert db_apply(settle,epoch,9,state)?.status==200
+        }
+    }
+}
+
+test "another machine hears of the agents below a remote agent until they are done" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("work-remote")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        std.sys.Fs.make_dir_all("$home/demo")?
+        let state = std.sync.Shared.new_mutex(flesh.agents.orchestrator_new(["$home/demo"]))
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(home)?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let id = "0123456789abcdef0123456789abcdef"
+            let w = TaskWire { task_id: id.clone(),task: "work",project_id: "demo",remote_project_id: "demo" }
+            assert db_apply(DbCommand { op: "remote_submit",scope_id: "peer",payload: std.json.encode(w) },epoch,2,state)?.status==200
+            std.sync.Shared.with_mutex(state,{ mut cur =>
+                let top = cur.subagents[0].id.clone()
+                cur.subagents[0].status = "archived"
+                cur.subagents[0].message_queue = []
+                cur.subagents[0].pending_prompt = ""
+                cur.subagents.push(work_agent("kid",top,"running"))
+            })
+            let _ = db_apply(DbCommand { op: "remote_poll" },epoch,3,state)?
+            assert work_sent()?.contains("\"status\":\"archived\"") && work_sent()?.contains("\"below\":{\"working\":1,\"queued\":0,\"asking\":0}")
+            let before = work_count()?
+            let _ = db_apply(DbCommand { op: "remote_poll" },epoch,4,state)?
+            assert work_count()?==before
+            std.sync.Shared.with_mutex(state,{ mut cur => cur.subagents[1].status = "archived" })
+            let _ = db_apply(DbCommand { op: "remote_poll" },epoch,5,state)?
+            assert work_count()?==before+1 && work_sent()?.contains("\"working\":0")
+            // Nothing left to tell
+            std.sync.Shared.with_mutex(state,{ mut cur => cur.subagents[0].result_summary = "later" })
+            let _ = db_apply(DbCommand { op: "remote_poll" },epoch,6,state)?
+            assert work_count()?==before+1
+        }
+        // The machine that asked for the work: its agent is done, what it started is not
+        let mine = std.sync.Shared.new_mutex(flesh.agents.orchestrator_new(["$home/demo"]))
+        defer std.sync.Shared.release_mutex(move mine)
+        std.sys.Fs.make_dir_all("$home/mine")?
+        let db2 = flesh.store.database_path("$home/mine")?
+        provide { sql.sqlite.Open(db2,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,mine)?
+            let id = "0123456789abcdef0123456789abcdef"
+            let w = TaskWire { task_id: id.clone(),task: "work",project_id: "demo",remote_project_id: "demo" }
+            let c = DbCommand { op: "remote_new",scope_id: "peer",payload: std.json.encode(w) }
+            assert db_apply(c,epoch,2,mine)?.status==200
+            c.op = "remote_event"
+            for (seq,status,below) in [(1i64,"running",0u64),(2i64,"archived",2u64),(3i64,"archived",0u64)] {
+                w.seq = seq
+                w.status = status.clone()
+                w.below = flesh.agents.WorkBelow { working: below }
+                c.payload = std.json.encode(w)
+                assert db_apply(c,epoch,5000*seq,mine)?.status==200
+                let (now,work,since) = work_look(mine)
+                assert now==status
+                assert work==flesh.agents.WorkBelow { working: if status=="running" { 1u64 } else { below } }
+                assert since==(if status=="running" { 5u64 } else { 0u64 })
+            }
+        }
+    }
+}

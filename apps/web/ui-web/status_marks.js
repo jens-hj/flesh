@@ -4,8 +4,8 @@
 import { STATUS_MARK_SLOT } from './embeds.js'
 
 /** The order of `StatusMark` in Blood */
-const MARKS = { running: 0, waiting: 1, failed: 2, unread: 3, settled: 4, idle: 5 }
-const LABELS = { running: 'Running', waiting: 'Waiting for you', failed: 'Failed', unread: 'Unread', settled: 'Settled', idle: 'Idle' }
+const MARKS = { running: 0, waiting: 1, failed: 2, unread: 3, settled: 4, idle: 5, agents_working: 6, queued: 7, paused: 8 }
+const LABELS = { running: 'Running', waiting: 'Waiting for you', failed: 'Failed', unread: 'Unread', settled: 'Settled', idle: 'Idle', agents_working: 'Agents working', queued: 'Queued', paused: 'Queue paused' }
 const SIZE = 14
 const CYCLE_MS = 6000
 const FRAME_MS = 40 // with the wait for the next screen refresh, about 20 drawings a second

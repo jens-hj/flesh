@@ -731,8 +731,9 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
         flesh.ui.Msg.SubmitSteer => {
             let prompt = flesh.ui.prompt_current_text(app.state).trim()
             if !prompt.is_empty() || !app.state.pending_attachments.is_empty() || !app.state.pending_citations.is_empty() {
-                if !app.state.active_subagent_id.is_empty() && (!prompt.is_empty() || !app.state.pending_citations.is_empty()) {
+                if !app.state.active_subagent_id.is_empty() {
                     let tgt = app.state.active_subagent_id.clone()
+                    let files = app.state.pending_attachments.clone()
                     let cits = app.state.pending_citations.clone()
                     flesh.ui.draft_send(mut app.state)
                     let body = std.json.encode(flesh.agents.MessageAgentReq {
@@ -741,9 +742,10 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                         from_id: ""
                         from_handle: "user"
                         mode: "steer"
+                        attachments: files.clone()
                         citations: cits.clone()
                     })
-                    flesh.ui.sent_agent_message(mut app.state, prompt, cits, body)
+                    flesh.ui.sent_agent_message(mut app.state, prompt, cits, files, body)
                     push_outbound(mut app, "/api/agents/message", body)
                     app.state.chat_pinned_bottom = true
                     app.state.chat_has_unread = false
@@ -788,8 +790,9 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
         flesh.ui.Msg.SubmitQueue => {
             let prompt = flesh.ui.prompt_current_text(app.state).trim()
             if !prompt.is_empty() || !app.state.pending_attachments.is_empty() || !app.state.pending_citations.is_empty() {
-                if !app.state.active_subagent_id.is_empty() && (!prompt.is_empty() || !app.state.pending_citations.is_empty()) {
+                if !app.state.active_subagent_id.is_empty() {
                     let tgt = app.state.active_subagent_id.clone()
+                    let files = app.state.pending_attachments.clone()
                     let cits = app.state.pending_citations.clone()
                     flesh.ui.draft_send(mut app.state)
                     push_outbound(mut app, "/api/agents/message", std.json.encode(flesh.agents.MessageAgentReq {
@@ -798,6 +801,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                         from_id: ""
                         from_handle: "user"
                         mode: "queue"
+                        attachments: files.clone()
                         citations: move cits
                     }))
                     return move cmds
@@ -929,6 +933,12 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
             }
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SubmitGoal, mut cmds)
+            }
+        }
+        flesh.ui.Msg.RetryGoal => {
+            if flesh.agents.orchestrator_active_goal(app.state.orch) is .Some(g) { push_outbound(mut app, "/api/goal/set", std.json.encode(flesh.agents.SetGoalReq { text: g.text })) }
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.RetryGoal, mut cmds)
             }
         }
         flesh.ui.Msg.ClearGoal => {
@@ -2277,7 +2287,7 @@ pub fn flesh_set_prompt(handle: u64, data: [u8], height_px: u32, tail_bytes: u32
     sess.app.state.ac_tail = txt[txt.len() - n..txt.len()].clone()
     sess.app.state.ac_inserted = false
     sess.app.state.prompt_text = move txt
-    flesh.ui.quotes_follow_text(mut sess.app.state, before)
+    flesh.ui.tags_follow_text(mut sess.app.state, before)
     sess.app.state.prompt_height = h
     sess.app.state.ac_dismissed = false
     sess.app.state.ac_selected = 0u64
@@ -2388,16 +2398,9 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
     let g_opt = flesh.agents.orchestrator_active_goal(sess.app.state.orch)
     let g_open = g_opt.is_some()
     if g_opt is .Some(g) {
-        let p = g.active && g.status == "pursuing"
-        sess.app.state.last_goal_pursuing = p
-        sess.app.state.last_goal_head = if p {
-            if g.iteration > 1u64 { "Pursuing goal · #${g.iteration}" } else { "Pursuing goal" }
-        } else if g.status == "achieved" {
-            "Goal achieved"
-        } else {
-            "Goal paused"
-        }
-        sess.app.state.last_goal_text = g.text.replace("\r\n", " ").replace("\n", " ").trim()
+        sess.app.state.last_goal_pursuing = flesh.ui.goal_pursued(g)
+        sess.app.state.last_goal_head = flesh.ui.goal_head(g)
+        sess.app.state.last_goal_text = flesh.ui.goal_line(g, false)
     }
     let (gs_next, gs_act) = step_panel_t(sess.app.state.goal_strip_t, g_open, dt, 165.0f32, 125.0f32)
     sess.app.state.goal_strip_t = gs_next
@@ -2749,6 +2752,10 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
     let (start_going, start_changed) = flesh.ui.arriving_tick(mut sess.app.state, dt)
     if start_going { active = true }
     if start_changed { sess.app.dirty = true }
+
+    let (team_going, team_changed) = flesh.ui.team_tick(mut sess.app.state, dt)
+    if team_going { active = true }
+    if team_changed { sess.app.dirty = true }
 
     let (bar_going, bar_changed) = flesh.ui.activity_bar_tick(mut sess.app.state, dt)
     if bar_going { active = true }
@@ -3264,6 +3271,7 @@ pub fn flesh_set_clock(handle: u64, data: [u8]) -> u32 {
         sess.app.state.clock_unix = c.now
         sess.app.state.clock_offset_min = c.offset_min
         counting = (sess.app.state.show_schedules || date_changed) && sess.app.state.orch.schedules.any({ x => x.status == "active" })
+            || flesh.ui.team_time_changed(sess.app.state, previous, c.now)
         if counting { sess.app.dirty = true }
     }
     std.hot.box_put(handle, move sess)
@@ -3504,6 +3512,9 @@ pub fn flesh_status_mark(handle: u64, mark: u32, phase: f32, mut out: [f32]) -> 
         2u32 => flesh.ui.StatusMark.Failed
         3u32 => flesh.ui.StatusMark.Unread
         4u32 => flesh.ui.StatusMark.Settled
+        6u32 => flesh.ui.StatusMark.AgentsWorking
+        7u32 => flesh.ui.StatusMark.Queued
+        8u32 => flesh.ui.StatusMark.Paused
         _ => flesh.ui.StatusMark.Idle
     }
     let th = flesh.ui.theme_from_settings(sess.app.state.orch.settings)

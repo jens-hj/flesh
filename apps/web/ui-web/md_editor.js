@@ -215,6 +215,51 @@ function replaceRangePreserveUndo(ta, start, end, text) {
   ta.dispatchEvent(new Event('input', { bubbles: true }))
 }
 
+// The tag of an attachment or a quote
+const TAG = '\\[(?:IMG|FILE|QTE) #[^\\]\\s]+\\]'
+const TAG_BEFORE = new RegExp(TAG + '$'), TAG_AFTER = new RegExp('^' + TAG)
+
+/** Start and end of the tag that ends at `pos`, or that starts there when `forward`; null when there is none. */
+export function tagAtEdge(text, pos, forward) {
+  const m = forward ? TAG_AFTER.exec(text.slice(pos)) : TAG_BEFORE.exec(text.slice(0, pos))
+  return m && (forward ? [pos, pos + m[0].length] : [pos - m[0].length, pos])
+}
+
+/** Makes Backspace and Delete at the edge of a tag take it as one piece. */
+function deleteTagsWhole(ta) {
+  const edge = forward => ta.selectionStart === ta.selectionEnd ? tagAtEdge(ta.value, ta.selectionStart, forward) : null
+  // With a keyboard the browser deletes the selected tag itself, which makes it one step for undo
+  ta.addEventListener('keydown', e => {
+    if (e.isComposing || e.defaultPrevented || e.metaKey || (e.key !== 'Backspace' && (e.key !== 'Delete' || e.shiftKey))) return
+    const tag = edge(e.key === 'Delete')
+    if (tag) ta.setSelectionRange(...tag)
+  })
+  // Keyboards of phones tell only what they are about to do. Some do it whatever the page answers: then the rest goes after it
+  let rest = null
+  ta.addEventListener('beforeinput', e => {
+    rest = null
+    const forward = e.inputType === 'deleteContentForward'
+    if (e.isComposing || (!forward && e.inputType !== 'deleteContentBackward')) return
+    const tag = edge(forward)
+    if (!tag) return
+    const text = ta.value
+    if (!e.cancelable) {
+      rest = { tag, text, forward }
+      return
+    }
+    e.preventDefault()
+    setTimeout(() => { if (ta.value === text) replaceRangePreserveUndo(ta, tag[0], tag[1], '') })
+  })
+  ta.addEventListener('input', () => {
+    const r = rest
+    rest = null
+    if (!r) return
+    const [start, end] = r.tag
+    const left = r.forward ? r.text.slice(0, start) + r.text.slice(start + 1) : r.text.slice(0, end - 1) + r.text.slice(end)
+    if (ta.value === left) setTimeout(() => { if (ta.value === left) replaceRangePreserveUndo(ta, start, end - 1, '') })
+  })
+}
+
 /** The part of `from` to replace, and with what, to get `to`. */
 export function changedRange(from, to) {
   let start = 0, tail = 0
@@ -363,6 +408,7 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
   }
 
   ta.addEventListener('input', pushToWasm)
+  deleteTagsWhole(ta)
   ta.addEventListener('scroll', () => {
     backdrop.scrollTop = ta.scrollTop
     backdrop.scrollLeft = ta.scrollLeft

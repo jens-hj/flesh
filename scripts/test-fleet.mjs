@@ -3,7 +3,7 @@
 import { readFileSync } from 'node:fs'
 import { ROLE } from '../apps/web/ui-web/abi.js'
 import { boxes, openPage } from './page.mjs'
-import { machines, openFleet, switchTab } from './fleet-fixture.mjs'
+import { liveWork, machines, openFleet, switchTab } from './fleet-fixture.mjs'
 
 const wasm = readFileSync(process.argv[2] ?? new URL('../apps/web/surface.wasm', import.meta.url))
 const snapshot = JSON.parse(readFileSync(new URL('fixtures/corners.json', import.meta.url)))
@@ -20,9 +20,10 @@ function check(frame, width, where) {
   const overlaps = (a, b) => Math.min(a.x+a.w,b.x+b.w)-Math.max(a.x,b.x) > 1 &&
     Math.min(a.y+a.h,b.y+b.h)-Math.max(a.y,b.y) > 1
   const name = r => r.text?.slice(0,20) ?? [r.x,r.y,r.w,r.h].map(Math.round).join(',')
+  const live = where.endsWith(' Live')
   const controls = frame.controls.filter(c => [ROLE.button, ROLE.textField, ROLE.switch].includes(c.role) && c.rect[0] >= left-1)
   for (const { rect: [x,y,w,h], name, value } of controls) {
-    const min = width < 780 ? 44 : 24
+    const min = width < 780 && !live ? 44 : 24
     if (x < 0 || x+w > width+1 || w < min-1 || h < min-1) fail('clipped or small control ' + (name || value).slice(0,20))
   }
   const items = all.filter(a => a.x >= left-1 && a.r[0] >= 3)
@@ -54,7 +55,7 @@ function check(frame, width, where) {
     painted.push(ink)
   }
   if (!runs.some(r => r.text.startsWith('Machine-0'))) fail('no machine names')
-  if (!controls.some(c => c.name === 'Revoke')) fail('missing machine actions')
+  if (!live && !controls.some(c => c.name === 'Revoke')) fail('missing machine actions')
   if (width >= 780 && where.endsWith(' Map') && !runs.some(r => r.text === 'Supervised')) fail('missing access editor')
   if (!runs.some(r => /offline/i.test(r.text))) fail('missing offline badge')
 }
@@ -83,6 +84,28 @@ for (const scale of [0.75, 1, 1.5]) {
     } catch (error) {
       failures.set(error.message, `${pixels} @ ${scale}`)
     } finally { page.close() }
+  }
+}
+// What the machines do, as cards: the drawn view of a narrow window. One long title and project, every state once
+for (const scale of [0.75, 1, 1.5]) {
+  for (const pixels of widths) {
+    const width = Math.round(pixels / scale * 16) / 16, where = `${pixels} @ ${scale} Live`
+    if (width >= 892) continue // a real element from there on
+    const page = await openPage(wasm, width, 4000)
+    try {
+      openFleet(page, snapshot)
+      page.send('flesh_apply_fleet', liveWork())
+      const frame = switchTab(page, 'Live')
+      check(frame, width, where)
+      for (const [said, line] of [['Agents working', /^Agents working$/], ['Queued', /^Queued$/], ['Running', /^Editing files$/], ['Waiting for you', null], ['Failed', null], ['Idle', null]]) {
+        const row = frame.controls.find(c => `${c.name}${c.value}`.startsWith('Job ') && `${c.name}${c.value}`.endsWith(`, ${said}`))
+        if (!row) { failures.set(`no row says "${said}"`, where); continue }
+        const [x, y, w, h] = row.rect, own = frame.runs.filter(r => r.x >= x && r.y >= y && r.y < y + h)
+        if (h > 70) failures.set(`the row "${said}" is ${h} px high`, where)
+        // A long project name must not push out what the agent does
+        if (line && !own.some(r => line.test(r.text) && !r.cut && r.align === 2 && r.x + r.w <= x + w)) failures.set(`the state "${said}" cannot be read: ${own.map(r => r.text.slice(-24))}`, where)
+      }
+    } catch (error) { failures.set(error.message, where) } finally { page.close() }
   }
 }
 for (const [failure,where] of [...failures].slice(0,24)) console.error(where, failure)

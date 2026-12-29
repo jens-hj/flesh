@@ -1,0 +1,84 @@
+namespace flesh.agents
+
+// Files that travel with a message. They lie in one folder on the machine that runs the chat, as "att-12-name.png"; the
+// message holds their names and paths. The rule: a file reaches the agent, or the chat says why not.
+
+/// Joins the attachments of two messages. A file that both have counts once.
+fn add_attachments(mut all: Vec<AttachmentRef>, more: Vec<AttachmentRef>) {
+    for f in more { if !(all.any { x => x.id == f.id }) { all.push(f.clone()) } }
+}
+
+/// The shell gets the bare command, so its chat says that the files stayed behind.
+fn shell_without_files(files: Vec<AttachmentRef>) -> str { "✕ The shell cannot take attachments, so it did not get ${std.text.join(files.map { f => f.name.clone() }, ", ")}" }
+
+/// A message in the history that another provider or a new session reads. The files come first: a long message is cut at its end.
+pub fn history_text(text: str, files: Vec<AttachmentRef>) -> str {
+    let head = ""
+    for f in files { head.push("[Attached ${if f.is_image { "image" } else { "file" }} ${f.name}: ${f.path}]\n") }
+    "$head$text"
+}
+
+pub fn mime_of(name: str) -> str {
+    let parts = name.lower().split(".")
+    match parts[parts.len() - 1u64] {
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "webp" => "image/webp"
+        "gif" => "image/gif"
+        "avif" => "image/avif"
+        "bmp" => "image/bmp"
+        "ico" => "image/x-icon"
+        "svg" => "image/svg+xml"
+        "pdf" => "application/pdf"
+        "txt" => "text/plain"
+        _ => "application/octet-stream"
+    }
+}
+
+/// The attachment that a file in the folder is, or none for other files.
+fn attachment_of(dir: str, name: str) -> Option<AttachmentRef> needs { std.sys.Fs } {
+    if !name.starts_with("att-") || name.contains("/") || name.contains("\\") || name.contains("..") { return .None }
+    let rest = name[4u64..name.len()]
+    let cut = try { rest.find("-")? } catch { NotFound { .. } => return .None }
+    if (std.num.parse_u64(rest[0u64..cut]) ?? 0u64) == 0u64 || cut + 1u64 >= rest.len() { return .None }
+    let path = std.path.join(dir, name)
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_ATTACHMENT) ?? return .None
+    let mime = mime_of(name)
+    let image = is_image_attachment(name, mime)
+    .Some(AttachmentRef {
+        id: "att-${rest[0u64..cut]}"
+        name: rest[cut + 1u64..rest.len()].clone()
+        mime
+        size: bytes.len()
+        path
+        is_image: image
+        text_preview: if !image && bytes.len() <= 16384u64 { bytes.to_str() ?? "" } else { "" }
+    })
+}
+
+pub const MAX_ATTACHMENT: u64 = 8388608
+
+/// Finds the attachments that an agent passes on, by the path or the id from an <attachment> block.
+pub fn attachments_named(dir: str, wanted: Vec<str>) -> Result<Vec<AttachmentRef>, str> needs { std.sys.Fs } {
+    let out: Vec<AttachmentRef> = []
+    if wanted.is_empty() { return .Ok(out) }
+    let names = (std.sys.Fs.list(dir) ?? []).map { e => e.name.clone() }
+    for w in wanted {
+        let found: Option<AttachmentRef> = .None
+        for name in names { if w == std.path.join(dir, name) || (w.starts_with("att-") && name.starts_with("$w-")) { found = attachment_of(dir, name); break } }
+        let .Some(a) = found else { return .Err("Not an attachment: $w. Give the path from an <attachment> block; name any other file in the message itself") }
+        add_attachments(mut out, [a])
+    }
+    .Ok(out)
+}
+
+/// The message to an agent on another machine that a prompt like "@name do this" is, if it is one.
+pub fn remote_addressed(o: Orchestrator, req: PromptReq) -> Option<MessageAgentReq> {
+    let text = req.prompt.trim()
+    if !text.starts_with("@") || text.starts_with("@ui[") { return .None }
+    let (head, rest) = split_first_word(text)
+    if head.len() < 2u64 || rest.is_empty() { return .None }
+    let i = find_agent_idx(o.subagents, head) ?? return .None
+    if o.subagents[i].remote_id.is_empty() { return .None }
+    .Some(MessageAgentReq { target: head, message: rest, from_handle: "user", attachments: req.attachments.clone(), citations: req.citations.clone() })
+}

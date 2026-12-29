@@ -1535,7 +1535,9 @@ export function paintRun(ink, r, scale) {
       endExceeds(bounds[0], bounds[2], x, clipW) || endExceeds(bounds[1], bounds[3], y, h)
     ) {
       ink.beginPath()
-      ink.rect(x, y, clipW, h)
+      // The box of a trimmed run (`text_trim: .Cap`) ends near the baseline, above the tails of "g" and "y"
+      const tail = size * 0.3
+      ink.rect(x, y - tail, clipW, h + 2 * tail)
       ink.clip()
     }
     ink.textAlign = ['left', 'center', 'right'][align] ?? 'left'
