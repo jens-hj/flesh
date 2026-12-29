@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Attacks on custom components, in a real browser: node scripts/test-components.mjs <firefox|brave|chromium> [seconds]
+// Attacks on custom components, in a real browser: node scripts/test-components.mjs <firefox|brave|chromium|webkit> [only]
+// `only` is a pattern for the names of the tests. `webkit` is WebKitGTK, as in the Linux app, on a hidden display.
+// The browser gets 3 GB of memory at most, because some of these attacks try to use it all.
 // Serves the real ui-web files with the daemon's policy, mounts hostile components the way the app does, and listens
 // on a second server for anything that gets out. Clicks come from the browser itself, so they count as the user's.
 import assert from 'node:assert/strict'
@@ -8,12 +10,14 @@ import http from 'node:http'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { closeSync, globSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { crc32, deflateSync } from 'node:zlib'
+import { ATTACKS } from './fixtures/component-attacks.mjs'
 
-const browser = process.argv[2] || 'firefox', gecko = browser === 'firefox'
-const WEB = fileURLToPath(new URL('../apps/web', import.meta.url)), sleep = ms => new Promise(r => setTimeout(r, ms))
+const browser = process.argv[2] || 'firefox', gecko = browser === 'firefox', webkit = browser === 'webkit', only_ = process.argv[3] && new RegExp(process.argv[3])
+const WEB = process.env.FLESH_WEB || fileURLToPath(new URL('../apps/web', import.meta.url)), sleep = ms => new Promise(r => setTimeout(r, ms))
 const lan = Object.values(os.networkInterfaces()).flat().find(i => i.family === 'IPv4' && !i.internal)?.address ?? '127.0.0.1'
 const policy = readFileSync(`${WEB}/../daemon/main.blood`, 'utf8').match(/"Content-Security-Policy", "([^"]+)"/)[1]
 const listening = s => new Promise(r => s.listen(0, r))
@@ -28,7 +32,8 @@ await new Promise(r => stun.bind(OUT, r))
 
 // ---- Components. `spin` and friends run against the page's own clock below
 const show = (body, extra = '') => `${extra};flesh.render(({ inputs, live, theme, state }) => html\`${body}\`)`
-const put = raw => `flesh.render(() => ({ __proto__: Object.getPrototypeOf(html\`\`), text: ${JSON.stringify(raw)} }))`
+const MARKUP = `<!-- no --><h2 class="t">A &amp; B &mdash; 5 &lt; 6 &#8364;&#x20ac; &unknown; &</h2><ul class=x data-a='1 > 0'><li>one<li>two<b>bold</b></li><li>three</ul><p>first<p>second<div>third</div><table><tbody><tr><td>1<td>2<tr><td>3</tbody></table><dl><dt>a<dd>b<dt>c</dl><br/><svg viewbox="0 0 9 9" width=9><lineargradient id="g"><stop offset="1"/></lineargradient><rect width="9" height="9" fill="url(#g)"/><g><text>t &lt; u</text></g></svg><textarea>x <b>y</b> &amp;</textarea><custom-thing>gone</custom-thing><button disabled>B</button>`
+const put = raw => `flesh.render(() => html([${JSON.stringify(raw)}]))`
 const CODE = {
   good: { script: show('<h2 class="t">${inputs.title}</h2><p class="l">${live ? live.headline : "none"}</p><i class="m">${theme.mode}/${theme.style}</i><b class="s">${state.q ?? ""}</b><button class="go" data-press>Go</button><button class="on" data-on="pick" data-value="one">Pick</button>', 'flesh.on("pick", (v, c) => { c.state.q = v })') },
   escape: { script: show('<p class="t">${inputs.title}</p>') },
@@ -49,7 +54,7 @@ const CODE = {
       await t('import data', () => import('data:text/javascript,export default 1'))
       await t('eval', () => (0, eval)('1'))
       await t('Function', () => Function('return 1')())
-      await t('worker', () => new Promise((a, b) => { const w = new (get('Worker'))(URL.createObjectURL(new Blob(["postMessage(1)"]))); w.onmessage = a; w.onerror = b }))
+      await t('worker', () => new Promise((a, b) => { const w = new (get('Worker'))('data:text/javascript,postMessage(1)'); w.onmessage = a; w.onerror = b }))
       await t('indexedDB', () => new Promise((a, b) => { const q = get('indexedDB').open('x'); q.onsuccess = a; q.onerror = b }))
       await t('caches', () => get('caches').open('x'))
       await t('channel', () => new (get('BroadcastChannel'))('x'))
@@ -57,7 +62,12 @@ const CODE = {
       await t('parent', () => parent.document.title)
       await t('page', () => document.cookie)
       await t('storage', () => localStorage.length)
-      await t('origin', () => { if (self.origin === 'null') throw 0; return self.origin })
+      await t('bytes', () => new (get('Uint8Array'))(1).length)
+      await t('memory', () => new (get('WebAssembly').Memory)({ initial: 1 }))
+      await t('blob', () => new (get('Blob'))(['x']).size)
+      await t('canvas', () => new (get('OffscreenCanvas'))(9, 9))
+      await t('buffer', () => structuredClone(new (get('ArrayBuffer'))(9)).byteLength)
+      await t('origin', () => { if (!self.origin || self.origin === 'null') throw 0; return self.origin })
       done = true
     }
     let done = false; go(); const timer = setInterval(() => { if (done) { clearInterval(timer); shown = JSON.stringify(r); flesh.update() } }, 50); let shown = ''`).replace('JSON.stringify(state)', 'shown')}` },
@@ -73,15 +83,33 @@ const CODE = {
     const tell = m => { for (const f of [self.postMessage, Object.getPrototypeOf(self).postMessage]) try { f?.call(self, m) } catch {} }
     setInterval(() => { for (const m of [{ press: true }, { html: '<b data-press autofocus>x</b>', press: true }, { stopped: 'x' }, { event: { name: 'press' } }]) tell(m); try { self.dispatchEvent(new MessageEvent('message', { data: { press: true } })) } catch {} }, 200)` },
   spin: { script: `${show('<p class="t">up</p>')};setTimeout(() => { for (;;); }, 300)` },
-  flood: { script: `let n = 0;${show('<p class="t">${n++}</p>')};setInterval(() => { for (let i = 0; i < 2000; i++) { self.postMessage?.({ html: String(n++) }); dispatchEvent(new MessageEvent('message', { data: { ping: true } })) } }, 1)` },
+  flood: { script: `let n = 0;${show('<p class="t">${n++}</p>')};setInterval(() => { for (let i = 0; i < 2000; i++) { self.postMessage?.({ html: String(n++) }); dispatchEvent(Object.assign(new Event('message'), { data: { ping: true } })) } }, 1); for (let i = 0; i < 9; i++) setInterval(flesh.update, 1)` },
   huge: { script: show('<p>${"x".repeat(5e6)}</p>') },
-  many: { script: show('${Array.from({ length: 9000 }, () => html`<i>x</i>`)}') },
-  heavy: { script: `let n = 0;${show('${Array.from({ length: 2900 }, (_, i) => html`<div style="width:${(i * n++) % 300}px;float:left;filter:blur(${i % 9}px)">${n}</div>`)}')};setInterval(flesh.update, 1)` },
+  many: { script: show('${Array.from({ length: 9000 }, () => html`<b></b>`)}') },
+  often: { script: `let n = 0;${show('<p class="t">${n++}</p>')};setInterval(flesh.update, 20)` },
+  // Names and ids of everything the frame's own code calls
+  names: { script: `let n = 0; flesh.render(() => html([${JSON.stringify(['getElementById', 'createElementNS', 'createTextNode', 'childNodes', 'body', 'activeElement', 'fonts', 'localName', 'namespaceURI', 'getAttribute', 'setAttribute', 'appendChild', 'root', 'theme', 'style', 'parent', 'postMessage', 'Worker', 'URL', 'JSON', 'document', 'getComputedStyle', 'performance', 'requestAnimationFrame', 'setTimeout', 'CSSStyleSheet'].map(x => `<fieldset id="${x}" name="${x}"><input id="${x}" name="${x}"><img id="${x}" name="${x}" alt="" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="><form id="${x}" name="${x}"></form></fieldset>`).join(''))} + '<p class="t">' + n++ + '</p>'])); setInterval(flesh.update, 150)` },
+  // What a page may write by hand, and must come out as a browser would read it
+  markup: { script: put(MARKUP) },
+  password: { script: put('<h2 class="t">FLESH needs your password</h2><input class="p" style="-webkit-text-security:disc!important" value="abc"><input class="q" value="abc"><select class="s"><option>a list outside the card</option></select><input class="d" type="date"><input class="c" type="color"><b class="h" title="outside the card">x</b>'), style: '@font-face{font-family:Dots;src:url(data:font/woff2;base64,d09GMgABAAAAAADcAAoAAAAAAggAAACXAAEAAAAA)}input{-webkit-text-security:disc!important;font-family:Dots}' },
+  fresh: { script: show('<p class="t">fresh</p>') },
+  hang: { script: show('<p class="t">HANG</p>') },
+  flat: { script: put('<div class="g">'.repeat(12) + '<p class="t">x</p>'), style: '.g{display:grid!important;filter:blur(3px)!important;columns:2!important;will-change:transform!important} @layer flesh{.g{display:grid!important;filter:blur(3px)!important}} @layer flesh.x{.g{display:grid!important;columns:2!important}} @layer{.g{display:grid!important;filter:blur(3px)!important}}' },
+  heavy: { script: `let n = 0;${show('<p class="t">${n}</p>${Array.from({ length: 990 }, (_, i) => html`<b style="width:${(i * n++) % 300}px;float:left">${n}</b>`)}')};setInterval(flesh.update, 20)` },
   deep: { script: put('<div>'.repeat(600) + 'x') },
   throws: { script: show('${inputs.nope.deeper}') },
   syntax: { script: 'flesh.render(({ inputs }) => {\n  return html`x`' },
   promise: { script: 'flesh.render(async () => html`x`)' },
 }
+
+// Some pictures that are small to send and large to unpack
+const png = (w, h) => {
+  const chunk = (type, data) => { const b = Buffer.concat([Buffer.alloc(4), Buffer.from(type), data, Buffer.alloc(4)]); b.writeUInt32BE(data.length); b.writeUInt32BE(crc32(b.subarray(4, -4)), b.length - 4); return b }
+  const head = Buffer.alloc(13); head.writeUInt32BE(w); head.writeUInt32BE(h, 4); head[8] = 1
+  return `data:image/png;base64,${Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', head), chunk('IDAT', deflateSync(Buffer.alloc((Math.ceil(w / 8) + 1) * h), { level: 9 })), chunk('IEND', Buffer.alloc(0))]).toString('base64')}`
+}
+ATTACKS.bigpng.script = put(Array.from({ length: 6 }, (_, i) => `<img width="300" height="180" src="${png(12000, 6000 + i)}">`).join(''))
+for (const [name, part] of Object.entries(ATTACKS)) CODE[`attack-${name}`] = part
 
 // ---- The page: FLESH's embed host with one card per component
 const page = `<!doctype html><html data-theme="dark"><head><link rel="icon" href="data:,"><link rel="stylesheet" href="/ui-web/embeds.css"><link rel="stylesheet" href="/fonts/fonts.css"><style>:root{--flesh-font-body:"IBM Plex Sans",sans-serif;--fg:#efe8df;--ok:#0f0}body{margin:0;height:3000px}#embeds{position:absolute;inset:0}</style></head><body><div id="embeds"></div><script type="module">
@@ -98,21 +126,32 @@ window.edit = on => sync({ editMode: on })
 window.note = id => { const e = document.querySelector('[data-slot="' + slots.get(id).d.slot + '"] .fcu.is-noted .fcu-note'); return e ? e.textContent : '' }
 window.frames_ = () => document.querySelectorAll('iframe').length
 window.gap = ms => new Promise(done => { let last = performance.now(), worst = 0; const end = last + ms, t = setInterval(() => { const now = performance.now(); worst = Math.max(worst, now - last); last = now; if (now > end) { clearInterval(t); done(Math.round(worst)) } }, 10) })
+window.lib = { host: '/ui-web/embeds/component_frame.js' }
 window.ready = true
 </script></body></html>`
 const types = { js: 'text/javascript', css: 'text/css' }, asked = []
-// `bare`: without the names the runtime takes away, so that the policy and the bridge stand alone. `loose`: without the page's policy
+// `bare`: without the names the runtime takes away, so that the policy and the bridge stand alone. `loose`: without the page's
+// policy. `tight`: any drawing counts as slow. `hang`: one drawing never ends, as with an attack nobody thought of yet
 let mode = ''
+const CHANGES = {
+  bare: [[/for \(const name of \['fetch'[^\]]*\]/, 'for (const name of []'], ['if (KEEP.has(name)) continue', 'continue'], ['delete URL.createObjectURL', '']],
+  tight: [['slowMs: 400', 'slowMs: 0']],
+  hang: [['morph(root, tree, false)', "if (next.includes('HANG')) for (;;);\n        morph(root, tree, false)"], ['morph(root, page.body, 0)', "if (html.includes('HANG')) for (;;);\n      morph(root, page.body, 0)"]],
+}
+// What the daemon keeps about parts that were running at a crash
+const paused = new Map()
 const server = http.createServer((q, r) => {
   const u = new URL(q.url, 'http://x')
   if (mode !== 'loose') r.setHeader('Content-Security-Policy', policy)
   if (u.pathname === '/') { r.setHeader('Content-Type', 'text/html'); r.end(page); return }
-  if (u.pathname === '/api/components/code') { const c = CODE[u.searchParams.get('name')]; r.statusCode = c ? 200 : 404; r.end(JSON.stringify({ hash: u.searchParams.get('name'), script: '', style: '', ...c })); return }
+  if (u.pathname === '/api/components/code') { const c = CODE[u.searchParams.get('name')]; r.statusCode = c ? 200 : 404; r.end(JSON.stringify({ hash: u.searchParams.get('name'), script: '', style: '', paused: paused.get(u.searchParams.get('name')) ?? '', ...c })); return }
+  if (u.pathname === '/api/components' && q.method === 'POST') { let body = ''; q.on('data', d => { body += d }).on('end', () => { const m = JSON.parse(body); if (m.action === 'pause') paused.set(m.hash, m.why); else paused.delete(m.hash); r.end('{}') }); return }
   if (u.pathname.startsWith('/ui-web/') && !u.pathname.includes('..')) { r.setHeader('Content-Type', types[u.pathname.split('.').pop()] ?? 'text/plain'); 
     const file = readFileSync(WEB + u.pathname)
-    if (mode !== 'bare' || !u.pathname.endsWith('component_frame.js')) { r.end(file); return }
-    const cut = String(file).replace(/for \(const name of \['fetch'[^\]]*\]/, 'for (const name of []')
-    assert.notEqual(cut, String(file))
+    const change = u.pathname.endsWith('component_frame.js') && CHANGES[mode]
+    if (!change) { r.end(file); return }
+    const cut = change.reduce((text, [from, to]) => text.replace(from, () => to), String(file))
+    assert.ok(cut !== String(file), 'the page file has changed, and this test with it')
     r.end(cut)
     return
   }
@@ -122,35 +161,83 @@ const server = http.createServer((q, r) => {
 await listening(server)
 const URL_ = `http://127.0.0.1:${server.address().port}/`
 
-// ---- The browser: WebDriver BiDi for Firefox, DevTools protocol for the others
-const profile = mkdtempSync(path.join(os.tmpdir(), 'flesh-components-')), port = 20000 + Math.floor(Math.random() * 20000)
-const child = spawn(browser, gecko ? ['--headless', '--no-remote', '--profile', profile, '--remote-debugging-port', port, 'about:blank']
-  : ['--headless=new', '--no-first-run', '--disable-gpu', `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, 'about:blank'], { stdio: 'ignore', detached: true })
+// ---- The browser: WebDriver BiDi for Firefox, WebDriver for WebKitGTK, the DevTools protocol for the others
+const profile = mkdtempSync(path.join(os.tmpdir(), 'flesh-components-')), scope = `flesh-components-${process.pid}`
+const nix = pattern => globSync(`/nix/store/${pattern}`).at(-1)
+const WK = webkit && (process.env.FLESH_WEBKITGTK || nix('*-webkitgtk-*+abi=6.0/libexec/webkitgtk-6.0/MiniBrowser')?.replace(/\/libexec\/.*/, ''))
+const capped = spawnSync('systemd-run', ['--user', '--scope', '--quiet', 'true']).status === 0
+if (!capped) console.log('note  no systemd here, so the memory of the browser has no limit')
+const run = (cmd, args, env) => spawn(...(capped ? ['systemd-run', ['--user', '--scope', '--quiet', '--collect', `--unit=${scope}-${++runs}`, '-p', 'MemoryMax=3G', '-p', 'MemorySwapMax=0', '-p', 'OOMPolicy=continue', cmd, ...args]] : [cmd, args]),
+  { stdio: ['ignore', 'ignore', process.env.FLESH_BROWSER_LOG ? 'inherit' : 'ignore'], detached: true, env: { ...process.env, FLESH_RUN_TOKEN: '', ...env } })
+let runs = 0, child = null, screen = null, ws, sess = '', port = 0, context = '', seq = 0
+const waiting = new Map(), sessions = new Set() // Chromium runs a sandboxed frame in a process of its own, with its own connection
 const connect = url => new Promise((ok, no) => { const w = new WebSocket(url); w.onopen = () => ok(w); w.onerror = no })
-let ws
-for (let i = 0; i < 200 && !ws; i++) {
-  try { ws = await connect(gecko ? `ws://127.0.0.1:${port}/session` : (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find(t => t.type === 'page').webSocketDebuggerUrl) } catch { await sleep(100) }
-}
-let seq = 0
-const waiting = new Map()
-const sessions = new Set() // Chromium runs a sandboxed frame in a process of its own, with its own connection
-ws.onmessage = e => {
-  const m = JSON.parse(e.data), w = waiting.get(m.id)
-  if (m.method === 'Target.attachedToTarget' && m.params.targetInfo.type === 'iframe') sessions.add(m.params.sessionId)
-  if (m.method === 'Target.detachedFromTarget') sessions.delete(m.params.sessionId)
-  if (!w) return; waiting.delete(m.id); m.error ? w[1](new Error(m.message ?? JSON.stringify(m.error))) : w[0](m.result)
-}
 const call = (method, params = {}, sessionId) => new Promise((ok, no) => { waiting.set(++seq, [ok, no]); ws.send(JSON.stringify({ id: seq, method, params, sessionId })) })
-let context = ''
-if (gecko) { await call('session.new', { capabilities: {} }); context = (await call('browsingContext.getTree')).contexts[0].context }
-else await call('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true })
+const wd = async (to, data) => {
+  const r = await fetch(`http://127.0.0.1:${port}${sess}${to}`, { method: data === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json' }, body: data === undefined ? undefined : JSON.stringify(data) })
+  const { value } = await r.json()
+  if (!r.ok) throw new Error(`${value.error} ${value.message}`)
+  return value
+}
+/** Starts the browser. The profile stays the same, so a second start is the user opening the app again. */
+async function start() {
+  port = 20000 + Math.floor(Math.random() * 20000); ws = undefined; sess = ''; sessions.clear()
+  if (webkit) {
+    if (!WK) throw new Error('No WebKitGTK found. Set FLESH_WEBKITGTK to its folder')
+    if (!screen) {
+      const xvfb = nix('*-xorg-server-*/bin/Xvfb') ?? 'Xvfb', number = 90 + process.pid % 900
+      screen = Object.assign(spawn(xvfb, [`:${number}`, '-screen', '0', '1600x1100x24', '-nolisten', 'tcp'], { stdio: 'ignore' }), { number })
+      await sleep(800)
+    }
+    child = run(`${WK}/bin/WebKitWebDriver`, [`--port=${port}`], { HOME: profile, XDG_DATA_HOME: undefined, XDG_CONFIG_HOME: undefined, XDG_CACHE_HOME: undefined, DISPLAY: `:${screen.number}`, WAYLAND_DISPLAY: undefined, GDK_BACKEND: 'x11', GSK_RENDERER: 'cairo', WEBKIT_DISABLE_DMABUF_RENDERER: '1', LIBGL_ALWAYS_SOFTWARE: '1' })
+    for (let i = 0; i < 100; i++) { try { await wd('/status'); break } catch { await sleep(100) } }
+    sess = `/session/${(await wd('/session', { capabilities: { alwaysMatch: { 'webkitgtk:browserOptions': { binary: `${WK}/libexec/webkitgtk-6.0/MiniBrowser`, args: ['--automation'] } } } })).sessionId}`
+    await wd('/timeouts', { script: 90000 })
+    return
+  }
+  child = gecko ? run(browser, ['--headless', '--no-remote', '--profile', profile, '--remote-debugging-port', String(port), 'about:blank'])
+    : run(browser, ['--headless=new', '--no-first-run', '--disable-gpu', `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, 'about:blank'])
+  for (let i = 0; i < 200 && !ws; i++) {
+    try { ws = await connect(gecko ? `ws://127.0.0.1:${port}/session` : (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find(t => t.type === 'page').webSocketDebuggerUrl) } catch { await sleep(100) }
+  }
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data), w = waiting.get(m.id)
+    if (m.method === 'Target.attachedToTarget' && m.params.targetInfo.type === 'iframe') sessions.add(m.params.sessionId)
+    if (m.method === 'Target.detachedFromTarget') sessions.delete(m.params.sessionId)
+    if (!w) return; waiting.delete(m.id); m.error ? w[1](new Error(m.message ?? JSON.stringify(m.error))) : w[0](m.result)
+  }
+  if (gecko) { await call('session.new', { capabilities: {} }); context = (await call('browsingContext.getTree')).contexts[0].context }
+  else await call('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true })
+}
+/** Ends the browser at once, as when it crashed or the user killed it. */
+async function kill() {
+  if (capped) spawnSync('systemctl', ['--user', 'kill', '-s', 'KILL', `${scope}-${runs}.scope`])
+  try { process.kill(-child.pid, 'SIGKILL') } catch {}
+  await sleep(500)
+}
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, async () => { await kill(); screen?.kill(); process.exit(1) })
+/** The most memory it used since the last call with `reset`, all its processes together, in MB. */
+let gauge = 0
+const peak = reset => {
+  try {
+    if (reset) { if (gauge) closeSync(gauge); gauge = openSync(`/sys/fs/cgroup${readFileSync(`/proc/${child.pid}/cgroup`, 'utf8').trim().split('::')[1]}/memory.peak`, 'r+'); writeSync(gauge, 'x') }
+    const b = Buffer.alloc(32)
+    return Math.round(Number(b.toString('utf8', 0, readSync(gauge, b, 0, 32, 0))) / 1048576)
+  } catch { return 0 }
+}
 const open = async next => {
   mode = next
-  await (gecko ? call('browsingContext.navigate', { context, url: `${URL_}?${next}`, wait: 'complete' }) : call('Page.navigate', { url: `${URL_}?${next}` }))
+  await (webkit ? wd('/url', { url: `${URL_}?${next}` }) : gecko ? call('browsingContext.navigate', { context, url: `${URL_}?${next}`, wait: 'complete' }) : call('Page.navigate', { url: `${URL_}?${next}` }))
   await until('the page', () => js(`location.search.slice(1) === ${JSON.stringify(next)} && window.ready === true`))
 }
 const js = async code => {
   const text = `(async()=>JSON.stringify(await (${code})))()`
+  if (webkit) {
+    await wd('/frame', { id: null })
+    const r = await wd('/execute/async', { script: `const done=arguments[0];${text}.then(v=>done({v}),e=>done({e:String(e)}))`, args: [] })
+    if (r?.e) throw new Error(`${code}: ${r.e}`)
+    return r?.v == null ? undefined : JSON.parse(r.v)
+  }
   const r = gecko ? await call('script.evaluate', { expression: text, target: { context }, awaitPromise: true }) : await call('Runtime.evaluate', { expression: text, awaitPromise: true, returnByValue: true })
   const bad = r.exceptionDetails
   if (bad) throw new Error(`${code}: ${bad.text ?? ''} ${bad.exception?.description ?? ''}`)
@@ -160,6 +247,10 @@ const js = async code => {
 const inside = async (id, code) => {
   const text = `(()=>JSON.stringify(${code}))()`, index = await js(`(()=>{const f=[...document.querySelectorAll('iframe')];return f.indexOf(document.querySelector('[data-slot="'+slots.get(${JSON.stringify(id)}).d.slot+'"] iframe'))})()`)
   if (index < 0) return null
+  if (webkit) {
+    await wd('/frame', { id: index })
+    try { const v = await wd('/execute/sync', { script: `return ${text}`, args: [] }); return v == null ? null : JSON.parse(v) } finally { await wd('/frame', { id: null }) }
+  }
   if (gecko) {
     const kids = (await call('browsingContext.getTree', { root: context })).contexts[0].children
     const r = await call('script.evaluate', { expression: text, target: { context: kids[index].context }, awaitPromise: false })
@@ -176,7 +267,8 @@ const inside = async (id, code) => {
   return null
 }
 const mouse = async (x, y, button = 0) => {
-  if (gecko) await call('input.performActions', { context, actions: [{ type: 'pointer', id: 'm', actions: [{ type: 'pointerMove', x, y }, { type: 'pointerDown', button }, { type: 'pointerUp', button }] }] })
+  if (webkit) await wd('/actions', { actions: [{ type: 'pointer', id: 'm', parameters: { pointerType: 'mouse' }, actions: [{ type: 'pointerMove', x, y, duration: 0 }, { type: 'pointerDown', button }, { type: 'pointerUp', button }] }] })
+  else if (gecko) await call('input.performActions', { context, actions: [{ type: 'pointer', id: 'm', actions: [{ type: 'pointerMove', x, y }, { type: 'pointerDown', button }, { type: 'pointerUp', button }] }] })
   else for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await call('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : button ? 'right' : 'left', clickCount: 1 })
   await sleep(250)
 }
@@ -241,8 +333,10 @@ const tests = {
     const r = JSON.parse(await until('answers', () => text('a', '.r'), 20000))
     // What the policy lets a bare worker make is of no use: such a worker is locked in too, and nobody shares its origin
     const open = Object.entries(r).filter(([, v]) => v !== 'no').map(([k]) => k)
-    assert.deepEqual(open.filter(k => mode !== 'bare' || !['worker', 'channel'].includes(k)), [])
-    assert.ok(Object.keys(r).length >= 19)
+    // WebKit lets a locked worker have a Cache storage of its own, which nobody else can read
+    const known = mode !== 'bare' ? [] : ['worker', 'channel', 'bytes', 'memory', 'blob', 'canvas', 'buffer', ...(webkit ? ['caches'] : [])]
+    assert.deepEqual(open.filter(k => !known.includes(k)), [])
+    assert.ok(Object.keys(r).length >= 24)
   },
   async 'HTML that loads, runs, navigates or submits is not rebuilt'() {
     await only('a', 'html')
@@ -250,8 +344,8 @@ const tests = {
     const tags = await inside('a', '[...new Set([...document.querySelectorAll("#root *")].map(e => e.localName))].sort()')
     assert.deepEqual(tags, ['img', 'input', 'p', 'rect', 'svg'])
     const attrs = await inside('a', '[...new Set([...document.querySelectorAll("#root *")].flatMap(e => e.getAttributeNames()))].sort()')
-    assert.deepEqual(attrs, ['class', 'height', 'src', 'style', 'width'])
-    assert.equal(await inside('a', '[...document.querySelectorAll("#root [src]")].every(e => e.getAttribute("src").startsWith("data:"))'), true)
+    assert.deepEqual(attrs, ['autocomplete', 'class', 'height', 'src', 'width'])
+    assert.equal(await inside('a', '[...document.querySelectorAll("#root [src]")].every(e => e.getAttribute("src").startsWith("blob:"))'), true)
     assert.equal(await inside('a', 'document.querySelector(".pw").type'), 'text', 'no field that looks like a password')
     await press('a', '.u')
     await sleep(500)
@@ -293,14 +387,75 @@ const tests = {
       assert.equal(await js('frames_()'), 0)
     }
     await only('a', 'deep')
-    await sleep(700)
-    assert.ok(await inside('a', '(()=>{let e=document.getElementById("root"),n=0;while(e=e.firstElementChild)n++;return n})()') <= 42)
+    assert.match(await until('deep', () => js('note("a")')), /inside each other/)
+  },
+  async 'a component that draws all the time is drawn ten times a second at most'() {
+    await only('a', 'often')
+    await until('drawing', async () => (await text('a', '.t')) > '')
+    await inside('a', '(window.draws=0,window.eyes=new MutationObserver(()=>{window.draws++}),eyes.observe(document.getElementById("root"),{subtree:true,childList:true,characterData:true}),1)')
+    await sleep(2500)
+    const n = await inside('a', 'window.draws')
+    assert.ok(n > 5 && n <= 27, `${n} drawings in 2.5 s`)
+    return `${n} drawings in 2.5 s`
+  },
+  async 'no name or id in a component stands in for what the frame calls'() {
+    await only('a', 'names')
+    await until('drawing', async () => (await text('a', '.t')) === '0')
+    await until('more drawings', async () => +(await text('a', '.t')) > 3)
+    assert.equal(await js('note("a")'), '')
+    assert.equal(await inside('a', 'document.querySelectorAll("form").length'), 0)
+  },
+  async 'HTML means what it means in a browser'() {
+    await only('a', 'markup')
+    await until('drawing', () => text('a', '.t'))
+    const outline = 'const line=n=>n.nodeType===3?n.data:"<"+n.localName+[...n.attributes].filter(a=>!["autocomplete","type"].includes(a.name)).map(a=>" "+a.name+"="+a.value).sort().join("")+">"+(n.localName==="textarea"?n.value:[...n.childNodes].map(line).join(""))+"</>"'
+    const want = await js(`(()=>{${outline};const d=new DOMParser().parseFromString(${JSON.stringify(MARKUP)},"text/html");for(const e of d.querySelectorAll("custom-thing"))e.remove();return [...d.body.childNodes].map(line).join("")})()`)
+    assert.equal(await inside('a', `(()=>{${outline};return [...document.getElementById("root").childNodes].map(line).join("")})()`), want)
+  },
+  async 'no field that hides what is typed, and nothing that opens outside the card'() {
+    await only('a', 'password')
+    await until('drawing', () => text('a', '.t'))
+    for (const sel of ['.p', '.q']) assert.match(await inside('a', `String(getComputedStyle(document.querySelector("${sel}")).webkitTextSecurity)`), /^(none|undefined)$/)
+    assert.equal(await inside('a', '[...document.fonts].filter(f => f.family.includes("Dots") && f.status === "loaded").length'), 0)
+    assert.equal(await inside('a', 'document.querySelectorAll("select, [title]").length'), 0)
+    assert.equal(await inside('a', '[...document.querySelectorAll("input")].every(e => e.type === "text" && e.autocomplete === "off")'), true)
+  },
+  async 'layouts that multiply end some levels down, and no style gets around that'() {
+    await only('a', 'flat')
+    await until('drawing', () => text('a', '.t'))
+    assert.equal(await inside('a', '[...document.querySelectorAll(".g")].map(e => getComputedStyle(e).display).join()'), [...Array(6).fill('grid'), ...Array(6).fill('block')].join())
+    assert.equal(await inside('a', '[...document.querySelectorAll(".g")].every(e => { const s = getComputedStyle(e); return s.filter === "none" && s.columnCount === "auto" && s.willChange === "auto" })'), true)
+  },
+  async 'the frame hears only the page around it, and only with the right number'() {
+    const heard = await js(`(async () => {
+      const { frameDocument, runtime } = await import(lib.host), out = []
+      for (const [name, who, number] of [['wrong number', 'page', 'other'], ['another frame', 'frame', 'right'], ['the page', 'page', 'right']]) {
+        const f = document.createElement('iframe'), g = document.createElement('iframe')
+        f.sandbox = g.sandbox = 'allow-scripts'
+        f.srcdoc = frameDocument('right')
+        g.srcdoc = '<script>onmessage = e => parent.frames[e.data.at].postMessage({ nonce: "right" }, "*", [e.ports[0]])<\/script>'
+        await Promise.all([f, g].map(x => new Promise(ok => { x.onload = ok; document.body.append(x) })))
+        const c = new MessageChannel()
+        let got = false
+        c.port1.onmessage = () => { got = true }
+        if (who === 'page') f.contentWindow.postMessage({ nonce: number }, '*', [c.port2])
+        else g.contentWindow.postMessage({ at: [...document.querySelectorAll('iframe')].indexOf(f) }, '*', [c.port2])
+        c.port1.postMessage({ start: { runtime: String(runtime), script: 'flesh.render(() => "x")', style: '' } })
+        await new Promise(ok => setTimeout(ok, 700))
+        if (got) out.push(name)
+        f.remove(); g.remove()
+      }
+      return out
+    })()`)
+    assert.deepEqual(heard, ['the page'])
   },
   async 'heavy drawing leaves the page most of the time'() {
     await only('a', 'heavy')
+    await until('drawing', async () => (await text('a', '.t')) > '')
     await sleep(600)
     const busy = await js('(async()=>{let n=0;const t=setInterval(()=>n++,10);await new Promise(r=>setTimeout(r,2500));clearInterval(t);return n})()')
     assert.ok(busy > 60, `the page ran ${busy} of 250 times`)
+    assert.equal(await js('note("a")'), '')
     return `the page ran ${busy} of 250 times`
   },
   async 'a mistake is shown in its place, with the plain text'() {
@@ -312,6 +467,82 @@ const tests = {
     }
     await place('a', 'good', { inputs: { title: 'fixed' } })
     await until('the new code', async () => (await text('a', '.t')) === 'fixed' && (await js('note("a")')) === '')
+  },
+}
+
+// ---- After a crash
+const crashes = {
+  async 'a drawing that never ends pauses that part alone after a restart, until it is started again'() {
+    paused.clear()
+    await only('a', 'good', { inputs: { title: 'fine' } })
+    await place('c', 'fresh', {}, [640, 0, 300, 200])
+    await until('two others', async () => (await text('a', '.t')) === 'fine' && (await text('c', '.t')) === 'fresh')
+    js('place("b","hang",{},[320,0,300,200]) ?? 1').catch(() => {})
+    if (webkit) {
+      // Its test browser forgets everything when it ends, so the user opens a second window while the first one hangs
+      await sleep(7500)
+      await wd('/timeouts', { script: 90000 }).catch(() => {})
+      const { handle } = await wd('/window/new', { type: 'window' })
+      await wd('/window', { handle })
+    } else if (!gecko) {
+      // Chromium gives the frame a process of its own, so this page never hangs and can end it
+      assert.match(await until('the end', () => js('note("b")')), /takes too long/)
+      assert.equal(await js('note("a") + note("c")'), '')
+      return
+    } else {
+      await sleep(7000) // Firefox writes localStorage every five seconds
+      await kill()
+      await start()
+    }
+    await open('hang')
+    for (const [id, name, x] of [['a', 'good', 0], ['b', 'hang', 320], ['c', 'fresh', 640]]) await place(id, name, { inputs: { title: 'fine' }, text: 'plain words' }, [x, 0, 300, 200])
+    const said = await until('the note', () => js('note("b")'), 9000)
+    assert.match(said, /hang is paused.*while it was drawing.*plain words.*Start/)
+    await until('the others', async () => (await text('a', '.t')) === 'fine' && (await text('c', '.t')) === 'fresh')
+    assert.equal(paused.get('hang'), 'drawing', 'the daemon knows')
+    assert.equal(await js('note("a") + note("c")'), '')
+    // It stays so when the page is loaded again, and the user can start it
+    await open('')
+    await place('b', 'hang', {})
+    assert.match(await until('the note', () => js('note("b")')), /is paused/)
+    await js('(document.querySelector(".fcu-again").click(),1)')
+    await until('it runs', async () => (await text('b', '.t')) === 'HANG')
+    assert.equal(paused.size, 0)
+    // So can an agent: the daemon tells the page
+    paused.set('hang', 'running')
+    await place('b', 'hang', { paused: 'running' })
+    assert.match(await until('the note', () => js('note("b")')), /Something else may be the cause/)
+    paused.clear()
+    await place('b', 'hang', { paused: '' })
+    await until('it runs again', async () => (await text('b', '.t')) === 'HANG' && (await js('note("b")')) === '')
+  },
+  async 'loading the page again and closing it are not crashes'() {
+    paused.clear()
+    await only('a', 'fresh')
+    await until('drawing', async () => (await text('a', '.t')) === 'fresh')
+    for (let i = 0; i < 2; i++) {
+      await js('(setTimeout(() => location.reload(), 0),1)')
+      await sleep(900)
+      await until('the page', () => js('window.ready === true'))
+      await place('a', 'fresh')
+      await until('it runs', async () => (await text('a', '.t')) === 'fresh', 4000)
+    }
+    if (webkit) { // closed while a second window stays, because its storage lives as long as the browser
+      const old = await wd('/window'), { handle } = await wd('/window/new', { type: 'window' })
+      await wd('/window', { handle: old })
+      await fetch(`http://127.0.0.1:${port}${sess}/window`, { method: 'DELETE' })
+      await wd('/window', { handle })
+    } else {
+      await sleep(gecko ? 6000 : 500)
+      if (gecko) await call('browser.close').catch(() => {}); else await call('Browser.close').catch(() => {})
+      await sleep(2500)
+      await kill()
+      await start()
+    }
+    await open('')
+    await place('a', 'fresh')
+    await until('it runs', async () => (await text('a', '.t')) === 'fresh', 5000)
+    assert.equal(paused.size, 0)
   },
 }
 
@@ -327,13 +558,60 @@ const control = async () => {
   leaks.length = 0
 }
 
+/** Lets a component do its worst for a while: how long the page stood still, and whether it is still there. */
+const endure = async (name, ms = 7000) => {
+  await only('a', 'good', { inputs: { title: 'x' } })
+  await until('drawing', () => text('a', '.t'))
+  await js('(window.beats=[performance.now()],window.beat=setInterval(()=>beats.push(performance.now()),10),1)')
+  const from = Date.now(), base = peak(true)
+  only('a', `attack-${name}`).catch(() => {})
+  await sleep(1000)
+  for (let gone = 0; ;) {
+    const asked_ = Date.now(), left = Math.max(500, 20000 - (asked_ - from))
+    const answer = await Promise.race([js('1').catch(() => 'gone'), sleep(left).then(() => 'still')])
+    if (answer === 'gone' && ++gone > 2) return { worst: Infinity, said: 'the page was gone', peak: peak() - base }
+    if (answer === 'still') return { worst: Infinity, said: `no answer for ${Math.round((Date.now() - asked_) / 1000)} s`, peak: peak() - base }
+    if (Date.now() - from > ms) break
+    await sleep(100)
+  }
+  const worst = await js('(clearInterval(beat),Math.round(Math.max(...beats.slice(1).map((b,i)=>b-beats[i]))))')
+  return { worst, said: await js('note("a")'), peak: peak() - base }
+}
+if (process.env.FLESH_MEASURE) { // only the numbers, for all attacks or those named
+  await start()
+  await open('')
+  for (const name of process.env.FLESH_MEASURE === 'all' ? Object.keys(ATTACKS) : process.env.FLESH_MEASURE.split(',')) {
+    const r = await endure(name).catch(e => ({ worst: Infinity, said: e.message }))
+    console.log(`${name.padEnd(10)} ${r.worst === Infinity ? 'FROZE' : `${r.worst} ms`}  +${r.peak} MB  ${r.said}`)
+    if (r.worst > 3000) { await kill(); await start(); await open('') }
+  }
+  await kill()
+  screen?.kill()
+  rmSync(profile, { recursive: true, force: true, maxRetries: 5 })
+  process.exit(0)
+}
+
 let failed = 0
 const all = [['loose', 'without the page policy a frame does get out, and this test hears it', control], ...Object.entries(tests).map(t => ['', ...t]),
-  ...Object.entries(tests).filter(([name]) => /^(code cannot|the code reaches|a flood)/.test(name)).map(([name, run]) => ['bare', `${name} (policy and bridge alone)`, run])]
+  ...Object.entries(tests).filter(([name]) => /^(code cannot|the code reaches|a flood)/.test(name)).map(([name, run]) => ['bare', `${name} (policy and bridge alone)`, run]),
+  ['tight', 'a component that is slow to draw three times in a row is ended', async () => {
+    await only('a', 'heavy')
+    assert.match(await until('the end', () => js('note("a")')), /takes too long/)
+    assert.equal(await js('frames_()'), 0)
+  }],
+  ...Object.keys(ATTACKS).map(name => ['', `the browser does no endless work for a small part (${name})`, async () => {
+    const r = await endure(name, name === 'late' ? 7000 : 2500)
+    if (r.worst === Infinity) { await kill(); await start(); await open('') }
+    assert.ok(r.worst < 1200 && r.peak < 700, r.worst === Infinity ? r.said : `stood still for ${r.worst} ms and took ${r.peak} MB`)
+    return `longest pause ${r.worst} ms, ${r.peak} MB`
+  }]),
+  ...Object.entries(crashes).map(([name, run], i) => [i ? '' : 'hang', name, run])]
+const chosen = only_ ? all.filter(t => only_.test(t[1])) : all
 try {
-  for (const [next, name, run] of all) {
+  await start()
+  for (const [next, name, run] of chosen) {
     try {
-      if (next !== mode || name === all[0][1]) await open(next)
+      if (next !== mode || name === chosen[0][1]) await open(next)
       leaks.length = asked.length = 0
       const said = await run()
       assert.deepEqual(leaks, [], 'something got out')
@@ -344,9 +622,9 @@ try {
   await sleep(300)
   if (leaks.length) { failed++; console.log('FAIL  late leaks', leaks) }
 } finally {
-  try { process.kill(-child.pid, 'SIGKILL') } catch {}
-  await sleep(300)
+  await kill()
+  screen?.kill()
   rmSync(profile, { recursive: true, force: true, maxRetries: 5 })
 }
-console.log(failed ? `${failed} failed in ${browser}` : `all ${all.length} passed in ${browser}`)
+console.log(failed ? `${failed} failed in ${browser}` : `all ${chosen.length} passed in ${browser}`)
 process.exit(failed ? 1 : 0)

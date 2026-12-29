@@ -1080,6 +1080,30 @@ test('component: the frame gets only the fonts that the page uses itself', () =>
   assert.deepEqual(R.component.fontRules(':root{--font:"Inter",sans-serif}', sheets), [{ family: 'Inter', url: 'http://flesh/fonts/inter.woff2', weight: '400', style: 'normal', range: 'U+0-10FFFF' }])
 })
 
+test('component: a place that a frame reports stays inside its card', () => {
+  const box = { left: 100, top: 50, width: 300, height: 200 }
+  assert.deepEqual(R.component.placeIn(box, 20, 30), [120, 80])
+  assert.deepEqual(R.component.placeIn(box, -500, 9999), [100, 250])
+  assert.deepEqual(R.component.placeIn(box, 'x', NaN), [100, 50])
+  assert.deepEqual(R.component.placeIn(box, Infinity, undefined), [400, 50])
+})
+
+test('component: a crash is blamed on the part that was drawing, or else on the ones that have not run for long', () => {
+  const blame = (note, times = {}, odd = 0) => R.component.toBlame({ run: ['a', 'b'], busy: '', hidden: false, sure: true, ...note }, times, odd, 10_000_000)
+  const long = { a: 600_000, b: 900_000 }
+  assert.deepEqual(blame({ busy: 'b' }, long), { off: ['b'], why: 'drawing' })
+  assert.deepEqual(blame({ busy: 'b', hidden: true, sure: false }), { off: ['b'], why: 'drawing' })
+  assert.deepEqual(blame({}), { off: ['a', 'b'], why: 'running' })
+  assert.deepEqual(blame({}, { a: 600_000 }), { off: ['b'], why: 'running' }, 'the new one, not the proven one')
+  // Switching the computer off once is no reason to pause parts that always ran well. Twice within an hour is
+  assert.deepEqual(blame({}, long), { off: [], odd: 10_000_000 })
+  assert.deepEqual(blame({}, long, 9_000_000), { off: ['a', 'b'], why: 'running' })
+  // A page in the background may be dropped, and an older desktop window closes without a word
+  assert.deepEqual(blame({ hidden: true }).off, [])
+  assert.deepEqual(blame({ sure: false }).off, [])
+  assert.deepEqual(blame({ run: [] }).off, [])
+})
+
 test('component: a press needs the right shape, an action, a visible part, the user and some time', () => {
   const ok = { action: true, visible: true, last: 0, now: 1000, activation: { isActive: true } }
   const allowed = (m, more) => R.component.pressAllowed(m, { ...ok, ...more })
