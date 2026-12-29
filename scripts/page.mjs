@@ -80,6 +80,7 @@ export async function openPage(wasm, width, height) {
       page.send('flesh_radial_commit', action); page.event(EV.up, RIGHT, x, y)
       return menu
     },
+    motion: on => e.flesh_set_motion(handle, on),
     close: () => ui.close(),
   }
   ui.step(0, EV.resize, 0, width * 16, height * 16)
