@@ -61,6 +61,7 @@ for (const [w, h] of [[1300, 860], [400, 820]]) {
   page.send('flesh_set_clock', { now: 1800000000, offset_min: 0 })
   page.send('flesh_apply_snapshot', snap({ subagents: team }))
   page.send('flesh_radial_commit', 'glob_raw')
+  let f
   const line = control(page.draw(), /show who$/), under = () => page.draw().controls.filter(c => /open its chat$/.test(c.value || c.name))
   say(under().length === 0, `${what}: open from the start`)
   page.press(/show who$/)
@@ -73,7 +74,10 @@ for (const [w, h] of [[1300, 860], [400, 820]]) {
   say(rows.every(r => r.rect[3] >= (w < 780 ? 40 : 28)), `${what}: rows of ${rows.map(r => r.rect[3])} px`)
   say(page.send('flesh_set_clock', { now: 1800000005, offset_min: 0 }) === 0 && page.send('flesh_set_clock', { now: 1800000021, offset_min: 0 }) === 1, `${what}: drawn again although no time changed, or not when one did`)
   page.press(/^@a, .*open its chat$/)
-  say(control(page.draw(), 'Stop @a'), `${what}: a press does not open the chat`)
+  // Drawn at once, before any time has passed
+  f = page.draw()
+  say(control(f, 'Stop @a'), `${what}: a press does not open the chat`)
+  say(!control(f, /(show|hide) who$/), `${what}: the list stays on the page of the agent`)
   page.close()
 }
 
