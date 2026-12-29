@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import assert from 'node:assert/strict'
-import { guard } from './guard.mjs'
+import { guard, onlyMadeUp } from './guard.mjs'
 
 const home = mkdtempSync(join(tmpdir(), 'flesh-builds-')), end = guard(home)
 const daemon = resolve(process.argv[2]), web = resolve(process.argv[3] || 'apps/web')
@@ -97,6 +97,7 @@ try {
   for (const dir of ['bin', 'alpha', 'beta']) mkdirSync(file(dir))
   save('bin/claude', fake)
   save('bin/nix', '#!/usr/bin/env bash\n[[ -n $FLESH_HEAVY_TURN ]] || exit 99\necho " passed=1 ok"\n')
+  onlyMadeUp(home)
   await start()
   const settings = (await api('/api/workspace')).settings
   await api('/api/settings', { ...settings, permission_mode: 'full-access', runtime_mode: 'full-access', interaction_mode: 'default' })
