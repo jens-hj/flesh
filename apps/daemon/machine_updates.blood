@@ -58,25 +58,34 @@ fn update_request(mut m: flesh.mesh.State,rid: u32,id: str) -> DbReply needs { f
 fn next_update(m: flesh.mesh.State) -> Option<flesh.mesh.UpdateJob> {
     let local: Option<flesh.mesh.UpdateJob> = .None
     let remote: Option<flesh.mesh.UpdateJob> = .None
+    let waiting: Option<flesh.mesh.UpdateJob> = .None
     for j in m.updates {
         if j.phase=="updating" || j.phase=="restarting" { return .Some(j.clone()) }
         if !flesh.mesh.pending(j.phase) { continue }
         if j.id==m.local.machine_id { local = .Some(j.clone()) }
-        else if remote.is_none() { remote = .Some(j.clone()) }
+        else if j.phase=="waiting" {
+            if waiting.is_none() { waiting = .Some(j.clone()) }
+        } else if remote.is_none() { remote = .Some(j.clone()) }
     }
-    if remote.is_some() { remote } else { local }
+    if remote.is_some() { remote } else if waiting.is_some() { waiting } else { local }
 }
 
 fn update_stage(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>, job: flesh.mesh.UpdateJob,
     phase: str, reason: str = "") -> bool needs { flesh.mesh.Crypto } {
     std.sync.Shared.with_mutex(mesh,{ mut m =>
-        for j in mut m.updates {
-            if j.id==job.id && j.phase==job.phase && j.target==job.target {
-                j.phase = phase.clone()
-                j.reason = reason.clone()
-                if phase=="updating" { j.started = flesh.mesh.Crypto.now_unix_sec() }
-                return true
-            }
+        for i in 0..m.updates.len() {
+            let j = m.updates[i]
+            if j.id!=job.id || j.phase!=job.phase || j.target!=job.target { continue }
+            let next = j.clone()
+            next.phase = phase.clone()
+            next.reason = reason.clone()
+            if phase=="updating" { next.started = flesh.mesh.Crypto.now_unix_sec() }
+            // Round-robin retries also let a later waiting peer become idle first.
+            if phase=="waiting" {
+                m.updates = m.updates.filter { other => other.id!=job.id }
+                m.updates.push(move next)
+            } else { m.updates[i] = move next }
+            return true
         }
         false
     })
@@ -106,10 +115,7 @@ fn advance_update(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,state:
     let expired = started && now>=job.started+UPDATE_TIMEOUT
     let busy = false
     if here {
-        if started {
-            if expired { let _ = update_stage(mesh,job,"failed","The new version did not start") }
-            return
-        }
+        if started { return }
         busy = Store.call(DbCommand { op: "busy" }).json!="0"
     } else {
         let .Some(sp) = found else { let _ = update_stage(mesh,job,"failed","Machine removed")
@@ -198,6 +204,7 @@ fn updates_loop(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,state: s
     needs { std.sys.Fs,std.sys.Process,Store,flesh.mesh.Crypto,http.Client } {
     let due = 0u64
     loop {
+        reap_installer(state,mesh,home)
         let now = flesh.mesh.Crypto.now_unix_sec()
         let check = std.sync.Shared.with_mutex(mesh,{ mut m => std.mem.replace(mut m.check_release,false) })
         if check || now>=due {
@@ -211,12 +218,6 @@ fn updates_loop(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,state: s
         if std.sync.Shared.with_mutex(mesh,{ m => next_update(m) }) is .Some(j) {
             advance_update(mesh,state,j,home,web,env)
         }
-        let timed_out = std.sync.Shared.with_mutex(state,{ mut o =>
-            if o.install_until==0 || o.install_until>now { return false }
-            o.install_until = 0
-            true
-        })
-        if timed_out { let _ = try std.sys.Fs.remove("$home/.cache/flesh/update-target") }
         // The installer can promote .version.pending after the new daemon is already serving.
         if std.sync.Shared.with_mutex(mesh,{ m => m.local_install=="manual" }) && installation(home,web)=="managed" {
             std.sync.Shared.with_mutex(mesh,{ mut m => m.local_install = "managed" })

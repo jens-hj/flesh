@@ -1,13 +1,13 @@
-// node scripts/test-machine-updates.mjs <daemon> — Linux only. Three disposable homes.
+// node scripts/test-machine-updates.mjs <daemon> — Linux only. Four disposable homes.
 // No installed CLI, no system service and no network outside loopback. A proxy changes
 // what one paired daemon reports while its fake installer "restarts" it.
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { guard } from './guard.mjs'
+import { guard, onlyMadeUp } from './guard.mjs'
 import { until } from './drafts-rig.mjs'
 
 const binary = resolve(process.argv[2])
@@ -15,7 +15,12 @@ assert.equal(process.platform, 'linux')
 const root = mkdtempSync(join(tmpdir(), 'flesh-updates-')), end = guard(root)
 const base = 24000 + process.pid % 12000
 const loop = port => 'http://127.0.0.1:' + port
-const current = /DAEMON_VERSION: str = "([0-9.]+)"/.exec(readFileSync(new URL('../pkg/agents/protocol.blood', import.meta.url), 'utf8'))[1]
+const current = execFileSync(binary, ['--version'], {env: {HOME: root, PATH: process.env.PATH}}).toString().trim().split(' ').at(-1)
+const failures = []
+const checkReview = (name, value) => {
+  console.log(value ? 'ok' : 'FAIL', name)
+  if (!value) failures.push(name)
+}
 const bump = n => current.replace(/\d+$/, patch => Number(patch) + n)
 const release = bump(1)
 const fake = { busy: false, down: false, refuse: false, version: current, legacy: false, attempts: 0 }
@@ -51,6 +56,8 @@ const proxy = createServer(async (req, res) => {
 
 async function machine(name, port, endpoint, source = false) {
   const home = join(root, name), web = home + (source ? '/apps/web' : '/.flesh/web')
+  mkdirSync(home)
+  onlyMadeUp(home)
   for (const dir of [web, home + '/bin', home + '/alpha', home + '/.flesh']) mkdirSync(dir, { recursive: true })
   writeFileSync(home + '/.flesh/.version', current)
   writeFileSync(home + '/release', JSON.stringify({ tag_name: 'v' + release }))
@@ -58,8 +65,9 @@ async function machine(name, port, endpoint, source = false) {
 echo "$*" >> "$HOME/requests"
 read -r tag < "$HOME/release"
 echo "$tag"`, { mode: 0o755 })
+  for (const cmd of ['tailscale','systemctl']) writeFileSync(home + '/bin/' + cmd, '#!/bin/sh\necho inactive\nexit 3\n', {mode:0o755})
   writeFileSync(home + '/bin/systemd-run', `#!/bin/sh
-case "$*" in *"update --managed --version "*) echo started > "$HOME/started";; esac
+case "$*" in *"update --managed --version "*) echo started >> "$HOME/started"; [ ! -f "$HOME/dies" ] || exit 0;; esac
 exit 1`, { mode: 0o755 })
   const proc = spawn(binary, ['--port', String(port), '--endpoint', loop(endpoint), '--web-root', web, home + '/alpha'],
     { cwd: home, env: { HOME: home, PATH: home + '/bin:' + process.env.PATH, XDG_RUNTIME_DIR: home }, stdio: 'ignore' })
@@ -114,7 +122,7 @@ try {
   assert(await until(() => readFileSync(a.home + '/requests','utf8').trim().split('\n').length === 2))
   assert.equal((await a.api('status')).public_release, release)
   fake.version = bump(2); await check(b)
-  assert.equal((await peer(a)).update.target, fake.version)
+  checkReview('6 peer cannot set target', (await peer(a)).update.target === release)
   assert.equal((await peer(b)).update.phase, '')
   fake.version = current; fake.unsupported = true; await check(b)
   assert.equal((await peer(b)).update.available, false)
@@ -141,8 +149,13 @@ try {
   assert.equal((await peer(b)).update.note, 'Restarted with v' + current)
   fake.rollback = false
   console.log('ok waiting, cancellation, legacy, refusal, retry, rollback')
+  const d = await machine('idle',base+4,base+4)
+  await a.api('join', {uri:(await d.api('invite',{})).active_invite_uri})
+  await d.api('link', {from_id:a.id,to_id:d.id,access:'Full access'})
+  await check(d)
   fake.busy = true
   await update('all'); await phase(b, 'waiting'); await phase(a, 'queued')
+  checkReview('7 idle peer passes busy peer', await until(() => existsSync(d.home+'/started'),7000))
   fake.busy = false
   assert(await until(() => fake.attempts === 4))
   await phase(b, 'updating')
@@ -152,6 +165,12 @@ try {
   await phase(a, 'failed')
   assert(existsSync(a.home + '/started'))
   assert(!existsSync(c.home + '/started'))
+  writeFileSync(d.home+'/dies','')
+  const ask = () => d.api('self-update',{version:release,confirm:d.id+':'+release},202)
+  await ask()
+  checkReview('8 dead updater releases machine', await until(() => !existsSync(d.home+'/.cache/flesh/update-target'),6500))
+  if (!failures.some(f => f.startsWith('8'))) await ask()
+  assert.deepEqual(failures,[])
   console.log('ok automatic resume, reported new version, local last, launcher failure')
 } finally {
   proxy.close(); proxy.closeAllConnections()
