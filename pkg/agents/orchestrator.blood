@@ -1250,6 +1250,16 @@ pub fn orchestrator_complete_goal(mut o: Orchestrator, summary: str) -> bool nee
     false
 }
 
+/// Moves the goal of a project from one status to another, if it has that one.
+fn goal_turns(mut o: Orchestrator, pid: str, from: str, to: str) needs { std.sys.Fs } {
+    for i in 0..o.project_goals.len() {
+        if o.project_goals[i].project_id != pid || !o.project_goals[i].active || o.project_goals[i].status != from { continue }
+        o.project_goals[i].status = to.clone()
+        record_save(mut o.logs, "goals", save_goals_disk(o.home_dir, o.project_goals))
+        return
+    }
+}
+
 fn has_queued_work(o: Orchestrator, pid: str) -> bool {
     for msg in o.message_queue {
         if msg.project_id == pid || (msg.project_id.is_empty() && orchestrator_active_profile(o).id == pid) { return true }
@@ -3576,6 +3586,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
 
     // Inject active persistent goal instructions so the agent never settles early
     if kind != AgentKind.Shell && !is_raw_slash {
+        goal_turns(mut o, prof.id, "failed", "pursuing")
         if orchestrator_active_goal(o) is .Some(g) {
             if g.active && g.status == "pursuing" {
                 let goal_block = "<persistent_goal round=\"${g.iteration}\">\nActive goal: ${g.text}\n\nPERSISTENT GOAL MODE IS ACTIVE. Do NOT settle early, stop at partial progress, or hand back asking if the user wants you to continue. Work systematically, verify everything end-to-end (build, tests, runtime checks), and fix any remaining gaps. The orchestrator will automatically keep re-invoking you until this goal is marked complete.\n\nONLY when the goal is 100% achieved and verified, call the MCP tool `flesh_complete_goal(summary)` OR include `<goal_achieved>brief verification summary</goal_achieved>` in your final response.\n</persistent_goal>"
@@ -3704,6 +3715,7 @@ fn finish_project_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResu
 
     let finished_stdout = res.stdout.clone()
     let continue_goal = res.ok && !res.stopped_late
+    let round_failed = !res.ok
     let detected_qs = res.detected_questions.clone()
     let locked = orchestrator_locked_keys(o)
     let liked = orchestrator_liked_keys(o)
@@ -3734,6 +3746,8 @@ fn finish_project_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResu
     if kind != AgentKind.Shell {
         if extract_goal_achieved_summary(finished_stdout) is .Some(note) {
             let _ = orchestrator_complete_goal(mut o, note)
+        } else if round_failed && (o.queue_paused || !has_queued_work(o, target_pid)) {
+            goal_turns(mut o, prof.id, "pursuing", "failed")
         } else if !o.queue_paused && !has_queued_work(o, target_pid) && continue_goal {
             if orchestrator_active_goal(o) is .Some(g) {
                 if g.active && g.status == "pursuing" {

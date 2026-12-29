@@ -211,5 +211,23 @@ for (const [w, h] of [[1300, 860], [400, 820]]) for (const goes of [true, false]
   say(page.draw().runs.filter(r => r.text.includes('OpenAI refused this task')).length >= 1, `${what}: its page does not say why`)
   page.close()
 }
+// A goal that an error stopped says so and starts again; before and after it is pursued
+for (const [w, h] of [[1300, 860], [400, 820], [267, 547]]) {
+  const page = await openPage(wasm, w, h), what = `a goal, ${w} px`, texts = () => page.draw().runs.filter(r => !r.cut).map(r => r.text)
+  const show = status => page.send('flesh_apply_snapshot', snap({ goals: [{ project_id: 'alpha', text: 'ship it', active: true, iteration: 3, status }] }))
+  show('pursuing')
+  say(texts().includes('Pursuing goal · #3') && !names(page).includes('Try again'), `${what}: while it goes on`)
+  show('failed')
+  const said = texts(), again = control(page.draw(), 'Try again'), clear = control(page.draw(), 'Clear')
+  say(said.includes('Goal stopped by an error') && !said.some(t => /^Pursuing goal/.test(t)), `${what}: ${said.filter(t => /goal/i.test(t))}`)
+  say(again && clear && again.rect[0] + again.rect[2] <= clear.rect[0] && clear.rect[0] + clear.rect[2] <= w, `${what}: the buttons do not fit`)
+  say((w < 780) || said.includes('Try again, or send a message to go on'), `${what}: it does not say how to go on`)
+  while (page.read('flesh_pop_outbound')) { /* from opening the page */ }
+  page.press('Try again')
+  const rpc = JSON.parse(page.read('flesh_pop_outbound') || 'null')
+  say(rpc?.endpoint === '/api/goal/set' && JSON.parse(rpc.body_json).text === 'ship it', `${what}: "Try again" sends ${JSON.stringify(rpc)}`)
+  say(texts().includes('Pursuing goal'), `${what}: it still looks stopped after that`)
+  page.close()
+}
 console.log(`${checked - bad}/${checked} right`)
 if (bad) process.exit(1)
