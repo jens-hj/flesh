@@ -1342,6 +1342,7 @@ test('fleet: CSS sizes match the numbers the wires are computed from', () => {
   const css = cssAt(read('fleet.css'))
   const height = (sel, prop = 'height') => Number(new RegExp(`${sel.replace(/[.]/g, '\\.')} \\{[^}]*?[ ;]${prop}: (\\d+)px`).exec(css)[1])
   assert.equal(height('.flesh-fleet .ff-head'), fl.SIZE.header)
+  assert.equal(height('.ff-progress'), fl.SIZE.progress)
   assert.equal(height('\n.ff-meters'), fl.SIZE.meters)
   assert.equal(height('\n.ff-port'), fl.SIZE.port * 2)
   assert.match(css, /\.ff-machine \{[^}]*border-radius: 28px[^}]*box-shadow: 0 6px 0 2px/)
@@ -1381,6 +1382,22 @@ test('fleet view: draws every state, expands idle rows, jumps and pins', () => {
   assert.ok(byKey('w|c|8').classList.contains('is-on') && !byKey('w|a|1').classList.contains('is-on'))
   root.fire('keydown', { key: 'Escape' })
   assert.deepEqual(events.at(-1), { type: 'pin', key: '' })
+  view.destroy()
+})
+
+test('fleet view: an update click only affects its machine and can be taken back while waiting', () => {
+  const mesh = structuredClone(FLEET)
+  const first = mesh.machines[0]
+  Object.assign(first, { version: '0.2.0', hostname: 'desk-01', update: { phase: 'ready', available: true, target: '0.2.1' } })
+  const { view, events, byKey } = fleetRig(1200, mesh)
+  const button = byKey('x|a').querySelector('.ff-update')
+  assert.equal(button.getAttribute('title'), 'Update desk-01 to v0.2.1')
+  button.fire('click')
+  first.update = { phase: 'waiting', note: 'Updates when its agents are done' }
+  view.update(structuredClone(mesh))
+  assert.equal(button.textContent, 'Cancel')
+  button.fire('click')
+  assert.deepEqual(events, [{ type: 'one', machine_id: 'a' }, { type: 'cancel', machine_id: 'a' }])
   view.destroy()
 })
 

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { THUMB_RADIUS } from '../apps/web/ui-web/attachments.js'
 import { EV } from '../apps/web/ui-web/abi.js'
 import { boxes, MESH, openPage } from './page.mjs'
-import { openFleet, switchTab } from './fleet-fixture.mjs'
+import { openFleet, switchTab, updateMachines } from './fleet-fixture.mjs'
 import { STATUS_MARK_SLOT } from '../apps/web/ui-web/embeds.js'
 
 const here = file => fileURLToPath(new URL(file, import.meta.url))
@@ -59,6 +59,8 @@ const openTemplate = name => (p, w, h) => { p.tap(...(w < 780 ? [w - 25, 24] : [
 const schedules = /scheduled, next|^Scheduled: /
 const fleetTab = tab => p => { openFleet(p, snapshot); switchTab(p, tab) }
 const screens = [
+  ['Fleet updates', 1600, 2500, p => { openFleet(p, snapshot, updateMachines()); switchTab(p, 'Map') }],
+  ['Fleet updates, phone', 390, 3200, p => { openFleet(p, snapshot, updateMachines()); switchTab(p, 'List') }],
   ['Fleet map, narrow', 867, 2400, fleetTab('Map')],
   ['Fleet list, phone', 240, 2800, fleetTab('List')],
   ['Fleet map, desktop', 1600, 2400, fleetTab('Map')],
