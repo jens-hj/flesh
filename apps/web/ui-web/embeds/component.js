@@ -3,14 +3,14 @@
 //     worker inside it and answers with text. It never gets this page, its key, its storage or the network.
 //   * The page talks to the frame through one MessagePort, handed over on the first load. A second load tears it down.
 //   * The only thing a frame can ask for is "the user pressed me". What that does was decided by the workspace.
+//   * It can still be slow or use a lot of memory. When a page ends without saying goodbye, the part that was to blame
+//     waits for a start, by the user or by an agent (`components.start`). See "Ends without a goodbye".
 import { h, icon } from '../icons.js'
 import { SANDBOX } from './html.js'
 import { frameDocument, runtime } from './component_frame.js'
 
 export const fill = true
 const PRESS_GAP_MS = 400
-const STARTING = 'flesh.component.starting' // in sessionStorage: hashes that were starting when this tab went down
-const SETTLED_MS = 4000
 
 /** Names a component may use for colours and fonts, and the page's own names for them. */
 export const THEME_VARS = Object.freeze({
@@ -45,26 +45,99 @@ async function fontData({ url, ...rule }) {
   try { return { ...rule, data: await fontBytes.get(url) } } catch { fontBytes.delete(url); return null }
 }
 
-const codes = new Map() // hash -> { script, style }
-const starting = {
-  read() { try { return JSON.parse(sessionStorage.getItem(STARTING)) ?? {} } catch { return {} } },
-  set(hash, on) {
-    try {
-      const all = this.read()
-      if (on) all[hash] = 1; else delete all[hash]
-      if (Object.keys(all).length) sessionStorage.setItem(STARTING, JSON.stringify(all)); else sessionStorage.removeItem(STARTING)
-    } catch {}
-  },
+// ---- Ends without a goodbye. Every page with parts keeps a note in localStorage of what it runs and whose drawing is
+// going on, and a Web Lock for as long as it lives. A page that is closed or loaded again takes its note away. A note that
+// is left behind by a page that is gone, or that shows a drawing without an end, names the part to blame.
+const NOTE = 'flesh.parts.', OFF = 'flesh.parts-off', TIMES = 'flesh.parts-times', ODD = 'flesh.parts-odd'
+const TURN_MS = 3000, STUCK_MS = 6000, TRIED_MS = 600_000, HOUR_MS = 3_600_000, TICK_MS = 30_000
+const PAGE = NOTE + Array.from(crypto.getRandomValues(new Uint8Array(8)), b => b.toString(16).padStart(2, '0')).join('')
+const store = {
+  get(key) { try { return JSON.parse(localStorage.getItem(key)) } catch { return null } },
+  set(key, value) { try { if (value === null) localStorage.removeItem(key); else localStorage.setItem(key, JSON.stringify(value)) } catch {} },
 }
-// What was starting before this page did, so a component that takes the page down does so once
-let crashed = null
-const crashedBefore = hash => {
-  if (!crashed) {
-    crashed = starting.read()
-    try { sessionStorage.removeItem(STARTING) } catch {}
-    globalThis.addEventListener?.('pagehide', () => { try { sessionStorage.removeItem(STARTING) } catch {} })
+const running = new Map() // hash -> how many of it this page shows
+let busy = '', left = false
+// An older desktop window closes without a word, so there only an unfinished drawing counts
+const sure = () => !globalThis.__fleshIpcNonce || !!globalThis.__fleshSaysGoodbye
+const jot = () => { if (!left) store.set(PAGE, running.size ? { run: [...running.keys()], busy, hidden: !!document.hidden, sure: sure(), at: Date.now() } : null) }
+function goodbye() { left = true; store.set(PAGE, null) }
+
+/** Which parts to blame for a page that ended like this, and why: `drawing` is certain, `running` is a guess. */
+export function toBlame({ run = [], busy, hidden, sure }, times, odd, now) {
+  if (busy) return { off: [busy], why: 'drawing' }
+  if (hidden || !sure || !run.length) return { off: [] } // a phone may drop a page in the background
+  const fresh = run.filter(hash => !(times?.[hash] >= TRIED_MS))
+  if (fresh.length) return { off: fresh, why: 'running' }
+  // They have all run for long. The computer may just have been switched off, but not twice in an hour
+  return now - (odd ?? 0) < HOUR_MS ? { off: run, why: 'running' } : { off: [], odd: now }
+}
+async function lookBack() {
+  const locks = globalThis.navigator?.locks
+  if (locks) await new Promise(ok => { locks.request(PAGE, () => { ok(); return new Promise(() => {}) }).catch(ok) })
+  const alive = new Set(locks ? (await locks.query()).held.map(l => l.name) : [])
+  let keys = []
+  try { keys = Object.keys(localStorage).filter(key => key.startsWith(NOTE) && key !== PAGE) } catch {}
+  for (const key of keys) {
+    const note = store.get(key)
+    if (alive.has(key)) { if (!(note?.busy && !note.hidden && Date.now() - note.at > STUCK_MS)) continue } else store.set(key, null)
+    const { off, why, odd } = toBlame(note ?? {}, store.get(TIMES), store.get(ODD), Date.now())
+    if (odd) store.set(ODD, odd)
+    if (off.length) store.set(OFF, { ...store.get(OFF), ...Object.fromEntries(off.map(hash => [hash, why])) })
   }
-  return !!crashed[hash]
+  addEventListener('pagehide', goodbye)
+  addEventListener('pageshow', e => { if (e.persisted) { left = false; jot() } })
+  document.addEventListener('visibilitychange', jot)
+  globalThis.__fleshLeaving = goodbye // the desktop window calls this before it closes
+  const tick = setInterval(() => {
+    if (document.hidden) return
+    const times = store.get(TIMES) ?? {}, young = [...running.keys()].filter(hash => !(times[hash] >= TRIED_MS))
+    if (!young.length) return
+    for (const hash of young) times[hash] = (times[hash] ?? 0) + TICK_MS
+    store.set(TIMES, Object.fromEntries(Object.entries(times).slice(-200)))
+  }, TICK_MS)
+  tick.unref?.() // for the tests, which run outside a browser
+}
+let looked = null
+const ready = () => (looked ??= lookBack().catch(() => {}))
+const turnOn = hash => { const { [hash]: _, ...rest } = store.get(OFF) ?? {}; store.set(OFF, Object.keys(rest).length ? rest : null) }
+
+// One part draws at a time. In Firefox and WebKit a drawing can hold up this page too, and then the note says whose it was
+const queue = []
+let turn = null, turnTimer = 0
+function next() {
+  if (turn || !queue.length) return
+  turn = queue.shift()
+  busy = turn.hash()
+  jot()
+  turn.go()
+  const mine = turn
+  // Late timers all come at once after a pause, so its answer gets a moment to arrive
+  turnTimer = setTimeout(() => { turnTimer = setTimeout(() => { if (turn === mine) { release(mine); if (!document.hidden) mine.stuck() } }, 150) }, TURN_MS)
+}
+function takeTurn(who) {
+  if (turn === who) who.go()
+  else if (!queue.includes(who)) { queue.push(who); next() }
+}
+function release(who) {
+  const at = queue.indexOf(who)
+  if (at >= 0) queue.splice(at, 1)
+  if (turn !== who) return
+  clearTimeout(turnTimer)
+  turn = null
+  busy = ''
+  jot()
+  next()
+}
+
+/** A place that a frame reports, kept inside its own area: [left, top] in the window. */
+export function placeIn(box, x, y) {
+  const within = (v, max) => Math.min(Math.max(Number(v) || 0, 0), max)
+  return [box.left + within(x, box.width), box.top + within(y, box.height)]
+}
+const PAUSED = {
+  drawing: 'FLESH stopped while it was drawing this.',
+  running: 'FLESH stopped while this was running. Something else may be the cause.',
+  again: 'It is new, but earlier versions of it stopped FLESH several times.',
 }
 
 /** True for a press this component may act on: shaped right, wanted, after a real press, and not a burst. */
@@ -74,7 +147,7 @@ export function pressAllowed(message, { action, visible, last, now, activation =
 }
 
 export function mount(root, ctx) {
-  let d = ctx.descriptor, frame = null, port = null, hash = '', visible = true, last = -PRESS_GAP_MS, sent = '', fonts = '', settled = 0, abort = null
+  let d = ctx.descriptor, frame = null, port = null, hash = '', visible = true, last = -PRESS_GAP_MS, sent = '', fonts = '', begin = null, abort = null, ran = '', counted = '', working = false, resting = false, seen = ''
   const note = h('div', { class: 'fcu-note' })
   const wrap = h('div', { class: 'fcu' }, note)
   root.append(wrap)
@@ -88,11 +161,24 @@ export function mount(root, ctx) {
   }
   const clear = () => { wrap.classList.remove('is-noted'); note.replaceChildren() }
   const name = () => String(d.props?.name ?? 'This component')
-  const settle = () => { clearTimeout(settled); settled = 0; if (hash) starting.set(hash, false) }
+  const me = {
+    hash: () => ran,
+    go() { working = true; if (begin) { const now = begin; begin = null; now() } else port?.postMessage({ go: true }) },
+    stuck() { if (!port || !working) return; unload(); tell(`${name()} was stopped`, 'Drawing it takes too long', button('Start again', load)) },
+  }
+  function count(on) {
+    if (counted) { const n = running.get(counted) - 1; if (n > 0) running.set(counted, n); else running.delete(counted) }
+    counted = on ? ran : ''
+    if (counted) running.set(counted, (running.get(counted) ?? 0) + 1)
+    jot()
+  }
 
   function unload() {
     abort?.abort()
-    settle()
+    begin = null
+    working = false
+    release(me)
+    if (counted) count(false)
     if (port) { port.onmessage = null; port.close(); port = null }
     frame?.remove()
     frame = null
@@ -114,19 +200,24 @@ export function mount(root, ctx) {
   }
   function hear(m) {
     if (m === null || typeof m !== 'object') return
-    const box = () => frame.getBoundingClientRect()
+    const at = ({ x, y }) => placeIn(frame.getBoundingClientRect(), x, y)
+    const far = v => Math.min(Math.max(Number(v) || 0, -4000), 4000)
     if (m.press) {
       const now = performance.now()
       if (!pressAllowed(m, { action: d.props?.action, visible, last, now })) return
       last = now
       ctx.emit({ type: 'press' })
     } else if (m.drawn) clear()
-    else if (typeof m.error === 'string') tell(`${name()} has a mistake in it`, m.error)
+    else if (m.ask) takeTurn(me)
+    else if (m.idle) { working = false; release(me) }
+    // It runs. Its first drawing belongs to the same turn, but the others do not wait for it
+    else if (m.begun) { working = false; setTimeout(() => { if (turn === me && !working) release(me) }, 400) }
+    else if (typeof m.error === 'string') { if (turn === me && !working) release(me); tell(`${name()} has a mistake in it`, m.error) }
     else if (typeof m.stopped === 'string') { unload(); tell(`${name()} was stopped`, m.stopped, button('Start again', load)) }
     else if (m.leave) { frame.blur(); globalThis.focus?.() }
-    else if (m.menu) { const r = box(); ctx.menu?.({ clientX: r.left + Number(m.menu.x), clientY: r.top + Number(m.menu.y) }) }
-    else if (m.wheel) { const r = box(), w = m.wheel; ctx.bubble?.({ kind: 'wheel', dx: +w.dx || 0, dy: +w.dy || 0, deltaMode: +w.mode || 0, clientX: r.left + (+w.x || 0), clientY: r.top + (+w.y || 0) }) }
-    else if (m.pan) { const r = box(), p = m.pan; ctx.bubble?.({ kind: 'touch', phase: p.phase === 'end' ? 'end' : 'move', dx: +p.dx || 0, dy: +p.dy || 0, vx: +p.vx || 0, vy: +p.vy || 0, clientX: r.left + (+p.x || 0), clientY: r.top + (+p.y || 0) }) }
+    else if (m.menu) { const [clientX, clientY] = at(m.menu); ctx.menu?.({ clientX, clientY }) }
+    else if (m.wheel) { const w = m.wheel, [clientX, clientY] = at(w); ctx.bubble?.({ kind: 'wheel', dx: far(w.dx), dy: far(w.dy), deltaMode: [0, 1, 2].includes(w.mode) ? w.mode : 0, clientX, clientY }) }
+    else if (m.pan) { const p = m.pan, [clientX, clientY] = at(p); ctx.bubble?.({ kind: 'touch', phase: p.phase === 'end' ? 'end' : 'move', dx: far(p.dx), dy: far(p.dy), vx: far(p.vx), vy: far(p.vy), clientX, clientY }) }
   }
   function run(code) {
     const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
@@ -141,42 +232,63 @@ export function mount(root, ctx) {
         port.onmessage = e => hear(e.data)
         mine.contentWindow.postMessage({ nonce }, '*', [channel.port2])
         send(true)
-        port.postMessage({ start: { runtime: String(runtime), script: code.script, style: code.style } })
+        begin = () => port?.postMessage({ start: { runtime: String(runtime), script: code.script, style: code.style } })
+        takeTurn(me)
       },
     })
-    starting.set(hash, true)
-    settled = setTimeout(settle, SETTLED_MS)
+    count(true)
     wrap.insertBefore(mine, note)
+  }
+  const tellDaemon = (action, why = '') => ctx.apiFetch('/api/components', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, name: d.props?.name ?? '', hash, why }),
+  }).then(r => r.ok, () => false)
+  function rest(why) {
+    resting = true
+    tell(`${name()} is paused`, PAUSED[why] ?? why, button('Start', async () => {
+      clear()
+      turnOn(hash)
+      await tellDaemon('start')
+      load()
+    }))
   }
   async function load() {
     unload()
     clear()
+    resting = false
     const p = d.props ?? {}
     hash = String(p.hash ?? '')
+    seen = String(p.paused ?? '')
     const mine = abort = new AbortController()
     try {
-      let code = codes.get(hash)
-      if (!code) {
-        const res = await ctx.apiFetch(`/api/components/code?${new URLSearchParams({ owner: p.owner ?? '', name: p.name ?? '' })}`, { signal: mine.signal })
-        if (!res.ok) throw new Error(`Its code could not be loaded (HTTP ${res.status}).`)
-        code = await res.json()
-        if (codes.size > 60) codes.clear()
-        if (code.hash === hash) codes.set(hash, code)
+      await ready()
+      if (mine.signal.aborted) return
+      const why = store.get(OFF)?.[hash]
+      if (why) { // the daemon keeps it from now on, so that agents know and can start it again
+        rest(why)
+        if (await tellDaemon('pause', why)) turnOn(hash)
+        return
       }
-      if (!mine.signal.aborted) run(code)
+      const res = await ctx.apiFetch(`/api/components/code?${new URLSearchParams({ owner: p.owner ?? '', name: p.name ?? '' })}`, { signal: mine.signal })
+      if (!res.ok) throw new Error(`Its code could not be loaded (HTTP ${res.status}).`)
+      const code = await res.json()
+      if (mine.signal.aborted) return
+      ran = String(code.hash ?? hash)
+      if (code.paused) rest(code.paused); else run(code)
     } catch (err) {
       if (!mine.signal.aborted) tell(`${name()} is not here`, err.message, button('Try again', load))
     }
   }
 
-  if (crashedBefore(String(d.props?.hash ?? ''))) {
-    hash = String(d.props.hash)
-    tell(`${name()} is paused`, 'The page stopped while it was starting.', button('Start', () => { delete crashed[hash]; load() }))
-  } else load()
+  load()
   return {
     update(next) {
       d = next
-      if (String(d.props?.hash ?? '') !== hash) load()
+      const paused = String(d.props?.paused ?? '')
+      // It was paused or started somewhere else
+      const turned = paused !== seen && !!paused !== resting
+      seen = paused
+      if (turned) turnOn(hash)
+      if (turned || String(d.props?.hash ?? '') !== hash) load()
       else send()
     },
     setVisible(on) { visible = on },
