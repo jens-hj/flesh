@@ -115,6 +115,13 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   - Queue routes take `?thread=`. Without it they mean the project's main chat, so an extra thread must always name itself (`remote_thread_endpoint`).
   - The chat holds the conversation. Notes about queueing, attaching, scheduling and settings stay out of it (`is_page_note`).
   - Never run CLI agents synchronously while holding the `Orchestrator` mutex in HTTP handlers — route through the background worker (`orchestrator_submit_message` + `wakeup` sink).
+- **Unsent text (`pkg/agents/drafts.blood`, `apps/daemon/drafts.blood`, `pkg/ui/drafts.blood`, `ui-web/drafts.js`):** Each chat has one draft, kept on the machine that runs the chat, and every device of the user's shows it.
+  - Saved about a second after the user pauses, and when they leave the chat or the page. The browser keeps a copy only until the machine has it.
+  - Never change a field from outside while someone types in it (`inUse`). Text that arrives by itself takes no keyboard focus (`quiet_rev`).
+  - Two texts that disagree are both kept: the newest shows, the other waits behind **Other draft**. The rules compare revisions and the age of an edit, never the clocks of two machines.
+  - A message names its draft (`draft` in the request), so sending clears it everywhere and a late save cannot bring it back. Use `draft_send`, not `composer_clear`, for anything that sends the composer.
+  - Drafts are for the user alone: no agent tool, prompt, event or log may hold their text. `draft_update` says only that something changed.
+  - `node scripts/test-drafts.mjs <daemon> [web root]` checks this with real daemons and a browser.
 - **Inline Attachments:** Paperclip picker, window drag-and-drop, and clipboard `paste` upload to `POST /api/attachments/upload` (base64 decoded natively, sanitized filename, 8 MB limit, saved to `~/.cache/flesh/attachments/`). Allow attachment-only sends.
   - Attached images show a thumbnail in their chip. Clicking it grows the picture inside the composer (`ui-web/attachments.js` draws it, `zoom_step` animates it). No lightbox.
 - **Inline quotes (`pkg/agents/quotes.blood`, `pkg/ui/quotes.blood`):** A quote is a tag in the text (`[QTE #1]`) plus a `CitationRef` with the same id. Neither may exist without the other: use `quote_add`, `quote_remove` and `composer_clear`, and join two messages with `join_quotes`, which renumbers both sides. The agent gets the tag where the user put it and the quotes in front of the message. `node scripts/test-quotes.mjs [surface.wasm]` checks this without a browser.

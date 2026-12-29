@@ -3,7 +3,7 @@
 //   node scripts/test-quotes.mjs [surface.wasm]
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { control, openPage } from './page.mjs'
+import { control, MESH, openPage } from './page.mjs'
 
 const here = file => fileURLToPath(new URL(file, import.meta.url))
 const wasm = readFileSync(process.argv[2] ?? here('../apps/web/surface.wasm'))
@@ -86,6 +86,16 @@ for (const [w, h] of [[1300, 860], [400, 820]]) {
     same([b?.id, b?.kind, b?.path, b?.line_start, b?.line_end, b?.side], ['QTE #2', 'hunk', 'src/a.rs', 3, 5, 'old'], `${at}, where the diff quote comes from`)
     p.quote('x')
     same(p.text(), '[QTE #1] ', `${at}, the next message`)
+    p.close()
+  }
+  { // A text that came from another device and was then deleted by hand must not be sent
+    const p = await open(w, h)
+    p.send('flesh_apply_mesh_snapshot', MESH)
+    p.send('flesh_draft_arrived', { key: '|main/alpha', draft: { text: 'from elsewhere', attachments: [], citations: [] } })
+    same(p.text(), 'from elsewhere', `${at}, a draft from another device`)
+    p.type('')
+    const left = JSON.parse(p.read('flesh_drafts_changed')).changed.map(c => c.draft.text)
+    same(left, [''], `${at}, deleted by hand`)
     p.close()
   }
   { // To a subagent

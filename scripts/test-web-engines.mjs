@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 
 const DIR = new URL('../apps/web/ui-web/', import.meta.url)
 const RENDERERS = ['diff', 'file', 'html', 'chart', 'table', 'image', 'terminal']
-const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', 'fresh.js', 'tooltip.js', ...RENDERERS.map(x => `embeds/${x}.js`)]
+const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', 'fresh.js', 'tooltip.js', 'drafts.js', ...RENDERERS.map(x => `embeds/${x}.js`)]
 const CSS = ['embeds.css', 'fleet.css', 'feedback.css']
 const read = file => readFileSync(new URL(file, DIR), 'utf8')
 

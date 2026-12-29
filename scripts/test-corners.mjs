@@ -5,7 +5,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { THUMB_RADIUS } from '../apps/web/ui-web/attachments.js'
-import { boxes, openPage } from './page.mjs'
+import { boxes, MESH, openPage } from './page.mjs'
 import { STATUS_MARK_SLOT } from '../apps/web/ui-web/embeds.js'
 
 const here = file => fileURLToPath(new URL(file, import.meta.url))
@@ -116,6 +116,24 @@ const status = (settings = {}) => (p, w) => {
   p.motion(0)
 }
 screens.push(['every status, 1300 px', 1300, 860, status()], ['every status, Business', 1300, 860, status({ no_gore: true })], ['every status, phone', 400, 820, status()])
+// A text from another device behind its button, and unsent text in other chats. The mark may not move a name.
+const drafts = (p, w) => {
+  const row = () => p.draw().runs.find(r => r.text === 'Notes')
+  const menu = () => { if (w < 780) p.press('Open menu') }
+  p.send('flesh_apply_threads', { threads })
+  p.send('flesh_apply_mesh_snapshot', MESH)
+  menu()
+  const before = row()
+  p.send('flesh_draft_marks', ['t5'])
+  const after = row()
+  if (!before || before.x !== after?.x || before.y !== after.y) throw Error('The mark for unsent text moves the name')
+  if (!p.draw().controls.some(c => c.value.startsWith('Notes, Idle, unsent text'))) throw Error('No row says that it has unsent text')
+  if (w < 780) p.press('Close menu')
+  const draft = text => ({ text, attachments: [], citations: [] })
+  p.send('flesh_draft_arrived', { key: '|main/alpha', draft: draft('Newest text'), others: [draft('A text from the other device')] })
+  if (!p.draw().runs.some(r => /^Other draft/.test(r.text))) throw Error('No button for the other draft')
+}
+screens.push(['two drafts, 1300 px', 1300, 860, drafts], ['two drafts, phone', 400, 820, drafts])
 let bad = 0, checked = 0
 for (const [name, w, h, act] of screens) {
   const page = await openPage(wasm, w, h)
