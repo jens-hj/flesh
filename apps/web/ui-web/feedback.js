@@ -100,9 +100,9 @@ export function createFeedbackView({ container, apiFetch, onEvent, win = window 
     quiet.disabled = busy && step === 'review'
     quiet.textContent = step === 'write' ? 'Close' : 'Back'
     syncSubmit()
-    main.textContent = step === 'write' ? (busy ? 'Writing it up…' : 'Continue')
+    main.textContent = step === 'write' ? (busy ? 'Writing it up…' : 'Preview')
       : step === 'done' ? 'Done'
-        : draft.can_post ? (busy ? 'Posting…' : 'Post issue') : 'Open on GitHub'
+        : draft.can_post ? (busy ? 'Sending…' : 'Send to GitHub') : 'Open on GitHub'
   }
 
   const post = async (path, data, seconds) => {

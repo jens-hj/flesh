@@ -19,7 +19,8 @@ async function checkFeedback() {
     } })
     view.sync({ surfaces: [{ slotId: FEEDBACK_SLOT, visible: true, rect: [0, 0, 240, 460] }] }, 1, 66536, 0)
     const form = view.el.querySelector('form')
-    const [text, title, body, , submit] = form.elements
+    const [text, title, body] = form.elements
+    const submit = form.querySelector('button[type=submit]')
     const input = (field, value) => {
       field.value = value
       field.dispatchEvent(new Event('input', { bubbles: true }))
@@ -31,6 +32,7 @@ async function checkFeedback() {
       if (paths.length > expected) throw Error('Empty feedback submitted')
     }
     let expected = 0
+    if (submit.textContent !== 'Preview') throw Error('Missing preview action')
     if (form.querySelector('[role=switch],input[type=checkbox]') || paths.length) throw Error('Feedback queried automation')
     blocked()
     input(text, '   ')
@@ -43,6 +45,7 @@ async function checkFeedback() {
     form.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true }))
     await new Promise(resolve => setTimeout(resolve, 0))
     expected = 1
+    if (submit.textContent !== (can_post ? 'Send to GitHub' : 'Open on GitHub')) throw Error('Wrong review action')
     if (paths.join() !== '/api/feedback/draft' || submit.disabled) throw Error('No review')
     for (const field of [title, body]) {
       input(field, '')
