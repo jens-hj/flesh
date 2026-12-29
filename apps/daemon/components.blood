@@ -9,7 +9,9 @@ const ROUTE_MESH_COMPONENT: u32 = 115
 const COMPONENT_GUIDE: str = r#"Draw with one call: flesh.render(({ inputs, live, theme, state }) => html`<h2>${inputs.title}</h2><button data-press>Go</button>`). html escapes every ${value}; a list of html`...` parts may be a value.
 FLESH draws again when an input, the live data or the theme changes. flesh.on('filter', (value, ctx) => { ctx.state.q = value }) gets clicks and input from elements with data-on="filter". flesh.update() draws again by itself, for example from setInterval.
 data-press on an element runs the action that the workspace placed on the component, as a Button does. The component cannot choose or change that action.
-Allowed: HTML and inline SVG without scripts, links, forms, frames, on* attributes and outside addresses; images only as data:. There is no network, storage or access to the page, so data comes in through inputs and live.
+Allowed: HTML and inline SVG without scripts, links, forms, frames, on* attributes and outside addresses. Images only as <img src="data:..."> with png, jpeg, gif or webp, not from CSS. Fields: text, number, range, checkbox, radio, search and textarea; no lists to choose from, dates or colours: use buttons with data-on. There is no network, storage or access to the page, so data comes in through inputs and live. The code has no fetch, typed arrays or canvas.
+Limits of one drawing: 100 KB, 2000 elements and texts, 16 levels. Grid and flex work in the first 6 levels inside #root; further in every element has its usual display, so hide things there with the hidden attribute. There is no filter, blur, mask, blend mode, columns, pattern or clipPath. Style sheet: at most 40 times ~, :has() or :nth-child(... of ...) together. A component that draws too much or too slowly is stopped and says why on its card.
+FLESH pauses a component when the page or the app ended while it ran. Its entry in components.list then has "paused" with the reason: read the code, fix it with components.save, or start it with components.start. After three pauses in an hour only the user can start it, also when its code changed.
 live is what a Live card shows: {headline, tone, note, text, rows:[{label, value, percent, tone}], error, waiting}, or null.
 Colours: var(--fg) var(--muted) var(--dim) var(--bg) var(--card) var(--raised) var(--line) var(--accent) var(--good) var(--warn) var(--bad). Fonts: var(--font) var(--mono). theme is {mode, style}. It sits in a card with 16px padding (#root); the placement sets the height.
 Place it with {"id":"x","component":"Custom","props":{"name":"NAME","inputs":{"title":"Hi","done":{"path":"/done"}},"live":{"source":"command","command":"./x.sh","every":60}},"height":220,"text":"Shown where the component cannot run","action":{"name":"..."}}."#
@@ -31,6 +33,7 @@ struct ComponentCode {
     hash: str = ""
     script: str = ""
     style: str = ""
+    paused: str = ""
 }
 
 @derive(std.Json)
@@ -52,17 +55,21 @@ struct PanelRow {
     project_id: str
     title: str
     a2ui_jsonl: str
+    curation: str
 }
 
 /// Threads with their own panels. The main chat of a project is not one of them: its workspace is in the orchestrator.
 fn component_threads() -> Vec<flesh.agents.ThreadPanels> needs { Store } {
     if !Store.enabled() { return [] }
     let rows = std.json.decode<Vec<PanelRow>>(Store.call(DbCommand { op: "component_threads" }).json) ?? []
-    rows.map { r => flesh.agents.ThreadPanels { project_id: r.project_id.clone(), title: r.title.clone(), a2ui_jsonl: r.a2ui_jsonl.clone() } }
+    rows.map { r => flesh.agents.ThreadPanels {
+        project_id: r.project_id.clone(), title: r.title.clone(), a2ui_jsonl: r.a2ui_jsonl.clone()
+        ui_prefs: (std.json.decode<flesh.agents.SavedWorkspaceMeta>(r.curation) ?? flesh.agents.SavedWorkspaceMeta {}).ui_prefs
+    } }
 }
 
 fn component_threads_db() -> DbReply needs { sql.Db } fails { sql.Error } {
-    let rows = sql.query_as<PanelRow>("SELECT project_id,title,a2ui_jsonl FROM threads WHERE id NOT LIKE 'main/%' AND instr(a2ui_jsonl,'\"Custom\"')>0 ORDER BY last_activity_at DESC LIMIT 200",[])?
+    let rows = sql.query_as<PanelRow>("SELECT project_id,title,a2ui_jsonl,curation FROM threads WHERE id NOT LIKE 'main/%' AND instr(a2ui_jsonl,'\"Custom\"')>0 ORDER BY last_activity_at DESC LIMIT 200",[])?
     DbReply { json: std.json.encode(rows) }
 }
 
@@ -87,10 +94,20 @@ fn component_read(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrato
     if rid==ROUTE_COMPONENTS { return json_ok(component_list(state,mesh)) }
     let a = query_args(req)
     let (owner,name) = (arg(a,"owner"),arg(a,"name"))
-    match std.sync.Shared.with_mutex(state,{ o => flesh.agents.component_code(o,owner,name) }) {
-        .Some(c) => json_ok(ComponentCode { hash: flesh.agents.component_info(owner,c).hash, owner, name, script: c.script, style: c.style })
+    std.sync.Shared.with_mutex(state,{ o => match flesh.agents.component_code(o,owner,name) {
+        .Some(c) => {
+            let hash = flesh.agents.component_info(owner,c).hash
+            json_ok(ComponentCode { paused: flesh.agents.component_paused(o,hash), hash, owner, name, script: c.script, style: c.style })
+        }
         .None => db_response(db_error(404,"unknown component"))
-    }
+    } })
+}
+
+/// Why a paired machine kept what it has.
+fn kept_reason(r: http.ClientResponse) -> str {
+    let v = flesh.a2ui.parse_json_val((try r.text()).ok() ?? "") ?? return "refused it"
+    let why = arg(v,"error")
+    if why.is_empty() { "refused it" } else { why[0..why.floor_char_boundary(std.num.min(why.len(),160))].clone() }
 }
 
 /// Tells every paired machine. An offline one hears it when the component is promoted again.
@@ -105,6 +122,7 @@ fn component_send(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>, compo
             .Some(r) if r.status==200 => told.push(host)
             .Some(r) if r.status==404 => missed.push("$host (needs a newer FLESH)")
             .Some(r) if r.status==403 => missed.push("$host (does not give this machine full access)")
+            .Some(r) if r.status==409 => missed.push("$host (${kept_reason(r)})")
             .Some(r) => missed.push("$host (refused it, ${r.status})")
             .None => missed.push("$host (not reachable)")
         }
@@ -113,11 +131,12 @@ fn component_send(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>, compo
 }
 
 fn component_change(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
-    req: flesh.agents.ComponentReq) -> Result<ComponentAnswer,str> needs { std.sys.Fs, Store, flesh.mesh.Crypto, http.Client } {
+    req: flesh.agents.ComponentReq, full: bool, agent: bool = false) -> Result<ComponentAnswer,str> needs { std.sys.Fs, Store, flesh.mesh.Crypto, http.Client } {
     let threads = component_threads()
+    let who = flesh.agents.ComponentCaller { full, agent, now_unix: flesh.mesh.Crypto.now_unix_sec() }
     let done = match std.sync.Shared.with_mutex(state,{ mut o =>
         let uses = flesh.agents.component_uses(o,threads)
-        flesh.agents.orchestrator_component_request(mut o,req,uses)
+        flesh.agents.orchestrator_component_request(mut o,req,uses,who)
     }) { .Ok(d) => d, .Err(why) => return .Err(why) }
     let answer = ComponentAnswer { text: done.text.clone() }
     if done.send.is_empty() { return .Ok(answer) }
@@ -145,18 +164,18 @@ fn component_write(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrat
             flesh.agents.orchestrator_component_received(mut o,sent.component,sent.gone,uses)
         }) { .Ok(_) => .Ok(ComponentAnswer { text: "Done" }), .Err(why) => .Err(why) }
     } else {
-        component_change(state,mesh,std.json.decode<flesh.agents.ComponentReq>(body) ?? return db_response(db_error(400,"invalid component payload")))
+        component_change(state,mesh,std.json.decode<flesh.agents.ComponentReq>(body) ?? return db_response(db_error(400,"invalid component payload")),true)
     }
     match result {
         .Ok(answer) => { component_event(wakeup)
             json_ok(answer) }
-        .Err(why) => db_response(db_error(400,why))
+        .Err(why) => db_response(db_error(if rid==ROUTE_MESH_COMPONENT && why.starts_with("there is ") || why.contains(" was changed there too") { 409 } else { 400 },why))
     }
 }
 
 /// `components.*` of `flesh_control`, in the project the agent runs in.
 fn component_tool(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>, mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
-    project: str, action: str, args: flesh.a2ui.JsonVal) -> Result<str,str> needs { std.sys.Fs, Store, flesh.mesh.Crypto, http.Client } {
+    project: str, action: str, args: flesh.a2ui.JsonVal, full: bool) -> Result<str,str> needs { std.sys.Fs, Store, flesh.mesh.Crypto, http.Client } {
     let name = arg(args,"name")
     if action=="components.list" {
         let all = component_list(state,mesh)
@@ -171,7 +190,7 @@ fn component_tool(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrato
     }
     let req = flesh.agents.ComponentReq {
         action: action.replace("components.",""), project_id: project.clone(), shared: arg(args,"shared")=="true", name, description: arg(args,"description"), inputs: json_text(args,"inputs")
-        height: std.num.parse_u64(arg(args,"height")) ?? 0, script: arg(args,"script"), style: arg(args,"style")
+        height: std.num.parse_u64(arg(args,"height")) ?? 0, script: arg(args,"script"), style: arg(args,"style"), templates: arg(args,"templates")=="true"
     }
-    match component_change(state,mesh,req) { .Ok(answer) => .Ok(answer.text), .Err(why) => .Err(why) }
+    match component_change(state,mesh,req,full,true) { .Ok(answer) => .Ok(answer.text), .Err(why) => .Err(why) }
 }
