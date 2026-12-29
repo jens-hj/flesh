@@ -47,7 +47,7 @@ export function walk(d, check) {
   d.tap('Settings')
   for (const [i, [tab, title]] of tabs.entries()) {
     d.tap(tab)
-    for (let k = 0; i === 3 && k < 60 && !d.find('100% Default'); k++) d.scroll(d.width * 0.75, d.height - 60, -100)
+    for (let k = 0; i === 3 && k < 60 && !d.find(/^100%( Default)?$/); k++) d.scroll(d.width * 0.75, d.height - 60, -100)
     check('settings-' + i, [tab, /^Back/], { title })
     if (i >= 3) {
       // Canvas sliders are input groups, not ABI buttons. Probe a down + cancel
@@ -80,6 +80,10 @@ export function walk(d, check) {
     ['opencode', /^(OC|OpenCode)$/, /^DeepSeek/], ['shell', /^(Sh|Shell)$/, /^POSIX sh/],
   ]) {
     d.tap(tab)
-    check('picker-' + provider, [SEARCH, tab, model])
+    // The picker leaves the tabs of the page free, so a low window shows its last models after a swipe
+    const low = !d.find(model)
+    if (low) d.scroll(d.width / 2, d.height / 2, -120)
+    check('picker-' + provider, low ? [SEARCH, model] : [SEARCH, tab, model])
+    if (low) d.scroll(d.width / 2, d.height / 2, 1500)
   }
 }
