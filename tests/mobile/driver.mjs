@@ -1,3 +1,4 @@
+import '../../scripts/quiet-exit.mjs'
 import { openWindow } from '../../apps/web/ui-web/window.js'
 import { EV } from '../../apps/web/ui-web/abi.js'
 
