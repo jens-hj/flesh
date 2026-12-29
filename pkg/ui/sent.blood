@@ -25,6 +25,9 @@ pub struct SentMessage {
 /// Beyond this a message on its way says what it waits for
 const STARTING_AFTER_MS: f32 = 700.0
 
+/// How long a turn that began may stay without a run
+const OPENING_FOR_MS: f32 = 4000.0
+
 pub fn chat_log(s: FleshState) -> Vec<str> {
     let .Some(chat) = flesh.a2ui.store_get_surface(s.orch.store, "agent-console") else { return [] }
     if flesh.a2ui.json_get_path(chat.data, "/agent/logs") is .Some(flesh.a2ui.JsonVal.Arr(lines)) { return lines.map { l => flesh.a2ui.json_val_display(l) } }
@@ -97,7 +100,15 @@ pub fn sent_answered(mut s: FleshState, body: str, error: str) -> bool {
 /// Call after a new state of the chat, the queue or the agents.
 pub fn arriving_sync(mut s: FleshState, ran: bool) {
     s.sent = s.sent.filter { m => !m.answered }
-    if !arriving_any(s) { s.arriving_held = false; s.arriving_ms = 0.0f32 } else if ran { s.arriving_held = true }
+    if arriving_lines(s).is_empty() { s.arriving_ms = 0.0f32 } else if ran { s.arriving_held = true; s.started_ms = 0.0f32 }
+}
+
+/// Call before a queue button changes the queue on this page, ahead of the daemon: the chat is kept, and a message that
+/// steers looks the way it will.
+pub fn queue_changes(mut s: FleshState) {
+    s.orch.logs = chat_log(s)
+    s.orch.active_job_project_id = if s.orch.is_running { flesh.agents.orchestrator_active_profile(s.orch).id } else { "" }
+    if !s.arriving_held { s.arriving_held = page_runs(s) }
 }
 
 /// The messages on their way into the chat on this page, oldest first.
@@ -115,6 +126,13 @@ pub fn arriving_lines(s: FleshState) -> Vec<str> {
             out.push(flesh.agents.turn_start_line(s.orch, m))
         }
     }
+    for l in only_here(s) { out.push(l.clone()) }
+    out
+}
+
+/// The messages that no chat and no queue has yet, only this page.
+fn only_here(s: FleshState) -> Vec<str> {
+    let out: Vec<str> = []
     if s.sent.is_empty() { return out }
     let place = sent_place(s)
     let (log, queue) = place_log(s)
@@ -125,7 +143,21 @@ pub fn arriving_lines(s: FleshState) -> Vec<str> {
     out
 }
 
-fn arriving_any(s: FleshState) -> bool { !arriving_lines(s).is_empty() }
+/// What the log of this page must not show, since it is in the queue or on its way there. The log can arrive before the queue.
+fn not_in_log(s: FleshState, move queue: Vec<str>) -> Vec<str> {
+    for l in only_here(s) { queue.push(l.clone()) }
+    queue
+}
+
+/// Whether a message is on its way, or its turn has begun and the page does not know yet that it runs.
+fn arriving_any(s: FleshState) -> bool { !arriving_lines(s).is_empty() || turn_opens(s) }
+
+/// The turn before a steering message ends before the next one starts. In between nothing runs, which is not worth a word.
+fn turn_opens(s: FleshState) -> bool {
+    if !s.arriving_held || s.orch.is_running || !s.active_subagent_id.is_empty() || s.started_ms > OPENING_FOR_MS { return false }
+    let log = chat_log(s)
+    !log.is_empty() && log[log.len() - 1u64].starts_with("> [")
+}
 
 /// Messages of this page that could not be sent, each with the reason.
 fn unsent_lines(s: FleshState) -> Vec<str> {
@@ -149,12 +181,21 @@ fn starting_text(s: FleshState) -> str {
     if s.active_subagent_id.is_empty() && !s.orch.waits_for.is_empty() { "Waiting for ${s.orch.waits_for}" } else { "About to start" }
 }
 
-/// Counts towards `starting_shows`. Returns whether it is still counting.
-pub fn arriving_tick(mut s: FleshState, dt: f32) -> bool {
-    if !arriving_any(s) { s.arriving_ms = 0.0f32; s.arriving_held = false; return false }
-    if starting_shows(s) { return false }
+/// Counts towards `starting_shows`. Returns whether it is still counting and whether the page has to be drawn again.
+pub fn arriving_tick(mut s: FleshState, dt: f32) -> (bool, bool) {
+    if arriving_lines(s).is_empty() {
+        s.arriving_ms = 0.0f32
+        if !s.arriving_held { return (false, false) }
+        s.started_ms += dt
+        if s.started_ms <= OPENING_FOR_MS { return (true, false) }
+        s.arriving_held = false
+        s.started_ms = 0.0f32
+        return (false, !s.orch.is_running)
+    }
+    s.started_ms = 0.0f32
+    if starting_shows(s) { return (false, false) }
     s.arriving_ms += dt
-    true
+    (true, starting_shows(s))
 }
 
 /// What the chat of this page shows: the log, what the last turn leaves behind, and the messages on their way.

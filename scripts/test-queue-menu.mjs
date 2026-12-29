@@ -13,7 +13,7 @@ let bad = 0, checked = 0
 const say = (ok, text) => { checked++; if (!ok) { bad++; console.log('✖', text) } }
 
 const chatQueue = Array.from({ length: 3 }, (_, i) => ({ ...snapshot.queue[0], id: 50 + i, prompt: `Waiting ${i + 1}` }))
-const agentQueue = Array.from({ length: 3 }, (_, i) => ({ id: 70 + i, from_handle: 'user', to_handle: 'helper', body: `Waiting ${i + 1}`, typed_by: snapshot.queue[0].typed_by, timestamp: 0 }))
+const agentQueue = Array.from({ length: 3 }, (_, i) => ({ id: 70 + i, from_handle: 'user', to_handle: 'helper', body: `Waiting ${i + 1}`, mode: 'queue', typed_by: snapshot.queue[0].typed_by, timestamp: 0 }))
 const helper = { id: 'ag-1', handle: 'helper', title: 'helper', project_id: 'alpha', project_path: '/home/me/alpha', workspace_thread_id: 'main/alpha', status: 'running', task: 'x' }
 
 /** A page with three queued messages in view, in the chat or for an agent. */

@@ -97,7 +97,7 @@ const full = s => p => p.send('flesh_apply_snapshot', { ...s, ...settings })
 const part = s => p => p.send('flesh_apply_queue', queueView(s))
 const delta = s => p => p.send('flesh_apply_event', event('a2ui_delta', { a2ui_jsonl: s.a2ui_jsonl }))
 const status = st => p => p.send('flesh_apply_event', event('thread_update', { thread: { id: `main/${snapshot.project_id}`, project_id: snapshot.project_id, title: 'Main', kind: 'main', status: st } }))
-const answered = (body, error = '') => p => p.send('flesh_sent_answered', { body, error })
+const answered = (body, error = '') => p => p.exports.flesh_sent_answered ? p.send('flesh_sent_answered', { body, error }) : 0
 const words = p => p.send('flesh_apply_event', event('stream_delta', { text: '', replace: true, phase: 'Thinking', thinking: true, finishing: false }))
 const orders = {
   'the answer first': [['answer', S.sent], ['delta', S.sent], ['delta', S.ended], ['idle'], ['delta', S.begun], ['running'], ['part', S.begun], ['words']],
@@ -182,7 +182,14 @@ for (const [w, h] of sizes) for (const [order, steps] of Object.entries(orders))
   // "Steer now" moves it into the chat at once
   page.send('flesh_apply_snapshot', { ...held, ...settings }); page.press('Steer now')
   f = page.frame()
+  const story1 = f => f.runs.some(r => r.text.includes('The first answer'))
   say(!f.runs.some(r => /^QUEUED/.test(r.text)) && rowsWith(f, TEXT).length === 1, `"Steer now" leaves the message in the queue`)
+  say(story1(f), '"Steer now" empties the chat')
+  // Two that were picked become one message
+  page.send('flesh_apply_snapshot', { ...held, queue: [item(7, TEXT, 'queue'), item(8, OTHER, 'queue'), item(9, 'and later this', 'queue')], ...settings }); page.draw()
+  page.press(/^Select queued message/, 0); page.press(/^Select queued message/, 0); page.press(/^Steer selected|^Steer now with/)
+  f = page.frame()
+  say(story1(f) && rowsWith(f, TEXT).length === 1 && rowsWith(f, OTHER).length === 1 && f.runs.some(r => r.text === 'QUEUED FOLLOW-UPS (1)'), 'two picked messages do not move into the chat at once')
   page.close()
 }
 

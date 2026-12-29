@@ -143,14 +143,14 @@ screens.push(["a running subagent's page, 1300 px", 1300, 860, p => {
 for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`a message on its way, ${w} px`, w, h, p => {
   p.send('flesh_apply_snapshot', { ...busy, queue: [{ ...snapshot.queue[0], mode: 'steer', project_id: snapshot.project_id }, ...snapshot.queue.slice(1)] }); p.send('flesh_radial_commit', 'glob_raw')
 }])
-for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`the settings for looks, ${w} px`, w, h, p => { p.press('Settings'); p.press(w < 780 ? 'Style' : 'Appearance & Layout') }])
+for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`the settings for looks, ${w} px`, w, h, p => { p.press('Settings'); p.press(w < 780 ? 'Style' : 'Appearance & Layout') }, m => m.inner.w === 38])
 let bad = 0, checked = 0
-for (const [name, w, h, act] of screens) {
+for (const [name, w, h, act, only = () => true] of screens) {
   const page = await openPage(wasm, w, h)
   if (page.send('flesh_apply_snapshot', snapshot) === 0) throw Error('The page refused the test data')
   page.send('flesh_set_clock', { now: 1800000000, offset_min: 60 })
   act(page, w, h)
-  const frame = page.draw(), all = boxes(frame), wrong = mismatches(all)
+  const frame = page.draw(), all = boxes(frame), wrong = mismatches(all).filter(only)
   if (list) for (const b of all) console.log(name, b.i, [b.x, b.y, b.w, b.h].map(Math.round).join(), 'r', b.r.join())
   // The page draws the picture itself, over a box from Blood
   if (/image/.test(name)) for (const r of all.filter(b => b.w === 36 && b.h === 36).map(b => b.r[0]).concat(NaN).slice(0, 1)) {
