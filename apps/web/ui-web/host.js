@@ -14,6 +14,7 @@ import { createFeedbackView } from './feedback.js'
 import { createAttachmentImages } from './attachments.js'
 import { createActivityPulse } from './activity_pulse.js'
 import { createStatusMarks } from './status_marks.js'
+import { createUsageBleed } from './usage_bleed.js'
 
 // Browsers wrap `setTimeout` delays past signed 32-bit int max to 1 ms.
 export const MAX_TIMEOUT_MS = 2_147_483_647
@@ -598,7 +599,6 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
       const live = new Set()
       let baseIx = 0, ovIx = 0
       for (const c of frame.controls) {
-        if (typeof c.name === 'string' && c.name.startsWith('__flesh_bleed:')) continue
         live.add(c.id)
         const isOverlay = !!(c.flags & CTRL_OVERLAY)
         const host = (isOverlay && accessOverlay) ? accessOverlay : access
@@ -957,7 +957,7 @@ export async function start(opts = {}) {
   let fleetView = null
   let feedbackView = null
   let attachedImages = null
-  let statusMarks = null, activityPulse = null
+  let statusMarks = null, usageBleed = null, activityPulse = null
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
   const MARK_CAP = 128
   let markPtr = 0
@@ -1247,6 +1247,7 @@ export async function start(opts = {}) {
     activityPulse?.destroy()
     statusMarks?.destroy()
     statusMarks = null
+    usageBleed = null
     mdPrompt?.destroy()
     mdPrompt = null
     sync?.destroy()
@@ -1310,6 +1311,7 @@ export async function start(opts = {}) {
       frame.pointerFocus = lastInputWasPointer
       overlayHitRects = collectOverlayHitRects(frame)
       statusMarks?.follow(frame)
+      usageBleed?.follow(frame, uiScale)
       paint(frame)
       sync(frame, type === ev.down)
       syncEmbedsAndFleet(frame)
@@ -1317,32 +1319,6 @@ export async function start(opts = {}) {
       syncCursor()
       syncBloodConfig()
       drainBloodSwells()
-      if (bloodFluid?.setExtraEmitters) {
-        // resize() already measured the surface. Avoid forcing layout after sync().
-        const cssW = width * uiScale || 1
-        const cssH = height * uiScale || 1
-        const bleedList = []
-        if (Array.isArray(frame?.controls)) {
-          for (const c of frame.controls) {
-            if (typeof c.name !== 'string' || !c.name.startsWith('__flesh_bleed:')) continue
-            const [rx, ry, rw, rh] = c.rect
-            const cx = (rx + rw * 0.5) * uiScale
-            const cy = (ry + rh * 0.5) * uiScale
-            // Usage bars scrolled beneath the header must not bleed through it; header anchors (`h`) may
-            const minY = c.name.endsWith('h') ? 0 : 44
-            if (rh <= 0 || cy < minY || cy > cssH - 8 || cx < 0 || cx > cssW) continue
-            const rawPct = parseInt(c.name.slice(14), 10)
-            const intensity = Number.isFinite(rawPct) ? Math.max(0.2, Math.min(1.0, rawPct / 100)) : 0.55
-            bleedList.push({
-              u: cx / cssW,
-              v: 1 - cy / cssH,
-              spanU: (rw * uiScale) / cssW,
-              intensity,
-            })
-          }
-        }
-        bloodFluid.setExtraEmitters(bleedList)
-      }
       radialOverlay?.sync()
       tooltip?.sync(uiScale, width, height)
     } catch (err) {
@@ -1543,6 +1519,7 @@ export async function start(opts = {}) {
       statusMarks = createStatusMarks({
         under: marksUnder, over: marksOver, still: () => reducedMotion.matches, read: readStatusMark,
       })
+      usageBleed = createUsageBleed({ el: marksUnder, still: () => reducedMotion.matches })
       const setMotion = () => {
         const br = window.__fleshWasm
         if (tornDown || ui.dead || typeof br?.exports?.flesh_set_motion !== 'function') return
@@ -1562,7 +1539,7 @@ export async function start(opts = {}) {
       })
     }
     bloodFluid = createBloodFluid(el('blood-fluid'))
-    if (statusMarks) bloodFluid?.setLeaks?.(statusMarks.leaks)
+    if (statusMarks) bloodFluid?.setLeaks?.(statusMarks.leaks, usageBleed.leaks)
     if (typeof window !== 'undefined') window.__fleshBlood = bloodFluid
     radialOverlay = createRadialOverlay(surface, () => uiScale)
     tooltip = createTooltip(surface)

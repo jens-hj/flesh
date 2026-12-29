@@ -85,11 +85,42 @@ fn usage_provider_glyph(s: FleshState, mut v: ui.View<Msg>, th: Theme, key: str,
     }
 }
 
+/// The page draws the blood under a bar (`usage_bleed.js`). It finds the bleeding part through a slot in the same place:
+/// this number plus the strength, 1 to 100. A box that is only described never reaches the page.
+pub const BLEED_SLOT_BASE: u32 = 0xF1000u32
+
+/// The part of a bar that bleeds, from 0 to 1 along the track, and how strongly.
+@derive(Copy)
+pub struct UsageBleed {
+    pub from: f32
+    pub to: f32
+    pub strength: f32
+}
+
+/// The bone at the pace is there except at the very ends of a window.
+priv fn usage_has_bone(pace_pct: f64) -> bool { pace_pct > 0.5 && pace_pct < 99.5 }
+
+/// The one rule for "ahead of pace", for the blood, the red rim and the words: the bar has passed the bone. Half a point
+/// is the width of the bone itself.
+pub fn usage_ahead(used_pct: f64, pace_pct: f64) -> bool { usage_has_bone(pace_pct) && used_pct > pace_pct + 0.5 }
+
+/// Usage as flesh. "% used": what is past the bone bleeds. "% left": all that is left bleeds, weaker as the last of it
+/// runs out, and nothing at 0 %.
+pub fn usage_bleed(used_pct: f64, pace_pct: f64, show_remaining: bool) -> Option<UsageBleed> {
+    if !usage_ahead(used_pct, pace_pct) { return .None }
+    let used = if used_pct > 100.0 { 1.0f32 } else { (used_pct / 100.0).to_f32() }
+    let pace = (pace_pct / 100.0).to_f32()
+    let strength = 0.2f32 + 0.8f32 * std.f32.clamp((used - pace) / 0.35f32, 0.0f32, 1.0f32)
+    if !show_remaining { return .Some(UsageBleed { from: pace, to: used, strength }) }
+    let left = 1.0f32 - used
+    // Shown as 0 %
+    if left <= 0.005f32 { return .None }
+    .Some(UsageBleed { from: 0.0f32, to: left, strength: strength * std.f32.clamp(left / 0.15f32, 0.0f32, 1.0f32) })
+}
+
 /// GPU-drawn FLESH pixel-dithered usage bar (only 12 strokes total — never squished!):
 ///   - Clean obsidian track + crisp 2×2 Bayer checkerboard pixel dither overlaid on the colored portion
-///   - When usage crosses past the bone pace marker (`is_ahead`), emits a real background fluid shader
-///     bleed anchor (`__flesh_bleed:<pct>`) so actual WebGL2 / Metal Navier-Stokes blood seeps gently
-///     out behind the bar
+///   - When usage has passed the bone (`usage_ahead`), the bar bleeds into the fluid behind the page (`usage_bleed`)
 ///   - Authentic anatomical bone pace marker (flared epiphyses + twin condyle knobs) extending past
 ///     both the top and bottom edges of the track
 ///   - Reset countdown (refresh icon + `6d 19h`) rendered cleanly outside the bar to the right so the bone never hides it
@@ -116,8 +147,7 @@ pub fn flesh_usage_bar(
     let bh = 22.0f32
     let pad_y = 6.0f32
     let wrap_h = bh + pad_y * 2.0f32
-    // Ahead of pace = burning faster than elapsed window time (progress crossed past the bone marker)
-    let is_ahead = clamped_pace > 1.0 && clamped_pace < 99.0 && clamped_used > clamped_pace + 0.8
+    let is_ahead = usage_ahead(used_pct, pace_pct)
 
     let (_c_deep, c_mid, c_hi) = usage_provider_colors(th, provider)
     let track_bg = if th.no_gore { th.bg_track } else { ui.Color.with_alpha(th.bg_track, if th.light { 0.90f32 } else { 0.70f32 }) }
@@ -148,33 +178,19 @@ pub fn flesh_usage_bar(
         font: ui.Font.sized(11.0, FACE_MONO_REG)
         text_trim: .Cap
     })
-    let anchor_st = v.style(ui.Style { bg: .None })
 
     v.row(key, ui.Box { w: .Fill, h: .Fixed(wrap_h), align: .Center, gap: 10.0 }) { mut v =>
         v.stack("bar_st", ui.Box { w: .Fixed(bw), h: .Fixed(wrap_h) }) { mut v =>
-            // 1. Real background blood shader emitter anchor (exact post-scroll coordinates for WebGL2; never in Business)
-            if is_ahead && !th.no_gore {
-                let marker_frac = if show_remaining {
-                    ((100.0 - clamped_pace) / 100.0).to_f32()
-                } else {
-                    (clamped_pace / 100.0).to_f32()
-                }
-                let mx = std.f32.clamp(marker_frac * bw, 8.0f32, bw - 8.0f32)
-                let fx = std.f32.clamp(fill_frac * bw, 4.0f32, bw - 4.0f32)
-                let b_lo = if mx < fx { mx } else { fx }
-                let b_hi = if mx > fx { mx } else { fx }
-                let bleed_span = if b_hi - b_lo < 22.0f32 { 22.0f32 } else { b_hi - b_lo }
-                let over_mag = ((clamped_used - clamped_pace) / 40.0).to_f32()
-                let pct_i = (std.f32.clamp(0.42f32 + over_mag * 0.58f32, 0.42f32, 1.0f32) * 100.0f32).to_u64()
+            // 1. Where it bleeds, never in Business
+            if !th.no_gore && usage_bleed(used_pct, pace_pct, show_remaining) is .Some(b) {
                 v.row("bleed_pos", ui.Box {
                     w: .Fixed(bw)
                     h: .Fixed(wrap_h)
                     align: .Center
-                    pad: ui.Insets { top: 0.0, bottom: 0.0, left: b_lo, right: 0.0 }
+                    pad: ui.Insets { top: 0.0, bottom: 0.0, left: b.from * bw, right: 0.0 }
                 }) { mut v =>
-                    v.row("bleed_src", ui.Box { w: .Fixed(bleed_span), h: .Fixed(bh), style: anchor_st }) { mut v =>
-                        v.describe(0u8, "__flesh_bleed:${pct_i}")
-                    }
+                    let level = std.f32.clamp(b.strength * 100.0f32 + 0.5f32, 1.0f32, 100.0f32).to_u64().to_u32()
+                    v.surface("bleed", BLEED_SLOT_BASE + level, .Fixed((b.to - b.from) * bw), .Fixed(bh))
                 }
             }
 
@@ -222,7 +238,7 @@ pub fn flesh_usage_bar(
             }
 
             // 3. Unclipped anatomical bone pace marker extending cleanly ABOVE and BELOW the bar
-            if clamped_pace > 0.5 && clamped_pace < 99.5 {
+            if usage_has_bone(clamped_pace) {
                 let marker_frac = if show_remaining {
                     ((100.0 - clamped_pace) / 100.0).to_f32()
                 } else {
@@ -303,8 +319,10 @@ fn usage_direction_switch(mut v: ui.View<Msg>, th: Theme, show_remaining: bool, 
     )
 }
 
-/// Computes normalized screen-space real background blood bleed emitters for any over-pace
-/// Usage progress bars (used by native macOS Metal `BloodFluid` to match WebGL2 seepage).
+/// The native window simulates the fluid itself, so many bars share this many sources.
+const USAGE_MAX_EMITTERS: u64 = 16
+
+/// The sources under the bars that bleed (`usage_bleed`), in parts of the window, for the native window.
 pub fn usage_active_bleed_emitters(s: FleshState, win_w: f32, win_h: f32) -> Vec<BleedEmitter> {
     let out: Vec<BleedEmitter> = []
     // Business mode has no fluid to bleed into
@@ -330,20 +348,20 @@ pub fn usage_active_bleed_emitters(s: FleshState, win_w: f32, win_h: f32) -> Vec
             last_prov = w.provider.clone()
         }
         let cy = cur_y + 34.0f32
-        let is_ahead = w.pace_pct > 1.0 && w.pace_pct < 99.0 && w.used_pct > w.pace_pct + 0.8
-        if is_ahead && cy < win_h - 16.0f32 {
-            let fill_frac = (if show_rem { 100.0 - w.used_pct } else { w.used_pct } / 100.0).to_f32()
-            let pace_frac = (if show_rem { 100.0 - w.pace_pct } else { w.pace_pct } / 100.0).to_f32()
-            let mid_frac = (fill_frac + pace_frac) * 0.5f32
-            let span_frac = if fill_frac > pace_frac { fill_frac - pace_frac } else { pace_frac - fill_frac }
-            let over_mag = ((w.used_pct - w.pace_pct) / 40.0).to_f32()
-            let strength = std.f32.clamp(0.42f32 + over_mag * 0.58f32, 0.42f32, 1.0f32)
-            out.push(BleedEmitter {
-                nx: std.f32.clamp((bar_x0 + mid_frac * bar_w) / win_w, 0.04f32, 0.96f32)
-                ny: std.f32.clamp(cy / win_h, 0.06f32, 0.94f32)
-                span_x: std.f32.clamp((span_frac * bar_w) / win_w, 0.012f32, 0.25f32)
-                strength
-            })
+        if cy < win_h - 16.0f32 && usage_bleed(w.used_pct, w.pace_pct, show_rem) is .Some(b) {
+            // Several along a long bar, from under its lower edge
+            let part = (b.to - b.from) * bar_w
+            let n = std.f32.clamp(part / 90.0f32 + 1.0f32, 1.0f32, 5.0f32).to_u64()
+            for k in 0..n {
+                if out.len() >= USAGE_MAX_EMITTERS { return out }
+                let at = b.from + (b.to - b.from) * (k.to_f32() + 0.5f32) / n.to_f32()
+                out.push(BleedEmitter {
+                    nx: std.f32.clamp((bar_x0 + at * bar_w) / win_w, 0.04f32, 0.96f32)
+                    ny: std.f32.clamp((cy + 11.0f32) / win_h, 0.06f32, 0.94f32)
+                    span_x: std.f32.clamp(part / n.to_f32() / win_w, 0.004f32, 0.25f32)
+                    strength: b.strength
+                })
+            }
         }
         cur_y += 80.0f32
     }
@@ -390,12 +408,12 @@ priv fn draw_usage_window_card(
     let used_i = (win.used_pct + 0.5).to_u64()
     let clamped_i = if used_i > 100u64 { 100u64 } else { used_i }
     let shown_i = if show_remaining { 100u64 - clamped_i } else { clamped_i }
-    let over_pace = win.pace_pct > 2.0 && win.used_pct > win.pace_pct + 8.0
+    let over_pace = usage_ahead(win.used_pct, win.pace_pct)
     let pace_note = if win.source == "estimated" && clamped_i == 0u64 {
         "idle"
     } else if over_pace {
         "above pace"
-    } else if win.pace_pct > 2.0 {
+    } else if usage_has_bone(win.pace_pct) {
         "on pace"
     } else {
         win.source.clone()

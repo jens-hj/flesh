@@ -50,13 +50,14 @@ function covers({ quads, count, clips }, x, y) {
   return out
 }
 
-/** Where the blood of a mark at `x, y` can be seen: there, at the nearest edge of what covers it, or nowhere (null). */
-export function leakPoint(frame, x, y, width = Infinity, height = Infinity) {
+/** Where the blood of a mark at `x, y` can be seen: there, at the nearest edge of what covers it (or only its lower edge), or nowhere (null). */
+export function leakPoint(frame, x, y, width = Infinity, height = Infinity, below = false) {
   let at = covers(frame, x, y)
   if (!at.length) return [x, y]
   const around = at.reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]), out = 3
   return [[x, around[3] + out], [around[0] - out, y], [x, around[1] - out], [around[2] + out, y]]
     .map(p => [Math.hypot(p[0] - x, p[1] - y), p])
+    .slice(0, below ? 1 : 4)
     .filter(([far, p]) => far <= REACH && p[0] > 0 && p[1] > 0 && p[0] < width && p[1] < height && !covers(frame, ...p).length)
     .sort((a, b) => a[0] - b[0])[0]?.[1] ?? null
 }

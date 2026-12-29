@@ -106,6 +106,39 @@ void main() {
 }
 `
 
+// The bleeding parts of usage bars, also all in one pass each: lines, with wounds along them that open and close slowly
+const MAX_BARS = 16
+const BLEED_FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 outColor;
+uniform sampler2D uTarget;
+uniform vec4 uBars[${MAX_BARS}]; // from, to, height, and how much
+uniform int uCount;
+uniform vec2 uValue;
+uniform float uRadius;
+uniform float uAspect;
+uniform float uPoint; // the height of a point
+uniform float uTime;
+float hash(float n) { return fract(sin(n * 127.1) * 43758.5453); }
+float noise(float x) {
+  float i = floor(x), f = x - i;
+  return mix(hash(i), hash(i + 1.0), f * f * (3.0 - 2.0 * f));
+}
+void main() {
+  float sum = 0.0;
+  for (int i = 0; i < uCount; i++) {
+    vec4 b = uBars[i];
+    float x = clamp(vUv.x, b.x, b.y), seed = float(i) * 17.0;
+    vec2 d = vec2((vUv.x - x) * uAspect, vUv.y - b.z);
+    float at = (x - b.x) * uAspect / uPoint / 24.0;
+    float open = 0.5 * (noise(at + seed + uTime * 0.05) + noise(at * 0.6 + seed + 50.0 - uTime * 0.09));
+    sum += b.w * (0.25 + 1.5 * smoothstep(0.35, 0.8, open)) * exp(-dot(d, d) / uRadius);
+  }
+  outColor = vec4(texture(uTarget, vUv).xy + uValue * sum, 0.0, 1.0);
+}
+`
+
 const AMBIENT_CURL_FRAG = `#version 300 es
 precision highp float;
 in vec2 vUv;
@@ -626,7 +659,6 @@ function createCanvas2dFallback(canvas) {
     stir,
     setConfig,
     setTheme,
-    setExtraEmitters() {},
     setLeaks() {},
     swellNorm(nx, ny, opts) { swell(nx * window.innerWidth, ny * window.innerHeight, opts) },
     destroy() {
@@ -641,11 +673,19 @@ const LEAK_SIZE = 3 // points
 const LEAK_DYE = 2.5 // a second, in the middle
 const LEAK_DYE_LIGHT = 0.7 // on paper the same amount looks far stronger
 const LEAK_FALL = 0.1
-/** How strongly each of `n` marks leaks. Four leak twice as much as one, any number never four times. */
-export function leakShare(n, seepPct) {
-  if (!n || !(seepPct > 0)) return 0
-  const all = 3.3 * n / (n + 3), level = Math.min(1, seepPct / 5) * (0.82 + seepPct / 100 * 1.8) / 0.91
-  return all / n * level
+const BLEED_SIZE = 4 // points
+const BLEED_DYE = 2.8
+const BLEED_DYE_LIGHT = 0.8
+const BLEED_FALL = 0.3
+const BLEED_FULL = 450 // points of bar at full strength that use up as much of the budget as three marks
+/**
+ * The budget that running marks and usage bars share: what each of them gets of its own amount, with `n` marks and `bars`
+ * points of bar times their strength. Four marks leak twice as much as one, any number never four times.
+ */
+export function leakShare(n, seepPct, bars = 0) {
+  if (!(n || bars) || !(seepPct > 0)) return 0
+  const level = Math.min(1, seepPct / 5) * (0.82 + seepPct / 100 * 1.8) / 0.91
+  return 1.1 / (1 + n / 3 + bars / BLEED_FULL) * level
 }
 
 export function createBloodFluid(canvas) {
@@ -692,6 +732,7 @@ export function createBloodFluid(canvas) {
       splatVel: linkProgram(gl, vs, SPLAT_VEL_FRAG),
       splatDye: linkProgram(gl, vs, SPLAT_DYE_FRAG),
       leak: linkProgram(gl, vs, LEAK_FRAG),
+      bleed: linkProgram(gl, vs, BLEED_FRAG),
       ambient: linkProgram(gl, vs, AMBIENT_CURL_FRAG),
       curl: linkProgram(gl, vs, CURL_FRAG),
       vorticity: linkProgram(gl, vs, VORTICITY_FRAG),
@@ -753,7 +794,6 @@ export function createBloodFluid(canvas) {
       if (raf) cancelAnimationFrame(raf)
       raf = 0
       emitters.length = 0
-      extraEmitters = []
       activeUntil = 0
       return
     }
@@ -878,31 +918,40 @@ export function createBloodFluid(canvas) {
     dye.swap()
   }
 
-  let extraEmitters = []
-  function setExtraEmitters(list) {
-    extraEmitters = Array.isArray(list) && !theme.noGore ? list : []
-  }
-
-  let readLeaks = null
-  const drops = new Float32Array(MAX_LEAKS * 3)
-  /** The blood that runs out of the quills of running marks: a little, in time with them, and drifting down. */
-  function addLeaks(dt) {
-    const list = seepPct > 0 && readLeaks ? readLeaks() : []
-    const n = Math.min(list.length, MAX_LEAKS), each = leakShare(n, seepPct)
-    if (!n) return
-    for (let i = 0; i < n; i++) drops.set([list[i].x / viewW, 1 - list[i].y / viewH, list[i].amount * each], i * 3)
-    const p = programs.leak, sigma = Math.max(LEAK_SIZE * list[0].size / viewH, 1.4 / dye.h), red = (theme.light ? LEAK_DYE_LIGHT : LEAK_DYE) * dt
+  let readMarks = null, readBars = null
+  const drops = new Float32Array(MAX_LEAKS * 3), lines = new Float32Array(MAX_BARS * 4)
+  /** Adds to the velocity and the dye, in one pass each. */
+  function pour(p, name, data, n, sigma, fall, red) {
     gl.useProgram(p.program)
     gl.uniform1i(p.uniforms.uTarget, 0)
-    gl.uniform3fv(p.uniforms['uDrops[0]'], drops)
     gl.uniform1i(p.uniforms.uCount, n)
     gl.uniform1f(p.uniforms.uAspect, viewW / viewH)
-    for (const [target, value, wide] of [[velocity, [0, -LEAK_FALL * dt], 2], [dye, [red, red * 0.7], 1]]) {
+    data === drops ? gl.uniform3fv(p.uniforms[name], data) : gl.uniform4fv(p.uniforms[name], data)
+    for (const [target, value, wide] of [[velocity, [0, -fall], 2], [dye, [red, red * 0.7], 1]]) {
       bindTex(0, target.read.tex)
       gl.uniform2f(p.uniforms.uValue, ...value)
       gl.uniform1f(p.uniforms.uRadius, 2 * (sigma * wide) ** 2)
       blit(target.write)
       target.swap()
+    }
+  }
+  /** What runs out of the quills of running marks and out of usage bars ahead of their pace. It sinks and dissolves. */
+  function addLeaks(dt) {
+    if (!(seepPct > 0)) return
+    const marks = (readMarks?.() ?? []).slice(0, MAX_LEAKS), bars = (readBars?.() ?? []).slice(0, MAX_BARS)
+    const each = leakShare(marks.length, seepPct, bars.reduce((sum, b) => sum + (b.to - b.from) / b.size * b.strength, 0))
+    const wide = (points, size) => Math.max(points * size / viewH, 1.4 / dye.h)
+    if (marks.length) {
+      marks.forEach((o, i) => drops.set([o.x / viewW, 1 - o.y / viewH, o.amount * each], i * 3))
+      pour(programs.leak, 'uDrops[0]', drops, marks.length, wide(LEAK_SIZE, marks[0].size), LEAK_FALL * dt, (theme.light ? LEAK_DYE_LIGHT : LEAK_DYE) * dt)
+    }
+    if (bars.length) {
+      const p = programs.bleed
+      bars.forEach((o, i) => lines.set([o.from / viewW, o.to / viewW, 1 - o.y / viewH, o.amount * each], i * 4))
+      gl.useProgram(p.program)
+      gl.uniform1f(p.uniforms.uTime, simTime)
+      gl.uniform1f(p.uniforms.uPoint, bars[0].size / viewH)
+      pour(p, 'uBars[0]', lines, bars.length, wide(BLEED_SIZE, bars[0].size), BLEED_FALL * dt, (theme.light ? BLEED_DYE_LIGHT : BLEED_DYE) * dt)
     }
   }
 
@@ -925,21 +974,7 @@ export function createBloodFluid(canvas) {
       applySplat(lu, lv, 0.0, 0.0, swirl, amt, rad, wobble * 0.35, expand)
     }
 
-    // 0b. Real viscous Navier-Stokes background blood seeping gently behind over-pace Usage bars
-    for (let i = 0; i < extraEmitters.length; i++) {
-      const e = extraEmitters[i]
-      const s = Math.max(0.2, Math.min(1.0, e.intensity ?? 0.55))
-      const wobble = simTime * 0.44 + i * 2.13
-      const eu = Math.max(0.02, Math.min(0.98, e.u + Math.sin(wobble) * (e.spanU || 0.015) * 0.38))
-      const ev = Math.max(0.02, Math.min(0.98, e.v + Math.cos(wobble * 0.79) * 0.004))
-      const swirl = 0.024 * s * Math.sin(wobble * 1.15) * dt
-      const amt = (0.18 + 0.24 * s) * dt
-      const rad = 0.0026 + 0.0022 * s
-      const expand = (0.028 + 0.026 * s) * dt
-      applySplat(eu, ev, 0.0, -0.007 * s * dt, swirl, amt, rad, wobble * 0.5, expand)
-    }
-
-    // 0c. What runs out of the marks of running threads and agents
+    // 0b. What runs out of running marks and usage bars
     addLeaks(dt)
 
     // 1. Continuous thick liquid upwelling emitters (billows organically from click point!)
@@ -1181,8 +1216,8 @@ export function createBloodFluid(canvas) {
     stir,
     setConfig,
     setTheme,
-    setExtraEmitters,
-    setLeaks(read) { readLeaks = read },
+    /** Where running marks and usage bars bleed: functions that give the sources of this moment. */
+    setLeaks(marks, bars) { readMarks = marks; readBars = bars },
     swellNorm(nx, ny, opts) { swell(nx * viewW, ny * viewH, opts) },
     destroy() {
       destroyed = true

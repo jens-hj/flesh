@@ -121,3 +121,113 @@ test "an agent on another machine that refuses a message does not look busy" {
         }
     }
 }
+
+fn draft_of(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> flesh.agents.ChatDrafts needs { sql.Db } fails { sql.Error } { read_drafts(agent_of(state).id)? }
+
+fn waiting_here(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> u64 { std.sync.Shared.with_mutex(state,{ o => o.message_queue.len() }) }
+
+fn say_to(text: str,sender: str,files: Vec<TransferFile>,epoch: str,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> i64
+    needs { sql.Db,std.sys.Fs,std.sys.Random } fails { sql.Error } {
+    let m = TaskWire { task_id: TASK,action: "message",message: text.clone(),files: files.clone(),sender: sender.clone() }
+    let _ = db_apply(DbCommand { op: "remote_send",payload: std.json.encode(m) },epoch,now,state)?
+    sql.scalar_opt<i64>("SELECT max(id) FROM mesh_outbox",[])? ?? 0
+}
+
+@timeout(ms: 30000)
+test "a message that the other machine refuses comes back as unsent text, and never over something newer" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("remote-back")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let state = machine(home)?
+        defer std.sync.Shared.release_mutex(move state)
+        std.sys.Fs.write_atomic("$home/att-1-dot.png",std.bytes.of_str("a picture"))?
+        let .Some(dot) = pack_transfer("$home/att-1-dot.png",flesh.agents.AttachmentRef { id: "att-1",name: "dot.png",mime: "image/png",is_image: true }) else { assert false }
+        let db = flesh.store.database_path(home)?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let w = TaskWire { task_id: TASK,task: "work",project_id: "demo",remote_project_id: "demo" }
+            assert send("remote_new",std.json.encode(w),epoch,1,state)?==200
+            let _ = sql.exec("DELETE FROM mesh_outbox",[])?
+            let no = DbCommand { op: "remote_reject",route: 409,payload: "box refused: no" }
+
+            // An agent's message is not the user's to send again
+            no.revision = say_to("from an agent","helper",[],epoch,1000,state)?
+            assert db_apply(no,epoch,1000,state)?.deltas.is_empty() && draft_of(state)?.rev==0
+
+            // With an empty composer it is there again, with its file. Pages hear that, not what it says
+            no.revision = say_to("zyzzyva [IMG #1]","user",[dot.clone()],epoch,2000,state)?
+            let out = db_apply(no,epoch,2000,state)?
+            assert out.deltas.len()==1 && out.deltas[0].r#type=="draft_update" && out.deltas[0].thread_id==agent_of(state).id && !out.deltas[0].payload.contains("zyzzyva")
+            let d = draft_of(state)?
+            assert d.shown.draft.text=="zyzzyva [IMG #1]" && d.others.is_empty()
+            assert d.shown.draft.attachments[0].path=="$home/files/att-1-dot.png" && d.shown.draft.attachments[0].is_image
+            let log = agent_of(state).logs
+            assert log[log.len()-1]=="[message not applied] box refused: no"
+
+            // The user types something else, in the same second and later: that stays, the refused text waits behind it
+            let typed = flesh.agents.DraftSave { line: "page",n: 1,base: d.rev,draft: flesh.agents.ComposerDraft { text: "typed since" } }
+            assert db_apply(DbCommand { op: "draft_save",thread: agent_of(state).id,payload: std.json.encode(typed) },epoch,3000,state)?.status==200
+            no.revision = say_to("second","user",[],epoch,3000,state)?
+            assert db_apply(no,epoch,3000,state)?.deltas.len()==1
+            let e = draft_of(state)?
+            assert e.shown.draft.text=="typed since" && e.others.len()==1 && e.others[0].draft.text=="second"
+
+            // When the agent is gone there, all that still waited comes back as one text
+            no.revision = say_to("third","user",[],epoch,4000,state)?
+            let _ = say_to("fourth","user",[],epoch,4000,state)?
+            no.route = 404
+            assert db_apply(no,epoch,4000,state)?.deltas.len()==1 && agent_of(state).status=="failed"
+            let f = draft_of(state)?
+            assert f.shown.draft.text=="typed since" && f.others[0].draft.text=="third\n\nfourth" && f.others.len()==2
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "agents on a machine that is no longer paired stop looking busy" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("remote-unpaired")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let state = machine(home)?
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(home)?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let w = TaskWire { task_id: TASK,task: "work",project_id: "demo",remote_project_id: "demo" }
+            assert send("remote_new",std.json.encode(w),epoch,1,state)?==200
+            let _ = sql.exec("DELETE FROM mesh_outbox",[])?
+            w.seq = 1
+            w.status = "running"
+            w.prompt_id = "p1"
+            w.command = "rm x"
+            w.below = flesh.agents.WorkBelow { working: 2 }
+            assert send("remote_event",std.json.encode(w),epoch,2,state)?==200
+            let _ = say_to("still there?","user",[],epoch,3000,state)?
+
+            // While it is paired nothing changes
+            assert db_apply(DbCommand { op: "remote_unpaired",payload: "[\"peer\"]" },epoch,3000,state)?.status==200
+            assert agent_of(state).status=="running" && waiting_here(state)==0 && thread_work(state)!=""
+
+            let gone = DbCommand { op: "remote_unpaired",payload: "[\"other\"]" }
+            let out = db_apply(gone,epoch,4000,state)?
+            assert out.status==200 && out.deltas.len()==1
+            let a = agent_of(state)
+            assert a.status=="failed" && a.result_summary=="The machine of this agent is no longer paired" && a.started_unix==0
+            assert thread_work(state)=="" && std.sync.Shared.with_mutex(state,{ o => o.user_prompts.is_empty() })
+            assert draft_of(state)?.shown.draft.text=="still there?"
+            assert sql.scalar_opt<i64>("SELECT count(*) FROM mesh_outbox",[])?==.Some(0)
+            // Its parent hears it once, also when this runs again at the next start
+            assert waiting_here(state)==1
+            assert db_apply(gone,epoch,5000,state)?.deltas.is_empty() && waiting_here(state)==1
+
+            // Paired again, the machine says how things are
+            w.seq = 2
+            w.prompt_id = ""
+            assert send("remote_event",std.json.encode(w),epoch,6000,state)?==200 && agent_of(state).status=="running"
+        }
+    }
+}
