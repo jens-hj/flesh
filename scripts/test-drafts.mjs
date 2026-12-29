@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Unsent text on several devices, with real daemons and a real browser:
-//   node scripts/test-drafts.mjs <daemon> [web root] [one|two|agents|busy|tags|pair ...]
+//   node scripts/test-drafts.mjs <daemon> [web root] [one|two|agents|busy|tags|far|pair ...]
 // The web root needs the built surface.wasm. BROWSER_BIN names a Chromium. The parts run side by side.
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -304,6 +304,43 @@ const parts = {
     say(await until(() => turn(/refused/)) && /dot\.png/.test(turn(/refused/)), `sent after all while it works: ${m.turns().at(-1)?.slice(-300)}`)
     writeFileSync(join(m.home, 'go'), '')
     say(await until(() => turn(/in the queue/)) && /dot\.png/.test(turn(/in the queue/)) && /heliotrope/.test(turn(/in the queue/)), `from the queue: ${m.turns().at(-1)?.slice(-400)}`)
+    // An agent passes a file on, by the path it was given
+    const path = /path="([^"]*dot\.png)"/.exec(turn(/at rest/))[1]
+    const tool = (name, args) => m.api('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+    await tool('flesh_spawn_agent', { task: 'passed with the task', name: 'ear', harness: 'claude', attachments: [path] })
+    say(await until(() => turn(/passed with the task/)) && turn(/passed with the task/).includes(`path="${path}"`), 'a new agent did not get the file')
+    await tool('flesh_message_agent', { target: '@ear', message: 'passed with a message', attachments: [path] })
+    say(await until(() => turn(/passed with a message/)) && turn(/passed with a message/).includes(`path="${path}"`), 'a message between agents lost the file')
+    const no = JSON.stringify(await tool('flesh_message_agent', { target: '@ear', message: 'not this', attachments: [join(m.home, 'note.txt')] }))
+    say(/Not an attachment/.test(no) && !turn(/not this/), `a file from elsewhere: ${no.slice(0, 200)}`)
+  },
+
+  /** An agent on the user's other machine gets the files too. */
+  async far({ machine, device, port }) {
+    const [here, there] = await Promise.all([machine('desk', port), machine('server', port + 1)])
+    await here.api('/api/mesh/join', { uri: (await there.api('/api/mesh/invite', {})).active_invite_uri ?? '' })
+    const away = (await there.api('/api/mesh/status')).local.machine_id, home = (await here.api('/api/mesh/status')).local.machine_id
+    await there.api('/api/mesh/link', { from_id: home, to_id: away, access: 'Full access' })
+    await until(async () => (await here.api('/api/mesh/status')).links?.some(l => l.to_id === away && l.access === 'Full access'), 8000)
+    await here.api('/api/mesh/check', { machine_id: away })
+    const dot = join(here.home, 'dot.png'), note = join(here.home, 'note.txt')
+    writeFileSync(dot, PNG); writeFileSync(note, 'the word is heliotrope')
+    const made = await here.api('/api/mesh/delegate', { environment_id: away, project_id: 'alpha', remote_project_id: 'alpha', task: 'stay busy', name: 'far', harness: 'claude' })
+    say(await until(() => there.turns().length === 1), `the agent did not start: ${JSON.stringify(made).slice(0, 300)}`)
+    const a = await device(here)
+    if (!await until(() => a.find('far'), 3000)) await a.press('^Expand subagents')
+    await a.press('far'); await a.shows('')
+    await a.type('from the desk '); await a.attach(dot); await a.shows(/IMG/); await a.attach(note); await a.shows(/FILE/); await a.quote('An atomic is enough'); await a.shows(/QTE/); await a.send()
+    say(await a.shows(''), `sent, the text is "${await a.text()}"`)
+    writeFileSync(join(there.home, 'go'), '')
+    const turn = () => there.turns().find(t => /from the desk/.test(t)) ?? ''
+    say(await until(turn, 20000), 'the message did not reach the other machine')
+    say(/heliotrope/.test(turn()) && /An atomic is enough/.test(turn()), `without its file or quote: ${turn().slice(-500)}`)
+    const path = /path="([^"]*dot\.png)"/.exec(turn())?.[1] ?? ''
+    say(path.startsWith(there.home) && readFileSync(path).equals(PNG), `the image is at "${path}"`)
+    say(!here.turns().some(t => /from the desk/.test(t)), 'this machine answered the message itself')
+    const log = (await here.api('/api/workspace')).subagents.find(x => x.handle === 'far').logs.join('\n')
+    say(/from the desk.*\+2 attached: dot\.png, note\.txt/.test(log), `the agent's chat here says: ${log.slice(-300)}`)
   },
 
   /** Two paired machines: a chat of one, open on both. */

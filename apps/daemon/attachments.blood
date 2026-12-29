@@ -70,14 +70,15 @@ fn store_task_files(files: Vec<TransferFile>,state: std.sync.Shared<std.sync.Mut
 }
 
 /// Reads the files that go to another machine, or says why they cannot go.
-fn pack_task_files(sp: flesh.mesh.StoredPeer,files: Vec<flesh.agents.AttachmentRef>) -> Result<Vec<TransferFile>,DbReply> needs { std.sys.Fs,std.sys.Process } {
+fn pack_task_files(dir: str,sp: flesh.mesh.StoredPeer,files: Vec<flesh.agents.AttachmentRef>) -> Result<Vec<TransferFile>,DbReply> needs { std.sys.Fs,std.sys.Process } {
     let out: Vec<TransferFile> = []
     if files.is_empty() { return .Ok(out) }
     let host = sp.peer.hostname
     if !sp.caps.contains(TASK_FILES_CAP) { return .Err(db_error(409,"$host cannot take attachments yet. Update FLESH there first")) }
     let total: u64 = 0
     for a in files {
-        let f = pack_transfer(a.path,a) ?? return .Err(db_error(409,"${a.name} is no longer on this machine"))
+        // The path in a request can name any file, so only the id and the name count
+        let f = pack_transfer("$dir/${a.id}-${flesh.agents.sanitize_filename(a.name)}",a) ?? return .Err(db_error(409,"${a.name} is no longer on this machine"))
         total += f.data.len()/4*3
         if total>MAX_TASK_FILES+3 { return .Err(db_error(413,"Attachments to an agent on $host can have 8 MB together")) }
         out.push(f)
@@ -88,14 +89,14 @@ fn pack_task_files(sp: flesh.mesh.StoredPeer,files: Vec<flesh.agents.AttachmentR
 /// Sends a message to an agent that runs on another machine. None means that the agent runs here.
 fn message_remote_agent(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
     q: flesh.agents.MessageAgentReq,project: str = "") -> Option<DbReply> needs { std.sys.Fs,std.sys.Process,Store } {
-    let (task,peer,sender) = std.sync.Shared.with_mutex(state,{ o =>
-        let i = flesh.agents.find_agent_idx(o.subagents,q.target) ?? return ("","","")
+    let (task,peer,sender,dir) = std.sync.Shared.with_mutex(state,{ o =>
+        let i = flesh.agents.find_agent_idx(o.subagents,q.target) ?? return ("","","","")
         let from = if q.from_id.is_empty() { "user" } else if flesh.agents.find_agent_idx(o.subagents,q.from_id) is .Some(k) { o.subagents[k].handle.clone() } else { "workspace" }
-        (o.subagents[i].remote_id.clone(),o.subagents[i].environment_id.clone(),from)
+        (o.subagents[i].remote_id.clone(),o.subagents[i].environment_id.clone(),from,o.attachment_dir.clone())
     })
     if task.is_empty() { return .None }
     let .Some(sp) = std.sync.Shared.with_mutex(mesh,{ m => flesh.mesh.mesh_find_stored_peer(m,peer) }) else { return .Some(db_error(409,"The machine of this agent is no longer paired")) }
-    let files = match pack_task_files(sp,q.attachments) { .Ok(list) => list
+    let files = match pack_task_files(dir,sp,q.attachments) { .Ok(list) => list
         .Err(reply) => return .Some(reply) }
     let w = TaskWire { task_id: task,action: "message",message: q.message.trim(),files,citations: q.citations.clone(),sender }
     // An older FLESH drops the quotes, so they go as text
