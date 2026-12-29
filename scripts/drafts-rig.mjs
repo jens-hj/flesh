@@ -47,15 +47,15 @@ async function start(root, end, { daemon, web, browser = process.env.BROWSER_BIN
   let ws
   const stop = () => { ws?.close(); return end() }
 
-  async function machine(name, at, project = 'alpha', endpoint = '') {
+  async function machine(name, at, project = 'alpha', endpoint = '', initial = {}) {
     const home = join(root, name), url = `http://127.0.0.1:${at}`
     mkdirSync(join(home, project), { recursive: true }); mkdirSync(join(home, 'bin'))
     writeFileSync(join(home, project, 'README.md'), 'x')
     writeFileSync(join(home, 'bin/claude'), agent); chmodSync(join(home, 'bin/claude'), 0o755)
     const m = {
       home, url,
-      async start() {
-        const log = openSync(join(home, 'log'), 'a'), run = () => spawn(daemon, ['--port', String(at), '--web-root', web, '--endpoint', endpoint || url, join(home, project)], {
+      async start({ binary = daemon, assets = web } = {}) {
+        const log = openSync(join(home, 'log'), 'a'), run = () => spawn(binary, ['--port', String(at), '--web-root', assets, '--endpoint', endpoint || url, join(home, project)], {
           cwd: home, detached: true, stdio: ['ignore', log, log], env: { HOME: home, PATH: `${join(home, 'bin')}:${process.env.PATH}`, XDG_RUNTIME_DIR: home },
         })
         // The system can hold on to the port for a moment after a restart
@@ -77,7 +77,7 @@ async function start(root, end, { daemon, web, browser = process.env.BROWSER_BIN
       turns() { try { return readFileSync(join(home, 'turns'), 'utf8').trim().split('\n').map(l => JSON.parse(l)) } catch { return [] } },
     }
     onlyMadeUp(home)
-    await m.start()
+    await m.start(initial)
     return m
   }
 
