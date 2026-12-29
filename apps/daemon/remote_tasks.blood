@@ -189,12 +189,16 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         if code!=202 { return DbReply { status: code } }
         let statuses: Vec<str> = ["queued","running","idle","waiting","failed","settled","archived","canceled","completed","cancelled"]
         if !statuses.contains(w.status) { return db_error(400,"invalid state") }
+        // Child activity can change after the parent has finished. Advance
+        // the sequence and below counts without replaying the parent result.
+        let repeated = final_report(w.status) && row.state==w.status
+        if repeated && c.event.is_empty() { w.summary = row.detail.clone() }
         let _ = sql"UPDATE remote_tasks SET seq=${w.seq},state=${w.status},detail=${w.summary},updated=$now WHERE id=$id".exec()?
         std.sync.Shared.with_mutex(state,{ mut o =>
             if flesh.agents.find_agent_idx(o.subagents,row.agent) is .Some(i) {
                 if w.status!="running" { o.subagents[i].started_unix = 0 } else if o.subagents[i].started_unix==0 { o.subagents[i].started_unix = (now/1000).to_u64() }
                 o.subagents[i].below = w.below
-                if w.status=="archived" && (row.state!="archived" || w.summary!=row.detail) {
+                if w.status=="archived" && (!repeated || c.event=="branch") {
                     let _ = flesh.agents.orchestrator_return_result(mut o,flesh.agents.ReturnResultReq {
                         agent_id: row.agent.clone(),summary: w.summary.clone(),details: w.details.clone() })
                 } else if w.status=="failed" && row.state!="failed" {
@@ -237,6 +241,12 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         })
         if !ok { return db_error(409,"control refused") }
         if !w.control_id.is_empty() { let _ = sql"INSERT INTO kv(key,value) VALUES($receipt,'ok')".exec()? }
+        // Even a follow-up that finishes between polls starts a distinct turn.
+        if w.action=="message" && final_report(row.state) {
+            let queued = TaskWire { task_id: id.clone(),status: "queued",seq: row.seq+1 }
+            enqueue(id,"/api/mesh/task/event",std.json.encode(queued),now)?
+            let _ = sql"UPDATE remote_tasks SET seq=${queued.seq} WHERE id=$id".exec()?
+        }
         let _ = sql"UPDATE remote_tasks SET state='running',detail='',updated=$now WHERE id=$id".exec()?
     }
     let _ = sync_state(DbCommand { op: "sync" },state,now)?
@@ -357,6 +367,7 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
     }
     let op = if rid==173 { "remote_submit" } else if rid==174 { "remote_control" } else { "remote_event" }
     let returned = ""
+    let event = ""
     if rid==175 {
         let w = std.json.decode<TaskWire>(raw) ?? return db_error(400,"Invalid event")
         // The extra request budget is exclusively for the Git attachment.
@@ -369,16 +380,19 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
         w.summary = flesh.agents.truncate_str_safe(w.summary,16384)
         w.details = flesh.agents.truncate_str_safe(w.details,131072)
         if w.commits.is_some() {
+            let before = w.summary.clone()
             let full = std.sync.Shared.with_mutex(mesh,{ m =>
                 flesh.mesh.mesh_access_rank(flesh.mesh.mesh_link_access(m,local,peer))>=5 })
             if full { returned = receive_commits(peer,env,mut w) } else {
                 w.commits = .None
-                w.summary.push("\nCommits stayed on the other machine. Full access is required.")
+                commit_note(mut w,"Commits stayed on the other machine. Full access is required.")
             }
+            if !returned.is_empty() { event = "branch" }
+            else if w.summary!=before { event = "held" }
         }
         raw = std.json.encode(w)
     }
-    let out = Store.call(DbCommand { op,scope_id: peer.clone(),payload: raw })
+    let out = Store.call(DbCommand { op,event,scope_id: peer.clone(),payload: raw })
     if out.status==200 && !returned.is_empty() { out.json = "{\"returned_head\":${std.json.encode(returned)}}" }
     if out.status==200 { let _ = wakeup.try_send(if rid==175 { 1u64 } else { 2u64 }) }
     out

@@ -96,10 +96,18 @@ fn prepare_project(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrat
     result
 }
 
+// Reserve room before appending. The receiver applies the same byte
+// budget to the wire summary and must not cut off the delivery outcome.
+fn commit_note(mut w: TaskWire,note: str) {
+    let tail = flesh.agents.truncate_str_safe(note,8192)
+    w.summary = flesh.agents.truncate_str_safe(w.summary,16384-tail.len()-4)
+    w.summary.push("\n$tail")
+}
+
 fn without_commits(payload: str) -> str {
     let w = std.json.decode<TaskWire>(payload) ?? return payload.clone()
     w.commits = .None
-    w.summary.push("\nCommits stayed on this machine because the transfer was too large.")
+    commit_note(mut w,"Commits stayed on this machine because the transfer was too large.")
     std.json.encode(w)
 }
 
@@ -119,8 +127,8 @@ fn attach_commits(row: Delivery,env: Vec<(str,str)>,share: bool) -> str needs { 
     let top = flesh.gitops.head(repo)
     if top==copy.top || copy.returned.contains(top) { return row.payload.clone() }
     if !share || copy.returned.len()>=20 {
-        w.summary.push(if !share { "\nCommits stayed on this machine. A secure full-access link is required." }
-            else { "\nCommits stayed on this machine. This task already returned 20 branches." })
+        commit_note(mut w,if !share { "Commits stayed on this machine. A secure full-access link is required." }
+            else { "Commits stayed on this machine. This task already returned 20 branches." })
         return std.json.encode(w)
     }
     let base = copy.top.clone()
@@ -130,7 +138,7 @@ fn attach_commits(row: Delivery,env: Vec<(str,str)>,share: bool) -> str needs { 
     }
     match flesh.gitops.mesh_export(repo,base,false) {
         .Ok(x) => w.commits = .Some(x)
-        .Err(reason) => w.summary.push("\nCommits stayed on this machine. $reason")
+        .Err(reason) => commit_note(mut w,"Commits stayed on this machine. $reason")
     }
     std.json.encode(w)
 }
@@ -146,19 +154,19 @@ fn receive_commits(peer: str,env: Vec<(str,str)>,mut w: TaskWire) -> str needs {
     w.commits = .None
     if !final_report(w.status) { return "" }
     let out = Store.call(DbCommand { op: "copy_result",thread: w.task_id.clone(),scope_id: peer.clone(),run: "out",revision: w.seq })
-    let copy = std.json.decode<ProjectCopy>(out.json) catch { _ => {
-        w.summary.push("\nCould not match the commits to this report.")
+    let .Ok(copy) = (try std.json.decode<ProjectCopy>(out.json)) else {
+        commit_note(mut w,"Could not match the commits to this report.")
         return ""
-    } }
+    }
     let repo = flesh.gitops.Repo { root: copy.root.clone(),env: env.clone() }
     if copy.returned.contains(x.head_oid) || copy.top==x.head_oid {
-        w.summary.push("\nThis commit is already here.")
+        return ""
     } else if copy.returned.len()>=20 {
-        w.summary.push("\nCommits stayed on the other machine. This task already returned 20 branches.")
+        commit_note(mut w,"Commits stayed on the other machine. This task already returned 20 branches.")
     } else if (x.base==copy.top || copy.returned.contains(x.base)) && flesh.gitops.mesh_return(repo,x,w.task_id) is .Some(branch) {
         record_return(peer,w.task_id,"out",x.head_oid)
-        w.summary.push("\nCommits returned on $branch")
+        commit_note(mut w,"Commits returned on $branch")
         return x.head_oid.clone()
-    } else { w.summary.push("\nCould not import commits. The remote branch is intact.") }
+    } else { commit_note(mut w,"Could not import commits. The remote branch is intact.") }
     ""
 }
