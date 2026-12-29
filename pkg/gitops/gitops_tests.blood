@@ -98,11 +98,30 @@ test "handoff transfers commits and dirty binary files and removes a rejected wo
 }
 
 test "checkout roots normalize Windows separators only" {
-    let root = r#"C:\project space\work"#
-    assert checkout_matches(root,"C:/project space/work",true)
-    assert !checkout_matches(root,"C:/project space",true)
-    assert !checkout_matches(root,"C:/project space/work",false)
-    assert !checkout_matches("","",true)
+    provide { std.sys.Host } {
+        let root = r#"C:\project space\work"#
+        assert checkout_matches(root,"C:/project space/work",true)
+        assert !checkout_matches(root,"C:/project space",true)
+        assert !checkout_matches(root,"C:/project space/work",false)
+        assert !checkout_matches("","",true)
+    }
+}
+
+test "Windows checkout roots can have two spellings but must be the same directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("checkout")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let top = std.path.join(root,"example")
+        std.sys.Fs.make_dir_all(top)?
+        // Stand in for a short profile name without requiring NTFS aliases.
+        let alias = std.path.join(std.path.join(root,"."),"example")
+        assert alias!=top
+        assert checkout_matches(alias,top,true)
+        assert !checkout_matches(root,top,true)
+        assert !checkout_matches("$root/missing",top,true)
+        assert !checkout_matches(alias,top,false)
+    }
 }
 
 // Keep the runner's signing, ignore and line-ending preferences out of these fixtures.
@@ -117,6 +136,25 @@ priv fn mesh_fixture(root: str) -> Repo needs { std.sys.Process,std.sys.Env } {
     repo
 }
 
+// Production errors identify the stage, file or commit. Keep Git output,
+// the input line and the transfer itself out of test diagnostics.
+priv fn expect_export(repo: Repo,base: str,changes: bool) -> Transfer needs { std.sys.Fs,std.sys.Process,std.sys.Stdio } {
+    match mesh_export(repo,base,changes) {
+        .Ok(x) => x
+        .Err(reason) => {
+            std.sys.Stdio.eprintln("Unexpected mesh export failure: $reason")
+            assert false
+            Transfer {}
+        }
+    }
+}
+
+priv fn check_refusal(reason: str,value: str,expected: bool) needs { std.sys.Stdio } {
+    assert !reason.contains(value)
+    if !expected { std.sys.Stdio.eprintln("Unexpected mesh refusal: $reason") }
+    assert expected
+}
+
 test "mesh bundles protect credentials and existing branches" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("mesh-source")?
@@ -128,13 +166,13 @@ test "mesh bundles protect credentials and existing branches" {
         assert git(repo,["add","."]).is_some() && git(repo,["commit","-qm","first"]).is_some()
         let base = head(repo)
         std.sys.write_text("$root/.env","secret")?
-        let .Ok(clean) = mesh_export(repo,"",true) else { assert false }
+        let clean = expect_export(repo,"",true)
         assert clean.patch.is_empty()
         assert mesh_untracked(repo).contains(".env")
         std.sys.write_text("$root/.gitignore",".env\n")?
-        assert mesh_export(repo,"",true).is_ok()
+        let _ = expect_export(repo,"",true)
         assert git(repo,["add","."]).is_some() && git(repo,["commit","-qm","second"]).is_some()
-        let .Ok(x) = mesh_export(repo,base,false) else { assert false }
+        let x = expect_export(repo,base,false)
         let task = "12345678901234567890123456789012"
         let .Some(branch) = mesh_return(repo,x,task) else { assert false }
         assert mesh_return(repo,x,task)==.Some(branch.clone())
@@ -142,7 +180,8 @@ test "mesh bundles protect credentials and existing branches" {
         assert mesh_return(repo,x,task).is_none()
         assert git(repo,["add","-f",".env"]).is_some() && git(repo,["commit","-qm","private"]).is_some()
         assert git(repo,["rm",".env"]).is_some() && git(repo,["commit","-qm","removed"]).is_some()
-        assert mesh_export(repo,base,true).is_err()
+        let .Err(reason) = mesh_export(repo,base,true) else { assert false }
+        check_refusal(reason,"secret",reason.contains("Private file .env"))
     }
 }
 
@@ -164,7 +203,7 @@ test "mesh checks real history and tracked changes without leaking the value" {
         std.sys.write_text("$root/config",".sk-loading-placeholder-row")?
         assert git(repo,["add","."]).is_some() && git(repo,["commit","-qm","fine"]).is_some()
         let base = head(repo)
-        assert mesh_export(repo,"",true).is_ok()
+        let _ = expect_export(repo,"",true)
         let fake = std.text.join(["only","For","This","Test","123456"],"")
         let url = "postgres://demo"
         let hook = "https://hooks.slack.com"
@@ -174,7 +213,7 @@ test "mesh checks real history and tracked changes without leaking the value" {
             "$url:$fake@invalid","sk_live_$fake","AIza$fake","glpat-$fake","npm_$fake","eyJ$fake.$fake.$fake"] {
             std.sys.write_text("$root/config",line)?
             let .Err(why) = mesh_export(repo,base,true) else { assert false }
-            assert why.contains("config") && why.contains(base) && !why.contains(fake)
+            check_refusal(why,fake,why.contains("config") && why.contains(base))
         }
         std.sys.write_text("$root/config",r#"const token = generateToken()
 password: undefined
@@ -182,22 +221,21 @@ secret: config.secretKey
 password = get_password()
 token: Optional[str]
 "sk-loading-placeholder-row""#)?
-        assert mesh_export(repo,base,true).is_ok()
+        let _ = expect_export(repo,base,true)
         std.sys.write_text("$root/config","aPi_KeY = '$fake'\n")?
         assert git(repo,["commit","-qam","hidden"]).is_some()
         let hidden = head(repo)
         assert git(repo,["replace",hidden.clone(),base.clone()]).is_some()
         let .Err(reason) = mesh_export(repo,"",false) else { assert false }
-        assert reason.contains("config") && reason.contains(hidden) && !reason.contains(fake)
-        assert reason.contains("flesh.allowPaths")
+        check_refusal(reason,fake,reason.contains("config") && reason.contains(hidden) && reason.contains("flesh.allowPaths"))
         assert git(repo,["config","--local","--add","flesh.allowPaths","config"]).is_some()
-        assert mesh_export(repo,base,false).is_ok()
+        let _ = expect_export(repo,base,false)
         assert git(repo,["config","--unset-all","flesh.allowPaths"]).is_some()
         std.sys.write_text("$root/config","aPi_KeY = '$fake'\nordinary\n")?
-        assert mesh_export(repo,hidden,true).is_ok()
+        let _ = expect_export(repo,hidden,true)
         std.sys.write_text("$root/.git/shallow","$base\n")?
         let .Err(shallow) = mesh_export(repo,hidden,false) else { assert false }
-        assert shallow.contains("shallow")
+        check_refusal(shallow,fake,shallow.contains("shallow"))
     }
 }
 
@@ -244,24 +282,25 @@ test "mesh checks credential tables in tracked changes and commit messages" {
         for line in refuse {
             std.sys.write_text(file,line)?
             let .Err(reason) = mesh_export(repo,base,true) else { assert false }
-            assert reason.contains("config, line 1") && reason.contains("Inspect") && !reason.contains(value)
+            check_refusal(reason,value,reason.contains("config, line 1") && reason.contains("Inspect"))
         }
         for line in pass {
             std.sys.write_text(file,line)?
-            assert mesh_export(repo,base,true).is_ok()
+            let _ = expect_export(repo,base,true)
         }
         assert git(repo,["commit","--allow-empty","-qm",std.text.join(pass,"\n")]).is_some()
-        assert mesh_export(repo,base,false).is_ok()
+        let _ = expect_export(repo,base,false)
         assert git(repo,["commit","--allow-empty","-qm",std.text.join(refuse,"\n")]).is_some()
         let bad = head(repo)
         let .Err(reason) = mesh_export(repo,base,false) else { assert false }
-        assert reason.contains(bad) && reason.contains("flesh.allowCommits") && !reason.contains(value)
+        check_refusal(reason,value,reason.contains(bad) && reason.contains("flesh.allowCommits"))
         assert git(repo,["config","--local","--add","flesh.allowCommits",bad.clone()]).is_some()
-        assert mesh_export(repo,base,false).is_ok()
+        let _ = expect_export(repo,base,false)
         std.sys.write_text(file,refuse[0])?
         assert git(repo,["commit","-qam","another change"]).is_some()
         assert git(repo,["config","--local","--add","flesh.allowCommits",head(repo)]).is_some()
-        assert mesh_export(repo,base,false).is_err()
+        let .Err(file_reason) = mesh_export(repo,base,false) else { assert false }
+        check_refusal(file_reason,value,file_reason.contains("config, line 1"))
     }
 }
 
@@ -280,7 +319,7 @@ test "mesh checks bundle head and disables filters and diff.noprefix on arrival"
         assert git(repo,["commit","--allow-empty","-qm","second"]).is_some()
         assert git(repo,["config","diff.noprefix","true"]).is_some()
         std.sys.write_text("$root/sub/file.txt","changed\n")?
-        let .Ok(x) = mesh_export(repo,base,true) else { assert false }
+        let x = expect_export(repo,base,true)
         let id = "0123456789abcdef0123456789abcdef"
         let path = "$root/other"
         let wrong = x.clone()
