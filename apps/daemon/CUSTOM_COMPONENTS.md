@@ -59,8 +59,8 @@ another component with the same name.
 
 | | Agent with `change` access | Agent with full access, and the user |
 |---|---|---|
-| A component of the project | Save, remove, restore | The same |
-| One for all projects | Read; saving makes a copy in the project | Promote, demote, remove, restore, take out of templates |
+| A component of the project | Save, restore | Also remove, and take out of templates |
+| One for all projects | Read; saving makes a copy in the project | Promote, demote, remove, restore |
 | One that is used in a locked place | Its code stays | Save, restore |
 | One that FLESH paused | Start, up to three pauses in an hour | The user always; an agent no more often than that |
 
