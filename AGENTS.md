@@ -107,6 +107,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   - Words, icon, phase and time come from one step, the newest that still runs. Every start is a step of its own with an id from FLESH (run and number), because a harness can use an id twice. The page shows a `LiveStep` only beside the step it names, in its own chat on this machine. Otherwise it has the general words and no time.
   - The page counts against the daemon's clock (`daemonClock` in `ui-web/step_time.js`), in a small canvas. Never redraw the window for the time.
   - `node scripts/test-live-step.mjs [surface.wasm]` checks this without a browser.
+  - The words are painted in a small canvas (`activity_pulse.js`), which gets a new element whenever its size changes. WebKitGTK, the engine of the Linux app, otherwise shows the last long line squeezed behind the next short one. `node scripts/test-live-row.mjs [webkit|firefox|brave] [surface.wasm]` looks at real pictures of it.
 - **Settings switches:** A switch always sits in a visible row with its label, and the whole row switches (`flesh_switch`, `draw_provider_rows`). Wide windows use columns instead of longer rows. Icon, pill and switch share one centre line.
 - **Usage bars bleed (`usage_bleed` in `pkg/ui/usage.blood`, `ui-web/usage_bleed.js`):** Usage is flesh. A bar that has passed the bone bleeds into the fluid from under its lower edge: with "% used" the part past the bone, with "% left" all that is left, until 0 %.
   - `usage_ahead` is the one rule for the blood, the red rim and the words "above pace".
