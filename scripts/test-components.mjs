@@ -297,16 +297,6 @@ const tests = {
     await press('a', '.on')
     await until('its own state', async () => (await text('a', '.s')) === 'one')
   },
-  async 'a component follows the interface size, and still fills its card'() {
-    await only('a', 'fresh')
-    await until('drawing', () => text('a', '.t'))
-    const look = () => inside('a', '(() => { const r = document.getElementById("root").getBoundingClientRect(); return [document.querySelector(".t").getBoundingClientRect().height, r.right - innerWidth, r.bottom - innerHeight].map(Math.round).join() })()')
-    assert.equal(await look(), '21,0,0')
-    await js('(zoomTo(1.5), 1)')
-    await until('the larger size', async () => (await look()) === '32,0,0' || (await look()) === '31,0,0')
-    await js('(zoomTo(1), 1)')
-    await until('the normal size', async () => (await look()) === '21,0,0')
-  },
   async 'only a real press on the part itself counts, and only where the workspace placed an action'() {
     await js('(log.events.length=0)')
     const presses = async () => (await js('log.events')).filter(e => e.type === 'press').map(e => e.component_id).join()
@@ -325,6 +315,16 @@ const tests = {
     await js('edit(false) ?? 1')
     await press('a', '.t', 2)
     assert.equal((await js('log.menu')).length, 1)
+  },
+  async 'a component follows the interface size, and still fills its card'() {
+    await only('a', 'fresh')
+    await until('drawing', () => text('a', '.t'))
+    const look = () => inside('a', '(() => { const r = document.getElementById("root").getBoundingClientRect(); return [document.querySelector(".t").getBoundingClientRect().height, r.right - innerWidth, r.bottom - innerHeight].map(Math.round).join() })()')
+    assert.equal(await look(), '21,0,0')
+    await js('(zoomTo(1.5), 1)')
+    await until('the larger size', async () => (await look()) === '32,0,0' || (await look()) === '31,0,0')
+    await js('(zoomTo(1), 1)')
+    await until('the normal size', async () => (await look()) === '21,0,0')
   },
   async 'code cannot press, or speak for the frame'() {
     await only('a', 'fake', { action: true })
