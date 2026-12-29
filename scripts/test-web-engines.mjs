@@ -1509,3 +1509,73 @@ test('a tooltip is the last thing in the page, above the text fields', async () 
   assert.equal(shadows.length, 4)
   for (const shadow of shadows) assert.match(shadow, /^0 4px 0 0 rgba/)
 })
+
+// WebKitGTK stretches the picture of an element with a scale(), so its text goes soft; so does text between two pixels
+const atRealSize = (el, [x, y, w, h], s, dpr, where) => {
+  const at = /^translate3d\(([-\d.]+)px, ?([-\d.]+)px, ?0\)$/.exec(el.style.transform)
+  assert.ok(at, `${where}: ${el.style.transform}`)
+  for (const [got, want] of [[at[1], x], [at[2], y]]) {
+    assert.ok(Math.abs(got * dpr - Math.round(got * dpr)) < 0.02, `${where}: ${got} is between two pixels`)
+    assert.ok(Math.abs(got - want * s) <= 0.51 / dpr, `${where}: ${got} is not at ${want * s}`)
+  }
+  assert.ok(Math.abs(parseFloat(el.style.width) - w * s) <= 1.01 / dpr && Math.abs(parseFloat(el.style.height) - h * s) <= 1.01 / dpr, `${where}: ${el.style.width} x ${el.style.height}`)
+}
+const everySize = run => {
+  const old = globalThis.devicePixelRatio
+  try {
+    for (const dpr of [1, 1.25, 1.5, 2]) for (const s of [0.75, 0.9, 1, 1.1, 1.25, 1.5]) for (const [w, h] of [[2560, 1440], [1301, 861], [390, 801]]) {
+      globalThis.devicePixelRatio = dpr
+      run([14.5, h / s - 100, w / s - 37.25, 58.75], s, dpr, `${w}x${h}, ${s * 100}%, pixel ratio ${dpr}`)
+    }
+  } finally { globalThis.devicePixelRatio = old }
+}
+
+test('the composer lies on whole pixels and is never stretched', async () => {
+  const { createMarkdownPromptOverlay } = await import(new URL('md_editor.js', DIR)), { ROLE } = await import(new URL('abi.js', DIR))
+  const surface = new Element('div'), view = createMarkdownPromptOverlay(surface, null)
+  everySize((rect, s, dpr, where) => {
+    view.sync({ controls: [{ id: 1n, role: ROLE.textField, flags: 0, name: 'Ask anything', rect }] }, s)
+    const style = {}
+    for (const k of ['transform', 'width', 'height']) style[k] = view.wrap.style[k] ?? view.wrap.style.getPropertyValue(k)
+    atRealSize({ style }, rect, s, dpr, where)
+  })
+})
+
+test('other text fields lie on whole pixels and are never stretched', async () => {
+  const host = readFileSync(new URL('host.js', DIR), 'utf8')
+  assert.doesNotMatch(host, /`scale\(/)
+  assert.match(host, /surfaceStyle\(\{ rect: c\.rect \}, getScale\(\)/)
+  const { surfaceStyle } = await import(new URL('embeds.js', DIR))
+  everySize((rect, s, dpr, where) => atRealSize({ style: surfaceStyle({ rect }, s, dpr) }, rect, s, dpr, where))
+})
+
+test('the composer measures its height in window points at every interface size', async () => {
+  const { createMarkdownPromptOverlay } = await import(new URL('md_editor.js', DIR)), { ROLE } = await import(new URL('abi.js', DIR))
+  const win = globalThis.window, sent = [], memory = new WebAssembly.Memory({ initial: 1 })
+  globalThis.window = { __fleshWasm: { handle: 1, exports: { memory, blood_alloc: () => 16, blood_free() {}, flesh_set_prompt: (_, ptr, n, h) => sent.push(h) } } }
+  try {
+    const view = createMarkdownPromptOverlay(new Element('div'), null), ta = view.textarea
+    const at = s => view.sync({ controls: [{ id: 1n, role: ROLE.textField, flags: 0, name: 'Ask anything', rect: [10, 10, 500, 100] }] }, s)
+    ta.value = 'three lines'
+    for (const s of [1, 0.75, 1.5]) {
+      ta.scrollHeight = Math.round(77 * s)
+      at(s)
+      const h = sent.at(-1)
+      assert.ok(h * s >= ta.scrollHeight && h < 80, `${s}: ${h}`)
+    }
+    const n = sent.length
+    at(1.5)
+    assert.equal(sent.length, n) // nothing changed
+  } finally { globalThis.window = win }
+})
+
+test('what lies on the canvas as a real text field grows with the interface', () => {
+  const css = readFileSync(new URL('../index.html', DIR), 'utf8')
+  const rules = [...css.matchAll(/^\s*((?:[^{}\n]*\n)?[^{}\n]*(?:flesh-md-area|flesh-tip|\.fmd-|#access input)[^{}]*)\{([^}]*)\}/gm)]
+  assert.ok(rules.length > 20)
+  for (const [, sel, body] of rules) {
+    const bare = body.replace(/\/\*.*?\*\//g, '').replace(/calc\([^;]*?--ui-scale, 1\)\)/g, '').match(/[\d.]+px/g)?.filter(x => parseFloat(x)) ?? []
+    // Borders and hard shadows of the tooltip stay as they are in every size
+    assert.ok(!bare.length || /flesh-tip/.test(sel), `${sel.trim()}: ${bare}`)
+  }
+})

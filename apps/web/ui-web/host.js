@@ -8,7 +8,7 @@ import { createBloodFluid } from './blood_fluid.js'
 import { createRadialOverlay } from './radial_overlay.js'
 import { createTooltip } from './tooltip.js'
 import { createModifierTracker } from './modifiers.js'
-import { createEmbedHost, isEmbedTarget } from './embeds.js'
+import { createEmbedHost, isEmbedTarget, surfaceStyle } from './embeds.js'
 import { createFleetView } from './fleet.js'
 import { createFeedbackView } from './feedback.js'
 import { createAttachmentImages } from './attachments.js'
@@ -66,7 +66,7 @@ const HOST_STYLE_CSS = `@layer blood-ui-host {
   :is(#access, #access-overlay) button { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   :is(#access, #access-overlay) button { margin: 0; background: none; border: 0; padding: 0; color: transparent; border-radius: 6px; }
   :is(#access, #access-overlay) button:focus-visible { outline: 1.5px solid #dee2e7; outline-offset: -5px; border-radius: 12px; }
-  :is(#access, #access-overlay) input { position: absolute; top: 0; left: 0; margin: 0; pointer-events: auto; user-select: text; touch-action: auto; background: transparent; border: 0; padding: 0 10px; font: 13px system-ui; color: #efeff1; caret-color: #b9d5ff; border-radius: 6px; min-width: 0; box-sizing: border-box; outline: none; }
+  :is(#access, #access-overlay) input { position: absolute; top: 0; left: 0; margin: 0; pointer-events: auto; user-select: text; touch-action: auto; background: transparent; border: 0; padding: 0 calc(10px * var(--ui-scale, 1)); font: calc(13px * var(--ui-scale, 1)) system-ui; color: #efeff1; caret-color: #b9d5ff; border-radius: 6px; min-width: 0; box-sizing: border-box; outline: none; }
   :is(#access, #access-overlay):not(.blood-focus) input:focus-visible,
   :is(#access, #access-overlay).no-shapes input:focus-visible { outline: none; }
   @media (forced-colors: none) {
@@ -322,7 +322,7 @@ const keyCode = key => key === 'Enter' ? 13
 // The DOM is a keyboard and accessibility surface split between base (`#access`) and overlay
 // (`#access-overlay`) containers. Pointer hits are resolved inside Window.input, even when
 // controls cross in the middle of a spring.
-export function semantics(access, accessOverlay, send, commit, getPointerMode = null) {
+export function semantics(access, accessOverlay, send, commit, getPointerMode = null, getScale = () => 1) {
   const containers = accessOverlay ? [access, accessOverlay] : [access]
   const nodes = new Map()
   const pendingMoves = new Map()
@@ -609,10 +609,10 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
           clearBlurDrop(b)
           unparkNode(b)
         }
-        const [x, y, w, h] = c.rect
-        b.style.transform = `translate3d(${x}px,${y}px,0)`
-        b.style.width = `${w}px`
-        b.style.height = `${h}px`
+        const at = surfaceStyle({ rect: c.rect }, getScale(), globalThis.devicePixelRatio || 1)
+        b.style.transform = at.transform
+        b.style.width = at.width
+        b.style.height = at.height
         const disabled = !!(c.flags & A11Y_FLAG.disabled)
         if (b.disabled !== disabled) b.disabled = disabled
         const readOnly = !!(c.flags & A11Y_FLAG.readOnly)
@@ -1366,21 +1366,9 @@ export async function start(opts = {}) {
   }
 
   let uiScale = 1
+  // Real elements over the canvas are laid out at their real size: a scale() would blur their text in WebKitGTK
   const applyAccessScale = () => {
-    for (const box of [access, accessOverlay]) {
-      if (!box?.style) continue
-      if (uiScale === 1) {
-        box.style.transform = ''
-        box.style.transformOrigin = ''
-        box.style.width = '100%'
-        box.style.height = '100%'
-      } else {
-        box.style.transformOrigin = '0 0'
-        box.style.transform = `scale(${uiScale})`
-        box.style.width = `${width}px`
-        box.style.height = `${height}px`
-      }
-    }
+    surface.style.setProperty?.('--ui-scale', String(uiScale))
     if (lastFrame) mdPrompt?.sync(lastFrame, uiScale)
   }
 
@@ -1460,7 +1448,7 @@ export async function start(opts = {}) {
         failRuntime(err)
         return false
       }
-    }, () => lastInputWasPointer)
+    }, () => lastInputWasPointer, () => uiScale)
     mdPrompt = createMarkdownPromptOverlay(
       surface,
       overlayLabels,

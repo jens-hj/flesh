@@ -1,5 +1,7 @@
 // The tooltip of the button under the pointer. Blood says what it reads and where; the page draws it, because the
 // composer is a real text field that lies above everything Blood draws, tooltips included.
+import { surfaceStyle } from './embeds.js'
+
 const EDGE = 10 // free space to the sides of the window
 const GAP = 8 // between the plate and its button
 const BELOW = 34 // from the top of the button to a plate under it
@@ -40,9 +42,9 @@ export function createTooltip(surface) {
       if (!raw) { el.style.display = 'none'; return }
       const { text, x, y } = JSON.parse(raw)
       el.textContent = text
-      Object.assign(el.style, { display: 'block', maxWidth: `${winW - 2 * EDGE}px` })
-      const [left, top] = placeTooltip(x, y, el.offsetWidth, el.offsetHeight, winW, winH)
-      el.style.transform = `translate(${Math.round(left * scale)}px, ${Math.round(top * scale)}px) scale(${scale})`
+      Object.assign(el.style, { display: 'block', maxWidth: `${(winW - 2 * EDGE) * scale}px` })
+      const [left, top] = placeTooltip(x, y, el.offsetWidth / scale, el.offsetHeight / scale, winW, winH)
+      el.style.transform = surfaceStyle({ rect: [left, top, 0, 0] }, scale, globalThis.devicePixelRatio || 1).transform
     },
     destroy() { el.remove() },
   }
