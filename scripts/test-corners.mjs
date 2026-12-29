@@ -5,6 +5,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { THUMB_RADIUS } from '../apps/web/ui-web/attachments.js'
+import { EV } from '../apps/web/ui-web/abi.js'
 import { boxes, openPage } from './page.mjs'
 import { STATUS_MARK_SLOT } from '../apps/web/ui-web/embeds.js'
 
@@ -118,6 +119,27 @@ const status = (settings = {}) => (p, w) => {
   p.press('New thread in alpha')
 }
 screens.push(['every status, 1300 px', 1300, 860, status()], ['every status, Business', 1300, 860, status({ no_gore: true })], ['every status, phone', 400, 820, status()])
+// The live card with Stop on its last line, and the bar in every place it can stand
+const busy = { ...snapshot, schedules: [], is_running: true, live_activities: [{ id: 's1', kind: 'command', title: 'step', detail: '', status: 'done' }] }
+const chat = (w, queue, up) => p => {
+  p.send('flesh_apply_snapshot', { ...busy, queue })
+  p.send('flesh_radial_commit', 'glob_raw')
+  if (up) { p.draw(); p.event(EV.move, 0, w / 2, 300); p.event(EV.scroll, 0, 0, 500); p.draw(); p.draw() }
+}
+const longChat = snapshot.a2ui_jsonl.split('\n').map(line => {
+  const m = JSON.parse(line), agent = m.updateDataModel?.surfaceId === 'agent-console' && m.updateDataModel.value.agent
+  if (agent) agent.logs = Array.from({ length: 60 }, (_, i) => `< line ${i}`)
+  return JSON.stringify(m)
+}).join('\n')
+busy.a2ui_jsonl = longChat
+for (const [w, h] of [[1300, 860], [400, 820]]) for (const queue of [[], snapshot.queue]) for (const up of [false, true]) {
+  screens.push([`a running chat, ${up ? 'scrolled up' : 'at its end'}, ${queue.length} queued, ${w} px`, w, h, chat(w, queue, up)])
+}
+screens.push(['a running chat beside the workspace, 1300 px', 1300, 860, p => { p.send('flesh_apply_snapshot', { ...busy, queue: [] }); p.exports.flesh_dispatch_shortcut(p.handle, 3) }])
+screens.push(["a running subagent's page, 1300 px", 1300, 860, p => {
+  p.send('flesh_apply_snapshot', { ...busy, queue: [], is_running: false, subagents: [{ ...agent('helper', 'running'), logs: ['< text'] }] })
+  p.press('Expand subagents'); p.press(/helper/)
+}])
 let bad = 0, checked = 0
 for (const [name, w, h, act] of screens) {
   const page = await openPage(wasm, w, h)

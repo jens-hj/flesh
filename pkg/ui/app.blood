@@ -485,6 +485,12 @@ pub struct FleshState {
     pub seg_no_gore_pos: f32 = 0.0
     pub activity_pill_hover: bool = false
     pub activity_pill_t: f32 = 0.0
+    /// How far the activity bar is open, its last text, and whether the live card is on screen (see `activity_bar.blood`)
+    pub activity_bar_t: f32 = 0.0
+    pub bar_last: str = ""
+    pub live_seen: bool = true
+    pub live_seen_now: bool = true
+    pub live_seen_ms: f32 = 0.0
     pub show_feedback: bool = false
     pub feedback_t: f32 = 0.0
     /// Height of the form, following `feedback_goal_h`, which the form reports itself
@@ -3272,6 +3278,7 @@ fn draw_subagent_activity(
             v.row("sub_phase", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                 flesh_status_mark(mut v, th, "mark", .Running, moves)
                 flesh_cut_line(mut v, "t", phase, 18.0f32, style_muted(mut v, th))
+                live_stop_button(mut v, th, "Stop @${ag.handle}", Msg.SubagentCancel(ag.id.clone()))
             }
         }
     }
@@ -4832,9 +4839,13 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 // Full-height scrollable canvas underneath floating composer & popups
                 v.stack("ws_float_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 let is_chat_viewport = !s.active_subagent_id.is_empty() || s.raw_chat_mode || (is_mobile && s.pane_layout.left == PaneKind.Chat)
-                let pad_is_dying = s.active_die_t > 0.001f32 && s.active_die_t < 1.0f32
-                let pad_has_live_act = !is_chat_viewport && (s.orch.is_running || !s.orch.live_activities.is_empty() || !s.orch.live_stream_text.trim().is_empty())
-                let pad_has_tray = s.orch.is_running || pad_is_dying || pad_has_live_act || !s.orch.message_queue.is_empty()
+                let has_queue = !s.orch.message_queue.is_empty()
+                let subject = bar_subject(s)
+                let is_dying = s.active_die_t > 0.001f32 && s.active_die_t < 1.0f32
+                let want_bar = match subject { .None => is_dying, _ => true }
+                // How much of the bar is there. A page that has not ticked yet shows it at once.
+                let bar_e = anim_ease_panel(s.activity_bar_t, want_bar)
+                let has_bar = s.activity_bar_t > 0.006f32
                 let pad_has_goal = flesh.agents.orchestrator_active_goal(s.orch).is_some()
                 let vp_h = if v.height() > 1.0f32 { v.height() } else { 820.0f32 }
                 let quotes_h = quote_rows_height(s, vp_h)
@@ -4844,12 +4855,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 if !s.pending_citations.is_empty() {
                     dyn_bottom += quotes_h + 6.0f32
                 }
-                if pad_has_tray {
-                    dyn_bottom += 62.0f32
-                    if !s.orch.message_queue.is_empty() {
-                        dyn_bottom += 44.0f32 + queue_h
-                    }
-                }
+                if has_bar { dyn_bottom += 42.0f32 * bar_e }
+                if has_bar || has_queue { dyn_bottom += 20.0f32 }
+                if has_queue { dyn_bottom += 44.0f32 + queue_h }
                 if pad_has_goal {
                     dyn_bottom += 50.0f32
                 }
@@ -4861,7 +4869,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 }
                 // The height above is only a first guess: the page measures the real one. The end of the chat stays clear of the
                 // fade behind the composer too.
-                let scrim_h = if pad_has_tray { 210.0f32 } else { 155.0f32 }
+                let scrim_h = if has_queue { 210.0f32 } else { 155.0f32 + 55.0f32 * bar_e }
                 if s.footer_h > 0.0f32 {
                     dyn_bottom = std.f32.max(s.footer_h + 16.0f32, scrim_h + 29.0f32)
                 }
@@ -4878,7 +4886,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     - (if quotes_h > 0.0f32 { quotes_h + 6.0f32 } else { 0.0f32 })
                     - (if s.show_goal_editor { 94.0f32 } else { 0.0f32 })
                 if !hide_trays {
-                    if pad_has_tray { popup_h -= 50.0f32 }
+                    if want_bar || has_bar { popup_h -= 50.0f32 } else if has_queue { popup_h -= 20.0f32 }
                     if !s.orch.message_queue.is_empty() {
                         popup_h -= 44.0f32 + queue_h
                     }
@@ -5140,6 +5148,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                         }
                         if !rendered_any && !s.orch.store.surfaces.is_empty() {
                             render_a2ui_surface(mut v, th, s, s.orch.store.surfaces[0].clone(), split_left_w - pane_pad_x)
+                            if !show_split_right || s.pane_layout.right != .Some(PaneKind.Chat) { flesh_render_live_activity(mut v, th, s, "ws_live_act", split_left_w - 40.0f32) }
                         } else if !rendered_any && s.orch.projects.is_empty() {
                             let title_empty_st = style_title(mut v, th)
                             let card_empty_st = v.style(ui.Style {
@@ -5254,11 +5263,12 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     // - In Workspace mode: combines ACTIVE + live activity/stream into a compact floating pill
                     //   so the workspace never shifts down! Hovering smoothly expands the live activity card upward;
                     //   clicking expands into Raw Chat.
-                    let is_dying = s.active_die_t > 0.001f32 && s.active_die_t < 1.0f32
-                    let has_live_act = !is_chat_viewport && (s.orch.is_running || !s.orch.live_activities.is_empty() || !s.orch.live_stream_text.trim().is_empty())
-                    let show_tray = !hide_trays && (s.orch.is_running || is_dying || has_live_act || !s.orch.message_queue.is_empty())
-                    // From the tray to the composer, with the gaps between them and the space beside them
-                    let lower = v.open_col("footer_lower", ui.Box { w: .Fill, h: .Hug, pad: footer_side, gap: FOOTER_GAP })
+                    let bar_shows = has_bar || is_dying
+                    // On a page without the live card, the bar can show it
+                    let has_live_act = bar_shows && !is_chat_viewport && s.orch.is_running
+                    let show_tray = !hide_trays && (bar_shows || has_queue)
+                    // From the tray to the composer. The tray brings its own space below, so that it can fold away completely.
+                    let lower = v.open_col("footer_lower", ui.Box { w: .Fill, h: .Hug, pad: footer_side })
                     if show_tray {
                         let die_fade = if is_dying {
                             let d = 1.0f32 - s.active_die_t
@@ -5266,9 +5276,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                         } else {
                             1.0f32
                         }
-                        let tray_bg = if is_dying && th.no_gore && s.orch.message_queue.is_empty() {
+                        let tray_bg = if is_dying && th.no_gore && !has_queue {
                             ui.Color.with_alpha(th.bg_overlay, 0.96f32 * die_fade)
-                        } else if is_dying && s.orch.message_queue.is_empty() {
+                        } else if is_dying && !has_queue {
                             ui.Color.with_alpha(
                                 ui.Color.over_srgb(th.bg_panel, th.accent_deep, 0.42f32 * die_fade),
                                 0.96f32 * die_fade,
@@ -5278,7 +5288,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                         } else {
                             th.bg_overlay
                         }
-                        let tray_border = if is_dying && s.orch.message_queue.is_empty() {
+                        let tray_border = if is_dying && !has_queue {
                             ui.Color.with_alpha(if th.no_gore { th.border } else { th.accent_bright }, 0.85f32 * die_fade)
                         } else if s.orch.is_running || s.activity_pill_hover {
                             th.border_accent
@@ -5303,67 +5313,87 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             pad: ui.Insets { top: 6.0, bottom: 6.0, left: 6.0, right: 6.0 }
                         })
                         let act_idx_open = s.orch.active_idx
-                        v.col("queue_tray", ui.Box { gap: 6.0, style: tray_st }) { mut v =>
-                            // Hover-expanded live activity & stream preview (smoothly unfolds upward, snug height, zero double border!)
-                            if has_live_act && (s.activity_pill_hover || s.activity_pill_t > 0.004f32) {
-                                let est_h = flesh_estimate_live_activity_height(s, pill_w - 16.0f32)
-                                flesh_anim_reveal(mut v, "act_pill_exp", s.activity_pill_t, s.activity_pill_hover, est_h + 10.0f32, true) { mut v, _e =>
-                                    if est_h >= 216.0f32 {
-                                        v.scroll("act_pill_sc", ui.Box { w: .Fill, h: .Fixed(220.0), gap: 4.0 }) { mut v =>
+                        // Alone, the bar folds away with the tray around it. Over queued messages it folds inside the tray.
+                        let alone = !has_queue
+                        let folding = has_bar && bar_e < 0.994f32
+                        let fold_st = v.style(ui.Style { clip_children: true })
+                        let still_st = v.style(ui.Style {})
+                        let tray_size = v.open_stack("tray_size", ui.Box { w: .Fill, h: .Hug })
+                        if alone { v.surface("size", BAR_SLOT, .Fill, .Fill) }
+                        let tray_fold = v.open_col("tray_fold", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            max_h: if alone && folding { std.f32.max(48.0f32 * bar_e, 1.0f32) } else { 0.0f32 }
+                            pad: ui.Insets { top: 0.0, bottom: FOOTER_GAP, left: 0.0, right: 0.0 }
+                            style: if alone && folding { fold_st } else { still_st }
+                        })
+                        v.col("queue_tray", ui.Box { style: tray_st }) { mut v =>
+                            if bar_shows {
+                                let bar_size = v.open_stack("bar_size", ui.Box { w: .Fill, h: .Hug })
+                                if !alone { v.surface("size", BAR_SLOT, .Fill, .Fill) }
+                                let bar_fold = v.open_col("bar_fold", ui.Box {
+                                    w: .Fill
+                                    h: .Hug
+                                    gap: 6.0
+                                    max_h: if !alone && folding { std.f32.max(41.0f32 * bar_e, 1.0f32) } else { 0.0f32 }
+                                    pad: ui.Insets { top: 0.0, bottom: if alone { 0.0f32 } else { 6.0f32 }, left: 0.0, right: 0.0 }
+                                    style: if !alone && folding { fold_st } else { still_st }
+                                })
+                                // Hover-expanded live activity & stream preview (smoothly unfolds upward, snug height, zero double border!)
+                                if has_live_act && (s.activity_pill_hover || s.activity_pill_t > 0.004f32) {
+                                    let est_h = flesh_estimate_live_activity_height(s, pill_w - 16.0f32)
+                                    flesh_anim_reveal(mut v, "act_pill_exp", s.activity_pill_t, s.activity_pill_hover, est_h + 10.0f32, true) { mut v, _e =>
+                                        if est_h >= 216.0f32 {
+                                            v.scroll("act_pill_sc", ui.Box { w: .Fill, h: .Fixed(220.0), gap: 4.0 }) { mut v =>
+                                                flesh_render_live_activity(mut v, th, s, "ws_pill_live", pill_w - 16.0f32, true)
+                                            }
+                                        } else {
                                             flesh_render_live_activity(mut v, th, s, "ws_pill_live", pill_w - 16.0f32, true)
                                         }
-                                    } else {
-                                        flesh_render_live_activity(mut v, th, s, "ws_pill_live", pill_w - 16.0f32, true)
+                                        v.rect("act_pill_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
                                     }
-                                    v.rect("act_pill_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
                                 }
-                            }
-                            if s.orch.is_running || has_live_act {
-                                let ar_clip_st = v.style(ui.Style { clip_children: true })
-                                let ar_row_st = v.style(ui.Style {
-                                    bg: .None
-                                    hover_bg: if !is_chat_viewport { .Some(ui.Color.with_alpha(th.fg_primary, 0.05f32)) } else { .None }
-                                    pressed_bg: if !is_chat_viewport { .Some(ui.Color.with_alpha(th.fg_primary, 0.09f32)) } else { .None }
-                                    radius: 7.0
-                                    pad: ui.Insets { top: 0.0, bottom: 0.0, left: 4.0, right: 0.0 }
-                                })
-                                let (_p_icon, p_sum) = flesh_activity_pill_summary(s)
-                                let raw_ap = if !p_sum.is_empty() {
-                                    p_sum
-                                } else if !s.orch.active_prompt.is_empty() {
-                                    s.orch.active_prompt.clone()
+                                if is_dying && (match subject { .None => true, _ => false }) {
+                                    flesh_dying_active_bar(mut v, th, "dying_run", s.dying_prompt.clone(), s.active_die_t)
                                 } else {
-                                    "Running turn..."
-                                }
-                                let one_line_ap = cut_line_text(raw_ap)
-                                v.row("active_run_row", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, justify: .SpaceBetween, gap: 10.0, style: ar_row_st }) { mut v =>
-                                    if !is_chat_viewport {
-                                        v.on_click(Msg.ProjectOpenRawChat(act_idx_open))
-                                    }
-                                    v.row("ar_l", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 8.0, style: ar_clip_st }) { mut v =>
-                                        if s.orch.is_running {
-                                            flesh_status_mark(mut v, th, "ar_mark", open_thread_mark(s), marks_move)
-                                        } else {
-                                            flesh_badge(mut v, th, "ar_b_done", "STREAM", "muted")
-                                        }
-                                        v.text("ar_txt", one_line_ap, body_st)
-                                    }
-                                    v.row("ar_r", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+                                    let ar_clip_st = v.style(ui.Style { clip_children: true })
+                                    let ar_row_st = v.style(ui.Style {
+                                        bg: .None
+                                        hover_bg: if !is_chat_viewport { .Some(ui.Color.with_alpha(th.fg_primary, 0.05f32)) } else { .None }
+                                        pressed_bg: if !is_chat_viewport { .Some(ui.Color.with_alpha(th.fg_primary, 0.09f32)) } else { .None }
+                                        radius: 7.0
+                                        pad: ui.Insets { top: 0.0, bottom: 0.0, left: 4.0, right: 0.0 }
+                                    })
+                                    // While it folds away its run may be over, or on screen
+                                    let now_txt = bar_text(s, subject)
+                                    let bar_txt = if now_txt.is_empty() { s.bar_last.clone() } else { now_txt }
+                                    v.row("active_run_row", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, justify: .SpaceBetween, gap: 10.0, style: ar_row_st }) { mut v =>
                                         if !is_chat_viewport {
-                                            v.text("ar_hint", if s.activity_pill_hover { "Click for chat" } else { "Hover" }, muted_st)
+                                            v.on_click(Msg.ProjectOpenRawChat(act_idx_open))
                                         }
-                                        if s.orch.is_running {
-                                            flesh_icon_button(mut v, th, "stop_btn", "stop", "Stop active run", false, "danger", 28.0, Msg.CancelActiveRun)
+                                        v.row("ar_l", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 8.0, style: ar_clip_st }) { mut v =>
+                                            let ar_mark = match subject { .Agent(_) => StatusMark.Running, _ => open_thread_mark(s) }
+                                            flesh_status_mark(mut v, th, "ar_mark", ar_mark, marks_move)
+                                            v.text("ar_txt", bar_txt, body_st)
+                                        }
+                                        v.row("ar_r", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+                                            if !is_chat_viewport {
+                                                v.text("ar_hint", if s.activity_pill_hover { "Click for chat" } else { "Hover" }, muted_st)
+                                            }
+                                            match subject {
+                                                .Main => flesh_icon_button(mut v, th, "stop_btn", "stop", "Stop active run", false, "danger", 28.0, Msg.CancelActiveRun)
+                                                .Agent(ag) => flesh_icon_button(mut v, th, "stop_btn", "stop", "Stop @${ag.handle}", false, "danger", 28.0, Msg.SubagentCancel(ag.id.clone()))
+                                                .None => {}
+                                            }
                                         }
                                     }
                                 }
-                            } else if is_dying {
-                                flesh_dying_active_bar(mut v, th, "dying_run", s.dying_prompt.clone(), s.active_die_t)
+                                if !alone { flesh_divider(mut v, th, "q_div") }
+                                v.end(move bar_fold)
+                                v.end(move bar_size)
                             }
-                            if !s.orch.message_queue.is_empty() {
-                                if s.orch.is_running || is_dying {
-                                    flesh_divider(mut v, th, "q_div")
-                                }
+                            if has_queue {
+                                let queue_box = v.open_col("queue_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0 })
                                 v.row("q_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                                     let q_title = if s.orch.queue_paused {
                                         "QUEUED (${s.orch.message_queue.len()}) · PAUSED"
@@ -5467,8 +5497,11 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                     })
                                 }
                                 v.end(move q_rows)
+                                v.end(move queue_box)
                             }
                         }
+                        v.end(move tray_fold)
+                        v.end(move tray_size)
                         // Block pointer hover/click pass-through to scrolled canvas behind queue_tray while keeping hover expansion
                         let pill_hov_now = s.activity_pill_hover
                         let can_pill_hov = has_live_act && !is_mobile
@@ -5494,6 +5527,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                         })
                     }
 
+                    let rest = v.open_col("footer_rest", ui.Box { w: .Fill, h: .Hug, gap: FOOTER_GAP })
                     // Singular unified atomic dialog (Harness + Model + Effort + Permission) — smooth animated rise/collapse
                     if s.show_model_picker || s.model_picker_t > 0.006f32 {
                         let mp_t = if s.show_model_picker && s.model_picker_t < 0.04f32 { 0.04f32 } else { s.model_picker_t }
@@ -5860,6 +5894,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             _ => ui.Reply.Take
                         }
                     })
+                    v.end(move rest)
                     v.end(move lower)
                     if show_tray {
                         let wheel_chat = chat_wheel_active(s)
@@ -7664,8 +7699,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             }
         }
         Msg.CancelActiveRun => {
-            s.dying_prompt = if s.orch.active_prompt.is_empty() { "Active turn" } else { s.orch.active_prompt.clone() }
-            s.active_die_t = 0.001f32
+            bar_dies(mut s, s.orch.active_prompt.clone())
             trigger_blood_swell(mut s, 1.45f32, -0.35f32)
             let _ = flesh.agents.orchestrator_cancel_active(mut s.orch)
             s.orch.is_running = false
