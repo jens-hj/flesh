@@ -89,6 +89,17 @@ screens.push(['a quote while editing a queued message, 1300 px', 1300, 860, p =>
 for (const [what, button] of [['a quote', 'Remove citation'], ['a file', 'Remove attachment'], ['an image', 'Remove attachment'], ['two files', 'Clear (2)'], ['an image and a file', 'Clear (2)']]) {
   screens.push([`${what} in the composer, pointer on "${button}"`, 1300, 860, p => { for (const item of waiting[what]) p.send(...item); p.hover(button) }])
 }
+for (const width of [400, 1300]) {
+  screens.push(['Feedback project settings ' + width, width, 860, p => {
+    p.send('flesh_radial_commit', 'glob_proj_cfg')
+    const visible = () => p.draw().runs.some(r => r.text.startsWith('Let agents work'))
+    if (visible()) throw Error('Feedback setting visible before access check')
+    for (const [allowed, project_id, expected] of [[true, '', false], [true, 'other', false], [false, 'alpha', false], [true, 'alpha', true]]) {
+      p.send('flesh_apply_feedback_access', { allowed, project_id, on: false })
+      if (visible() !== expected) throw Error('Wrong feedback setting visibility for ' + project_id)
+    }
+  }])
+}
 // Every state of a thread and an agent. No word is drawn, so the rows have to say it.
 const at = { created_at: 1, last_activity_at: 1 }
 const thread = (id, title, status, more) => ({ id, project_id: 'alpha', title, status, ...at, ...more })
