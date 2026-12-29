@@ -1309,6 +1309,7 @@ export async function start(opts = {}) {
       lastFrame = frame
       frame.pointerFocus = lastInputWasPointer
       overlayHitRects = collectOverlayHitRects(frame)
+      statusMarks?.follow(frame)
       paint(frame)
       sync(frame, type === ev.down)
       syncEmbedsAndFleet(frame)
@@ -1566,6 +1567,7 @@ export async function start(opts = {}) {
       })
     }
     bloodFluid = createBloodFluid(el('blood-fluid'))
+    if (statusMarks) bloodFluid?.setLeaks?.(statusMarks.leaks)
     if (typeof window !== 'undefined') window.__fleshBlood = bloodFluid
     radialOverlay = createRadialOverlay(surface, () => uiScale)
     tooltip = createTooltip(surface)
@@ -2190,27 +2192,25 @@ export async function start(opts = {}) {
       // Forward Enter (steer default), Ctrl/Cmd+Enter (queue), and autocomplete nav keys from focused text inputs.
       if (!e.defaultPrevented && !e.isComposing && !e.altKey && !e.shiftKey
           && isTextTarget(e.target) && inSurface(e.target)) {
-        if (e.key === 'Enter') {
+        const br = window.__fleshWasm
+        const nav = e.key === 'ArrowUp' ? 1 : e.key === 'ArrowDown' ? 2
+          : e.key === 'Tab' || e.key === 'Enter' ? 3 : 0
+        // The real textarea owns focus. Dispatch directly, before Enter can steer.
+        if (nav && noMod && !e.target.isComposing?.() && br?.exports.flesh_completion_key &&
+            (e.target === mdPrompt?.textarea || e.target.placeholder?.startsWith('Jump to thread')) &&
+            br.exports.flesh_has_autocomplete(br.handle)) {
           e.preventDefault()
-          if (!e.repeat) {
-            const mods = modifiers.held ? 1 : 0
-            send(ev.key, mods, 13)
+          if (!e.repeat || nav !== 3) {
+            br.exports.flesh_completion_key(br.handle, nav)
+            send(EV.tick, 0, 0, 0)
+            window.__fleshOnStep?.()
           }
           return
         }
-        if (noMod && (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'Tab' || e.key === 'Escape')) {
-          const br = typeof window !== 'undefined' ? window.__fleshWasm : null
-          const acOpen = br && typeof br.exports?.flesh_has_autocomplete === 'function'
-            && (br.exports.flesh_has_autocomplete(br.handle) >>> 0) === 1
-          if (acOpen) {
-            e.preventDefault()
-            const code = e.key === 'ArrowUp' ? 0xF700
-              : e.key === 'ArrowDown' ? 0xF701
-              : e.key === 'Tab' ? 9
-              : 27
-            send(ev.key, 0, code)
-            return
-          }
+        if (e.key === 'Enter') {
+          e.preventDefault()
+          if (!e.repeat) send(ev.key, modifiers.held ? 1 : 0, 13)
+          return
         }
       }
       if (e.defaultPrevented || !noMod || e.isComposing) return

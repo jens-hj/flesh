@@ -232,6 +232,21 @@ test "orchestrator supports steer (default) vs queue (ctrl+enter), promote, remo
     }
 }
 
+test "leading inline tags and whitespace agree for suggestions and command dispatch" {
+    let prof = flesh.project.sample_profile("flesh", ".", flesh.project.Kind.Blood)
+    let store = flesh.project.synthesize_workspace_store(prof, "Claude Code", "Ready", [])
+    for prefix in ["", "  ", "\n", "[IMG #1] ", "[QTE #2] [FILE #12]\n"] {
+        let items = compute_autocomplete("${prefix}/", AgentKind.Claude, [], store, true)
+        assert items[0].insert_text == "${prefix}/model "
+        assert parse_prompt_directive("${prefix}/goal ship") == PromptDirective.Goal { arg: "ship" }
+        assert compute_autocomplete("${prefix}/model ", AgentKind.Claude, [], store, true)[0].insert_text.starts_with("${prefix}/model ")
+    }
+    for text in ["and/or", "today /", "1/2", "[IMG #bad] /", "[QTE #1] prose /"] {
+        assert compute_autocomplete(text, AgentKind.Claude, [], store, true).is_empty()
+        assert parse_prompt_directive(text) is PromptDirective.Plain { .. }
+    }
+}
+
 test "compute_autocomplete suggests skills, slash commands, models, agents, and @ui refs" {
     let prof = flesh.project.sample_profile("flesh", ".", flesh.project.Kind.Blood)
     let store = flesh.project.synthesize_workspace_store(prof, "Claude Code", "Ready", [])
@@ -524,7 +539,7 @@ test "the sidebar groups agents by the thread that started them and counts neste
     assert thread_agent_ids(agents, "/other", "main/p", threads, true).is_empty()
     assert agent_child_ids(agents, "a") == ["b"]
     assert project_agent_ids(agents, "/p").len() == 4
-    assert agent_tree_counts(agents, main) == (4u64, 1u64)
+    assert work_below(agents, [], main) == WorkBelow { working: 1u64 }
 }
 
 test "the sidebar leaves out archived agents but keeps what they started" {
@@ -539,7 +554,7 @@ test "the sidebar leaves out archived agents but keeps what they started" {
     assert shown.map { x => x.id.clone() } == ["c", "d", "e"]
     let roots = thread_agent_ids(shown, "/p", "main/p", ["main/p"], true)
     assert roots == ["c", "e"]
-    assert agent_tree_counts(shown, roots) == (3u64, 1u64)
+    assert work_below(shown, [], roots) == WorkBelow { working: 1u64 }
     assert sidebar_agents(agents, true).len() == 5
     let shut = agent_tree_rows(shown, roots, [])
     assert shut.len() == 2 && shut[0].kids == 1 && !shut[0].last && shut[1].last
@@ -873,6 +888,23 @@ test "chat history and native session continuity carry full context across turns
         let _ = orchestrator_submit_message(mut o, PromptReq { prompt: "/clear" })
         assert o.chat_history.is_empty()
         assert o.harness_sessions.is_empty()
+    }
+}
+
+test "tagged goal keeps the references on its first round" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/repo"], "/home/tester")
+        let out = orchestrator_submit_message(mut o, PromptReq {
+            prompt: "[IMG #1] [QTE #1] /goal ship"
+            attachments: [AttachmentRef { id: "img", name: "test.png", is_image: true }]
+            citations: [test_quote("QTE #1", "sample")]
+        })
+        assert out.wake_worker
+        let .Some(g) = orchestrator_active_goal(o) else { assert false }
+        assert g.text == "ship"
+        assert o.message_queue[0].prompt.contains("[IMG #1] [QTE #1] ship")
+        assert o.message_queue[0].attachments.len() == 1
+        assert o.message_queue[0].citations.len() == 1
     }
 }
 
@@ -3141,4 +3173,136 @@ test "a live command runs only after a start with full access, per project" {
         assert orchestrator_live_start(mut o, "one", specs[0], false).is_ok()
         assert !live_command_started(o, "one", "df -h")
     }
+}
+
+fn open_question(id: str, by: str, thread: str = "") -> UserPromptItem {
+    UserPromptItem { id: id.clone(), kind: "question", title: "?", agent_id: by.clone(), thread_id: thread.clone(), project_id: "p" }
+}
+
+fn waiting_message(id: u64, project: str = "p") -> QueuedMessage { QueuedMessage { id, prompt: "next", agent: "claude", model: "", project_id: project.clone() } }
+
+test "an agent's state follows from its queue, its run and its questions" {
+    let a = tree_agent("a", "", "main/p", "idle")
+    assert agent_state([], a) == "idle"
+    a.message_queue = [AgentMessage { id: 1, body: "go" }]
+    assert agent_state([], a) == "queued"
+    assert queued_text([a.clone()], a) == "About to start"
+    // The turn that a message interrupted is still ending
+    a.worker_busy = true
+    assert agent_state([], a) == "running"
+    a.worker_busy = false
+    a.status = "archived"
+    assert agent_state([], a) == "queued"
+    a.status = "running"
+    assert agent_state([], a) == "running"
+    assert agent_state([open_question("q", "a")], a) == "waiting"
+    let answered = open_question("q", "a")
+    answered.status = "answered"
+    assert agent_state([answered.clone()], a) == "running"
+    // Another machine says itself what its agent does
+    let far = tree_agent("f", "", "main/p", "queued")
+    far.environment_id = "m2"
+    assert agent_state([], far) == "queued"
+    far.status = "running"
+    far.message_queue = [AgentMessage { id: 1, body: "go" }]
+    assert agent_state([], far) == "running"
+}
+
+test "an agent in the queue waits only while four others work" {
+    let agents: Vec<AgentNode> = []
+    for i in 0u64..4u64 { agents.push(tree_agent("r$i", "", "main/p", "running")) }
+    let q = tree_agent("q", "", "main/p", "idle")
+    q.message_queue = [AgentMessage { id: 1, body: "go" }]
+    agents.push(q.clone())
+    assert queued_text(agents, q) == "Starts when an agent is done"
+    agents[0].environment_id = "m2"
+    assert queued_text(agents, q) == "About to start"
+    q.worktree_pending = true
+    assert queued_text(agents, q) == "Setting up its worktree"
+}
+
+test "the start of a turn stays known while its agent finishes up, and a new turn starts anew" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new(["/proj-a"])
+        let a = tree_agent("a", "", "main/p", "running")
+        a.started_unix = 1000u64
+        o.subagents = [a.clone()]
+        show_agent_reply(mut o, "a", ["Done"])
+        assert o.subagents[0].finishing && o.subagents[0].started_unix == 1000u64
+        o.subagents[0].status = "idle"
+        o.subagents[0].message_queue = [AgentMessage { id: 1, body: "go" }]
+        assert orchestrator_begin_next_subagent_job(mut o, "").is_some()
+        assert o.subagents[0].status == "running" && o.subagents[0].started_unix == 0u64
+    }
+}
+
+test "work below counts every level once, finished parents and other machines too" {
+    let agents: Vec<AgentNode> = [
+        tree_agent("a", "", "main/p", "archived"),
+        tree_agent("b", "a", "a", "running"),
+        tree_agent("c", "b", "b", "running"),
+        tree_agent("d", "a", "a", "idle"),
+        tree_agent("e", "", "main/p", "failed"),
+        tree_agent("f", "", "th-1", "archived"),
+        tree_agent("g", "", "th-1", "running"),
+    ]
+    agents[3].message_queue = [AgentMessage { id: 1, body: "go" }]
+    agents[5].environment_id = "m2"
+    agents[5].below = WorkBelow { working: 2u64, asking: 1u64 }
+    let q: Vec<UserPromptItem> = [open_question("q", "g")]
+    assert work_below(agents, [], ["a", "e"]) == WorkBelow { working: 2u64, queued: 1u64 }
+    assert work_below(agents, [], ["a", "a", "b"]) == WorkBelow { working: 2u64, queued: 1u64 }
+    assert work_below(agents, q, ["f", "g"]) == WorkBelow { working: 2u64, asking: 2u64 }
+    assert work_below_agent(agents, [], "b") == WorkBelow { working: 1u64 }
+    assert work_below_agent(agents, [], "c") == WorkBelow {}
+    assert work_below_agent(agents, [], "f") == WorkBelow { working: 2u64, asking: 1u64 }
+    assert work_in_project(agents, q, "/p") == WorkBelow { working: 4u64, queued: 1u64, asking: 2u64 }
+    assert work_in_project(agents, q, "/other") == WorkBelow {}
+    assert busy_agents(agents, q, ["a", "e", "f", "g"]) == ["b", "c", "d", "f", "g"]
+    // Two agents that name each other as parent end nowhere
+    let ring: Vec<AgentNode> = [tree_agent("x", "y", "", "running"), tree_agent("y", "x", "", "running")]
+    assert work_below(ring, [], ["x"]) == WorkBelow { working: 2u64 }
+}
+
+test "the text about work below names each kind once" {
+    assert work_text(WorkBelow {}) == ""
+    assert work_text(WorkBelow { working: 1u64 }) == "1 agent working"
+    assert work_text(WorkBelow { working: 4u64, queued: 2u64 }) == "4 agents working, 2 queued"
+    assert work_text(WorkBelow { asking: 1u64 }) == "1 agent waits for you"
+    assert work_text(WorkBelow { working: 1u64, asking: 2u64 }) == "1 agent working, 2 wait for you"
+    assert work_text(WorkBelow { queued: 2u64 }) == "2 agents queued"
+}
+
+test "a main chat waits only for the chat of another project, or while it is stopped" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new(["/proj-a"])
+        let here = orchestrator_active_profile(o).id
+        assert main_queue_state(o, here) == ""
+        o.is_running = false
+        o.message_queue = [waiting_message(1u64, here)]
+        assert main_queue_state(o, here) == ""
+        assert main_queue_state(o, "elsewhere") == ""
+        o.queue_paused = true
+        assert main_queue_state(o, here) == "paused"
+        o.queue_paused = false
+        o.is_running = true
+        o.active_job_project_id = here.clone()
+        assert main_queue_state(o, here) == ""
+        o.active_job_project_id = "elsewhere"
+        assert main_queue_state(o, here) == "queued"
+        // A page knows only the name of the project it waits for
+        o.active_job_project_id = ""
+        o.waits_for = "Elsewhere"
+        assert main_queue_state(o, here) == "queued"
+    }
+}
+
+test "machines without the queue of an agent still hear that it is queued" {
+    let a = tree_agent("a", "", "main/p", "idle")
+    a.message_queue = [AgentMessage { id: 1, body: "secret" }]
+    redact_agent(mut a)
+    assert a.message_queue.is_empty() && agent_state([], a) == "queued"
+    let b = tree_agent("b", "", "main/p", "idle")
+    redact_agent(mut b)
+    assert agent_state([], b) == "idle"
 }

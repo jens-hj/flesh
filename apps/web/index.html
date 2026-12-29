@@ -1059,10 +1059,14 @@
       lastMeshPollMs = 0;
       schedulePoll(0);
     }
+    // The page draws times in the user's time zone, counts down to scheduled messages and says how long agents work
+    function tellClock() { pushJsonToWasm('flesh_set_clock', JSON.stringify({ now: Math.floor(Date.now() / 1000), offset_min: -new Date().getTimezoneOffset() })); }
     let settingsHeldInSse = false;
     function applyWorkspaceSnapshotText(text) {
       // Before WASM is up nothing can take the snapshot, so do not record it as applied
       if (text === lastWorkspaceSnapText || !window.__fleshWasm) return;
+      // First the time, or a page that just opened knows none for its first 20 seconds
+      tellClock();
       // 2: WASM kept its own settings because an edit is still being saved, so this text must stay
       // eligible for a full apply later
       const settingsHeld = pushJsonToWasm('flesh_apply_snapshot', text) === 2;
@@ -1232,7 +1236,7 @@
               model_id: ag.model || '',
               model_label: '',
               effort: ag.effort || '',
-              status: ag.status === 'running' ? 'running' : 'idle',
+              status: ag.status === 'running' ? 'running' : ag.message_queue?.length ? 'queued' : 'idle',
               title: ag.title || `@${ag.handle}`,
               project_id: ws.project_id || '',
               project_name: ws.project_name || '',
@@ -1416,11 +1420,16 @@
         // Mid-turn, a full snapshot could wipe newer streamed text
         if (full || !snap.is_running) applyWorkspaceSnapshotText(JSON.stringify(snap));
         else {
-          const { queue, queue_paused, is_running, finishing, subagents, turn_id, waits_for, active_prompt, live_stream_text, live_activities, active_phase, is_thinking } = snap;
-          pushJsonToWasm('flesh_apply_queue', JSON.stringify({ queue, queue_paused, is_running, finishing, subagents, turn_id, waits_for, active_prompt, live_stream_text, live_activities, active_phase, is_thinking, logs: chatLog(snap) }));
+          const { queue, queue_paused, is_running, finishing, builds, subagents, turn_id, waits_for, active_prompt, live_stream_text, live_activities, active_phase, is_thinking } = snap;
+          pushJsonToWasm('flesh_apply_queue', JSON.stringify({ queue, queue_paused, is_running, finishing, builds, subagents, turn_id, waits_for, active_prompt, live_stream_text, live_activities, active_phase, is_thinking, logs: chatLog(snap) }));
         }
       },
     });
+
+    // Only one tab owns the alert stream. Each tab can be looking at a different build.
+    const buildNews = typeof BroadcastChannel === 'function' ? new BroadcastChannel('flesh-builds') : null;
+    const refreshBuilds = () => { if (!remotePeerActive) refreshThreadState(); };
+    if (buildNews) buildNews.onmessage = refreshBuilds;
 
     const turnWatch = createTurnWatch({
       running: () => {
@@ -1432,8 +1441,7 @@
     setInterval(() => {
       if (!document.hidden && !pageSuspended && !sseFallback && !remotePeerActive) turnWatch.check();
     }, 5000);
-    // The page draws times in the user's time zone and counts down to scheduled messages
-    const tellClock = () => pushJsonToWasm('flesh_set_clock', JSON.stringify({ now: Math.floor(Date.now() / 1000), offset_min: -new Date().getTimezoneOffset() }));
+    // Times in the page go on between two states
     setInterval(() => { if (!document.hidden && !pageSuspended) tellClock(); }, 20000);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) tellClock(); });
 
@@ -1605,12 +1613,13 @@
       alertStream = createEventStream({
         apiFetch,
         keepHidden: true,
-        topics: ['notify', 'prompt_event', 'thread_update', 'draft_update', 'components'],
+        topics: ['notify', 'prompt_event', 'thread_update', 'draft_update', 'build_update', 'components'],
         onSnapshot: boot => {
           if (boot?.snapshot) alertTracker.seed(boot.snapshot);
         },
         onEvent: ev => {
           if (ev.type === 'components' && !remotePeerActive) refreshComponents();
+          if (ev.type === 'build_update') { buildNews?.postMessage(null); refreshBuilds(); return; }
           if (ev.type === 'draft_update') {
             const news = { thread: ev.thread_id, d: ev.d };
             draftNews?.postMessage(news);
@@ -2284,7 +2293,7 @@
         const res = await apiFetch('/api/attachments/upload', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name, mime, data_b64 }),
+          body: JSON.stringify({ name, mime, data_b64, draft: true }),
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         pushJsonToWasm('flesh_add_attachment', JSON.stringify({ ...await res.json(), chat }));

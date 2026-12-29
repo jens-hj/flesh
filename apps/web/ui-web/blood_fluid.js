@@ -83,6 +83,29 @@ void main() {
 }
 `
 
+// All running marks in one pass each for the velocity and the dye, so that many cost the same as one
+const MAX_LEAKS = 24
+const LEAK_FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 outColor;
+uniform sampler2D uTarget;
+uniform vec3 uDrops[${MAX_LEAKS}]; // where, and how much
+uniform int uCount;
+uniform vec2 uValue;
+uniform float uRadius;
+uniform float uAspect;
+void main() {
+  float sum = 0.0;
+  for (int i = 0; i < uCount; i++) {
+    vec2 d = vUv - uDrops[i].xy;
+    d.x *= uAspect;
+    sum += uDrops[i].z * exp(-dot(d, d) / uRadius);
+  }
+  outColor = vec4(texture(uTarget, vUv).xy + uValue * sum, 0.0, 1.0);
+}
+`
+
 const AMBIENT_CURL_FRAG = `#version 300 es
 precision highp float;
 in vec2 vUv;
@@ -604,6 +627,7 @@ function createCanvas2dFallback(canvas) {
     setConfig,
     setTheme,
     setExtraEmitters() {},
+    setLeaks() {},
     swellNorm(nx, ny, opts) { swell(nx * window.innerWidth, ny * window.innerHeight, opts) },
     destroy() {
       destroyed = true
@@ -611,6 +635,17 @@ function createCanvas2dFallback(canvas) {
       window.removeEventListener('resize', resize)
     },
   }
+}
+
+const LEAK_SIZE = 3 // points
+const LEAK_DYE = 2.5 // a second, in the middle
+const LEAK_DYE_LIGHT = 0.7 // on paper the same amount looks far stronger
+const LEAK_FALL = 0.1
+/** How strongly each of `n` marks leaks. Four leak twice as much as one, any number never four times. */
+export function leakShare(n, seepPct) {
+  if (!n || !(seepPct > 0)) return 0
+  const all = 3.3 * n / (n + 3), level = Math.min(1, seepPct / 5) * (0.82 + seepPct / 100 * 1.8) / 0.91
+  return all / n * level
 }
 
 export function createBloodFluid(canvas) {
@@ -656,6 +691,7 @@ export function createBloodFluid(canvas) {
     programs = {
       splatVel: linkProgram(gl, vs, SPLAT_VEL_FRAG),
       splatDye: linkProgram(gl, vs, SPLAT_DYE_FRAG),
+      leak: linkProgram(gl, vs, LEAK_FRAG),
       ambient: linkProgram(gl, vs, AMBIENT_CURL_FRAG),
       curl: linkProgram(gl, vs, CURL_FRAG),
       vorticity: linkProgram(gl, vs, VORTICITY_FRAG),
@@ -847,6 +883,29 @@ export function createBloodFluid(canvas) {
     extraEmitters = Array.isArray(list) && !theme.noGore ? list : []
   }
 
+  let readLeaks = null
+  const drops = new Float32Array(MAX_LEAKS * 3)
+  /** The blood that runs out of the quills of running marks: a little, in time with them, and drifting down. */
+  function addLeaks(dt) {
+    const list = seepPct > 0 && readLeaks ? readLeaks() : []
+    const n = Math.min(list.length, MAX_LEAKS), each = leakShare(n, seepPct)
+    if (!n) return
+    for (let i = 0; i < n; i++) drops.set([list[i].x / viewW, 1 - list[i].y / viewH, list[i].amount * each], i * 3)
+    const p = programs.leak, sigma = Math.max(LEAK_SIZE * list[0].size / viewH, 1.4 / dye.h), red = (theme.light ? LEAK_DYE_LIGHT : LEAK_DYE) * dt
+    gl.useProgram(p.program)
+    gl.uniform1i(p.uniforms.uTarget, 0)
+    gl.uniform3fv(p.uniforms['uDrops[0]'], drops)
+    gl.uniform1i(p.uniforms.uCount, n)
+    gl.uniform1f(p.uniforms.uAspect, viewW / viewH)
+    for (const [target, value, wide] of [[velocity, [0, -LEAK_FALL * dt], 2], [dye, [red, red * 0.7], 1]]) {
+      bindTex(0, target.read.tex)
+      gl.uniform2f(p.uniforms.uValue, ...value)
+      gl.uniform1f(p.uniforms.uRadius, 2 * (sigma * wide) ** 2)
+      blit(target.write)
+      target.swap()
+    }
+  }
+
   function stepSim(dt) {
     simTime += dt
 
@@ -879,6 +938,9 @@ export function createBloodFluid(canvas) {
       const expand = (0.028 + 0.026 * s) * dt
       applySplat(eu, ev, 0.0, -0.007 * s * dt, swirl, amt, rad, wobble * 0.5, expand)
     }
+
+    // 0c. What runs out of the marks of running threads and agents
+    addLeaks(dt)
 
     // 1. Continuous thick liquid upwelling emitters (billows organically from click point!)
     for (let i = emitters.length - 1; i >= 0; i--) {
@@ -1120,6 +1182,7 @@ export function createBloodFluid(canvas) {
     setConfig,
     setTheme,
     setExtraEmitters,
+    setLeaks(read) { readLeaks = read },
     swellNorm(nx, ny, opts) { swell(nx * viewW, ny * viewH, opts) },
     destroy() {
       destroyed = true

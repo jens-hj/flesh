@@ -35,6 +35,12 @@ struct TaskWire {
     summary: str = ""
     command: str = ""
     details: str = ""
+    /// What the agents it started there are doing
+    below: flesh.agents.WorkBelow = flesh.agents.WorkBelow {}
+    files: Vec<TransferFile> = []
+    citations: Vec<flesh.agents.CitationRef> = []
+    /// Who wrote a message, for the chat on the sending machine
+    sender: str = ""
 }
 
 fn task_event_status(prev: i64,next: i64) -> u16 {
@@ -45,7 +51,8 @@ fn task_snapshot(o: flesh.agents.Orchestrator,row: RemoteTask) -> Option<TaskWir
     let i = flesh.agents.find_agent_idx(o.subagents,row.agent) ?? return .None
     let n = o.subagents[i]
     let w = TaskWire { task_id: row.id.clone(),status: n.status.clone(),summary: n.result_summary.clone(),details: flesh.agents.truncate_str_safe(n.result_details,131072) }
-    if !n.message_queue.is_empty() { w.status = "queued" }
+    if n.status!="running" && !n.message_queue.is_empty() { w.status = "queued" }
+    w.below = flesh.agents.work_below_agent(o.subagents,o.user_prompts,n.id)
     for p in o.user_prompts {
         if p.agent_id==n.id && p.status=="pending" && p.kind=="approval" && p.source!="mcp_update" {
             w.status = "waiting"
@@ -71,7 +78,9 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         return DbReply { json: "{\"tasks\":${std.json.encode(rows)}}" }
     }
     if op=="remote_poll" {
-        let rows = sql"SELECT * FROM remote_tasks WHERE direction='in' AND state NOT IN ('failed','settled','archived','canceled')".query_as<RemoteTask>()?
+        // An agent can be done, or fail, before those it started. The other machine hears about them until they are done too.
+        let none = "\"below\":${std.json.encode(flesh.agents.WorkBelow {})}"
+        let rows = sql"SELECT * FROM remote_tasks WHERE direction='in' AND (state NOT IN ('failed','settled','archived','canceled') OR state!='canceled' AND instr(detail,'\"below\":')>0 AND instr(detail,$none)=0)".query_as<RemoteTask>()?
         for row in rows {
             let w = std.sync.Shared.with_mutex(state,{ o => task_snapshot(o,row) }) ?? continue
             let detail = std.json.encode(w)
@@ -97,8 +106,13 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         let project = if proxy { w.project_id.clone() } else { w.remote_project_id.clone() }
         let .Some(p) = flesh.store.Project.find(project)? else { return db_error(404,"unknown project") }
         if p.archived_at.is_some() || w.task.is_empty() || w.task.len()>262144 { return db_error(400,"invalid project or task") }
+        let files: Vec<flesh.agents.AttachmentRef> = w.files.map { f => f.attachment.clone() }
+        if !proxy {
+            files = match store_task_files(w.files,state) { .Ok(list) => list
+                .Err(reason) => return db_error(400,reason) }
+        }
         let result = std.sync.Shared.with_mutex(state,{ mut o =>
-            let spawn = flesh.agents.SpawnAgentReq { task: w.task.clone(),project: project.clone(),name: w.name.clone(),
+            let spawn = flesh.agents.SpawnAgentReq { attachments: files.clone(),task: w.task.clone(),project: project.clone(),name: w.name.clone(),
                 harness: if proxy { "" } else { w.harness.clone() },model: w.model.clone(),effort: w.effort.clone(),
                 permission_mode: w.permission_mode.clone(),parent_id: if proxy { c.run.clone() } else { "" } }
             let .Ok(node) = flesh.agents.orchestrator_spawn_for_provider(mut o,spawn,"",c.thread) else { return "" }
@@ -146,6 +160,7 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
             return DbReply {}
         }
         enqueue(id,CONTROL_PATH,std.json.encode(w),now)?
+        if w.action=="message" { std.sync.Shared.with_mutex(state,{ mut o => log_sent(mut o,row.agent,w) }) }
         return DbReply {}
     }
     if row.peer!=c.scope_id { return db_error(403,"task owner mismatch") }
@@ -159,11 +174,16 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         let _ = sql"UPDATE remote_tasks SET seq=${w.seq},state=${w.status},detail=${w.summary},updated=$now WHERE id=$id".exec()?
         std.sync.Shared.with_mutex(state,{ mut o =>
             if flesh.agents.find_agent_idx(o.subagents,row.agent) is .Some(i) {
+                if w.status!="running" { o.subagents[i].started_unix = 0 } else if o.subagents[i].started_unix==0 { o.subagents[i].started_unix = (now/1000).to_u64() }
+                o.subagents[i].below = w.below
                 if w.status=="archived" && row.state!="archived" {
                     let _ = flesh.agents.orchestrator_return_result(mut o,flesh.agents.ReturnResultReq {
                         agent_id: row.agent.clone(),summary: w.summary.clone(),details: w.details.clone() })
                 } else if w.status=="failed" && row.state!="failed" {
                     flesh.agents.orchestrator_fail_remote_agent(mut o,row.agent,if w.summary.is_empty() { "Failed on ${row.peer}" } else { w.summary.clone() })
+                    // Those it started there go on
+                    o.subagents[i].below = w.below
+                    flesh.agents.save_agents_disk(o.home_dir,o.subagents)
                 } else {
                     o.subagents[i].status = w.status.clone()
                     o.subagents[i].result_summary = w.summary.clone()
@@ -180,10 +200,12 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         if w.action=="status" { return DbReply { json: std.json.encode(row) } }
         let receipt = "control/$id/${w.control_id}"
         if !w.control_id.is_empty() && sql"SELECT value FROM kv WHERE key=$receipt".scalar_opt<str>()?.is_some() { return DbReply {} }
+        let files = match store_task_files(w.files,state) { .Ok(list) => list
+            .Err(reason) => return db_error(400,reason) }
         let ok = std.sync.Shared.with_mutex(state,{ mut o =>
             if w.action=="cancel" { return flesh.agents.orchestrator_cancel_subagent(mut o,row.agent).is_ok() }
-            if w.action=="message" && !w.message.is_empty() {
-                return flesh.agents.orchestrator_message_agent(mut o,flesh.agents.MessageAgentReq { target: row.agent.clone(),message: w.message.clone(),mode: "queue" }).is_ok()
+            if w.action=="message" && (!w.message.is_empty() || !files.is_empty() || !w.citations.is_empty()) {
+                return flesh.agents.orchestrator_message_agent(mut o,flesh.agents.MessageAgentReq { target: row.agent.clone(),message: w.message.clone(),mode: "queue",attachments: files.clone(),citations: w.citations.clone() }).is_ok()
             }
             if w.action=="answer" && (w.decision=="approve_once" || w.decision=="deny") {
                 let allowed = false
@@ -277,6 +299,10 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
         w = TaskWire { task_id: flesh.mesh.Crypto.random_hex(16),task: w.task.clone(),name: w.name.clone(),harness: w.harness.clone(),
             model: w.model.clone(),effort: w.effort.clone(),permission_mode: w.permission_mode.clone(),project_id: w.project_id.clone(),
             remote_project_id: w.remote_project_id.clone() }
+        let wanted = match flesh.agents.attachments_named("$home/.cache/flesh/attachments",str_list(args,"attachments")) { .Ok(list) => list
+            .Err(reason) => return db_error(400,reason) }
+        w.files = match pack_task_files("$home/.cache/flesh/attachments",sp,wanted) { .Ok(list) => list
+            .Err(reply) => return reply }
         if caller.run_id!=0 {
             w.project_id = caller.project_id.clone()
             w.permission_mode = flesh.agents.clamp_permission_mode(w.permission_mode,caller.effective_permission_mode)
@@ -288,6 +314,10 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
             if unknown_project(sp.peer.hostname,w.remote_project_id,projects) is .Some(error) { return db_error(404,error) }
         }
         return Store.call(DbCommand { op: "remote_new",scope_id: target,payload: std.json.encode(w),run: caller.agent_id.clone(),thread: caller.thread_id.clone() })
+    }
+    if task_with_files(rid) {
+        let sent = std.json.decode<TaskWire>(raw) ?? return db_error(400,"invalid task")
+        for f in sent.files { if !is_whole(f) { return db_error(400,"${f.attachment.name} was damaged on the way") } }
     }
     let op = if rid==173 { "remote_submit" } else if rid==174 { "remote_control" } else { "remote_event" }
     let out = Store.call(DbCommand { op,scope_id: peer.clone(),payload: raw })

@@ -215,6 +215,51 @@ function replaceRangePreserveUndo(ta, start, end, text) {
   ta.dispatchEvent(new Event('input', { bubbles: true }))
 }
 
+// The tag of an attachment or a quote
+const TAG = '\\[(?:IMG|FILE|QTE) #[^\\]\\s]+\\]'
+const TAG_BEFORE = new RegExp(TAG + '$'), TAG_AFTER = new RegExp('^' + TAG)
+
+/** Start and end of the tag that ends at `pos`, or that starts there when `forward`; null when there is none. */
+export function tagAtEdge(text, pos, forward) {
+  const m = forward ? TAG_AFTER.exec(text.slice(pos)) : TAG_BEFORE.exec(text.slice(0, pos))
+  return m && (forward ? [pos, pos + m[0].length] : [pos - m[0].length, pos])
+}
+
+/** Makes Backspace and Delete at the edge of a tag take it as one piece. */
+function deleteTagsWhole(ta) {
+  const edge = forward => ta.selectionStart === ta.selectionEnd ? tagAtEdge(ta.value, ta.selectionStart, forward) : null
+  // With a keyboard the browser deletes the selected tag itself, which makes it one step for undo
+  ta.addEventListener('keydown', e => {
+    if (e.isComposing || e.defaultPrevented || e.metaKey || (e.key !== 'Backspace' && (e.key !== 'Delete' || e.shiftKey))) return
+    const tag = edge(e.key === 'Delete')
+    if (tag) ta.setSelectionRange(...tag)
+  })
+  // Keyboards of phones tell only what they are about to do. Some do it whatever the page answers: then the rest goes after it
+  let rest = null
+  ta.addEventListener('beforeinput', e => {
+    rest = null
+    const forward = e.inputType === 'deleteContentForward'
+    if (e.isComposing || (!forward && e.inputType !== 'deleteContentBackward')) return
+    const tag = edge(forward)
+    if (!tag) return
+    const text = ta.value
+    if (!e.cancelable) {
+      rest = { tag, text, forward }
+      return
+    }
+    e.preventDefault()
+    setTimeout(() => { if (ta.value === text) replaceRangePreserveUndo(ta, tag[0], tag[1], '') })
+  })
+  ta.addEventListener('input', () => {
+    const r = rest
+    rest = null
+    if (!r) return
+    const [start, end] = r.tag
+    const left = r.forward ? r.text.slice(0, start) + r.text.slice(start + 1) : r.text.slice(0, end - 1) + r.text.slice(end)
+    if (ta.value === left) setTimeout(() => { if (ta.value === left) replaceRangePreserveUndo(ta, start, end - 1, '') })
+  })
+}
+
 /** The part of `from` to replace, and with what, to get `to`. */
 export function changedRange(from, to) {
   let start = 0, tail = 0
@@ -337,7 +382,11 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
     backdrop.scrollLeft = ta.scrollLeft
   }
 
+  let completing = false, completed = false
   const pushToWasm = () => {
+    // execCommand fires input synchronously for the edit already made in Blood.
+    if (completing) return
+    completed = false
     updateBackdrop()
     const h = measureHeight()
     lastSentHeight = h
@@ -351,7 +400,7 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
       if (bytes.length > 0) {
         new Uint8Array(br.exports.memory.buffer, ptr, bytes.length).set(bytes)
       }
-      br.exports.flesh_set_prompt(br.handle, ptr, bytes.length, h)
+      br.exports.flesh_set_prompt(br.handle, ptr, bytes.length, h, encoder.encode(ta.value.slice(ta.selectionStart)).length)
     } finally {
       br.exports.blood_free(ptr, allocLen)
     }
@@ -359,6 +408,7 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
   }
 
   ta.addEventListener('input', pushToWasm)
+  deleteTagsWhole(ta)
   ta.addEventListener('scroll', () => {
     backdrop.scrollTop = ta.scrollTop
     backdrop.scrollLeft = ta.scrollLeft
@@ -368,6 +418,11 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
   })
   ta.addEventListener('keydown', e => {
     if (e.isComposing) return
+    // WebKitGTK exposes undo for insertText but does not always bind Ctrl+Z to it.
+    if (completed && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key === 'z') {
+      if (document.execCommand?.('undo')) e.preventDefault()
+      return
+    }
     if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault()
       handleMarkdownNewline(ta)
@@ -411,7 +466,25 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
       if (len < cap) break // a full buffer may hold only the start
     }
     const how = br.exports.flesh_prompt_keeps_undo?.(br.handle)
-    if (ta.value !== nextText && how === 1) {
+    completed = false
+    if (how === 3) {
+      const tail = br.exports.flesh_completion_tail(br.handle)
+      const bytes = encoder.encode(nextText)
+      const caret = decoder.decode(bytes.subarray(0, bytes.length - tail)).length
+      completing = true
+      try {
+        if (ta.value !== nextText) {
+          // Replace the whole token so WebKit separates this undo step from typing.
+          const [start, end, text] = changedRange(ta.value, nextText)
+          const word = ta.value.slice(0, start).search(/\S*$/)
+          replaceRangePreserveUndo(ta, word, end, ta.value.slice(word, start) + text)
+          completed = true
+        }
+        ta.focus({ preventScroll: true })
+        ta.setSelectionRange(caret, caret)
+        updateBackdrop()
+      } finally { completing = false }
+    } else if (ta.value !== nextText && how === 1) {
       const [start, end, text] = changedRange(ta.value, nextText)
       replaceRangePreserveUndo(ta, start, end, text)
       pushToWasm()

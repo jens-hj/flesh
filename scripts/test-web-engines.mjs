@@ -843,7 +843,13 @@ test('alert tracker: reports only what is new, and only the end of a main run', 
   assert.deepEqual(kinds(run('idle', {}, '')), [], 'a rename is not a finished run')
   assert.deepEqual(kinds(run('idle', { kind: 'subagent' })), [])
   assert.deepEqual(t.next(run('idle')), [{ kind: 'done', title: 'Fix', body: 'Run finished', tag: 'run:th', level: 'success' }])
+  assert.equal(t.next(run('idle', { agents_working: 2, agents_queued: 1 }))[0].body, 'New reply, 3 agents are not done yet')
+  assert.equal(t.next(run('idle', { agents_working: 1 }))[0].body, 'New reply, 1 agent is not done yet')
+  assert.equal(t.next(run('failed', { agents_working: 1 }))[0].body, 'Run failed, 1 agent is not done yet')
   assert.deepEqual(kinds(run('failed')), ['failed'])
+  // An agent below that its provider refused: its thread stays quiet, the chat that gets the reason speaks
+  assert.deepEqual(kinds(run('failed', { kind: 'subagent' })), [])
+  assert.equal(t.next(run('idle', { agents_working: 0, agents_queued: 0 }))[0].body, 'Run finished')
   assert.deepEqual(kinds({ type: 'thread_update', run_id: 'r', d: { revision: 3 } }), [])
 })
 
@@ -1483,6 +1489,16 @@ test('glyph widths: as many per face as Blood expects', async () => {
   const perFace = Number(/const MD_GLYPHS: u64 = (\d+)/.exec(readFileSync(new URL('../pkg/ui/markdown.blood', import.meta.url), 'utf8'))[1])
   assert.equal(all.length, 6 * perFace)
   assert.equal(all[0], 0.6)
+})
+test('the label of a small button keeps the tails of its letters', async () => {
+  const { paintRun } = await import(new URL('render.js', DIR))
+  const clips = [], state = { measureText: t => ({ width: t.length * 6, actualBoundingBoxAscent: 9 }), rect: (...r) => clips.push(r), fillText: (...t) => { state.at = t[2] } }
+  const ink = new Proxy(state, { get: (o, k) => o[k] ?? (() => {}), set: (o, k, v) => { o[k] = v; return true } })
+  // "Try again" as the goal bar sends it: 12.5 px text in a box of 12 px
+  paintRun(ink, { text: 'Try again', face: 0, size: 12.5, align: 1, ink: '#fff', x: 100, y: 721, w: 60, h: 12, bounds: [0, 0, 0, 0] }, 1)
+  const [, top, , height] = clips.at(-1)
+  assert.ok(top + height >= state.at + 12.5 * 0.25, `cut at ${top + height}, the baseline is ${state.at}`)
+  assert.ok(top <= state.at - 9, 'cut at the top')
 })
 
 // ---------------------------------------------------------------------------------- feedback

@@ -1,3 +1,4 @@
+import './quiet-exit.mjs'
 import { EV, QUAD, QUAD_CLIP_INDEX, STRIDE } from '../apps/web/ui-web/abi.js'
 
 const half = v => {

@@ -13,6 +13,7 @@ pub struct ProjectDto {
 
 @derive(std.Json, Eq)
 pub struct WorkspaceSnapshot {
+    pub builds: Vec<Build> = []
     pub project_id: str
     pub project_name: str
     pub project_path: str
@@ -210,6 +211,7 @@ pub struct HealthResp {
 }
 
 pub struct Orchestrator {
+    pub build_queue: Vec<BuildRequest> = []
     pub daemon_url: str = ""
     pub next_run_seq: u64 = 1
     pub pending_mcp: Vec<(str,McpUpdate)> = []
@@ -1258,6 +1260,16 @@ pub fn orchestrator_complete_goal(mut o: Orchestrator, summary: str) -> bool nee
     false
 }
 
+/// Moves the goal of a project from one status to another, if it has that one.
+fn goal_turns(mut o: Orchestrator, pid: str, from: str, to: str) needs { std.sys.Fs } {
+    for i in 0..o.project_goals.len() {
+        if o.project_goals[i].project_id != pid || !o.project_goals[i].active || o.project_goals[i].status != from { continue }
+        o.project_goals[i].status = to.clone()
+        record_save(mut o.logs, "goals", save_goals_disk(o.home_dir, o.project_goals))
+        return
+    }
+}
+
 fn has_queued_work(o: Orchestrator, pid: str) -> bool {
     for msg in o.message_queue {
         if msg.project_id == pid || (msg.project_id.is_empty() && orchestrator_active_profile(o).id == pid) { return true }
@@ -1266,6 +1278,10 @@ fn has_queued_work(o: Orchestrator, pid: str) -> bool {
 }
 
 pub fn orchestrator_set_goal(mut o: Orchestrator, raw_text: str) -> SubmitOutcome needs { std.sys.Fs } {
+    set_goal_with_refs(mut o, raw_text, "", [], [])
+}
+
+fn set_goal_with_refs(mut o: Orchestrator, raw_text: str, prefix: str, attachments: Vec<AttachmentRef>, citations: Vec<CitationRef>) -> SubmitOutcome needs { std.sys.Fs } {
     let txt = raw_text.trim()
     if txt.is_empty() {
         return SubmitOutcome { handled_sync: true }
@@ -1304,7 +1320,7 @@ pub fn orchestrator_set_goal(mut o: Orchestrator, raw_text: str) -> SubmitOutcom
     o.logs.push("◎ Pursuing persistent goal: $txt")
 
     // Work for another project must not suppress this project's first round.
-    if (!o.is_running || o.active_job_project_id != prof.id) && !has_queued_work(o, prof.id) {
+    if !attachments.is_empty() || !citations.is_empty() || ((!o.is_running || o.active_job_project_id != prof.id) && !has_queued_work(o, prof.id)) {
         let active_id = orchestrator_active_provider_id(o)
         let provider_id = if active_id == "shell" { "claude" } else { active_id }
         let model = orchestrator_provider_model(o, orchestrator_effective_settings(o, prof.id), provider_id)
@@ -1313,7 +1329,9 @@ pub fn orchestrator_set_goal(mut o: Orchestrator, raw_text: str) -> SubmitOutcom
         o.message_queue.push(QueuedMessage {
             project_id: prof.id.clone()
             id: qid
-            prompt: "Pursue this persistent goal end-to-end and do not stop until it is 100% achieved and verified:\n$txt"
+            prompt: "Pursue this persistent goal end-to-end and do not stop until it is 100% achieved and verified:\n${prefix}$txt"
+            attachments: attachments.clone()
+            citations: citations.clone()
             agent: provider_id
             model
             mode: "queue"
@@ -1925,7 +1943,10 @@ fn next_file_seq(dir: str, prefix: str) -> u64 needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 1u64 }
     let seq = 1u64
     for entry in entries {
-        if entry.name.starts_with(prefix) { seq = next_after_id(seq, entry.name) }
+        if !entry.name.starts_with(prefix) { continue }
+        let next = next_after_id(seq, entry.name)
+        // Files that came with a thread from another machine have long random numbers
+        if next < 1000000000u64 { seq = next }
     }
     seq
 }
@@ -2955,7 +2976,7 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
         return SubmitOutcome { handled_sync: true }
     }
     let effective_text = text_or_default(trimmed, req.citations)
-    let is_agent_switch = req.attachments.is_empty() && parse_prompt_directive(effective_text) is PromptDirective.Agent { .. }
+    let is_agent_switch = parse_prompt_directive(effective_text) is PromptDirective.Agent { .. }
     let def = if is_agent_switch {
         provider_or_placeholder(o, "")
     } else {
@@ -2992,6 +3013,7 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
                     from_id: ""
                     from_handle: "user"
                     mode: if is_q { "queue" } else { "steer" }
+                    attachments: req.attachments.clone()
                     citations: req.citations.clone()
                 }, typed_by)
                 match res {
@@ -3005,11 +3027,12 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
 
     // Fast local directives (/model, /agent, /skills, /clear, /settings) execute immediately
     // without disturbing an active turn or waiting behind queued turns.
-    if req.attachments.is_empty() {
+    let start = command_start(effective_text)
+    if effective_text[start..effective_text.len()].starts_with("/") {
         let directive = parse_prompt_directive(effective_text)
         match directive {
             PromptDirective.Goal { arg } => {
-                return orchestrator_set_goal(mut o, arg)
+                return set_goal_with_refs(mut o, arg, effective_text[0..start], req.attachments, req.citations)
             }
             PromptDirective.Model { .. }
             | PromptDirective.Agent { .. }
@@ -3280,7 +3303,7 @@ pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: 
             same_author = false
         }
         parts.push(join_quotes(mut all_cits, std.text.join(parts, sep), m.prompt.trim(), m.citations))
-        for ai in 0..m.attachments.len() { all_atts.push(m.attachments[ai].clone()) }
+        add_attachments(mut all_atts, m.attachments)
     }
     let merged_id = o.next_queue_id
     o.next_queue_id += 1u64
@@ -3383,11 +3406,11 @@ fn build_orch_tools_prompt(kind: AgentKind, allow_usage: bool, daemon_url: str, 
         ""
     }
     let memory_line = if memory_gb > 0 && std.os.linux() {
-        "\n- All agents on this machine share $memory_gb GB of memory. More than that is swapped to disk and slow, and a command that gets killed (exit 137) used far too much. Run heavy builds and tests one at a time"
+        "\n- All agents on this machine share $memory_gb GB of memory. More than that is swapped to disk and slow, and a command that gets killed (exit 137) used far too much."
     } else {
         ""
     }
-    "Prefer native flesh_* MCP tools. For direct calls use $daemon_url/mcp via FLESH_DAEMON_URL with Authorization: Bearer $$FLESH_RUN_TOKEN. Never print the token or forward it elsewhere.\n- Register each clone, worktree, external directory or document with flesh_add_project_link(kind, label, target, note). Use flesh_list_project_links, flesh_update_project_link and flesh_remove_project_link to maintain project sources.\n- flesh_control(action, args): use FLESH itself like the user does (add and configure projects, settings, theme, models, providers, machines, panels). Only what the user asked for\n- flesh_spawn_agent(task, name?, project?, harness?, model?, effort?, isolation?): spawn a child subagent\n- flesh_message_agent(target, message, mode?): message any agent by @handle/id (or `@workspace`) within this project (auto-unarchives); `mode`: `\"steer\"` (default: interrupts active turn & jumps to front) or `\"queue\"` (FIFO follow-up without interrupting)\n- flesh_get_agent_queue(target): inspect queued messages for a subagent or `@workspace`\n- flesh_merge_agent_queue(target, ids, separator?) / flesh_cancel_agent_queue(target, ids) / flesh_force_send_agent_queue(target, ids) / flesh_reorder_agent_queue(target, ids): manage queued messages (force-sending 2+ atomically merges them into one single steered message)\n- flesh_list_agents() / flesh_read_agent(target): inspect active & archived agents and results\n- flesh_unarchive_agent(target, message?) / flesh_cancel_agent(target): lifecycle control\n- flesh_request_secret(title, reason, ttl_hours?): ask the user securely for a password, token, PIN, or sudo password (saved to a private 0600 file, never put in chat; for sudo use `sudo -S -p '' <cmd> < \"$$path\"`)\n- flesh_request_approval(title, command, reason?, risk?): gate destructive or privileged actions (e.g. rm -rf, git push --force, deploys, nixos-rebuild) with Approve once / Always allow for project / Deny\n- flesh_ask_user(title?, questions): blocking multiple-choice/free-text questionnaire (like Plan Mode)\n- flesh_ask_user_async(title?, questions) / flesh_check_question(prompt_id?): non-blocking async question the user can answer anytime without pausing your work\n- flesh_schedule_task(prompt, title?, delay_seconds?, run_at_unix?, interval_seconds?, cron?, target_agent?, max_runs?) / flesh_list_schedules() / flesh_cancel_schedule(id): schedule one-shot timers, intervals, or 5-field UTC cron jobs inside the FLESH daemon\n- flesh_notify_user(title, body?, level?): send a non-blocking toast + browser/mobile push notification (info | success | warning | error)\n- flesh_ui_inject(components, position?, surface_id?, title?, anchor_id?): surgically inject or update live A2UI workspace components (`below` | `above` | `replace` | `new_tab`) without rewriting the whole UI tree or touching FLESH source code$usage_tool_line$memory_line"
+    "Prefer native flesh_* MCP tools. For direct calls use $daemon_url/mcp via FLESH_DAEMON_URL with Authorization: Bearer $$FLESH_RUN_TOKEN. Never print the token or forward it elsewhere.\n- Register each clone, worktree, external directory or document with flesh_add_project_link(kind, label, target, note). Use flesh_list_project_links, flesh_update_project_link and flesh_remove_project_link to maintain project sources.\n- flesh_control(action, args): use FLESH itself like the user does (add and configure projects, settings, theme, models, providers, machines, panels). Only what the user asked for\n- flesh_spawn_agent(task, name?, project?, harness?, model?, effort?, isolation?, attachments?): spawn a child subagent\n- flesh_message_agent(target, message, mode?, attachments?): message any agent by @handle/id (or `@workspace`) within this project (auto-unarchives); `mode`: `\"steer\"` (default: interrupts active turn & jumps to front) or `\"queue\"` (FIFO follow-up without interrupting); `attachments`: paths from the <attachment> blocks you were given, to pass the user's files on\n- flesh_get_agent_queue(target): inspect queued messages for a subagent or `@workspace`\n- flesh_merge_agent_queue(target, ids, separator?) / flesh_cancel_agent_queue(target, ids) / flesh_force_send_agent_queue(target, ids) / flesh_reorder_agent_queue(target, ids): manage queued messages (force-sending 2+ atomically merges them into one single steered message)\n- flesh_list_agents() / flesh_read_agent(target): inspect active & archived agents and results\n- flesh_unarchive_agent(target, message?) / flesh_cancel_agent(target): lifecycle control\n- flesh_request_secret(title, reason, ttl_hours?): ask the user securely for a password, token, PIN, or sudo password (saved to a private 0600 file, never put in chat; for sudo use `sudo -S -p '' <cmd> < \"$$path\"`)\n- flesh_request_approval(title, command, reason?, risk?): gate destructive or privileged actions (e.g. rm -rf, git push --force, deploys, nixos-rebuild) with Approve once / Always allow for project / Deny\n- flesh_ask_user(title?, questions): blocking multiple-choice/free-text questionnaire (like Plan Mode)\n- flesh_ask_user_async(title?, questions) / flesh_check_question(prompt_id?): non-blocking async question the user can answer anytime without pausing your work\n- flesh_schedule_task(prompt, title?, delay_seconds?, run_at_unix?, interval_seconds?, cron?, target_agent?, max_runs?) / flesh_list_schedules() / flesh_cancel_schedule(id): schedule one-shot timers, intervals, or 5-field UTC cron jobs inside the FLESH daemon\n- flesh_notify_user(title, body?, level?): send a non-blocking toast + browser/mobile push notification (info | success | warning | error)\n- flesh_ui_inject(components, position?, surface_id?, title?, anchor_id?): surgically inject or update live A2UI workspace components (`below` | `above` | `replace` | `new_tab`) without rewriting the whole UI tree or touching FLESH source code$usage_tool_line$memory_line$HEAVY_HINT"
 }
 
 fn effective_mode(o: Orchestrator, pid: str, ceiling: str) -> str {
@@ -3507,10 +3530,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     }
 
     // Append inline attachment metadata / small text excerpts for LLM vessels.
-    if !job.attachments.is_empty() && kind != AgentKind.Shell && !is_raw_slash {
-        let att_block = format_attachments_block(job.attachments)
-        eff_prompt = "$eff_prompt\n\n$att_block"
-    }
+    if kind != AgentKind.Shell { eff_prompt = join_prompt_blocks(eff_prompt, format_attachments_block(job.attachments)) }
 
     o.is_running = true
     o.stop_requested = false
@@ -3531,6 +3551,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
         shown.model = model.clone()
         o.logs.push(turn_start_line(o, shown, tag))
     }
+    if kind == AgentKind.Shell && !job.attachments.is_empty() { o.logs.push(shell_without_files(job.attachments)) }
     flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/status", flesh.a2ui.json_str("Running"))
     flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/badge", flesh.a2ui.json_str("$vessel · Running"))
     flesh.a2ui.store_set_data_path(mut o.store, "agent-console", "/agent/progress", flesh.a2ui.json_float(0.35))
@@ -3585,6 +3606,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
 
     // Inject active persistent goal instructions so the agent never settles early
     if kind != AgentKind.Shell && !is_raw_slash {
+        goal_turns(mut o, prof.id, "failed", "pursuing")
         if orchestrator_active_goal(o) is .Some(g) {
             if g.active && g.status == "pursuing" {
                 let goal_block = "<persistent_goal round=\"${g.iteration}\">\nActive goal: ${g.text}\n\nPERSISTENT GOAL MODE IS ACTIVE. Do NOT settle early, stop at partial progress, or hand back asking if the user wants you to continue. Work systematically, verify everything end-to-end (build, tests, runtime checks), and fix any remaining gaps. The orchestrator will automatically keep re-invoking you until this goal is marked complete.\n\nONLY when the goal is 100% achieved and verified, call the MCP tool `flesh_complete_goal(summary)` OR include `<goal_achieved>brief verification summary</goal_achieved>` in your final response.\n</persistent_goal>"
@@ -3642,7 +3664,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
 /// Adds the prompt and its reply to the project's chat history.
 fn record_turn(mut o: Orchestrator, job: QueuedMessage, pid: str, vessel: str, kind: AgentKind, reply: str) {
     let turn = ChatTurn { project_id: pid.clone(), role: "user", agent: vessel.clone(), model: job.model.clone(),
-        text: if job.private_delivery { "[Private reply]" } else { message_with_quotes(job.prompt.trim(), job.citations) } }
+        text: if job.private_delivery { "[Private reply]" } else { history_text(message_with_quotes(job.prompt.trim(), job.citations), job.attachments) } }
     if !turn.text.is_empty() { o.chat_history.push(turn.clone()) }
     if reply.is_empty() { return }
     turn.role = if kind == AgentKind.Shell { "shell" } else { "assistant" }
@@ -3713,6 +3735,7 @@ fn finish_project_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResu
 
     let finished_stdout = res.stdout.clone()
     let continue_goal = res.ok && !res.stopped_late
+    let round_failed = !res.ok
     let detected_qs = res.detected_questions.clone()
     let locked = orchestrator_locked_keys(o)
     let liked = orchestrator_liked_keys(o)
@@ -3743,6 +3766,8 @@ fn finish_project_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResu
     if kind != AgentKind.Shell {
         if extract_goal_achieved_summary(finished_stdout) is .Some(note) {
             let _ = orchestrator_complete_goal(mut o, note)
+        } else if round_failed && (o.queue_paused || !has_queued_work(o, target_pid)) {
+            goal_turns(mut o, prof.id, "pursuing", "failed")
         } else if !o.queue_paused && !has_queued_work(o, target_pid) && continue_goal {
             if orchestrator_active_goal(o) is .Some(g) {
                 if g.active && g.status == "pursuing" {
@@ -3793,6 +3818,8 @@ fn finish_project_job(mut o: Orchestrator, job: QueuedMessage, res: AgentRunResu
 /// Agent queues and logs can contain private answer deliveries even after
 /// the corresponding prompt expires. Do not expose those copies to peers.
 pub fn redact_agent(mut node: AgentNode) {
+    // Without its queue nothing else would tell that work waits here
+    if agent_state([], node) == "queued" { node.status = "queued" }
     node.inbox = []
     node.message_queue = []
     node.logs = []
@@ -3810,6 +3837,7 @@ pub fn mesh_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
         p.answers = []
         if p.status != "pending" { p.questions = [] }
     }
+    snap.builds = []
     snap.agent_changes = []
     snap.templates = []
     snap.components = []
@@ -3853,6 +3881,7 @@ pub fn orchestrator_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
         })
     }
     WorkspaceSnapshot {
+        builds: builds(o.build_queue)
         project_id: prof.id
         project_name: prof.name
         project_path: prof.path

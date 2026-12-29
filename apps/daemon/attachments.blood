@@ -1,0 +1,154 @@
+namespace flesh.daemon
+
+// Attachments between machines, and the ones that were removed before they were sent.
+//
+// A file that the page uploads for a message still being written is marked in the database ("upload/att-12"). The mark
+// goes away once a message holds the file. A marked file that no draft or queue holds is deleted after FILES_KEPT_MS,
+// so that undo in an open page can still bring it back until then. Files without a mark are never touched.
+
+const FILES_EVERY_NS: u64 = 3_600_000_000_000
+const FILES_KEPT_MS: i64 = 604_800_000
+const MAX_TASK_FILES: u64 = 8388608
+const TASK_FILES_CAP: str = "task_files1"
+
+/// Requests that carry files inside the signed body.
+fn task_with_files(rid: u32) -> bool { rid==173 || rid==174 }
+
+fn pack_transfer(path: str,a: flesh.agents.AttachmentRef) -> Option<TransferFile> needs { std.sys.Fs,std.sys.Process } {
+    let b = std.sys.Fs.read_regular_bounded_nofollow(path,flesh.agents.MAX_ATTACHMENT) ?? return .None
+    let item = a.clone()
+    item.path = ""
+    .Some(TransferFile { attachment: item,data: std.enc.base64_str(b.view_of(),.Standard),sha256: flesh.mesh.sha256_bytes(b.view_of()) })
+}
+
+/// Whether a file arrived as it was sent.
+fn is_whole(f: TransferFile) -> bool needs { std.sys.Process } {
+    let data = std.enc.base64_decode_vec(f.data,.Standard) ?? return false
+    flesh.mesh.valid_hex(f.sha256,64) && flesh.mesh.sha256_bytes(data)==f.sha256
+}
+
+/// Writes a file from another machine under the id that it has here.
+fn store_transfer(dir: str,f: TransferFile) -> Result<flesh.agents.AttachmentRef,str> needs { std.sys.Fs } {
+    let a = f.attachment.clone()
+    a.name = flesh.agents.sanitize_filename(a.name)
+    a.path = "$dir/${a.id}-${a.name}"
+    let data = std.enc.base64_decode_vec(f.data,.Standard) ?? return .Err("bad file")
+    if data.len()>flesh.agents.MAX_ATTACHMENT { return .Err("larger than 8 MB") }
+    a.size = data.len()
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return .Err("attachment folder unavailable") }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(a.path),.ReadWriteCreateNew,384) ?? return .Err("cannot create attachment")
+    let ok = (try std.sys.Fs.write_all(fd,data)).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+    if !ok {
+        let _ = try std.sys.Fs.remove(a.path)
+        return .Err("attachment write failed")
+    }
+    .Ok(a)
+}
+
+/// Keeps all files of a task or message, or none of them.
+fn store_task_files(files: Vec<TransferFile>,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> Result<Vec<flesh.agents.AttachmentRef>,str>
+    needs { std.sys.Fs } {
+    let out: Vec<flesh.agents.AttachmentRef> = []
+    for f in files {
+        let (dir,id) = std.sync.Shared.with_mutex(state,{ mut o =>
+            let n = o.next_attachment_id
+            o.next_attachment_id += 1
+            (o.attachment_dir.clone(),"att-$n")
+        })
+        let item = f.clone()
+        item.attachment.id = id
+        match store_transfer(dir,item) {
+            .Ok(a) => out.push(a)
+            .Err(why) => {
+                for a in out { let _ = try std.sys.Fs.remove(a.path) }
+                return .Err("${f.attachment.name}: $why")
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Reads the files that go to another machine, or says why they cannot go.
+fn pack_task_files(dir: str,sp: flesh.mesh.StoredPeer,files: Vec<flesh.agents.AttachmentRef>) -> Result<Vec<TransferFile>,DbReply> needs { std.sys.Fs,std.sys.Process } {
+    let out: Vec<TransferFile> = []
+    if files.is_empty() { return .Ok(out) }
+    let host = sp.peer.hostname
+    if !sp.caps.contains(TASK_FILES_CAP) { return .Err(db_error(409,"$host cannot take attachments yet. Update FLESH there first")) }
+    let total: u64 = 0
+    for a in files {
+        // The path in a request can name any file, so only the id and the name count
+        let f = pack_transfer("$dir/${a.id}-${flesh.agents.sanitize_filename(a.name)}",a) ?? return .Err(db_error(409,"${a.name} is no longer on this machine"))
+        total += f.data.len()/4*3
+        if total>MAX_TASK_FILES+3 { return .Err(db_error(413,"Attachments to an agent on $host can have 8 MB together")) }
+        out.push(f)
+    }
+    .Ok(out)
+}
+
+/// Sends a message to an agent that runs on another machine. None means that the agent runs here.
+fn message_remote_agent(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
+    q: flesh.agents.MessageAgentReq,project: str = "") -> Option<DbReply> needs { std.sys.Fs,std.sys.Process,Store } {
+    let (task,peer,sender,dir) = std.sync.Shared.with_mutex(state,{ o =>
+        let i = flesh.agents.find_agent_idx(o.subagents,q.target) ?? return ("","","","")
+        let from = if q.from_id.is_empty() { "user" } else if flesh.agents.find_agent_idx(o.subagents,q.from_id) is .Some(k) { o.subagents[k].handle.clone() } else { "workspace" }
+        (o.subagents[i].remote_id.clone(),o.subagents[i].environment_id.clone(),from,o.attachment_dir.clone())
+    })
+    if task.is_empty() { return .None }
+    let .Some(sp) = std.sync.Shared.with_mutex(mesh,{ m => flesh.mesh.mesh_find_stored_peer(m,peer) }) else { return .Some(db_error(409,"The machine of this agent is no longer paired")) }
+    let files = match pack_task_files(dir,sp,q.attachments) { .Ok(list) => list
+        .Err(reply) => return .Some(reply) }
+    let w = TaskWire { task_id: task,action: "message",message: q.message.trim(),files,citations: q.citations.clone(),sender }
+    // An older FLESH drops the quotes, so they go as text
+    if !sp.caps.contains(TASK_FILES_CAP) && !w.citations.is_empty() {
+        w.message = flesh.agents.message_with_quotes(w.message,w.citations)
+        w.citations = []
+    }
+    if w.message.is_empty() && w.files.is_empty() && w.citations.is_empty() { return .Some(db_error(400,"message_agent requires a non-empty message")) }
+    .Some(Store.call(DbCommand { op: "remote_send",scope_id: project.clone(),payload: std.json.encode(w) }))
+}
+
+/// Notes a message in the chat of the agent's stand-in here.
+fn log_sent(mut o: flesh.agents.Orchestrator,agent: str,w: TaskWire) needs { std.sys.Fs } {
+    let i = flesh.agents.find_agent_idx(o.subagents,agent) ?? return
+    let files: Vec<flesh.agents.AttachmentRef> = w.files.map { f => f.attachment.clone() }
+    let from = if w.sender.is_empty() { "user" } else { w.sender.clone() }
+    o.subagents[i].logs.push(flesh.agents.agent_message_line(flesh.agents.AgentMessage { id: 0,from_handle: from.clone(),
+        body: "[Message from @$from]: ${flesh.agents.text_or_default(w.message,w.citations)}",attachments: files,citations: w.citations.clone() }))
+    flesh.agents.save_agents_disk(o.home_dir,o.subagents)
+}
+
+@derive(sql.Row)
+struct UploadMark { id: str,at: str }
+
+fn upload_command(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply needs { sql.Db,std.sys.Fs } fails { sql.Error } {
+    if c.op=="upload_new" {
+        let key = "upload/${c.thread}"
+        let _ = sql"INSERT OR REPLACE INTO kv(key,value) VALUES($key,${"$now"})".exec()?
+        return DbReply {}
+    }
+    let marks = sql.query_as<UploadMark>("SELECT substr(key,8) AS id,value AS at FROM kv WHERE key>='upload/' AND key<'upload0'",[])?
+    if marks.is_empty() { return DbReply {} }
+    let (dir,agents,queue) = std.sync.Shared.with_mutex(state,{ o =>
+        let agents = ""
+        for a in o.subagents { if !a.inbox.is_empty() || !a.message_queue.is_empty() { agents.push(std.json.encode(a.inbox)); agents.push(std.json.encode(a.message_queue)) } }
+        (o.attachment_dir.clone(),agents,std.json.encode(o.message_queue)) })
+    let names = (std.sys.Fs.list(dir) ?? []).map { e => e.name.clone() }
+    for m in marks {
+        let key = "upload/${m.id}"
+        let word = "\"${m.id}\""
+        if agents.contains(word) || sql"SELECT 1 FROM messages WHERE instr(meta_json,$word)>0 LIMIT 1".scalar_opt<i64>()?.is_some() {
+            let _ = sql"DELETE FROM kv WHERE key=$key".exec()?
+            continue
+        }
+        if queue.contains(word) || sql"SELECT 1 FROM queue_items WHERE instr(message_json,$word)>0 LIMIT 1".scalar_opt<i64>()?.is_some()
+            || sql"SELECT 1 FROM kv WHERE key>='draft/' AND key<'draft0' AND instr(value,$word)>0 LIMIT 1".scalar_opt<i64>()?.is_some() {
+            let _ = sql"UPDATE kv SET value=${"$now"} WHERE key=$key".exec()?
+            continue
+        }
+        if now-(std.num.parse_i64(m.at) ?? now)<FILES_KEPT_MS { continue }
+        for name in names { if name.starts_with("${m.id}-") { let _ = try std.sys.Fs.remove(std.path.join(dir,name)) } }
+        let _ = sql"DELETE FROM kv WHERE key=$key".exec()?
+    }
+    DbReply {}
+}

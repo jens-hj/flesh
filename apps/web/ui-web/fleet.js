@@ -10,8 +10,8 @@
 import { h, s, icon } from './icons.js'
 import { FLEET_SLOT, surfaceStyle, applySurfaceStyle } from './embeds.js'
 
-const ACTIVE = new Set(['running', 'waiting', 'queued'])
-const RANK = { running: 0, waiting: 1, queued: 2, failed: 3, idle: 4 }
+const ACTIVE = new Set(['running', 'waiting', 'agents_working', 'queued'])
+const RANK = { running: 0, waiting: 1, agents_working: 2, queued: 3, failed: 4, idle: 5 }
 const STATE = { online: 'ONLINE', warming: 'WARMING', stale: 'STALE', offline: 'OFFLINE', no_access: 'NO ACCESS', legacy: 'LEGACY' }
 const HEADER_ONLY = new Set(['offline', 'no_access'])
 const LANES = ['claude', 'antigravity', 'codex', 'opencode', 'acp']
@@ -335,7 +335,7 @@ export function createFleetView({ container, onEvent, marks, pinned = '', expand
         setText(branchText, w.branch || (w.worktree ? 'worktree' : ''))
         branch.classList.toggle('is-on', !!(w.branch || w.worktree))
         setAttr(branch, 'title', w.worktree ? 'Separate worktree' : 'Shared checkout')
-        setText(phase, [w.phase || (r.status === 'queued' && 'Queued'), fmtTime(w.elapsed_s), w.approximate && 'approx.'].filter(Boolean).join(' · '))
+        setText(phase, [w.phase || (r.status === 'queued' && 'Queued') || (r.status === 'agents_working' && 'Agents working'), fmtTime(w.elapsed_s), w.approximate && 'approx.'].filter(Boolean).join(' · '))
       },
     }
   }

@@ -1,0 +1,123 @@
+namespace flesh.daemon
+
+const TASK: str = "0123456789abcdef0123456789abcdef"
+
+/// The newest request that waits for the other machine.
+fn wire() -> str needs { sql.Db } fails { sql.Error } { sql.scalar_opt<str>("SELECT payload FROM mesh_outbox ORDER BY id DESC LIMIT 1",[])? ?? "" }
+
+fn agent_of(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> flesh.agents.AgentNode { std.sync.Shared.with_mutex(state,{ o => o.subagents[0].clone() }) }
+
+fn thread_work(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> str {
+    std.sync.Shared.with_mutex(state,{ o => flesh.agents.work_text(flesh.agents.work_in_project(o.subagents,o.user_prompts,o.projects[0].path)) })
+}
+
+fn send(op: str,payload: str,epoch: str,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> u16
+    needs { sql.Db,std.sys.Fs,std.sys.Random } fails { sql.Error } { db_apply(DbCommand { op: op.clone(),scope_id: "peer",payload: payload.clone() },epoch,now,state)?.status }
+
+/// Two machines, "$dir/here" and "$dir/there", each with the project "demo".
+fn machine(home: str) -> std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>> needs { std.sys.Fs,flesh.agents.AgentRunner } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$home/demo")?
+    let o = flesh.agents.orchestrator_new(["$home/demo"])
+    o.attachment_dir = "$home/files"
+    std.sync.Shared.new_mutex(move o)
+}
+
+@timeout(ms: 30000)
+test "a message with files reaches an agent on another machine, and its agents are followed until they are done" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("remote-both")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (a,b) = ("${dir.path()}/here","${dir.path()}/there")
+        let here = machine(a)?
+        defer std.sync.Shared.release_mutex(move here)
+        let there = machine(b)?
+        defer std.sync.Shared.release_mutex(move there)
+        std.sys.Fs.write_atomic("$a/att-1-dot.png",std.bytes.of_str("a picture"))?
+        let .Some(dot) = pack_transfer("$a/att-1-dot.png",flesh.agents.AttachmentRef { id: "att-1",name: "dot.png",mime: "image/png",is_image: true }) else { assert false }
+        let task = std.json.encode(TaskWire { task_id: TASK,task: "work",project_id: "demo",remote_project_id: "demo",files: [dot.clone()] })
+        let message = std.json.encode(TaskWire { task_id: TASK,action: "message",message: "also this [IMG #1]",files: [dot.clone()],sender: "user" })
+        let db = flesh.store.database_path(a)?
+        let submit = ""
+        let sent = ""
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,here)?
+            assert send("remote_new",task,epoch,1,here)?==200
+            submit = wire()?
+            assert send("remote_new",task,epoch,2,here)?==200
+            assert db_apply(DbCommand { op: "remote_send",payload: message },epoch,3,here)?.status==200
+            sent = wire()?
+        }
+        let said = agent_of(here).logs
+        assert said[said.len()-1].contains("also this [IMG #1]") && said[said.len()-1].contains("dot.png")
+        let db2 = flesh.store.database_path(b)?
+        let events: Vec<str> = []
+        provide { sql.sqlite.Open(db2,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,there)?
+            assert send("remote_submit",submit,epoch,4,there)?==200 && send("remote_control",sent,epoch,5,there)?==200
+            let queue = agent_of(there).message_queue
+            assert queue.len()==2 && queue[1].body=="[Message from @user]: also this [IMG #1]" && std.sys.Fs.read_text(queue[1].attachments[0].path)?=="a picture"
+            // Waits, works on it, fails while an agent it started goes on, and that one ends
+            for step in 0u64..4u64 {
+                std.sync.Shared.with_mutex(there,{ mut o =>
+                    if step==1 { o.subagents[0].message_queue = []; o.subagents[0].pending_prompt = ""; o.subagents[0].status = "running"
+                        o.subagents.push(work_agent("kid",o.subagents[0].id,"running")) }
+                    if step==2 { o.subagents[0].status = "failed"; o.subagents[0].result_summary = "OpenAI refused this task: no" }
+                    if step==3 { o.subagents[1].status = "archived" }
+                })
+                assert send("remote_poll","",epoch,(6+step).to_i64(),there)?==200
+                events.push(wire()?)
+            }
+            let waiting = sql.scalar_opt<i64>("SELECT count(*) FROM mesh_outbox",[])?
+            assert send("remote_poll","",epoch,20,there)?==200 && sql.scalar_opt<i64>("SELECT count(*) FROM mesh_outbox",[])?==waiting
+        }
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let seen: Vec<str> = []
+            for e in events {
+                assert send("remote_event",e,epoch,30,here)?==200
+                seen.push("${agent_of(here).status}: ${thread_work(here)}")
+            }
+            assert seen==["queued: 1 agent queued","running: 2 agents working","failed: 1 agent working","failed: "]
+            // The one who asked hears why, once
+            let told = std.sync.Shared.with_mutex(here,{ o => o.message_queue.filter { m => m.prompt.contains("OpenAI refused this task: no") }.len() })
+            assert told==1 && agent_of(here).result_summary=="OpenAI refused this task: no"
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "an agent on another machine that refuses a message does not look busy" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("remote-refused")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let state = machine(home)?
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(home)?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let w = TaskWire { task_id: TASK,task: "work",project_id: "demo",remote_project_id: "demo" }
+            assert send("remote_new",std.json.encode(w),epoch,1,state)?==200
+            let _ = sql.exec("DELETE FROM mesh_outbox",[])?
+            // Done there, while two agents it started still work
+            w.seq = 1
+            w.status = "archived"
+            w.below = flesh.agents.WorkBelow { working: 2 }
+            assert send("remote_event",std.json.encode(w),epoch,2,state)?==200 && thread_work(state)=="2 agents working"
+            for (status,left) in [(409u16,"2 agents working"),(404u16,"")] {
+                let m = TaskWire { task_id: TASK,action: "message",message: "more",sender: "user" }
+                assert db_apply(DbCommand { op: "remote_send",payload: std.json.encode(m) },epoch,3,state)?.status==200
+                // Sending changes nothing yet
+                assert agent_of(state).status=="archived" && agent_of(state).message_queue.is_empty() && thread_work(state)=="2 agents working"
+                let id = sql.scalar_opt<i64>("SELECT max(id) FROM mesh_outbox",[])? ?? 0
+                let _ = db_apply(DbCommand { op: "remote_reject",revision: id,route: status.to_u32(),payload: "box refused: no" },epoch,4,state)?
+                let log = agent_of(state).logs
+                assert log[log.len()-1].contains("box refused: no") && thread_work(state)==left
+            }
+            assert agent_of(state).status=="failed"
+        }
+    }
+}

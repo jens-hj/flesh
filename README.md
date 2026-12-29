@@ -168,6 +168,24 @@ blood build flesh.desktop.main -o ./flesh-desktop
 ./scripts/package-macos-app.sh ./flesh-desktop ./flesh-daemon ./apps/web ./dist 0.1.2
 ```
 
+### Sharing build memory
+
+Agents on the same daemon share a build queue across projects. In an agent shell, use
+`flesh heavy --gb 6 -- make test` for a build, full test run or browser session. Give
+the expected peak memory in whole GB. The default is 4. `scripts/test.sh` already asks
+for a turn, and wrapping it again is safe. Regular terminal commands run directly.
+
+The queue uses available memory and the systemd limit when present. A build larger
+than the budget runs alone. Two smaller builds can go ahead of a large one. While
+waiting, keep the same session open or extend its timeout. Stop a stuck run from its
+live card. With full access, `flesh_control` provides `builds.list`, `agents.stop`
+(with `target`) and `threads.stop` (with `thread_id`).
+
+On Linux and macOS the launcher uses Bash and curl. A connection failure before
+admission prints a warning and runs the command directly. A rejected credential
+stops it. Windows runs the command directly. To exercise the queue on Linux, run
+`node scripts/test-build-queue.mjs ./flesh-daemon` with a freshly built daemon.
+
 ### Linux desktop
 
 Linux releases try the Blood desktop first. While Blood v0.0.23 rejects inline assembly in `ui_linux.h`, CI builds [the Rust shell](apps/linux-shell) with GTK 4 and WebKitGTK 6.0. It displays the daemon's WASM UI in a native window. Ubuntu 24.04 needs `libwebkitgtk-6.0-4`, `libgtk-4-1` and `xdg-utils` at runtime.

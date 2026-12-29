@@ -1,0 +1,136 @@
+namespace flesh.agents
+
+// What an agent or a thread is doing, and what goes on below it. Every list, header, notification and other machine asks
+// here. Nothing of it is saved: it follows from the agents, their queues and the open questions.
+
+/// How many agents run at once; the others wait in the queue (`run_subagent_worker`).
+pub const SUBAGENTS_AT_ONCE: u64 = 4
+
+/// The agents below a thread or an agent that are not done, each counted once.
+@derive(std.Json, Eq, Copy)
+pub struct WorkBelow {
+    pub working: u64 = 0
+    pub queued: u64 = 0
+    /// Those that wait for the user
+    pub asking: u64 = 0
+}
+
+pub fn work_goes_on(w: WorkBelow) -> bool { w.working + w.queued + w.asking > 0u64 }
+
+fn work_sum(a: WorkBelow, b: WorkBelow) -> WorkBelow {
+    WorkBelow { working: a.working + b.working, queued: a.queued + b.queued, asking: a.asking + b.asking }
+}
+
+/// The agent or thread that asked.
+pub fn prompt_owner(p: UserPromptItem) -> str {
+    if !p.thread_id.is_empty() { return p.thread_id.clone() }
+    if p.agent_id.is_empty() || p.agent_id == "workspace" { "main/${p.project_id}" } else { p.agent_id.clone() }
+}
+
+fn asks_user(prompts: Vec<UserPromptItem>, id: str) -> bool {
+    for p in prompts { if p.status == "pending" && (prompt_owner(p) == id || p.agent_id == id) { return true } }
+    false
+}
+
+fn has_work_waiting(a: AgentNode) -> bool { !a.message_queue.is_empty() || !a.pending_prompt.is_empty() }
+
+/// "waiting" (for the user), "running", "queued", "failed", "archived", "settled" or "idle". Between a turn and the
+/// message that interrupted it the agent counts as running, so that lists do not flicker.
+pub fn agent_state(prompts: Vec<UserPromptItem>, a: AgentNode) -> str {
+    if a.status == "waiting" || asks_user(prompts, a.id) { return "waiting" }
+    if a.status == "running" { return "running" }
+    if a.environment_id.is_empty() && has_work_waiting(a) { return if a.worker_busy { "running" } else { "queued" } }
+    a.status.clone()
+}
+
+/// The state of a thread that is no agent. `status` is the one the database has.
+pub fn thread_state(prompts: Vec<UserPromptItem>, id: str, status: str) -> str { if asks_user(prompts, id) { "waiting" } else { status.clone() } }
+
+/// All main chats share one queue. "queued": a message for this project waits until the chat of another one is done.
+/// "paused": the user stopped the chat, and the message stays where it is. "" otherwise.
+pub fn main_queue_state(o: Orchestrator, project_id: str) -> str {
+    if !(o.message_queue.any { m => m.project_id == project_id }) { return "" }
+    if o.queue_paused { return "paused" }
+    let here = if o.active_job_project_id.is_empty() { o.waits_for.is_empty() && orchestrator_active_profile(o).id == project_id } else { o.active_job_project_id == project_id }
+    if o.is_running && !here { "queued" } else { "" }
+}
+
+fn count_agent(prompts: Vec<UserPromptItem>, a: AgentNode) -> WorkBelow {
+    let own = match agent_state(prompts, a) {
+        "running" => WorkBelow { working: 1u64 }
+        "queued" => WorkBelow { queued: 1u64 }
+        "waiting" => WorkBelow { asking: 1u64 }
+        _ => WorkBelow {}
+    }
+    work_sum(own, a.below)
+}
+
+/// The agents in `ids` and everything they started, each branch from the top. Archived ones are in it, because an agent
+/// can finish before those it started.
+fn agents_below(agents: Vec<AgentNode>, ids: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let left: Vec<str> = []
+    for i in 0..ids.len() { left.push(ids[ids.len() - 1u64 - i].clone()) }
+    while !left.is_empty() {
+        let id = left.pop() ?? break
+        for i in 0..agents.len() {
+            if agents[i].id != id || out.contains(i) { continue }
+            out.push(i)
+            let kids = agent_child_ids(agents, id)
+            for k in 0..kids.len() { left.push(kids[kids.len() - 1u64 - k].clone()) }
+            break
+        }
+    }
+    out
+}
+
+/// `ids` and everything below, as ids.
+pub fn with_agents_below(agents: Vec<AgentNode>, ids: Vec<str>) -> Vec<str> { agents_below(agents, ids).map { i => agents[i].id.clone() } }
+
+/// What goes on in the agents in `ids` and below them.
+pub fn work_below(agents: Vec<AgentNode>, prompts: Vec<UserPromptItem>, ids: Vec<str>) -> WorkBelow {
+    let sum = WorkBelow {}
+    if ids.is_empty() { return sum }
+    for i in agents_below(agents, ids) { sum = work_sum(sum, count_agent(prompts, agents[i])) }
+    sum
+}
+
+/// What goes on below one agent, also on the machine it works on.
+pub fn work_below_agent(agents: Vec<AgentNode>, prompts: Vec<UserPromptItem>, id: str) -> WorkBelow {
+    let sum = work_below(agents, prompts, agent_child_ids(agents, id))
+    for a in agents { if a.id == id { sum = work_sum(sum, a.below) } }
+    sum
+}
+
+/// What goes on in all agents of a project.
+pub fn work_in_project(agents: Vec<AgentNode>, prompts: Vec<UserPromptItem>, project_path: str) -> WorkBelow {
+    let sum = WorkBelow {}
+    for a in agents { if a.project_path == project_path { sum = work_sum(sum, count_agent(prompts, a)) } }
+    sum
+}
+
+/// The ids of the agents in `ids` and below that are not done, or whose own agents on another machine are not.
+pub fn busy_agents(agents: Vec<AgentNode>, prompts: Vec<UserPromptItem>, ids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in agents_below(agents, ids) { if work_goes_on(count_agent(prompts, agents[i])) { out.push(agents[i].id.clone()) } }
+    out
+}
+
+/// "4 agents working, 1 waits for you, 2 queued"
+pub fn work_text(w: WorkBelow) -> str {
+    let parts: Vec<str> = []
+    for (n, does) in [(w.working, "working"), (w.asking, if w.asking == 1u64 { "waits for you" } else { "wait for you" }), (w.queued, "queued")] {
+        if n == 0u64 { continue }
+        let who = if !parts.is_empty() { "$n" } else if n == 1u64 { "1 agent" } else { "$n agents" }
+        parts.push("$who $does")
+    }
+    std.text.join(parts, ", ")
+}
+
+/// What an agent in the queue waits for.
+pub fn queued_text(agents: Vec<AgentNode>, a: AgentNode) -> str {
+    if a.worktree_pending { return "Setting up its worktree" }
+    let busy = 0u64
+    for b in agents { if b.environment_id.is_empty() && (b.status == "running" || b.worker_busy) { busy += 1u64 } }
+    if a.environment_id.is_empty() && busy < SUBAGENTS_AT_ONCE { "About to start" } else { "Starts when an agent is done" }
+}

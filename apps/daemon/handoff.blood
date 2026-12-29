@@ -159,17 +159,11 @@ fn receive_handoff(peer: str,home: str,env: Vec<(str,str)>,raw: str) -> DbReply
             number = number*16 + (if digit<=57 { digit-48 } else { digit-87 }).to_u64()
         }
         a.id = "att-$number"
-        a.name = flesh.agents.sanitize_filename(a.name)
-        a.path = "$dir/${a.id}-${a.name}"
-        let data = std.enc.base64_decode_vec(f.data,.Standard) ?? return db_error(400,"bad file")
-        if data.len()>8388608 || !flesh.mesh.valid_hex(f.sha256,64) || flesh.mesh.sha256_bytes(data)!=f.sha256 { return db_error(400,"file mismatch") }
-        if (try std.sys.Fs.make_dir_all(dir)).is_err() { return db_error(500,"attachment cache unavailable") }
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(a.path),.ReadWriteCreateNew,384) ?? return db_error(500,"cannot create attachment")
-        written.push(a.path.clone())
-        let ok = (try std.sys.Fs.write_all(fd,data)).is_ok()
-        std.sys.Fs.close_quiet(move fd)
-        if !ok { return db_error(500,"attachment write failed") }
-        refs.insert(old,a)
+        if !is_whole(f) { return db_error(400,"file mismatch") }
+        let made = store_transfer(dir,TransferFile { attachment: a,data: f.data.clone(),sha256: f.sha256.clone() })
+        let .Ok(kept) = made else { return db_error(400,"attachment ${f.attachment.name} could not be stored") }
+        written.push(kept.path.clone())
+        refs.insert(old,kept)
     }
     for msg in mut x.messages {
         let items = std.json.decode<Vec<flesh.agents.AttachmentRef>>(msg.meta_json) ?? []
@@ -216,8 +210,7 @@ fn send_handoff(local: str,sp: flesh.mesh.StoredPeer,a: flesh.a2ui.JsonVal,env: 
             let path = "$home/.cache/flesh/attachments/${item.id}-${flesh.agents.sanitize_filename(item.name)}"
             item.path = ""
             if !seen.insert(item.id.clone()) { continue }
-            let b = std.sys.Fs.read_regular_bounded_nofollow(path,8388608) ?? return db_error(409,"attachment missing")
-            x.files.push(TransferFile { attachment: item.clone(),data: std.enc.base64_str(b.view_of(),.Standard),sha256: flesh.mesh.sha256_bytes(b.view_of()) })
+            x.files.push(pack_transfer(path,item) ?? return db_error(409,"attachment missing"))
         }
         msg.meta_json = std.json.encode(items)
     }
