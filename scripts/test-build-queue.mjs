@@ -185,6 +185,22 @@ try {
   await empty()
   console.log('ok  SIGKILL holds memory until last child exits, SIGTERM passes through')
 
+  if (process.platform === 'linux' && process.argv.includes('--scopes')) {
+    const child = "require('child_process').spawn('sleep', ['3'], {stdio:'ignore'}); require('fs').writeFileSync(process.env.HOME+'/on-closed','')"
+    const parent = await run(a, 'closed', heavy(65536, 'node', '-e', child))
+    await running('closed')
+    process.kill(parent, 'SIGKILL')
+    await exited('closed', 'SIGKILL')
+    await hold(c, 'survivor', 65536)
+    await waiting('survivor')
+    await sleep(1200)
+    assert.ok(!seen('on-survivor'))
+    await running('survivor')
+    release('survivor')
+    await empty()
+    console.log('ok  a child that closes extra file descriptors still holds its turn')
+  }
+
   const interrupted = await run(a, 'interrupt', heavy(1, 'sleep', '60'))
   await until('interruptible build', async () => (await queue()).some(j => j.since))
   await sleep(100)
