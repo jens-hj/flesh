@@ -147,7 +147,7 @@ export function pressAllowed(message, { action, visible, last, now, activation =
 }
 
 export function mount(root, ctx) {
-  let d = ctx.descriptor, frame = null, port = null, hash = '', visible = true, last = -PRESS_GAP_MS, sent = '', fonts = '', begin = null, abort = null, ran = '', counted = '', working = false, resting = false, seen = ''
+  let d = ctx.descriptor, frame = null, port = null, hash = '', visible = true, last = -PRESS_GAP_MS, sent = '', fonts = '', begin = null, abort = null, ran = '', counted = '', working = false, resting = false, seen = '', size = 1
   const note = h('div', { class: 'fcu-note' })
   const wrap = h('div', { class: 'fcu' }, note)
   root.append(wrap)
@@ -186,7 +186,7 @@ export function mount(root, ctx) {
   }
   function send(force) {
     if (!port) return
-    const { css, theme } = componentTheme()
+    const { css: colours, theme } = componentTheme(), css = `${colours}body{zoom:${size = ctx.uiScale ?? 1}}`
     const data = { inputs: d.props?.inputs ?? {}, live: d.props?.live ?? null, theme }
     const next = JSON.stringify([css, data])
     if (!force && next === sent) return
@@ -293,6 +293,7 @@ export function mount(root, ctx) {
     },
     setVisible(on) { visible = on },
     themeChanged: () => send(),
+    resize() { if (size !== (ctx.uiScale ?? 1)) send() },
     focus: () => frame?.focus({ preventScroll: true }),
     destroy: unload,
   }

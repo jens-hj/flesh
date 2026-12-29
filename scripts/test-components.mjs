@@ -119,7 +119,9 @@ document.cookie = 'secret=1'; localStorage.setItem('flesh.owner', 'secret')
 addEventListener('message', e => log.heard.push(String(JSON.stringify(e.data)).slice(0, 80)))
 const host = createEmbedHost({ container: document.getElementById('embeds'), onEvent: e => log.events.push(e), onScrollBubble: e => log.scroll.push(e.kind), onFrameMenu: e => log.menu.push(e),
   apiFetch: (u, o) => fetch(u, o), graceMs: 100 })
-const sync = opts => host.sync({ surfaces: [...slots.values()].map(s => ({ slotId: s.d.slot, visible: !s.hidden, overlay: false, rect: s.rect, radii: [20, 20, 20, 20], clip: [0, 0, 0, 0] })) }, 1, { descriptors: [...slots.values()].map(s => s.d), ...opts })
+let size = 1
+window.zoomTo = v => { size = v; sync() }
+const sync = opts => host.sync({ surfaces: [...slots.values()].map(s => ({ slotId: s.d.slot, visible: !s.hidden, overlay: false, rect: s.rect, radii: [20, 20, 20, 20], clip: [0, 0, 0, 0] })) }, size, { descriptors: [...slots.values()].map(s => s.d), ...opts })
 window.place = (id, name, props = {}, rect = [0, 0, 300, 200]) => { const old = slots.get(id); slots.set(id, { rect, d: { slot: old?.d.slot ?? S + slots.size, kind: 'custom', rev: (old?.d.rev ?? 0) + 1, thread_id: 't', surface_id: 's', component_id: id, props: { name, owner: '', hash: name, inputs: {}, live: null, action: false, ...props } } }); sync() }
 window.drop = id => { slots.delete(id); sync() }
 window.edit = on => sync({ editMode: on })
@@ -295,6 +297,16 @@ const tests = {
     await press('a', '.on')
     await until('its own state', async () => (await text('a', '.s')) === 'one')
   },
+  async 'a component follows the interface size, and still fills its card'() {
+    await only('a', 'fresh')
+    await until('drawing', () => text('a', '.t'))
+    const look = () => inside('a', '(() => { const r = document.getElementById("root").getBoundingClientRect(); return [document.querySelector(".t").getBoundingClientRect().height, r.right - innerWidth, r.bottom - innerHeight].map(Math.round).join() })()')
+    assert.equal(await look(), '21,0,0')
+    await js('(zoomTo(1.5), 1)')
+    await until('the larger size', async () => (await look()) === '32,0,0' || (await look()) === '31,0,0')
+    await js('(zoomTo(1), 1)')
+    await until('the normal size', async () => (await look()) === '21,0,0')
+  },
   async 'only a real press on the part itself counts, and only where the workspace placed an action'() {
     await js('(log.events.length=0)')
     const presses = async () => (await js('log.events')).filter(e => e.type === 'press').map(e => e.component_id).join()
@@ -388,6 +400,8 @@ const tests = {
     }
     await only('a', 'deep')
     assert.match(await until('deep', () => js('note("a")')), /inside each other/)
+    await only('a', 'attack-bigpng')
+    assert.match(await until('the end', () => js('note("a")')), /pictures are too large/)
   },
   async 'a component that draws all the time is drawn ten times a second at most'() {
     await only('a', 'often')
@@ -591,7 +605,8 @@ if (process.env.FLESH_MEASURE) { // only the numbers, for all attacks or those n
   process.exit(0)
 }
 
-let failed = 0
+const MINUTES = 2
+let failed = 0, stuck = false
 const all = [['loose', 'without the page policy a frame does get out, and this test hears it', control], ...Object.entries(tests).map(t => ['', ...t]),
   ...Object.entries(tests).filter(([name]) => /^(code cannot|the code reaches|a flood)/.test(name)).map(([name, run]) => ['bare', `${name} (policy and bridge alone)`, run]),
   ['tight', 'a component that is slow to draw three times in a row is ended', async () => {
@@ -613,11 +628,14 @@ try {
     try {
       if (next !== mode || name === chosen[0][1]) await open(next)
       leaks.length = asked.length = 0
-      const said = await run()
+      let late = 0
+      const limit = new Promise((_, no) => { late = setTimeout(() => { stuck = true; no(new Error(`no end after ${MINUTES} minutes`)) }, MINUTES * 60_000) })
+      const said = await Promise.race([run(), limit]).finally(() => clearTimeout(late))
       assert.deepEqual(leaks, [], 'something got out')
       assert.deepEqual(asked, [], "something asked FLESH's own server")
       console.log(`ok    ${name}${said ? ` (${said})` : ''}`)
     } catch (err) { failed++; console.log(`FAIL  ${name}\n      ${String(err.stack ?? err).split('\n').slice(0, 14).join('\n      ')}`) }
+    if (stuck) { stuck = false; await kill(); await start(); await open(next) }
   }
   await sleep(300)
   if (leaks.length) { failed++; console.log('FAIL  late leaks', leaks) }
