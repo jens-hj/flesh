@@ -18,6 +18,16 @@ export function machines(count = 9, linked = true) {
     active_invite_uri: '', active_invite_expires_in_s: 0 }
 }
 
+/** What `machines` do: one agent or thread in each state. */
+export function liveWork() {
+  const project = 'Project ' + 'Northern station '.repeat(7)
+  const job = ([status, phase = ''], i) => ({ id: 'w' + i, title: 'Job ' + i + ' ' + 'with a long title '.repeat(5), status, phase, harness_id: 'claude', harness_label: 'Claude Code',
+    model_id: 'claude-opus-5-6', model_label: 'Opus 5.6', project_id: 'alpha', project_name: project, count: 1 })
+  const jobs = [['agents_working'], ['queued'], ['running', 'Editing files'], ['waiting'], ['failed'], ['idle']].map(job)
+  const machine = (i, state, workloads) => ({ machine_id: 'node-' + i, hostname: 'Machine-' + i + '-Northwest', form: 'laptop', state, is_local: !i, host: {}, locks: [], workloads })
+  return { generated_ms: 1800000000000, machines: [machine(0, 'online', jobs), machine(1, 'offline', [])] }
+}
+
 export function openFleet(page, snapshot, mesh = machines()) {
   const name = 'Project ' + 'Northern station '.repeat(7)
   const projects = snapshot.projects.map(p => ({ ...p, name }))
