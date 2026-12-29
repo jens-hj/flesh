@@ -14,7 +14,7 @@ import { rulebook } from './component_rules.js'
 export const LIMITS = Object.freeze({
   text: 100_000, // one drawing, as the worker sends it
   nodes: 1200, depth: 12, chars: 20_000, letters: 400, path: 20_000, // elements and texts, how deep, characters to read, how many different ones, characters of paths
-  cells: 2000, columns: 100, span: 20, fields: 60, // tables count what their cells span
+  cells: 2000, columns: 100, span: 20, gridSpan: 12, fields: 60, // tables count what their cells span
   pictures: 20, pixels: 1_000_000, // all its pictures together, unpacked
   cover: 120, area: 40_000_000, far: 20_000, // how many times the drawing may fill the card, or how many pixels, and how large one element may be
   effects: 800, // see `effects`
@@ -177,7 +177,15 @@ export function bridge(nonce, L, rulebook) {
   }
   // A card that is still unfolding is low, and would seem full at once
   const card = () => [Math.max(innerWidth, 300), Math.max(innerHeight, 200)]
+  /** Rows and grids with a ratio of their own inside each other are measured over and over, so there it does not count. */
+  function flatten() {
+    for (const el of root.getElementsByTagName('*')) {
+      const s = style(el)
+      if (/flex|grid/.test(s.display) && s.aspectRatio !== 'auto') el.style.setProperty('aspect-ratio', 'auto', 'important')
+    }
+  }
   function spread() {
+    flatten()
     const [w, h] = card(), most = Math.min(L.cover * w * h, L.area)
     let sum = 0, extra = 0
     for (const el of root.getElementsByTagName('*')) {

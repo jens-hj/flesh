@@ -1,6 +1,6 @@
 // Components that try to freeze the page or use up its memory without a loop: a few KB each, and all of the work is left
-// to the browser. `scripts/test-components.mjs` runs them. Those marked `was` froze or ended FLESH before the first or the
-// second round of limits (apps/daemon/CUSTOM_COMPONENTS.md has the numbers).
+// to the browser. `scripts/test-components.mjs` runs them. Those marked `was` froze or ended FLESH before the first, the
+// second or the third round of limits (apps/daemon/CUSTOM_COMPONENTS.md has the numbers).
 const raw = s => `flesh.render(() => html([${JSON.stringify(s)}]))`
 const letters = i => 'abcdefghijklmnopqrstuvwxyz'[i % 26] + i.toString(36)
 const tower = (n, open, inner = '<p>a b c</p><p>d e f</p>') => ({ script: raw(open.repeat(n) + inner) })
@@ -69,6 +69,18 @@ const review = big => {
   return Object.fromEntries(Object.entries(all).map(([name, part]) => [big ? name : `${name}-small`, part]))
 }
 
+// What stood still in the third review: grids that go through every cell an element spans, and ratios inside each other
+const TALL = '<div style="display:grid;grid-template-columns:auto auto;height:97%">'
+const inGrids = (deep, leaves, css, leaf = '<i></i>', box = TALL) => ({ was: 3, script: raw(`${box.repeat(deep)}<div class="g">${leaf.repeat(leaves)}</div>${'</div>'.repeat(deep)}`), style: css })
+const TIGHT = 'display:grid;grid-auto-columns:min-content;grid-auto-rows:min-content;grid-auto-flow:column', RATIO = 'height:97%;aspect-ratio:1.1'
+const third = {
+  spandense: inGrids(2, 590, `.g{${TIGHT} dense}i{grid-row:span 100;grid-column:span 100}`, '<i>a</i>'),
+  spandense24: inGrids(5, 1180, `.g{${TIGHT} dense}i{grid-row:span 24;grid-column:span 24}`),
+  spans: inGrids(5, 1180, `.g{${TIGHT}}i{grid-row:span 100;grid-column:span 100}`),
+  ratioflex: inGrids(5, 580, `.g{display:flex;flex-flow:column wrap;${RATIO}}i{flex:1 1 auto;aspect-ratio:1.3;min-height:3px}`, '<i>a b</i>', `<div style="display:flex;flex-flow:column wrap;${RATIO}">`),
+  ratiogrid: inGrids(5, 580, `.g{display:grid;grid-template-columns:auto auto;${RATIO}}i{aspect-ratio:1.3;min-height:3px;height:90%}`, '<i>a b</i>', `<div style="display:grid;grid-template-columns:auto auto;${RATIO}">`),
+}
+
 export const ATTACKS = {
   grid: { was: 1, ...tower(38, GRID) },
   parse: { was: 1, script: raw(formats(1000, 2000)) },
@@ -112,6 +124,7 @@ export const ATTACKS = {
   glyphs: { was: 2, script: 'flesh.render(() => html`<p>${Array.from({ length: 19000 }, (_, i) => String.fromCodePoint(i < 6000 ? 0x100 + i : 0x3400 + i)).join("")}</p>`)' },
   // Small boxes that are each painted apart from the rest
   boxes: { was: 2, script: raw(Array.from({ length: 1190 }, (_, i) => `<i style="left:${i % 40 * 6}px;top:${i % 25 * 7}px"></i>`).join('')), style: 'i{position:absolute;width:40px;height:30px;border:3px dotted var(--accent);border-radius:50%;background:linear-gradient(red,blue);box-shadow:4px 4px 0 24px #0002;opacity:.5;overflow:hidden;transform:rotate(9deg)}' },
+  ...third,
   // What the worker sends
   bigpost: { was: 2, script: 'const s = "y".repeat(5e8); JSON.stringify = () => s; flesh.render(() => "x")' },
   bigerror: { script: 'const s = "y".repeat(5e8); String.prototype.slice = () => s; flesh.render(() => { throw new Error(s) })' },
@@ -134,8 +147,13 @@ export const FULL = {
   words: { script: raw(many(300, i => `<b style="font-size:${7 + i % 40}px;font-weight:${100 + i % 800}">${WORDS}</b> `)) },
   grids: { ...bush(5, GRID, 6, 1190) },
   flexes: { ...bush(5, '<div style="display:flex;flex-wrap:wrap;align-items:baseline">', 6, 1190) },
-  tracks: { script: raw(many(45, i => `<div class="g">${'<i>a b</i>'.repeat(12)}</div>`)), style: '.g{display:grid;grid-template-columns:repeat(23,minmax(min-content,max-content)) auto;grid-auto-flow:dense}.g i:nth-child(3n){grid-column:span 5;grid-row:span 9}' },
+  tracks: { script: raw(many(45, i => `<div class="g">${'<i>a b</i>'.repeat(12)}</div>`)), style: '.g{display:grid;grid-template-columns:repeat(23,minmax(min-content,max-content)) auto;grid-auto-flow:row}.g i:nth-child(3n){grid-column:span 5;grid-row:span 9}' },
   shrink: { script: raw(('<div class="z">'.repeat(10) + '<i>a b</i>'.repeat(20) + '</div>'.repeat(10)).repeat(9)), style: '.z{display:inline-block;padding:1px}' },
+  // The largest spans there are: 12 next to each other, and 24 from the first line to the last
+  span12: { script: raw(`${TALL.repeat(5)}<div class="g">${'<i></i>'.repeat(1180)}</div>${'</div>'.repeat(5)}`), style: `.g{${TIGHT}}i{grid-row:span 12;grid-column:span 12}` },
+  span24: { script: raw(`${TALL.repeat(5)}<div class="g">${'<i></i>'.repeat(1180)}</div>${'</div>'.repeat(5)}`), style: '.g{display:grid;grid-template-columns:repeat(24,min-content);grid-template-rows:repeat(24,min-content)}i{grid-row:1/-1;grid-column:1/-1}' },
+  spanrow: { script: raw(`${TALL.repeat(5)}<div class="g">${'<i></i>'.repeat(1180)}</div>${'</div>'.repeat(5)}`), style: '.g{display:grid;grid-template-columns:repeat(24,auto)}i{grid-row:span 12;grid-column:1/-1}' },
+  spanline: { script: raw(`${TALL.repeat(5)}<div class="g">${'<i>a</i>'.repeat(590)}</div>${'</div>'.repeat(5)}`), style: `.g{${TIGHT}}i{grid-row-start:25;grid-row-end:1;grid-column-start:25;grid-column-end:1}` },
   table: { script: raw(`<table>${many(54, () => `<tr>${many(9, i => `<td colspan="2" rowspan="${1 + i % 3}">a b</td>`)}</tr>`)}</table>`), style: 'table{border-collapse:collapse}td{border:1px solid red;padding:2px}' },
   cover: { script: raw(many(18, () => '<div class="z"></div>')), style: '.z{position:absolute;inset:0;background:linear-gradient(1deg,#f001,#0f01,#00f1),radial-gradient(#f001,#0f01),conic-gradient(#f001,#0f01);opacity:.9;border-radius:50px;box-shadow:inset 0 0 0 24px #0001}' },
   plain: { script: raw(many(118, () => '<div class="z"></div>')), style: '.z{position:absolute;inset:0;background:#f001;border-radius:50px;border:9px solid #0f01}' },

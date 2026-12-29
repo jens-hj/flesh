@@ -134,7 +134,7 @@ export function rulebook(L) {
   put('order', whole(-1000, 1000))
   put('align-items align-self align-content justify-content justify-items justify-self', is('normal auto stretch center start end flex-start flex-end left right baseline space-between space-around space-evenly'))
   put('place-items place-content place-self', all(some(2, is('normal auto stretch center start end flex-start flex-end baseline space-between space-around space-evenly'))))
-  put('grid-auto-flow', all(some(2, is('row column dense'))))
+  put('grid-auto-flow', all(some(2, is('row column'))))
   const track = any(size, measure({ fr: 1 }, 0, 100), is('auto min-content max-content')), tracks = L.tracks
   const minmax = t => { if (t.call !== 'minmax') return null; const v = cut(t.args, ',').map(some(1, track)); return v.length === 2 && !v.includes(null) ? `minmax(${v.join(', ')})` : null }
   put('grid-template-columns grid-template-rows', all(list => {
@@ -155,11 +155,18 @@ export function rulebook(L) {
     return count > tracks || out.includes(null) || (list.length === 1 && list[0].word === 'none') ? null : out.join(' ')
   }))
   put('grid-auto-columns grid-auto-rows', track, minmax)
+  // `span 3`, or a line. The browser works through each cell that an element spans, so there are no more lines than a grid
+  // of the most columns has, and two of them counted from the same side are not further apart than a span may be
+  const line = list => {
+    if (list.length === 1) return any(whole(-tracks - 1, tracks + 1), is('auto'))(list[0])
+    const n = list.length === 2 && list[0].word === 'span' ? whole(1, L.gridSpan)(list[1]) : null
+    return n && `span ${n}`
+  }
   put('grid-column grid-row', all(list => {
-    const out = cut(list, '/').map(some(2, whole(-L.tracks, 100), is('auto span')))
-    return out.length > 2 || out.includes(null) ? null : out.join(' / ')
+    const out = cut(list, '/').map(line), [from, to] = out.map(Number)
+    return out.length > 2 || out.includes(null) || (from * to > 0 && Math.abs(to - from) > L.gridSpan) ? null : out.join(' / ')
   }))
-  put('grid-column-start grid-column-end grid-row-start grid-row-end', all(some(2, whole(-L.tracks, 100), is('auto span'))))
+  put('grid-column-start grid-column-end grid-row-start grid-row-end', all(line))
   // Paint
   const LINES = 'none solid dashed dotted double', thick = length(0, 40)
   put('color background-color caret-color outline-color text-decoration-color border-top-color border-right-color border-bottom-color border-left-color stop-color', colour)
