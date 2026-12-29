@@ -296,7 +296,8 @@ fn new_thread_button(mut v: ui.View<Msg>, th: Theme, s: FleshState, proj: flesh.
     flesh_icon_button(mut v, th, "th_add", "plus", "New thread in ${proj.name}", s.show_new_thread_for == proj.id, "ghost", 22.0, Msg.ToggleNewThread(proj.id.clone()))
 }
 
-const NEW_THREAD_H: f32 = 80.0
+/// With the space above it, which opens with it
+const NEW_THREAD_H: f32 = 84.0
 
 /// The form for a new thread. It unfolds in the list of threads, or under the card of a project that is not open.
 fn draw_new_thread(s: FleshState, mut v: ui.View<Msg>, th: Theme, proj: flesh.project.Profile) {
@@ -312,6 +313,7 @@ fn draw_new_thread(s: FleshState, mut v: ui.View<Msg>, th: Theme, proj: flesh.pr
             radius: radius_around(8.0, 6.0)
             pad: ui.Insets.all(6.0)
         })
+        v.col("th_new_pad", ui.Box { w: .Fill, pad: ui.Insets { top: 4.0, bottom: 0.0, left: 0.0, right: 0.0 } }) { mut v =>
         v.col("th_new_box", ui.Box { w: .Fill, gap: 6.0, style: box_st }) { mut v =>
             flesh_field(
                 mut v,
@@ -342,11 +344,37 @@ fn draw_new_thread(s: FleshState, mut v: ui.View<Msg>, th: Theme, proj: flesh.pr
                 flesh_button(mut v, th, "th_go", "Create", "primary", Msg.SubmitNewThread(proj.id.clone()))
             }
         }
+        }
     }
 }
 
-/// Renders a project's threads right underneath its card. A thread with subagents expands to show their tree.
-pub fn draw_project_threads(
+/// The agents listed under a thread, from `agents` (`sidebar_agents`).
+fn tree_of_thread(s: FleshState, agents: Vec<flesh.agents.AgentNode>, proj: flesh.project.Profile, tid: str) -> Vec<str> {
+    let threads = threads_for_project(s, proj.id).map { t => t.id.clone() }
+    flesh.agents.thread_agent_ids(agents, proj.path, tid, threads, tid == default_thread_id_for_project(proj.id))
+}
+
+fn settle_button(mut v: ui.View<Msg>, th: Theme, t: ThreadSummary) {
+    flesh_icon_button(mut v, th, "tst", "check", if t.settled { "Reopen thread" } else { "Settle thread" }, t.settled, "ghost", 20.0,
+        Msg.OrganizeThread { thread_id: t.id.clone(), action: if t.settled { "unsettle" } else { "settle" } })
+}
+
+fn fold_button(mut v: ui.View<Msg>, th: Theme, tree_key: str, is_exp: bool) {
+    flesh_icon_button(mut v, th, "texp", if is_exp { "chevron_down" } else { "chevron_right" }, if is_exp { "Collapse subagents" } else { "Expand subagents" },
+        false, "ghost", 22.0, Msg.ToggleTreeExpand(tree_key.clone()))
+}
+
+fn draw_thread_branch(mut v: ui.View<Msg>, th: Theme, t: ThreadSummary) {
+    v.row("tr_br", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+        flesh_inline_icon(mut v, "bric", "branch", th.fg_dim)
+        let br_lbl = if !t.branch.is_empty() { t.branch.clone() } else { "worktree" }
+        v.text_box("brnm", settings_truncate_label(br_lbl, 24u64), .Fill, .Hug, style_muted(mut v, th))
+    }
+}
+
+/// Renders the open project's threads under its row. A thread with subagents expands to show their tree. `split` is
+/// `split_now`: at 0 only the tree of the only thread is there, because its row is the project's.
+fn draw_project_threads(
     s: FleshState,
     mut v: ui.View<Msg>,
     th: Theme,
@@ -354,152 +382,152 @@ pub fn draw_project_threads(
     proj: flesh.project.Profile,
     prefix: str,
     is_mobile: bool,
+    split: f32,
 ) {
-    let list = threads_for_project(s, proj.id)
+    let (list, gone) = split_threads(s, proj.id, split)
     let cur_tid = active_thread_id(s)
-    let thread_ids = list.map { t => t.id.clone() }
-    let body_st = style_body(mut v, th)
-    let muted_st = style_muted(mut v, th)
     let form_at = new_thread_place(list)
+    let rows = split > 0.004f32
 
-    // Close to the card they belong to, and further from the next project
+    // Close to the row they belong to, and further from the next project
     v.col("${prefix}_th_wrap_${proj.id}", ui.Box {
         w: .Fill
-        gap: 4.0
-        pad: ui.Insets { top: 0.0, bottom: 10.0, left: 10.0, right: 0.0 }
+        gap: 0.0
+        pad: ui.Insets { top: 0.0, bottom: 4.0, left: 15.0f32 * slide_state(split).0, right: 0.0 }
     }) { mut v =>
-        // Thread rows
         for ti in 0..list.len() {
             if ti == form_at { draw_new_thread(s, mut v, th, proj) }
             let item = list[ti].clone()
-            let tid = item.id.clone()
-            let is_sel = !s.show_settings && !s.show_fleet && !s.show_usage && s.active_subagent_id.is_empty() && tid == cur_tid
-            let is_default = tid == default_thread_id_for_project(proj.id)
-            let agents = flesh.agents.thread_agent_ids(agent_list, proj.path, tid, thread_ids, is_default)
-            let below = thread_below(s, proj, tid)
-            let tree_key = "thread:$tid"
+            let left = gone.contains(item.id)
+            let agents = if left { [] } else { tree_of_thread(s, agent_list, proj, item.id) }
+            let tree_key = "thread:${item.id}"
             let is_exp = is_tree_expanded(s.expanded_tree_keys, tree_key)
-            let mark = status_mark_for(thread_own_state(s, item), item.unread && !is_sel, item.settled, below)
-            // Nothing to settle while the thread, or an agent below it, is not done
-            let is_run = item.status == "running" || flesh.agents.work_goes_on(below)
-            let row_st = v.style(ui.Style {
-                bg: if is_sel { .Some(th.bg_selected) } else { .None }
-                hover_bg: .Some(ui.Color.with_alpha(th.bg_elevated, 0.75f32))
-                border: if is_sel { .Some(th.border_primary) } else { .None }
-                border_w: if is_sel { 1.0 } else { 0.0 }
-                radius: 8.0
-                pad: ui.Insets.xy(7.0, 5.0)
-            })
-            let title_lbl = if is_default && (item.title.trim().is_empty() || item.title == proj.name) {
-                "Main"
-            } else if item.title.trim().is_empty() {
-                tid.clone()
-            } else {
-                item.title.clone()
-            }
-            v.col_ix(ti, ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
-                v.col("tr_card", ui.Box { w: .Fill, gap: 3.0, style: row_st }) { mut v =>
-                    v.on_click(Msg.SelectThread { project_id: proj.id.clone(), thread_id: tid.clone() })
-                    // A folded thread speaks for its agents too
-                    let draft = has_draft(s, tid) || !is_exp && (agents.any { a => has_draft(s, a) })
-                    let build = build_phase(s,tid)
-                    let description = status_described(title_lbl, mark, below)
-                    v.describe(0u8, draft_described(if build.is_empty() { description } else { "$description, $build" }, draft))
-                    // Buttons only on the row under the pointer. A phone has no pointer, so it always shows them.
-                    let row_id = v.scope_id()
-                    let show_actions = is_mobile || v.hover_within(row_id)
-                    let row_h = if build.is_empty() { 20.0f32 } else { 20.0f32 + BUILD_LINE_H }
-                    v.row("tr_top", ui.Box { w: .Fill, min_h: row_h, align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
-                        v.row("tr_l", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
-                            flesh_status_mark(mut v, th, "tmark", mark, s.marks_move)
-                            if build.is_empty() {
-                                flesh_cut_line(mut v, "tnm", title_lbl, 18.0f32, if is_sel { body_st } else { muted_st })
-                            } else { build_row(mut v,th,title_lbl,build_phase(s,tid,true),true) }
-                        }
-                        v.row("tr_r", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
-                            // On the right, so that names stay in line. Its button shows the same while it is there.
-                            if draft && (is_mobile || !show_actions) { flesh_inline_icon(mut v, "tdr", "pen", th.fg_dim) }
-                            if item.pinned && !show_actions { flesh_inline_icon(mut v, "tpin", "pin", th.fg_primary) }
-                            if show_actions {
-                                flesh_icon_button(
-                                    mut v,
-                                    th,
-                                    "tfk",
-                                    "fork",
-                                    "Fork thread",
-                                    false,
-                                    "ghost",
-                                    20.0,
-                                    Msg.ForkThread(tid.clone()),
-                                )
-                                flesh_icon_button(
-                                    mut v,
-                                    th,
-                                    "tpn",
-                                    "pin",
-                                    if item.pinned { "Unpin thread" } else { "Pin thread" },
-                                    item.pinned,
-                                    "ghost",
-                                    20.0,
-                                    Msg.OrganizeThread { thread_id: tid.clone(), action: if item.pinned { "unpin" } else { "pin" } },
-                                )
-                                if !is_run {
-                                    flesh_icon_button(
-                                        mut v,
-                                        th,
-                                        "tst",
-                                        "check",
-                                        if item.settled { "Reopen thread" } else { "Settle thread" },
-                                        item.settled,
-                                        "ghost",
-                                        20.0,
-                                        Msg.OrganizeThread { thread_id: tid.clone(), action: if item.settled { "unsettle" } else { "settle" } },
-                                    )
-                                }
-                                if !is_default {
-                                    flesh_icon_button(
-                                        mut v,
-                                        th,
-                                        "tar",
-                                        "archive",
-                                        if item.archived { "Unarchive thread" } else { "Archive thread" },
-                                        false,
-                                        "ghost",
-                                        20.0,
-                                        Msg.OrganizeThread { thread_id: tid.clone(), action: if item.archived { "unarchive" } else { "archive" } },
-                                    )
-                                }
-                            }
-                            // Also without a list to unfold: what an archived agent started can work on another machine
-                            draw_working_count(mut v, th, "tarun", mark, below.working)
-                            if !agents.is_empty() {
-                                flesh_icon_button(
-                                    mut v,
-                                    th,
-                                    "texp",
-                                    if is_exp { "chevron_down" } else { "chevron_right" },
-                                    if is_exp { "Collapse subagents" } else { "Expand subagents" },
-                                    false,
-                                    "ghost",
-                                    22.0,
-                                    Msg.ToggleTreeExpand(tree_key.clone()),
-                                )
-                            }
-                        }
-                    }
-                    if item.isolation == "worktree" || !item.branch.is_empty() {
-                        v.row("tr_br", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
-                            flesh_inline_icon(mut v, "bric", "branch", th.fg_dim)
-                            let br_lbl = if !item.branch.is_empty() { item.branch.clone() } else { "worktree" }
-                            v.text_box("brnm", settings_truncate_label(br_lbl, 24u64), .Fill, .Hug, muted_st)
+            v.col("th_${item.id}", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                if rows {
+                    let top = if ti == 0u64 { 2.0f32 } else { 4.0f32 }
+                    let h = thread_row_height(s, item, is_mobile) + top
+                    // Every row slides out from under the one above, so the tree of the first thread is only pushed
+                    flesh_slide_row(mut v, "tr_rev", split, h) { mut v =>
+                        v.col("tr_pad", ui.Box { w: .Fill, pad: ui.Insets { top, bottom: 0.0, left: 0.0, right: 0.0 } }) { mut v =>
+                            let is_sel = !s.show_settings && !s.show_fleet && !s.show_usage && s.active_subagent_id.is_empty() && item.id == cur_tid && !left
+                            draw_thread_row(s, mut v, th, proj, item, agents, is_exp, is_sel, left, is_mobile)
                         }
                     }
                 }
                 if is_exp && !agents.is_empty() {
-                    draw_agent_tree(s, mut v, th, agent_list, agents, "${prefix}_$tid", is_mobile)
+                    draw_agent_tree(s, mut v, th, agent_list, agents, "${prefix}_${item.id}", is_mobile)
                 }
             }
         }
         if form_at == list.len() { draw_new_thread(s, mut v, th, proj) }
+    }
+}
+
+fn thread_row_height(s: FleshState, t: ThreadSummary, is_mobile: bool) -> f32 {
+    let h = if is_mobile { 36.0f32 } else { 30.0f32 }
+    if !build_phase(s, t.id).is_empty() { h += BUILD_LINE_H }
+    if t.isolation == "worktree" || !t.branch.is_empty() { h += 20.0f32 }
+    h
+}
+
+/// `left`: the thread is gone, and its row only folds away.
+fn draw_thread_row(
+    s: FleshState,
+    mut v: ui.View<Msg>,
+    th: Theme,
+    proj: flesh.project.Profile,
+    item: ThreadSummary,
+    agents: Vec<str>,
+    is_exp: bool,
+    is_sel: bool,
+    left: bool,
+    is_mobile: bool,
+) {
+    let body_st = style_body(mut v, th)
+    let muted_st = style_muted(mut v, th)
+    let tid = item.id.clone()
+    let is_default = tid == default_thread_id_for_project(proj.id)
+    let below = if left { flesh.agents.WorkBelow {} } else { thread_below(s, proj, tid) }
+    let mark = status_mark_for(thread_own_state(s, item), item.unread && !is_sel, item.settled, below)
+    // Nothing to settle while the thread, or an agent below it, is not done
+    let is_run = item.status == "running" || flesh.agents.work_goes_on(below)
+    let row_st = v.style(ui.Style {
+        bg: if is_sel { .Some(th.bg_selected) } else { .None }
+        hover_bg: .Some(ui.Color.with_alpha(th.bg_elevated, 0.75f32))
+        border: if is_sel { .Some(th.border_primary) } else { .None }
+        border_w: if is_sel { 1.0 } else { 0.0 }
+        radius: 8.0
+        // Room for the 22px chevron, so rows with agents are no higher than others
+        pad: ui.Insets.xy(7.0, 4.0)
+    })
+    let title_lbl = thread_label(item, proj.name)
+    v.col("tr_card", ui.Box { w: .Fill, gap: 3.0, style: row_st }) { mut v =>
+        if !left { v.on_click(Msg.SelectThread { project_id: proj.id.clone(), thread_id: tid.clone() }) }
+        // A folded thread speaks for its agents too
+        let draft = has_draft(s, tid) || !is_exp && (agents.any { a => has_draft(s, a) })
+        let build = build_phase(s,tid)
+        let description = status_described(title_lbl, mark, below)
+        if is_sel && s.raw_chat_mode { description = "$description, chat open" }
+        v.describe(0u8, draft_described(if build.is_empty() { description } else { "$description, $build" }, draft))
+        // Buttons only on the row under the pointer. A phone has no pointer, so it always shows them.
+        let row_id = v.scope_id()
+        let show_actions = !left && (is_mobile || v.hover_within(row_id))
+        let one_h = if is_mobile { 28.0f32 } else { 22.0f32 }
+        let row_h = if build.is_empty() { one_h } else { one_h + BUILD_LINE_H }
+        v.row("tr_top", ui.Box { w: .Fill, min_h: row_h, align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+            v.row("tr_l", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                flesh_status_mark(mut v, th, "tmark", mark, s.marks_move)
+                if build.is_empty() {
+                    flesh_cut_line(mut v, "tnm", title_lbl, 18.0f32, if is_sel { body_st } else { muted_st })
+                } else { build_row(mut v,th,title_lbl,build_phase(s,tid,true),true) }
+            }
+            v.row("tr_r", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                // On the right, so that names stay in line. Its button shows the same while it is there.
+                if draft && (is_mobile || !show_actions) { flesh_inline_icon(mut v, "tdr", "pen", th.fg_dim) }
+                if item.pinned && !show_actions { flesh_inline_icon(mut v, "tpin", "pin", th.fg_primary) }
+                if show_actions {
+                    flesh_icon_button(
+                        mut v,
+                        th,
+                        "tfk",
+                        "fork",
+                        "Fork thread",
+                        false,
+                        "ghost",
+                        20.0,
+                        Msg.ForkThread(tid.clone()),
+                    )
+                    flesh_icon_button(
+                        mut v,
+                        th,
+                        "tpn",
+                        "pin",
+                        if item.pinned { "Unpin thread" } else { "Pin thread" },
+                        item.pinned,
+                        "ghost",
+                        20.0,
+                        Msg.OrganizeThread { thread_id: tid.clone(), action: if item.pinned { "unpin" } else { "pin" } },
+                    )
+                    if !is_run { settle_button(mut v, th, item) }
+                    if !is_default {
+                        flesh_icon_button(
+                            mut v,
+                            th,
+                            "tar",
+                            "archive",
+                            if item.archived { "Unarchive thread" } else { "Archive thread" },
+                            false,
+                            "ghost",
+                            20.0,
+                            Msg.OrganizeThread { thread_id: tid.clone(), action: if item.archived { "unarchive" } else { "archive" } },
+                        )
+                    }
+                }
+                // Also without a list to unfold: what an archived agent started can work on another machine
+                draw_working_count(mut v, th, "tarun", mark, below.working)
+                if !agents.is_empty() { fold_button(mut v, th, "thread:$tid", is_exp) }
+            }
+        }
+        if item.isolation == "worktree" || !item.branch.is_empty() { draw_thread_branch(mut v, th, item) }
     }
 }
