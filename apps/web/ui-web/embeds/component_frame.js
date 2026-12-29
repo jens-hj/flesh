@@ -2,21 +2,32 @@
 // `bridge` is FLESH's own code in the frame. `runtime` starts the worker in which the component's code runs.
 // Both are sent as text, so neither may use anything from outside itself.
 //
-// The worker can only answer with text. The bridge rebuilds that text from lists of allowed tags and attributes,
-// so nothing the component writes is ever parsed into the live page of the frame.
+// The worker turns its HTML into a plain tree and sends that as text. The bridge counts what is in it, and only then
+// builds it from lists of allowed tags and attributes. The browser never parses HTML of the component.
+//
+// In Firefox and WebKit this frame shares its thread with the page: what the browser does here holds up all of FLESH.
+// So everything that could make a small drawing expensive has a limit or is left out. Each was measured, see the design.
 
 export const LIMITS = Object.freeze({
-  html: 100_000, nodes: 3000, depth: 40, // one drawing
-  drawMs: 100, slowMs: 400, slowTimes: 3, // at most ten drawings a second, and drawing takes a tenth of the time
+  text: 100_000, nodes: 2000, depth: 16, // one drawing
+  pixels: 4_000_000, // of all its pictures together, unpacked
+  drawMs: 100, slowMs: 400, slowTimes: 3, stuckMs: 1500, // at most ten drawings a second, and drawing takes a tenth of the time
   perSecond: 120, // messages from the worker
   pingMs: 2000, missed: 2, // no answer to two pings in a row ends it
   value: 2000, // text from an input field
+  copies: 64, rules: 8, search: 40, content: 200, // the style sheet: see `styleProblem`
 })
 
-/** `<meta>` policy of the frame. The worker inherits it. */
-export const frameCsp = nonce => `default-src 'none'; script-src 'nonce-${nonce}'; worker-src blob:; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'`
+/** `<meta>` policy of the frame. The worker inherits it. Pictures are blobs, because only the bridge can make those. */
+export const frameCsp = nonce => `default-src 'none'; script-src 'nonce-${nonce}'; worker-src blob:; style-src 'unsafe-inline'; img-src blob:; font-src 'none'; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'`
 
-export const FRAME_CSS = 'html,body{margin:0;height:100%;background:transparent}body{color:var(--fg);font:14px/1.5 var(--font);overflow:hidden}#root{box-sizing:border-box;height:100%;padding:16px 18px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}h1,h2,h3,h4{margin:0;font-family:var(--display);color:var(--fg);line-height:1.25}p{margin:0}code,pre{font-family:var(--mono)}button,input,select,textarea{font:inherit;color:inherit}[data-press],[data-on],button{cursor:pointer}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}'
+// Important rules in a layer that comes first win over everything a component can write, except over its own `style`
+// attributes, from which the bridge takes the `!`. The layer has no name, or a component could write into it. Grids measure their content twice or more, so each one inside another
+// multiplies the work: they, and all other boxes with a layout of their own, end some levels down.
+const LAID_OUT = 6
+const FLAT = 'filter:none!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;mask:none!important;-webkit-mask:none!important;-webkit-mask-box-image:none!important;mix-blend-mode:normal!important;background-blend-mode:normal!important;will-change:auto!important;columns:auto!important;-webkit-text-security:none!important'
+const DEEPER = `#root${'>*'.repeat(LAID_OUT + 1)}`
+export const FRAME_CSS = `@layer{${['*', '*::before', '*::after'].map(x => `${x}{${FLAT}}${DEEPER}${x.slice(1)},${DEEPER} ${x}{display:revert!important}`).join('')}}html,body{margin:0;height:100%;background:transparent}body{color:var(--fg);font:14px/1.5 var(--font);overflow:hidden}#root{box-sizing:border-box;height:100%;padding:16px 18px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}h1,h2,h3,h4{margin:0;font-family:var(--display);color:var(--fg);line-height:1.25}p{margin:0}code,pre{font-family:var(--mono)}button,input,textarea{font:inherit;color:inherit}[data-press],[data-on],button{cursor:pointer}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}`
 
 /** The whole document of the frame. It holds nothing of the component. */
 export function frameDocument(nonce) {
@@ -25,23 +36,26 @@ export function frameDocument(nonce) {
 
 export function bridge(nonce, L) {
   'use strict'
-  // Taken before the component draws anything, so that no name or id in its HTML can stand in for them
+  // Taken before the component draws anything, so that no name or id in it can stand in for them
   const root = document.getElementById('root'), themeTag = document.getElementById('theme'), styleTag = document.getElementById('style')
-  const create = document.createElementNS.bind(document), text = document.createTextNode.bind(document)
+  const create = document.createElementNS.bind(document), text = document.createTextNode.bind(document), body = document.body, fonts = document.fonts
+  const active = Object.getOwnPropertyDescriptor(Document.prototype, 'activeElement').get.bind(document)
   const top = parent, HTML = root.namespaceURI, SVG = 'http://www.w3.org/2000/svg'
   const words = s => new Set(s.split(' '))
-  const TAGS = words('div span p br hr h1 h2 h3 h4 h5 h6 b strong i em u s small sub sup code pre kbd samp blockquote ul ol li dl dt dd table caption thead tbody tfoot tr th td colgroup col figure figcaption img section article header footer main aside nav button input select option optgroup textarea label progress meter details summary output fieldset legend time mark abbr bdi bdo wbr')
-  const SHAPES = words('svg g path rect circle ellipse line polyline polygon text tspan defs linearGradient radialGradient stop clipPath mask pattern title desc')
-  const ANY = words('class id title style role tabindex hidden dir lang')
+  // No select, date or colour field: their lists open outside the card
+  const TAGS = words('div span p br hr h1 h2 h3 h4 h5 h6 b strong i em u s small sub sup code pre kbd samp blockquote ul ol li dl dt dd table caption thead tbody tfoot tr th td colgroup col figure figcaption img section article header footer main aside nav button input textarea label progress meter details summary output fieldset legend time mark abbr bdi bdo wbr')
+  // No pattern, mask, clipPath or use: inside each other they multiply
+  const SHAPES = words('svg g path rect circle ellipse line polyline polygon text tspan defs linearGradient radialGradient stop title desc')
+  const ANY = words('class id style role tabindex hidden dir lang')
   const OWN = {
     img: words('src alt width height'), td: words('colspan rowspan'), th: words('colspan rowspan scope'), col: words('span'), ol: words('start reversed type'), li: words('value'),
     input: words('type value checked min max step placeholder name disabled readonly maxlength'), textarea: words('rows cols placeholder name disabled readonly maxlength'),
-    select: words('name multiple disabled size'), option: words('value selected disabled label'), optgroup: words('label disabled'), button: words('disabled'), fieldset: words('disabled'),
-    progress: words('value max'), meter: words('value min max low high optimum'), details: words('open'), time: words('datetime'), label: words('for'),
+    button: words('disabled'), fieldset: words('disabled'), progress: words('value max'), meter: words('value min max low high optimum'), details: words('open'), time: words('datetime'), label: words('for'),
   }
-  const SVG_OWN = words('viewBox preserveAspectRatio width height x y x1 y1 x2 y2 cx cy r rx ry fx fy d points transform fill fill-opacity fill-rule stroke stroke-width stroke-linecap stroke-linejoin stroke-dasharray stroke-dashoffset stroke-opacity stroke-miterlimit opacity offset stop-color stop-opacity gradientUnits gradientTransform spreadMethod clip-path clip-rule clipPathUnits mask maskUnits maskContentUnits patternUnits patternContentUnits patternTransform text-anchor dominant-baseline font-size font-weight font-family letter-spacing dx dy rotate pathLength vector-effect')
-  const INPUTS = words('text number range checkbox radio search color date time')
-  let port = null, worker = null, latest = null, drawn = '', drawing = 0, cost = 0, slow = 0, wanted = null
+  const SVG_OWN = words('viewBox preserveAspectRatio width height x y x1 y1 x2 y2 cx cy r rx ry fx fy d points transform fill fill-opacity fill-rule stroke stroke-width stroke-linecap stroke-linejoin stroke-dasharray stroke-dashoffset stroke-opacity stroke-miterlimit opacity offset stop-color stop-opacity gradientUnits gradientTransform spreadMethod text-anchor dominant-baseline font-size font-weight font-family letter-spacing dx dy rotate pathLength vector-effect')
+  const cased = new Map([...SVG_OWN, ...SHAPES].map(name => [name.toLowerCase(), name])) // HTML may write viewbox
+  const INPUTS = words('text number range checkbox radio search')
+  let port = null, worker = null, latest = null, drawn = '', drawing = 0, asked = false, cost = 0, slow = 0, wanted = null
   let count = 0, since = 0, waiting = 0, ticker = 0, failed = '', shown = false, lines = 0
 
   const say = message => port?.postMessage(message)
@@ -58,68 +72,173 @@ export function bridge(nonce, L) {
     if (failed !== why) say({ error: failed = why })
   }
 
-  // ---- Drawing
-  const allowed = n => n.nodeType === 3 || (n.nodeType === 1 && (n.namespaceURI === HTML ? TAGS : n.namespaceURI === SVG ? SHAPES : ANY).has(n.localName) && (n.namespaceURI === HTML || n.namespaceURI === SVG))
-  function attributes(from) {
-    const out = new Map(), tag = from.localName, svg = from.namespaceURI === SVG
-    for (const { name, value } of from.attributes) {
+  // ---- Pictures. Their size is read from the first bytes, before the browser unpacks them
+  const pictures = new Map() // data: address -> { url, pixels }
+  function sizeOf(b) {
+    const at = (i, n, little) => { let v = 0; for (let k = 0; k < n; k++) v = v * 256 + (b[little ? i + n - 1 - k : i + k] ?? 0); return v }
+    const is = (i, name) => [...name].every((c, k) => b[i + k] === c.charCodeAt(0))
+    if (is(1, 'PNG')) return ['png', at(16, 4), at(20, 4)]
+    if (is(0, 'GIF8')) return ['gif', at(6, 2, true), at(8, 2, true)]
+    if (is(0, 'RIFF') && is(8, 'WEBPVP8')) {
+      if (is(15, 'X')) return ['webp', at(24, 3, true) + 1, at(27, 3, true) + 1]
+      if (is(15, 'L')) { const v = at(21, 4, true); return ['webp', (v & 16383) + 1, (v >>> 14 & 16383) + 1] }
+      return ['webp', at(26, 2, true) & 16383, at(28, 2, true) & 16383]
+    }
+    if (b[0] === 255 && b[1] === 216) for (let i = 2; b[i] === 255 && i < b.length;) {
+      const mark = b[i + 1]
+      if (mark === 255) { i++; continue }
+      if (mark >= 0xC0 && mark <= 0xCF && ![0xC4, 0xC8, 0xCC].includes(mark)) return ['jpeg', at(i + 7, 2), at(i + 5, 2)]
+      i += 2 + Math.max(2, at(i + 2, 2))
+    }
+    return null
+  }
+  function picture(src) {
+    if (pictures.has(src)) return pictures.get(src)
+    let out = { url: '', pixels: 0 }
+    const [, coded, data] = /^data:image\/(?:png|jpeg|gif|webp)(;base64)?,([\s\S]*)$/i.exec(src) ?? []
+    try {
+      const raw = coded ? atob(data) : decodeURIComponent(data ?? ''), bytes = Uint8Array.from(raw, c => c.charCodeAt(0)), size = sizeOf(bytes)
+      if (size) out = { url: URL.createObjectURL(new Blob([bytes], { type: `image/${size[0]}` })), pixels: size[1] * size[2] }
+    } catch {}
+    pictures.set(src, out)
+    return out
+  }
+
+  // ---- Drawing. A tree is a list of texts and of [tag, attributes, ...children]
+  class Limit extends Error {}
+  const kids = node => node.slice(2)
+  /** Counts all of it before any of it is built. */
+  function weigh(tree) {
+    let nodes = 0, pixels = 0
+    const seen = new Set()
+    const walk = (list, depth) => {
+      if (depth > L.depth) throw new Limit(`It puts more than ${L.depth} elements inside each other`)
+      for (const n of list) {
+        if (++nodes > L.nodes) throw new Limit('It drew too many elements')
+        if (typeof n === 'string') continue
+        if (!Array.isArray(n) || typeof n[0] !== 'string' || n[1] === null || typeof n[1] !== 'object') throw new Limit('It answered with something else than a drawing')
+        if (n[0] === 'img' && typeof n[1].src === 'string' && !seen.has(n[1].src)) {
+          seen.add(n[1].src)
+          if ((pixels += picture(n[1].src).pixels) > L.pixels) throw new Limit('Its pictures are too large')
+        }
+        walk(kids(n), depth + 1)
+      }
+    }
+    if (!Array.isArray(tree)) throw new Limit('It answered with something else than a drawing')
+    walk(tree, 1)
+    for (const [src, { url }] of pictures) if (!seen.has(src)) { if (url) URL.revokeObjectURL(url); pictures.delete(src) }
+  }
+  /** The element this node may become, or null. */
+  function kind(n, svg) {
+    if (typeof n === 'string') return { text: n }
+    const low = n[0].toLowerCase(), name = svg ? cased.get(low) ?? '' : low
+    if (svg || low === 'svg') return SHAPES.has(name || low) ? { tag: name || low, ns: SVG } : null
+    return TAGS.has(low) ? { tag: low, ns: HTML } : null
+  }
+  function attributes({ tag, ns }, given) {
+    const out = new Map(), svg = ns === SVG
+    for (const [key, v] of Object.entries(given)) {
+      let name = svg ? cased.get(key.toLowerCase()) ?? key : key.toLowerCase(), value = String(v)
+      if (name === 'title') name = 'aria-label' // a tooltip would lie outside the card
       if (!(ANY.has(name) || /^(aria|data)-[a-z0-9-]+$/.test(name) || (svg ? SVG_OWN.has(name) : OWN[tag]?.has(name)))) continue
-      if (tag === 'img' && name === 'src' && !/^data:image\/(png|jpeg|gif|webp|svg\+xml)[;,]/i.test(value)) continue
-      if (svg && name !== 'style' && /url\(/i.test(value) && !/^\s*url\(\s*["']?#[\w-]+["']?\s*\)\s*$/i.test(value)) continue
+      if (tag === 'img' && name === 'src' && !(value = picture(value).url)) continue
+      if (name === 'style') {
+        value = value.replace(/!/g, '')
+        if (/\\|url\s*\(|image(-set)?\s*\(|element\s*\(|src\s*\(|blob:/i.test(value.replace(/url\(\s*["']?#[\w-]+["']?\s*\)/gi, ''))) continue
+      } else if (svg && /url\(/i.test(value) && !/^\s*url\(\s*["']?#[\w-]+["']?\s*\)\s*$/i.test(value)) continue
       if (name === 'tabindex' && !/^(0|-1)$/.test(value)) continue
       if (name === 'type' && tag === 'input' && !INPUTS.has(value)) continue
       out.set(name, value)
     }
     if (tag === 'button') out.set('type', 'button')
+    if (tag === 'input' || tag === 'textarea') out.set('autocomplete', 'off')
     return out
   }
-  function dress(el, from) {
-    const next = attributes(from)
+  function dress(el, want, given) {
+    const next = attributes(want, given)
     for (const name of el.getAttributeNames()) if (!next.has(name)) { el.removeAttribute(name); if (name === 'checked') el.checked = false }
     for (const [name, value] of next) {
       if (el.getAttribute(name) === value) continue
       el.setAttribute(name, value)
       // What the user is typing stays
-      if (name === 'value' && 'value' in el && el !== document.activeElement) el.value = value
+      if (name === 'value' && 'value' in el && el !== active()) el.value = value
       if (name === 'checked') el.checked = true
     }
   }
-  function build(from, depth) {
-    if (from.nodeType === 3) return text(from.data)
-    const el = create(from.namespaceURI, from.localName)
-    dress(el, from)
-    morph(el, from, depth + 1)
+  function build(node, want) {
+    if (want.text !== undefined) return text(want.text)
+    const el = create(want.ns, want.tag)
+    dress(el, want, node[1])
+    morph(el, kids(node), want.ns === SVG)
     return el
   }
-  function morph(el, from, depth) {
-    if (depth > L.depth) return
-    const next = Array.prototype.filter.call(from.childNodes, allowed)
-    for (let i = 0; i < next.length; i++) {
-      const want = next[i], have = el.childNodes[i]
-      if (!have) el.appendChild(build(want, depth))
-      else if (have.nodeType !== want.nodeType || have.localName !== want.localName || have.namespaceURI !== want.namespaceURI) el.replaceChild(build(want, depth), have)
-      else if (have.nodeType === 3) { if (have.data !== want.data) have.data = want.data }
-      else { dress(have, want); morph(have, want, depth + 1) }
+  function morph(el, list, svg) {
+    let i = 0
+    for (const node of list) {
+      const want = kind(node, svg), have = el.childNodes[i]
+      if (!want) continue
+      i++
+      if (!have) el.appendChild(build(node, want))
+      else if (want.text !== undefined ? have.nodeType !== 3 : have.localName !== want.tag || have.namespaceURI !== want.ns) el.replaceChild(build(node, want), have)
+      else if (want.text !== undefined) { if (have.data !== want.text) have.data = want.text }
+      else { dress(have, want, node[1]); morph(have, kids(node), want.ns === SVG) }
     }
-    while (el.childNodes.length > next.length) el.removeChild(el.lastChild)
-    if (el.localName === 'textarea' && el !== document.activeElement && el.value !== el.textContent) el.value = el.textContent
+    while (el.childNodes.length > i) el.removeChild(el.lastChild)
+    if (el.localName === 'textarea' && el !== active() && el.value !== el.textContent) el.value = el.textContent
   }
+  /** The page lets one part draw at a time, so that it knows whose work it was if it never comes back. */
+  function ask() { drawing = 0; if (worker && !asked) { asked = true; say({ ask: true }) } }
   function draw() {
-    drawing = 0
-    if (!worker || wanted === null) return
-    const html = wanted, at = performance.now()
+    asked = false
+    if (!worker || wanted === null) { say({ idle: true }); return }
+    const next = wanted, at = performance.now()
     wanted = null
-    if (html !== drawn) {
-      const page = new DOMParser().parseFromString(html, 'text/html') // inert: runs and loads nothing
-      if (page.getElementsByTagName('*').length > L.nodes) { stop('It drew too many elements'); return }
-      morph(root, page.body, 0)
-      drawn = html
-      void root.scrollHeight // the browser's own share of the work counts too
+    if (next !== drawn) {
+      try {
+        const tree = JSON.parse(next)
+        weigh(tree)
+        morph(root, tree, false)
+        drawn = next
+        void root.scrollHeight // the browser's own share of the work counts too
+      } catch (e) { stop(e instanceof Limit ? e.message : 'FLESH could not draw what it answered'); return }
     }
     cost = performance.now() - at
     slow = cost > L.slowMs ? slow + 1 : 0
-    if (slow >= L.slowTimes) { stop('Drawing it takes too long'); return }
+    if (slow >= L.slowTimes || cost > L.stuckMs) { stop('Drawing it takes too long'); return }
     if (failed || !shown) { failed = ''; shown = true; say({ drawn: true }) }
+    let told = false
+    const idle = () => { if (!told) { told = true; say({ idle: true }) } }
+    requestAnimationFrame(() => setTimeout(idle, 0)) // after painting it
+    setTimeout(idle, 200) // a frame that is out of sight may not paint
+  }
+  /** Why this style sheet may not be used. It is read as the browser reads it, but does not apply to anything yet. */
+  function styleProblem(css) {
+    const sheet = new CSSStyleSheet()
+    sheet.replaceSync(css)
+    let search = 0
+    const walk = (rules, copies, depth) => {
+      if (depth > L.rules) return 'Its style puts too many rules inside each other'
+      for (const rule of rules) {
+        let next = copies
+        const chosen = [rule.selectorText, rule.start, rule.end].filter(Boolean).join(' ') // start and end: @scope
+        // A browser may write out the rules around this one for every &
+        next *= Math.max(1, chosen.split('&').length - 1)
+        if (next > L.copies) return 'Its style uses & too often inside itself'
+        // These look at all neighbours or children of an element, for every element
+        if ((search += chosen.split(/:has\(|~(?!=)|\sof\s/i).length - 1) > L.search) return 'Its style uses ~, :has() or :nth-child(... of ...) too often'
+        if (rule.style) {
+          for (const name of rule.style) {
+            const value = rule.style.getPropertyValue(name)
+            if (/element\s*\(/i.test(value) || (name.startsWith('--') && value.includes('\\'))) return `Its style may not use this for ${name}`
+            if (name === 'content' && (value.length > L.content || /var\(/i.test(value))) return 'A content in its style is too long, or comes from a variable'
+          }
+        }
+        const why = rule.cssRules ? walk(rule.cssRules, next, depth + 1) : ''
+        if (why) return why
+      }
+      return ''
+    }
+    return walk(sheet.cssRules, 1, 1)
   }
 
   // ---- The worker
@@ -131,13 +250,16 @@ export function bridge(nonce, L) {
     if (m === null || typeof m !== 'object') return
     if (m.pong === true) { waiting = 0; return }
     if (typeof m.error === 'string') { fail(m.error); return }
-    if (typeof m.html !== 'string') return
-    if (m.html.length > L.html) { stop('It drew too much at once'); return }
-    wanted = m.html
-    drawing ||= setTimeout(draw, Math.max(cost ? L.drawMs : 0, cost * 10))
+    if (typeof m.tree !== 'string') return
+    if (m.tree.length > L.text) { stop('It drew too much at once'); return }
+    wanted = m.tree
+    if (!asked) drawing ||= setTimeout(ask, shown ? Math.max(L.drawMs, cost * 10) : 0)
   }
   function start({ runtime, script, style }) {
     if (worker) return
+    let why = ''
+    try { why = styleProblem(String(style)) } catch { why = 'FLESH could not read its style' }
+    if (why) { say({ stopped: why }); return }
     styleTag.textContent = String(style)
     const head = `(${runtime})(${JSON.stringify(L)});\n`
     lines = head.split('\n').length - 1
@@ -146,6 +268,7 @@ export function bridge(nonce, L) {
     worker.onmessage = fromWorker
     worker.onerror = e => { e.preventDefault(); fail(`${e.message || 'The code did not start'}${e.lineno > lines ? ` (line ${e.lineno - lines})` : ''}`) }
     if (latest) worker.postMessage({ data: latest })
+    say({ begun: true })
     ticker = setInterval(() => {
       if (waiting >= L.missed) { stop('It did not answer for a few seconds'); return }
       waiting++
@@ -160,7 +283,7 @@ export function bridge(nonce, L) {
       if (known.has(key)) continue
       known.add(key)
       const face = new FontFace(family, data, { weight, style, unicodeRange: range })
-      document.fonts.add(face)
+      fonts.add(face)
       face.load().catch(() => {})
     }
   }
@@ -174,13 +297,14 @@ export function bridge(nonce, L) {
       if (typeof m.theme === 'string') themeTag.textContent = m.theme
       if (m.data) { latest = m.data; worker?.postMessage({ data: m.data }) }
       if (m.start) start(m.start)
+      if (m.go) draw()
       if (m.fonts) addFonts(m.fonts)
     }
   })
 
   // ---- The user. `isTrusted` is false for everything a script makes up
   const near = (e, name) => { const el = e.target?.closest?.(`[${name}]`); return el && root.contains(el) && !el.disabled ? el : null }
-  const field = el => /^(input|select|textarea)$/.test(el.localName)
+  const field = el => /^(input|textarea)$/.test(el.localName)
   const event = (el, value) => worker?.postMessage({ event: { name: String(el.getAttribute('data-on')).slice(0, 80), value } })
   root.addEventListener('click', e => {
     if (!e.isTrusted) return
@@ -198,7 +322,7 @@ export function bridge(nonce, L) {
   addEventListener('contextmenu', e => { if (!e.isTrusted || field(e.target)) return; e.preventDefault(); say({ menu: { x: e.clientX, y: e.clientY } }) })
 
   const room = (el, dx, dy) => {
-    for (; el && el !== document.body; el = el.parentNode) {
+    for (; el && el !== body; el = el.parentNode) {
       const y = Math.abs(dy) >= Math.abs(dx), max = y ? el.scrollHeight - el.clientHeight : el.scrollWidth - el.clientWidth
       if (max <= 1 || !/auto|scroll/.test(getComputedStyle(el)[y ? 'overflowY' : 'overflowX'])) continue
       const at = y ? el.scrollTop : el.scrollLeft
@@ -229,14 +353,75 @@ export function bridge(nonce, L) {
   addEventListener('touchcancel', end, { passive: true })
 }
 
-/** First thing in the worker. The policy already blocks these; without them a mistake there is not enough. */
+/** First thing in the worker. The policy already blocks what reaches out; without it a mistake there is not enough. */
 export function runtime(L) {
   'use strict'
   const post = self.postMessage.bind(self), listen = self.addEventListener.bind(self)
-  for (const name of ['fetch', 'fetchLater', 'XMLHttpRequest', 'WebSocket', 'WebSocketStream', 'EventSource', 'WebTransport', 'RTCPeerConnection', 'importScripts', 'Worker', 'SharedWorker', 'BroadcastChannel', 'indexedDB', 'caches', 'cookieStore', 'navigator', 'Notification', 'FileReaderSync', 'postMessage', 'close']) {
-    for (let o = self; o; o = Object.getPrototypeOf(o)) { try { delete o[name] } catch {} }
-    try { Object.defineProperty(self, name, { value: undefined, writable: false, configurable: false }) } catch {}
+  // What a component gets to see. Nothing that holds bytes is on it: those are the quick way to use up the memory
+  const KEEP = new Set('Object Function Array Number parseFloat parseInt Infinity NaN undefined Boolean String Symbol Date Promise RegExp Error AggregateError EvalError RangeError ReferenceError SyntaxError TypeError URIError JSON Math Intl Map Set WeakMap WeakSet WeakRef BigInt Proxy Reflect Iterator isNaN isFinite decodeURI decodeURIComponent encodeURI encodeURIComponent globalThis self console performance setTimeout clearTimeout setInterval clearInterval queueMicrotask structuredClone atob btoa URL URLSearchParams Event EventTarget addEventListener removeEventListener dispatchEvent constructor'.split(' '))
+  for (let o = self; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) for (const name of Object.getOwnPropertyNames(o)) {
+    if (KEEP.has(name)) continue
+    try { delete o[name] } catch {}
+    try { if (name in self) Object.defineProperty(self, name, { value: undefined, writable: false, configurable: false }) } catch {}
   }
+  delete URL.createObjectURL
+
+  // ---- HTML to a tree. Forgiving like a browser, but it needs no page
+  const VOID = new Set('br hr img input col wbr area base embed link meta source track param'.split(' ')), RAW = new Set('script style iframe noscript template object noembed noframes xmp textarea title'.split(' '))
+  const SIGNS = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0', middot: '·', bull: '•', hellip: '…', ndash: '–', mdash: '—', times: '×', divide: '÷', minus: '−', larr: '←', rarr: '→', uarr: '↑', darr: '↓', harr: '↔', check: '✓', cross: '✗', copy: '©', reg: '®', trade: '™', deg: '°', plusmn: '±', micro: 'µ', euro: '€', pound: '£', yen: '¥', cent: '¢', sect: '§', para: '¶', laquo: '«', raquo: '»', lsaquo: '‹', rsaquo: '›', lsquo: '‘', rsquo: '’', ldquo: '“', rdquo: '”', infin: '∞', ne: '≠', le: '≤', ge: '≥', asymp: '≈', sum: '∑', thinsp: '\u2009', ensp: '\u2002', emsp: '\u2003', shy: '\u00ad', zwnj: '\u200c' }
+  const plain = s => s.replace(/&(?:#x([0-9a-f]{1,6})|#(\d{1,7})|([a-z]+));?/gi, (all, hex, dec, name) => {
+    if (name) return SIGNS[name] ?? all
+    const n = hex ? parseInt(hex, 16) : +dec
+    return n && n < 0x110000 && !(n >= 0xD800 && n < 0xE000) ? String.fromCodePoint(n) : '\ufffd'
+  })
+  // Opening one of these ends an open one of those, up to the element named last
+  const ENDS = { li: ['li', 'ul ol'], dt: ['dt dd', 'dl'], dd: ['dt dd', 'dl'], td: ['td th', 'tr'], th: ['td th', 'tr'], tr: ['tr td th', 'table'], tbody: ['tr td th thead tbody', 'table'], tfoot: ['tr td th thead tbody', 'table'] }
+  const BLOCK = new Set('div p h1 h2 h3 h4 h5 h6 ul ol dl table section article header footer main aside nav figure blockquote pre hr fieldset details'.split(' '))
+  function tree(html) {
+    const root = ['', {}], open = [root], tag = /<!--[\s\S]*?(?:-->|$)|<![^>]*>|<(\/?)([a-z][^\s\/>]*)/gi, attr = /\s*\/?\s*(?:([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*)))?)?/y
+    const put = s => { if (s) open[open.length - 1].push(plain(s)) }
+    const within = name => open.some(e => e[0] === name)
+    const close = (names, until) => { for (let i = open.length - 1; i > 0; i--) { if (until.includes(open[i][0])) return; if (names.includes(open[i][0])) { open.length = i; if (names.length < 2) return } } }
+    let at = 0
+    for (let m; (m = tag.exec(html));) {
+      put(html.slice(at, m.index))
+      at = tag.lastIndex
+      if (!m[2]) continue
+      const svg = within('svg') && !/^svg$/i.test(m[2]), name = svg ? m[2] : m[2].toLowerCase()
+      if (m[1]) { // closes the nearest open one by that name
+        const end = html.indexOf('>', at)
+        at = tag.lastIndex = end < 0 ? html.length : end + 1
+        for (let i = open.length - 1; i > 0; i--) if (open[i][0].toLowerCase() === name.toLowerCase()) { open.length = i; break }
+        continue
+      }
+      const given = {}
+      for (attr.lastIndex = at; ;) {
+        const a = attr.exec(html)
+        at = attr.lastIndex || at
+        if (!a?.[1]) break
+        if (!(a[1] in given)) Object.defineProperty(given, svg ? a[1] : a[1].toLowerCase(), { value: plain(a[2] ?? a[3] ?? a[4] ?? ''), enumerable: true, configurable: true })
+        attr.lastIndex = at
+      }
+      const alone = html[at - 1] === '/'
+      while (at < html.length && html[at] !== '>') at++
+      at = tag.lastIndex = Math.min(html.length, at + 1)
+      if (!svg) {
+        if (BLOCK.has(name)) close(['p'], ['button', 'td', 'th', 'li'])
+        if (ENDS[name]) close(ENDS[name][0].split(' '), ENDS[name][1].split(' '))
+      }
+      const node = [name, given]
+      open[open.length - 1].push(node)
+      if (!svg && RAW.has(name)) {
+        const end = html.toLowerCase().indexOf(`</${name}`, at), stop = end < 0 ? html.length : end
+        if (name === 'textarea') node.push(plain(html.slice(at, stop).replace(/^\n/, '')))
+        at = tag.lastIndex = stop
+        open.push(node)
+      } else if (!(svg ? alone : VOID.has(name) || (name === 'svg' && alone))) open.push(node)
+    }
+    put(html.slice(at))
+    return root.slice(2)
+  }
+
   class Html { constructor(text) { this.text = text } toString() { return this.text } }
   const esc = v => String(v).replace(/[&<>"'`]/g, c => `&#${c.charCodeAt(0)};`)
   const put = v => v == null || v === false || v === true ? '' : v instanceof Html ? v.text : Array.isArray(v) ? v.map(put).join('') : esc(v)
@@ -251,7 +436,7 @@ export function runtime(L) {
     try {
       const out = view(context())
       if (typeof out?.then === 'function') throw new Error('flesh.render must return html`...` at once, not a promise')
-      post({ html: put(out) })
+      post({ tree: JSON.stringify(tree(put(out))) })
     } catch (e) { post({ error: why(e) }) }
   }
   const update = () => { if (!queued) { queued = true; setTimeout(draw, 0) } }
@@ -261,7 +446,8 @@ export function runtime(L) {
     update,
   })
   for (const [name, value] of Object.entries({ flesh, html, esc })) Object.defineProperty(self, name, { value })
-  listen('message', ({ data: m }) => {
+  listen('message', ({ data: m, isTrusted }) => {
+    if (!isTrusted) return
     if (m.ping) { post({ pong: true }); return }
     if (m.data) { data = m.data; update(); return }
     if (!m.event || !data) return
