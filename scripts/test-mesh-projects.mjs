@@ -18,6 +18,11 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
   if (m.type !== 'user') return
   out({ ...m, isReplay: true })
   if (fs.existsSync('source') && process.cwd().endsWith('/work')) {
+    // Reserve a small turn on the throwaway receiving daemon. No build is run.
+    if (!fs.existsSync(process.env.HOME + '/turn-checked')) {
+      require('child_process').execFileSync(process.env.FLESH_HEAVY, ['heavy','--gb','1','--','sleep','2'], {timeout:15000})
+      fs.writeFileSync(process.env.HOME + '/turn-checked','')
+    }
     const git = (...args) => require('child_process').execFileSync('git', ['-c','user.name=Test','-c','user.email=test@localhost',...args])
     fs.writeFileSync('answer', fs.readFileSync('source'))
     git('add','answer')
@@ -106,6 +111,10 @@ try {
   const run = async expected => {
     const task = await delegate()
     assert.equal(task.status_code,200,task.error)
+    if (expected==='one') {
+      assert.ok(await until(async () => (await b.api('/api/workspace')).builds.some(j => j.project==='alpha' && j.gb===1 && j.since>0)), 'remote turn')
+      assert.equal((await a.api('/api/workspace')).builds.length,0)
+    }
     const result = await until(async () => (await a.api('/api/mesh/tasks')).tasks.find(t => t.id===task.task_id && ['failed','archived'].includes(t.state)),30000)
     assert.ok(result,'agent did not finish')
     const branch = /flesh\/mesh-[a-f0-9-]+/.exec(result.detail)?.[0]
@@ -118,9 +127,16 @@ try {
     assert.equal(readFileSync(join(n.worktree_path,'dirty'),'utf8'),'uncommitted')
     return n.worktree_path
   }
+  const ready = async () => (await a.api('/api/mesh/status')).peers.find(p => p.machine_id===away).projects_ready
+  assert.ok(await ready())
   const path = await run('one')
+  assert.ok((await a.api('/api/workspace')).notifications.some(n => n.title.startsWith('Setting up alpha on ')))
   const main = (await projects()).find(p => p.id==='alpha').path
   assert.equal(git(main,'rev-parse','HEAD'),first)
+  writeFileSync(join(main,'own'),'independent commit')
+  git(main,'add','own')
+  git(main,'commit','-qm','own')
+  const own = git(main,'rev-parse','HEAD')
   writeFileSync(join(main,'source'),'local edits')
   writeFileSync(join(path,'source'),'agent edits')
   const next = commit('two')
@@ -132,8 +148,20 @@ try {
   assert.ok(sizes.at(-1)>0)
   await run('two')
   assert.equal(sizes.at(-1),0)
+  assert.equal(git(main,'rev-parse','HEAD'),own)
+  const create = await a.api('/mcp',{jsonrpc:'2.0',id:24,method:'tools/call',params:{name:'flesh_thread_create',
+    arguments:{environment_id:away, project_id:'alpha',title:'new on other machine'}}})
+  assert.equal(create.result?.isError,false)
+  const remote = (await b.api('/api/threads?project_id=alpha')).threads.find(t => t.title==='new on other machine')
+  assert.ok(remote.worktree_path.startsWith(b.home+'/.flesh/projects/'))
+  const extra = await a.api('/api/threads/create',{project_id:'alpha',title:'handoff example'})
+  const hand = await a.api('/api/mesh/handoff',{thread_id:extra.thread.id,environment_id:away})
+  assert.equal(hand.status_code,200,hand.error)
+  assert.equal(readFileSync(join(hand.thread.worktree_path,'dirty'),'utf8'),'uncommitted')
   assert.equal((await delegate({ remote_project_id:'other' })).status_code,200)
-  console.log('ok: permissions, old capabilities, interrupted setup, same name, isolated copies, updates, preserved edits, returned commits, explicit project')
+  await link('Read-only')
+  assert.ok(!await ready())
+  console.log('ok: remote build turn, setup notice, threads and handoff, permissions, old capabilities, interrupted setup, same name, isolated copies, updates, preserved edits, returned commits, explicit project')
 } finally {
   proxy.closeAllConnections()
   proxy.close()
