@@ -255,6 +255,7 @@ pub enum Msg {
     RevokeApprovalRule(str)
     CancelSchedule(str)
     ToggleSchedule(str)
+    ToggleSchedules
     DismissNotification(str)
     // Phase 1B-UI & Phase 2: Links, Chat History, Threads, Split Panes, Command Palette, Fleet
     OpenExternalUrl(str)
@@ -348,6 +349,8 @@ pub struct FleshState {
     pub rad_surf_id: str = ""
     pub rad_comp_id: str = ""
     pub rad_queue_id: u64 = 0
+    /// The agent whose queue holds that message; empty for the chat
+    pub rad_sub_id: str = ""
     pub radial_px: i64 = 0
     pub radial_py: i64 = 0
     pub radial_slice: i64 = -1
@@ -402,6 +405,8 @@ pub struct FleshState {
     pub queue_edit: QueueEdit = QueueEdit {}
     /// The last change sent to the daemon, kept until it is known to have arrived
     pub queue_edit_sent: ComposerDraft = ComposerDraft {}
+    pub show_schedules: bool = false
+    pub schedules_t: f32 = 0.0
     pub sched_open_id: str = ""
     pub sched_open: bool = false
     pub sched_open_t: f32 = 0.0
@@ -557,6 +562,8 @@ pub struct FleshState {
     pub mobile_drawer_t: f32 = 0.0
     // Bottom-anchored chat viewport state (Raw Chat & Subagent transcript)
     pub chat_scroll_y: f32 = 0.0
+    /// Measured height of the composer and what is stacked on it, without popups. 0 before the first measurement.
+    pub footer_h: f32 = 0.0
     pub chat_target_scroll_y: f32 = 0.0
     pub chat_scroll_anim: bool = false
     pub chat_pinned_bottom: bool = true
@@ -3173,6 +3180,44 @@ pub fn zoom_progress(s: FleshState) -> u32 {
     (anim_ease_panel(s.zoom_t, s.zoom_open) * 1000.0f32).to_u32()
 }
 
+/// Rows of one height with a gap between them, in at most `room`. A longer list scrolls, and half a row shows that it does.
+fn rows_height(count: u64, row_h: f32, gap: f32, room: f32) -> f32 {
+    let step = row_h + gap
+    let full = count.to_f32() * step - gap
+    if count == 0u64 { return 0.0f32 }
+    if full <= room { return full }
+    let shown = std.f32.floor(room / step - 0.5f32)
+    (if shown < 1.0f32 { 1.5f32 } else { shown + 0.5f32 }) * step
+}
+
+fn quote_rows_height(s: FleshState, window_h: f32) -> f32 {
+    rows_height(s.pending_citations.len(), composer_chip_height(false), QUOTE_GAP, window_h * 0.17f32)
+}
+
+/// The queue gets less room when there are quotes too, and least when questions wait above it or the scheduled messages are open.
+fn queue_rows_height(s: FleshState, window_h: f32) -> f32 {
+    let waiting = !flesh.agents.orchestrator_pending_prompts(s.orch).is_empty() || s.show_schedules
+    let shared = if waiting { 0.22f32 } else { 0.3f32 }
+    let room = std.f32.min(window_h * 0.2f32, window_h * shared - quote_rows_height(s, window_h))
+    rows_height(s.orch.message_queue.len(), 28.0f32, 6.0f32, room)
+}
+
+/// Layout probes in the footer, read by `sync_footer_height` in `apps/web`: its top, and the size of the two popups, which
+/// lie over the chat instead of pushing it up.
+pub const FOOTER_TOP_SLOT: u32 = 9004
+pub const PICKER_SLOT: u32 = 9005
+pub const SUGGEST_SLOT: u32 = 9006
+pub const FOOTER_GAP: f32 = 8.0
+const QUOTE_GAP: f32 = 4.0
+
+/// `flesh_anim_reveal` for a popup in the footer, with a probe as large as the popup behind it.
+fn popup_reveal(mut v: ui.View<Msg>, key: str, slot: u32, t: f32, open: bool, full_h: f32, body: |mut ui.View<Msg>, f32| -> ()) {
+    v.stack("${key}_size", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.surface("size", slot, .Fill, .Fill)
+        flesh_anim_reveal(mut v, key, t, open, full_h, true, body)
+    }
+}
+
 fn attachment_strip_height(s: FleshState) -> f32 {
     let row = if s.pending_attachments.is_empty() { 0.0f32 } else { composer_chip_height(has_thumbs(s)) + 6.0f32 }
     row + zoom_height(s)
@@ -3661,9 +3706,14 @@ fn active_radial_slices(s: FleshState) -> Vec<RadialSlice> {
             return radial_element_slices(pref == "locked", pref == "liked")
         }
         if s.rad_kind == "queue" {
-            let is_sel = queue_selection_order(s.selected_queue_ids, s.rad_queue_id) > 0u64
-            let mine = s.orch.message_queue.any { m => m.id == s.rad_queue_id && queue_may_edit(s, m.typed_by) }
-            return radial_queue_slices(is_sel, s.orch.queue_paused, mine)
+            let of_agent = !s.rad_sub_id.is_empty()
+            let is_sel = queue_selection_order(if of_agent { s.selected_sub_queue_ids.clone() } else { s.selected_queue_ids.clone() }, s.rad_queue_id) > 0u64
+            let mine = if of_agent {
+                s.orch.subagents.any { a => a.id == s.rad_sub_id && a.message_queue.any { m => m.id == s.rad_queue_id && queue_may_edit(s, m.typed_by) } }
+            } else {
+                s.orch.message_queue.any { m => m.id == s.rad_queue_id && queue_may_edit(s, m.typed_by) }
+            }
+            return radial_queue_slices(is_sel, s.orch.queue_paused, mine, of_agent)
         }
         if s.rad_kind == "chat" {
             let has_goal = flesh.agents.orchestrator_active_goal(s.orch).is_some()
@@ -4773,16 +4823,18 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 let pad_has_live_act = !is_chat_viewport && (s.orch.is_running || !s.orch.live_activities.is_empty() || !s.orch.live_stream_text.trim().is_empty())
                 let pad_has_tray = s.orch.is_running || pad_is_dying || pad_has_live_act || !s.orch.message_queue.is_empty()
                 let pad_has_goal = flesh.agents.orchestrator_active_goal(s.orch).is_some()
+                let vp_h = if v.height() > 1.0f32 { v.height() } else { 820.0f32 }
+                let quotes_h = quote_rows_height(s, vp_h)
+                let queue_h = queue_rows_height(s, vp_h)
                 let dyn_bottom: f32 = (if s.prompt_height > 38.0f32 { s.prompt_height } else { 38.0f32 }) + 146.0f32
                 dyn_bottom += attachment_strip_height(s)
                 if !s.pending_citations.is_empty() {
-                    dyn_bottom += 34.0f32
+                    dyn_bottom += quotes_h + 6.0f32
                 }
                 if pad_has_tray {
                     dyn_bottom += 62.0f32
                     if !s.orch.message_queue.is_empty() {
-                        let q_vis = if s.orch.message_queue.len() > 4u64 { 4u64 } else { s.orch.message_queue.len() }
-                        dyn_bottom += 38.0f32 + q_vis.to_f32() * 34.0f32
+                        dyn_bottom += 44.0f32 + queue_h
                     }
                 }
                 if pad_has_goal {
@@ -4794,9 +4846,14 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 if !s.orch.user_prompts.is_empty() {
                     dyn_bottom += 136.0f32
                 }
+                // The height above is only a first guess: the page measures the real one. The end of the chat stays clear of the
+                // fade behind the composer too.
+                let scrim_h = if pad_has_tray { 210.0f32 } else { 155.0f32 }
+                if s.footer_h > 0.0f32 {
+                    dyn_bottom = std.f32.max(s.footer_h + 16.0f32, scrim_h + 29.0f32)
+                }
                 // Height left for popups stacked above the composer. They sit in a bottom-aligned column, so
                 // anything taller would run off the top of the screen (open keyboard, landscape phone).
-                let vp_h = if v.height() > 1.0f32 { v.height() } else { 820.0f32 }
                 let has_pending_prompt = !flesh.agents.orchestrator_pending_prompts(s.orch).is_empty()
                 let hide_trays = vp_h < 560.0f32 && (s.show_model_picker || has_pending_prompt)
                 let popup_h = vp_h - 8.0f32
@@ -4805,16 +4862,18 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     - (if is_mobile { 16.0f32 } else { 28.0f32 })
                     - (if s.prompt_height > 38.0f32 { s.prompt_height } else { 38.0f32 }) - 56.0f32
                     - attachment_strip_height(s) - 4.0f32
-                    - s.pending_citations.len().to_f32() * 34.0f32
+                    - (if quotes_h > 0.0f32 { quotes_h + 6.0f32 } else { 0.0f32 })
                     - (if s.show_goal_editor { 94.0f32 } else { 0.0f32 })
                 if !hide_trays {
                     if pad_has_tray { popup_h -= 50.0f32 }
                     if !s.orch.message_queue.is_empty() {
-                        let q_rows = if s.orch.message_queue.len() > 4u64 { 4u64 } else { s.orch.message_queue.len() }
-                        popup_h -= 38.0f32 + q_rows.to_f32() * 34.0f32
+                        popup_h -= 44.0f32 + queue_h
                     }
                     if pad_has_goal { popup_h -= 42.0f32 }
                 }
+                // The scheduled messages leave a readable part of the chat
+                let sched_h = schedules_height(s, is_mobile, std.f32.min(vp_h * 0.36f32, popup_h - vp_h * 0.2f32))
+                if s.show_schedules { popup_h -= sched_h + FOOTER_GAP }
                 if popup_h < 120.0f32 { popup_h = 120.0f32 }
                 let picker_h = if is_mobile { 360.0f32 } else { 318.0f32 }
                 if picker_h > popup_h { picker_h = popup_h }
@@ -4908,6 +4967,8 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                     for sqi in 0..ag.message_queue.len() {
                                                         let sm = ag.message_queue[sqi].clone()
                                                         let smid = sm.id
+                                                        let menu_row = QueueRow { id: smid, place: sqi + 1u64, agent: ag_id_q.clone() }
+                                                        let wheel_chat = chat_wheel_active(s)
                                                         let sel_ord = queue_selection_order(s.selected_sub_queue_ids, smid)
                                                         let is_sel = sel_ord > 0u64
                                                         let is_sdrag = s.drag_sub_queue_id == smid && smid != 0u64
@@ -4933,9 +4994,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                                     v.text("sq_txt", cut_line_text(flesh.agents.strip_msg_sender_prefix(sm.body)), muted_st)
                                                                 }
                                                                 let dragging_sq = s.drag_sub_queue_id != 0u64
-                                                                let wheel_chat = chat_wheel_active(s)
                                                                 v.on_input({ move ev =>
                                                                     match ev.kind {
+                                                                        ui.InputKind.Down { button: ui.Button.Right, .. } => ui.Reply.Send(queue_menu(menu_row, ev))
                                                                         ui.InputKind.Wheel { dy, .. } => chat_wheel_reply(wheel_chat, dy)
                                                                         ui.InputKind.Down { button: ui.Button.Left, .. } => {
                                                                             ui.Reply.Send(Msg.SubQueueDragStart { id: smid, y: (ev.rect.y + ev.y).to_i64() })
@@ -4952,12 +5013,19 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                             }
                                                             v.row("sq_r", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
                                                                 if queue_may_edit(s, sm.typed_by) && s.queue_edit.id != smid {
-                                                                    flesh_icon_button(mut v, th, "sq_ed1_${sqi}", "edit", "Edit queued message", false, "ghost", 26.0, Msg.QueueEditStart { id: smid, target: ag_id_q.clone() })
+                                                                    queue_icon_button(mut v, th, "sq_ed1_${sqi}", "edit", "Edit queued message", menu_row, Msg.QueueEditStart { id: smid, target: ag_id_q.clone() })
                                                                 }
-                                                                flesh_icon_button(mut v, th, "sq_fs1_${sqi}", "send", "Steer now", false, "ghost", 26.0, Msg.SubQueueForceSend { target: ag_id_q.clone(), ids: [smid] })
-                                                                flesh_icon_button(mut v, th, "sq_rm1_${sqi}", "close", "Cancel queued message", false, "ghost", 26.0, Msg.SubQueueCancel { target: ag_id_q.clone(), ids: [smid] })
+                                                                queue_icon_button(mut v, th, "sq_fs1_${sqi}", "send", "Steer now", menu_row, Msg.SubQueueForceSend { target: ag_id_q.clone(), ids: [smid] })
+                                                                queue_icon_button(mut v, th, "sq_rm1_${sqi}", "close", "Cancel queued message", menu_row, Msg.SubQueueCancel { target: ag_id_q.clone(), ids: [smid] })
                                                             }
                                                         }
+                                                        v.on_input({ move ev =>
+                                                            match ev.kind {
+                                                                ui.InputKind.Down { button: ui.Button.Right, .. } => ui.Reply.Send(queue_menu(menu_row, ev))
+                                                                ui.InputKind.Wheel { dy, .. } => chat_wheel_reply(wheel_chat, dy)
+                                                                _ => ui.Reply.Pass
+                                                            }
+                                                        })
                                                     }
                                                     if !s.selected_sub_queue_ids.is_empty() {
                                                         let sel_n = s.selected_sub_queue_ids.len()
@@ -4975,6 +5043,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                         }
                                                     }
                                                 }
+                                                // Beside and between the rows a right-click opens nothing
+                                                let wheel_card = chat_wheel_active(s)
+                                                v.on_input({ move ev => queue_edge_input(ev, wheel_card) })
                                             }
                                             flesh_card(mut v, th, "sub_log_card", "Agent Transcript (${ag.logs.len()})", "Sending a message below routes directly to @${ag.handle} and auto-unarchives if archived") { mut v =>
                                                 flesh_render_chat_stream_ex(mut v, th, "sl_md", ag.logs.clone(), sub_w, s.expanded_agent_msgs.clone())
@@ -5123,7 +5194,6 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 }
 
                 // Subtle vertical obsidian fade scrim behind the floating trays & composer so scrolled text dissolves smoothly
-                let scrim_h = if pad_has_tray { 210.0f32 } else { 155.0f32 }
                 let scrim_wrap_st = v.style(ui.Style { overlay: true, blocks_input: false })
                 let scrim_st = v.style(ui.Style {
                     gradient: .Some(ui.Gradient {
@@ -5138,9 +5208,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                 }
 
                 // Floating bottom composer & popups layered ON TOP of full-height canvas & DOM embeds (`overlay: true`)
-                let footer_pad = if is_mobile { ui.Insets.xy(10.0, 8.0) } else { ui.Insets.xy(20.0, 14.0) }
+                let footer_side = ui.Insets.xy(if is_mobile { 10.0f32 } else { 20.0f32 }, 0.0)
                 let footer_ov_st = v.style(ui.Style { overlay: true, blocks_input: false })
-                v.col("footer", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: footer_pad, gap: 8.0, style: footer_ov_st }) { mut v =>
+                v.col("footer", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.xy(0.0, if is_mobile { 8.0f32 } else { 14.0f32 }), gap: FOOTER_GAP, style: footer_ov_st }) { mut v =>
                     // Floating "Scroll to bottom" button when scrolled up past threshold in chat views
                     let chat_max_s = if s.chat_content_h > s.chat_viewport_h { s.chat_content_h - s.chat_viewport_h } else { 0.0f32 }
                     let chat_dist_bot = if chat_max_s > s.chat_scroll_y { chat_max_s - s.chat_scroll_y } else { 0.0f32 }
@@ -5159,9 +5229,12 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             }
                         }
                     }
+                    v.surface("footer_top", FOOTER_TOP_SLOT, .Fixed(1.0), .Fixed(1.0))
                     // Pending Human-in-the-Loop prompts (Secret Vault, Plan Mode Questionnaires, Async Questions)
-                    if show_prompts {
-                        draw_user_prompts_tray(s, mut v, th, is_mobile, prompts_h)
+                    if show_prompts && has_pending_prompt {
+                        v.row("prompts_wrap", ui.Box { w: .Fill, h: .Hug, pad: footer_side }) { mut v =>
+                            draw_user_prompts_tray(s, mut v, th, is_mobile, prompts_h)
+                        }
                     }
 
                     // Unified Floating Live Activity Pill + Queued Follow-ups tray above the composer:
@@ -5170,7 +5243,10 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     //   clicking expands into Raw Chat.
                     let is_dying = s.active_die_t > 0.001f32 && s.active_die_t < 1.0f32
                     let has_live_act = !is_chat_viewport && (s.orch.is_running || !s.orch.live_activities.is_empty() || !s.orch.live_stream_text.trim().is_empty())
-                    if !hide_trays && (s.orch.is_running || is_dying || has_live_act || !s.orch.message_queue.is_empty()) {
+                    let show_tray = !hide_trays && (s.orch.is_running || is_dying || has_live_act || !s.orch.message_queue.is_empty())
+                    // From the tray to the composer, with the gaps between them and the space beside them
+                    let lower = v.open_col("footer_lower", ui.Box { w: .Fill, h: .Hug, pad: footer_side, gap: FOOTER_GAP })
+                    if show_tray {
                         let die_fade = if is_dying {
                             let d = 1.0f32 - s.active_die_t
                             d * d
@@ -5297,9 +5373,12 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                     }
                                 }
                                 let qclip_st = v.style(ui.Style { clip_children: true })
+                                // Opened by hand: the rows below keep their indentation, and `v.scroll` would add a level
+                                let q_rows = v.open_scroll("q_rows", ui.Box { w: .Fill, h: .Hug, gap: 6.0, max_h: queue_h })
                                 for qi in 0..s.orch.message_queue.len() {
                                     let qm = s.orch.message_queue[qi].clone()
                                     let qid = qm.id
+                                    let menu_row = QueueRow { id: qid, place: qi + 1u64 }
                                     let sel_ord = queue_selection_order(s.selected_queue_ids, qid)
                                     let is_qsel = sel_ord > 0u64
                                     let is_qdrag = s.drag_queue_id == qid && qid != 0u64
@@ -5332,19 +5411,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                             let dragging_q = s.drag_queue_id != 0u64
                                             v.on_input({ move ev =>
                                                 match ev.kind {
-                                                    ui.InputKind.Down { button: ui.Button.Right, .. } => {
-                                                        ui.Reply.Send(Msg.OpenRadialMenu {
-                                                            kind: "queue"
-                                                            title: "Queue #${qi + 1}"
-                                                            x: (ev.rect.x + ev.x).to_i64()
-                                                            y: (ev.rect.y + ev.y).to_i64()
-                                                            proj_idx: s.orch.active_idx
-                                                            sub_id: ""
-                                                            surf_id: ""
-                                                            comp_id: ""
-                                                            queue_id: qid
-                                                        })
-                                                    }
+                                                    ui.InputKind.Down { button: ui.Button.Right, .. } => ui.Reply.Send(queue_menu(menu_row, ev))
                                                     ui.InputKind.Down { button: ui.Button.Left, .. } => {
                                                         ui.Reply.Send(Msg.QueueDragStart {
                                                             id: qid
@@ -5371,13 +5438,22 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                         }
                                         v.row("qi_r", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
                                             if queue_may_edit(s, qm.typed_by) && !is_qedit {
-                                                flesh_icon_button(mut v, th, "q_edit_${qi}", "edit", "Edit queued message", false, "ghost", 26.0, Msg.QueueEditStart { id: qm.id, target: "" })
+                                                queue_icon_button(mut v, th, "q_edit_${qi}", "edit", "Edit queued message", menu_row, Msg.QueueEditStart { id: qm.id, target: "" })
                                             }
-                                            flesh_icon_button(mut v, th, "q_prom_${qi}", "send", "Steer now", false, "ghost", 26.0, Msg.QueuePromote(qm.id))
-                                            flesh_icon_button(mut v, th, "q_del_${qi}", "close", "Remove queued message", false, "ghost", 26.0, Msg.QueueRemove(qm.id))
+                                            queue_icon_button(mut v, th, "q_prom_${qi}", "send", "Steer now", menu_row, Msg.QueuePromote(qm.id))
+                                            queue_icon_button(mut v, th, "q_del_${qi}", "close", "Remove queued message", menu_row, Msg.QueueRemove(qm.id))
                                         }
                                     }
+                                    // The rest of the row. A press goes to the nearest handler only.
+                                    v.on_input({ move ev =>
+                                        match ev.kind {
+                                            ui.InputKind.Down { button: ui.Button.Right, .. } => ui.Reply.Send(queue_menu(menu_row, ev))
+                                            ui.InputKind.Down { .. } => ui.Reply.Take
+                                            _ => ui.Reply.Pass
+                                        }
+                                    })
                                 }
+                                v.end(move q_rows)
                             }
                         }
                         // Block pointer hover/click pass-through to scrolled canvas behind queue_tray while keeping hover expansion
@@ -5408,7 +5484,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     // Singular unified atomic dialog (Harness + Model + Effort + Permission) — smooth animated rise/collapse
                     if s.show_model_picker || s.model_picker_t > 0.006f32 {
                         let mp_t = if s.show_model_picker && s.model_picker_t < 0.04f32 { 0.04f32 } else { s.model_picker_t }
-                        flesh_anim_reveal(mut v, "model_picker_rev", mp_t, s.show_model_picker, picker_h, true) { mut v, alpha =>
+                        popup_reveal(mut v, "model_picker_rev", PICKER_SLOT, mp_t, s.show_model_picker, picker_h) { mut v, alpha =>
                             draw_unified_model_dialog(s, mut v, th, is_mobile, active_model_id.clone(), active_model_lbl.clone(), alpha, picker_h)
                         }
                     }
@@ -5442,7 +5518,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     if !ac_items.is_empty() || (s.ac_anim_t > 0.006f32 && !ac_render_items.is_empty()) {
                         let ac_t = if !ac_items.is_empty() && s.ac_anim_t < 0.04f32 { 0.04f32 } else { s.ac_anim_t }
                         let ac_h = 38.0f32 + ac_render_items.len().to_f32() * 31.0f32
-                        flesh_anim_reveal(mut v, "ac_rev", ac_t, !ac_items.is_empty(), ac_h, true) { mut v, alpha =>
+                        popup_reveal(mut v, "ac_rev", SUGGEST_SLOT, ac_t, !ac_items.is_empty(), ac_h) { mut v, alpha =>
                             let ac_box_st = v.style(ui.Style {
                                 bg: .Some(ui.Color.with_alpha(th.bg_elevated, alpha))
                                 border: .Some(ui.Color.with_alpha(th.border_strong, alpha))
@@ -5533,6 +5609,14 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                         }
                     }
 
+                    if s.show_schedules || s.schedules_t > 0.006f32 {
+                        flesh_anim_reveal(mut v, "sched_rev", s.schedules_t, s.show_schedules, sched_h, true) { mut v, _e =>
+                            v.scroll("sched_tray", ui.Box { w: .Fill, h: .Hug, max_h: sched_h }) { mut v =>
+                                draw_schedules(s, mut v, th, is_mobile, main_w - (if is_mobile { 20.0f32 } else { 40.0f32 }), flesh.agents.orchestrator_list_schedules(s.orch, false))
+                            }
+                        }
+                    }
+
                     // Inline Set Goal editor popover (smooth animated rise/collapse)
                     if s.show_goal_editor || s.goal_editor_t > 0.006f32 {
                         let ge_t = if s.show_goal_editor && s.goal_editor_t < 0.04f32 { 0.04f32 } else { s.goal_editor_t }
@@ -5583,8 +5667,12 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     v.col("composer_box", ui.Box { gap: 6.0, style: minimal_comp_st }) { mut v =>
                         draw_queue_edit_strip(s, mut v, th, is_mobile)
                         if !s.pending_citations.is_empty() {
-                            v.col("cit_strip", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                                for ci in 0..s.pending_citations.len() {
+                            let n_cit = s.pending_citations.len()
+                            // When they do not all fit, the newest is on top: a list opens at its start
+                            let newest_first = quotes_h + 1.0f32 < rows_height(n_cit, composer_chip_height(false), QUOTE_GAP, 1.0e9f32)
+                            v.scroll("cit_strip", ui.Box { w: .Fill, h: .Hug, gap: QUOTE_GAP, max_h: quotes_h }) { mut v =>
+                                for i in 0..n_cit {
+                                    let ci = if newest_first { n_cit - 1u64 - i } else { i }
                                     let cit = s.pending_citations[ci].clone()
                                     let cid = cit.id.clone()
                                     let ref_tok = "[${cit.id}] "
@@ -5696,9 +5784,12 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                     32.0,
                                     Msg.ToggleGoalEditor,
                                 )
+                                draw_schedule_button(s, mut v, th)
                             }
                             // Right: singular atomic selector (Model · Effort) + Edit Workspace pen + morphing Steer/Queue icon
-                            v.row("ct_right", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            // A phone has no room for the mode as well while +Queue and the clock are both there
+                            let crowded = is_mobile && s.orch.is_running && s.orch.schedules.any({ x => x.status == "active" })
+                            v.row("ct_right", ui.Box { w: .Hug, align: .Center, gap: if crowded { 4.0f32 } else { 6.0f32 } }) { mut v =>
                                 let eff_lbl = flesh.agents.effort_label(s.orch.settings.effort_level)
                                 let is_plan_m = ui_effective_interaction_mode(s.orch.settings) == "plan"
                                 let provider_id = flesh.agents.orchestrator_active_provider_id(s.orch)
@@ -5709,7 +5800,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                 } else {
                                     "$provider · $active_model_lbl"
                                 }
-                                let sub_lbl = if is_sh || is_mobile {
+                                let sub_lbl = if crowded {
+                                    ""
+                                } else if is_sh || is_mobile {
                                     if is_plan_m { "Plan" } else { "" }
                                 } else if !flesh.agents.is_core_provider(provider_id) {
                                     if is_plan_m { "Plan" } else { "" }
@@ -5722,7 +5815,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                     mut v,
                                     th,
                                     "model_sel",
-                                    settings_truncate_label(title, if is_mobile { 13u64 } else { 34u64 }),
+                                    settings_truncate_label(title, if crowded { 8u64 } else if is_mobile { 13u64 } else { 34u64 }),
                                     sub_lbl,
                                     s.show_model_picker,
                                     false,
@@ -5754,6 +5847,11 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                             _ => ui.Reply.Take
                         }
                     })
+                    v.end(move lower)
+                    if show_tray {
+                        let wheel_chat = chat_wheel_active(s)
+                        v.on_input({ move ev => queue_edge_input(ev, wheel_chat) })
+                    }
                 }
                 }
             }
@@ -5890,9 +5988,14 @@ priv fn draw_mesh_link_drag_overlay(s: FleshState, mut v: ui.View<Msg>, th: Them
     }
 }
 
+/// Whether a tooltip shows. In the browser the page draws it (`tooltip.js`), above its own text fields.
+pub fn tooltip_shows(s: FleshState) -> bool {
+    !s.tip_text.is_empty() && !s.mesh_link_drag && !is_any_radial_open(s) && s.self_update_modal.is_none() && !s.show_palette && !s.show_import
+}
+
 /// Crisp floating obsidian + Boney White hover tooltip rendered above all views (never clipped by cards).
 priv fn draw_floating_tooltip(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
-    if s.tip_text.is_empty() || s.mesh_link_drag || is_any_radial_open(s) { return }
+    if !s.native_mode || !tooltip_shows(s) { return }
     let vp_w = if v.width() > 1.0f32 { v.width() } else { 1280.0f32 }
     let vp_h = if v.height() > 1.0f32 { v.height() } else { 800.0f32 }
     let font = ui.Font.sized(11.5, FACE_BODY_MED)
@@ -6082,6 +6185,15 @@ fn chat_wheel_reply(active: bool, dy: f32) -> ui.Reply<Msg> {
         ui.Reply.Send(Msg.ChatScrollWheel(dy))
     } else {
         ui.Reply.Pass
+    }
+}
+
+/// Around the rows of a queue: a right-click there opens no menu.
+fn queue_edge_input(ev: ui.InputEvent, wheel_chat: bool) -> ui.Reply<Msg> {
+    match ev.kind {
+        ui.InputKind.Down { button: ui.Button.Right, .. } => ui.Reply.Take
+        ui.InputKind.Wheel { dy, .. } => chat_wheel_reply(wheel_chat, dy)
+        _ => ui.Reply.Pass
     }
 }
 
@@ -7064,6 +7176,8 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                     s.picker_search_field.set("")
                 } else if s.show_goal_editor {
                     s.show_goal_editor = false
+                } else if s.show_schedules {
+                    s.show_schedules = false
                 } else if s.zoom_open {
                     s.zoom_open = false
                 } else if s.queue_edit.id != 0u64 {
@@ -7548,6 +7662,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         Msg.ToggleGoalEditor => {
             s.show_goal_editor = !s.show_goal_editor
             if s.show_goal_editor {
+                s.show_schedules = false
                 s.show_model_picker = false
                 s.show_agent_picker = false
                 let cur_g = match flesh.agents.orchestrator_active_goal(s.orch) {
@@ -8060,6 +8175,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.orch.undo_done = snap.undo_done
             templates_sync(mut s)
             s.orch.schedules = snap.schedules
+            schedules_changed(mut s)
             s.orch.notifications = snap.notifications
             s.orch.usage = snap.usage
             s.status_banner = "Synced ${snap.project_name}"
@@ -8472,7 +8588,6 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         }
         Msg.OpenRadialMenu { kind, title, x, y, proj_idx, sub_id, surf_id, comp_id, queue_id } => {
             let _ = proj_idx
-            let _ = sub_id
             s.ctx_menu_open = false
             s.sub_ctx_open = false
             s.rad_open = true
@@ -8483,6 +8598,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.rad_surf_id = surf_id
             s.rad_comp_id = comp_id
             s.rad_queue_id = queue_id
+            s.rad_sub_id = sub_id
             s.radial_px = x
             s.radial_py = y
             s.radial_slice = -1i64
@@ -8589,7 +8705,15 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         }
         Msg.CancelSchedule(sid) => {
             let _ = flesh.agents.orchestrator_cancel_schedule(mut s.orch, sid)
+            schedules_changed(mut s)
             s.status_banner = "Cancelled schedule"
+        }
+        Msg.ToggleSchedules => {
+            s.show_schedules = !s.show_schedules
+            if s.show_schedules {
+                s.show_goal_editor = false
+                s.show_model_picker = false
+            }
         }
         Msg.ToggleSchedule(id) => {
             s.sched_open = !(s.sched_open && s.sched_open_id == id)
@@ -9149,8 +9273,7 @@ fn clear_prompt_selections(mut s: FleshState, prompt_id: str) {
 
 fn draw_user_prompts_tray(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobile: bool, max_h: f32) {
     let pending = flesh.agents.orchestrator_pending_prompts(s.orch)
-    let active_scheds = flesh.agents.orchestrator_list_schedules(s.orch, false)
-    if pending.is_empty() && active_scheds.is_empty() {
+    if pending.is_empty() {
         return
     }
     let body_st = style_body(mut v, th)
@@ -9161,17 +9284,12 @@ fn draw_user_prompts_tray(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobi
     let code_box_st = style_code_box(mut v, th)
 
     // A lone card keeps its buttons pinned and scrolls its body; several cards scroll as one tray
-    let body_h = if pending.len() == 1u64 && active_scheds.is_empty() {
+    let body_h = if pending.len() == 1u64 {
         if max_h - 108.0f32 > 56.0f32 { max_h - 108.0f32 } else { 56.0f32 }
     } else {
         0.0f32
     }
     v.scroll("hitl_tray", ui.Box { w: .Fill, h: .Hug, gap: 8.0, max_h }) { mut v =>
-        if !active_scheds.is_empty() {
-            let full = if v.width() > 1.0f32 { v.width() } else { 1280.0f32 }
-            draw_schedules(s, mut v, th, is_mobile, full - (if is_mobile { 20.0f32 } else { s.sidebar_anim_w + 40.0f32 }), active_scheds)
-        }
-
         for pi in 0..pending.len() {
             let p = pending[pi].clone()
             let pid = p.id.clone()

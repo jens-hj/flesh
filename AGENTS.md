@@ -99,6 +99,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   - Left rail shows **Projects** + an icon-only bottom dock (**Feedback**, **Usage**, **Environments**, **Settings**, no text labels). Subagents appear only as an expandable tree under the thread that started them (`draw_agent_tree`: fixed row height and no gaps, so the lines join up); do **not** add a separate agent list. Archived agents and threads stay hidden until **Show archived**; what an archived agent started moves up to its nearest listed parent (`sidebar_agents`).
   - Agent & Model selectors live in the composer toolbar beneath the input.
   - Keep a **single** primary submit button (`Send` / `Steer`, no separate `Adapt UI` button; agents adapt UI proactively or when asked).
+  - Scheduled messages are for the agent, not the user: they stay folded behind a quiet clock beside the goal button (`draw_schedule_button`), which is there only while something is scheduled. Nothing opens the list but a press.
   - Left of input: **Paperclip** (`Attach files`); right of input: **Pen** (`Edit Workspace`).
 - **Automatic feedback work (`apps/daemon/triage.blood`, off by default, one machine):** New GitHub issues written with the Feedback button get a thread that reads the code and writes a plan, then a `Fix #N` thread that opens a draft pull request. Keep these limits:
   - Anyone can write an issue, so the planning agent only reads the checkout: no shell, no FLESH tools, no token (`feedback_read_only`). The fixing agent gets the plan, never the text of the issue.
@@ -135,6 +136,8 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
 
 - **One line of text:** A `v.text_box(.Fill, .Hug)` paints one line but takes the height of the wrapped text. Use `flesh_cut_line` for one line and `flesh_wrapped_text` for several.
 - **Composer placeholder:** The page finds the composer by its placeholder. A new one must match `isPromptLabel` in `md_editor.js`, or the input box disappears.
+- **Tooltips:** The page draws them (`ui-web/tooltip.js`), because real text fields lie above everything Blood paints. Buttons still send `TooltipShow`. After a web build, `node scripts/test-tooltips.mjs [surface.wasm]` checks it.
+- **Real elements over the canvas** (composer, other text fields, tooltips): never enlarge them with `scale()`, because the Linux app (WebKitGTK) stretches their picture and the text goes soft. Size them with `calc(... * var(--ui-scale, 1))` and place them with `surfaceStyle`, which snaps to device pixels.
 - **Open pages after an update:** `ui-web/fresh.js` reloads an open page once after the daemon restarts with new files, but only when nothing is typed or half finished. State that a reload would lose belongs in `resume_point`.
 - **Last event of a burst:** WebKit (the desktop app) keeps the last bytes of an event stream until more arrive, so `Nudged` (`apps/daemon/nudge.blood`) sends an empty `nudge` frame after each burst. Send every event through `http.SseHub`, which has that built in.
 - **Text clipping:** `v.text(...)` hugs `OutlineText` width. Inside cards, columns, metrics, and rails, prefer `v.text_box(key, text, .Fill, .Hug, style)`. `apps/web/ui-web/render.js` also fits browser font metrics to `r.w`.

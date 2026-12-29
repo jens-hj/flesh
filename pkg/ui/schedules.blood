@@ -1,6 +1,6 @@
 namespace flesh.ui
 
-// The card above the composer with messages that FLESH will send later.
+// Messages that FLESH will send later: a clock in the composer's toolbar, and the list that unfolds from it.
 
 fn two_digits(n: u64) -> str { if n < 10u64 { "0$n" } else { "$n" } }
 
@@ -22,13 +22,20 @@ fn span_label(sec: u64) -> str {
     else { "${(sec + 43200u64) / 86400u64} days" }
 }
 
-/// "Today 19:40 · in 2 min"
-fn schedule_when(s: FleshState, unix: u64) -> str {
+/// "today 19:40"
+fn schedule_day(s: FleshState, unix: u64) -> str {
     let at = clock_label(s, unix)
     if s.clock_unix == 0u64 { return at }
     let off = s.clock_offset_min * 60i64
     let days = (unix.to_i64() + off) / 86400i64 - (s.clock_unix.to_i64() + off) / 86400i64
-    let day = if days == 0i64 { "Today ${at[at.len() - 5u64..at.len()]}" } else if days == 1i64 { "Tomorrow ${at[at.len() - 5u64..at.len()]}" } else { at }
+    if days == 0i64 { "today ${at[at.len() - 5u64..at.len()]}" } else if days == 1i64 { "tomorrow ${at[at.len() - 5u64..at.len()]}" } else { at }
+}
+
+/// "Today 19:40 · in 2 min"
+fn schedule_when(s: FleshState, unix: u64) -> str {
+    let day = schedule_day(s, unix)
+    if day.starts_with("to") { day = "T${day[1u64..day.len()]}" }
+    if s.clock_unix == 0u64 { return day }
     if unix <= s.clock_unix + 20u64 { "$day · any moment" } else { "$day · in ${span_label(unix - s.clock_unix)}" }
 }
 
@@ -54,11 +61,69 @@ fn schedule_receiver(s: FleshState, sc: flesh.agents.ScheduledTask, short: bool)
     if short && place.is_empty() { who } else { "$who in the main chat$place" }
 }
 
-/// Moves the unfolding card by `dt` ms. True while it still moves.
+/// Moves the list and the message unfolding in it by `dt` ms. True while one still moves.
 pub fn schedule_step(mut s: FleshState, dt: f32) -> bool {
+    let (list, list_moves) = remote_step_panel(s.schedules_t, s.show_schedules, dt, 190.0f32, 140.0f32)
+    s.schedules_t = list
     let (next, moving) = remote_step_panel(s.sched_open_t, s.sched_open, dt, 190.0f32, 140.0f32)
     s.sched_open_t = next
-    moving
+    list_moves || moving
+}
+
+/// Call after the schedules changed. With none left the list closes, so that the next one does not open it by itself.
+pub fn schedules_changed(mut s: FleshState) {
+    if s.orch.schedules.any({ x => x.status == "active" }) { return }
+    s.show_schedules = false
+    s.schedules_t = 0.0f32
+    s.sched_open = false
+}
+
+/// Height of the unfolded list, at most `room`: a longer one scrolls.
+fn schedules_height(s: FleshState, is_mobile: bool, room: f32) -> f32 {
+    let n = s.orch.schedules.filter { x => x.status == "active" }.len()
+    let full = 12.0f32 + n.to_f32() * (if is_mobile { 72.0f32 } else { 53.0f32 }) + (if s.sched_open { 230.0f32 } else { 0.0f32 })
+    std.f32.min(full, std.f32.max(room, 84.0f32))
+}
+
+/// "Scheduled: Check the update, today 00:40" or "3 scheduled, next today 00:40"
+fn schedules_label(s: FleshState, list: Vec<flesh.agents.ScheduledTask>) -> str {
+    let next = list[0].next_run_unix
+    for sc in list { if sc.next_run_unix < next { next = sc.next_run_unix } }
+    if list.len() == 1u64 { "Scheduled: ${list[0].title}, ${schedule_day(s, next)}" } else { "${list.len()} scheduled, next ${schedule_day(s, next)}" }
+}
+
+/// The clock beside the paperclip and the goal, with the number of messages when there are several. Nothing without any.
+fn draw_schedule_button(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
+    let list = flesh.agents.orchestrator_list_schedules(s.orch, false)
+    if list.is_empty() { return }
+    let label = schedules_label(s, list)
+    if list.len() == 1u64 {
+        flesh_icon_button(mut v, th, "sched_btn", "clock", label, s.show_schedules, "ghost_round", 32.0, Msg.ToggleSchedules)
+        return
+    }
+    let ink = if s.show_schedules { th.fg_primary } else { th.fg_muted }
+    let btn_st = v.style(ui.Style {
+        bg: if s.show_schedules { .Some(th.bg_selected) } else { .None }
+        hover_bg: .Some(if s.show_schedules { th.bg_selected } else { th.bg_elevated })
+        pressed_bg: .Some(th.bg_selected)
+        radius: 16.0
+        pad: ui.Insets.xy(9.0, 0.0)
+    })
+    let num_st = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(12.5, FACE_BODY_MED), text_trim: .Cap })
+    let tip = label.clone()
+    v.row("sched_btn", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, gap: 5.0, style: btn_st }) { mut v =>
+        v.on_click(Msg.ToggleSchedules)
+        v.describe(0u8, label)
+        v.canvas_static("ic", ui.Size { w: 14.0f32, h: 14.0f32 }, { mut ctx => flesh_draw_icon(mut ctx, "clock", 0.0f32, ink) })
+        v.text("n", "${list.len()}", num_st)
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            ui.InputKind.Move => ui.Reply.Send(Msg.TooltipShow { text: tip.clone(), x: ev.rect.x + ev.rect.w * 0.5f32, y: ev.rect.y })
+            ui.InputKind.Leave => ui.Reply.Send(Msg.TooltipHide)
+            _ => ui.Reply.Pass
+        }
+    })
 }
 
 fn draw_schedules(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobile: bool, width: f32, list: Vec<flesh.agents.ScheduledTask>) {

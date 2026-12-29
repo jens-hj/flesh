@@ -126,12 +126,10 @@ fn execute_radial_action(
         "el_like" => handle_web_msg(mut app, flesh.ui.Msg.EditToggleLike { surface_id: surf_id, component_id: comp_id }, move cmds)
         "el_remove" => handle_web_msg(mut app, flesh.ui.Msg.EditRemoveElement { surface_id: surf_id, component_id: comp_id }, move cmds)
         // Queued message actions
-        "q_force" => handle_web_msg(mut app, flesh.ui.Msg.QueuePromote(qid), move cmds)
-        "q_select" => handle_web_msg(mut app, flesh.ui.Msg.QueueToggleSelect(qid), move cmds)
-        "q_edit" => handle_web_msg(mut app, flesh.ui.Msg.QueueEditStart { id: qid, target: "" }, move cmds)
-        "q_cancel" => handle_web_msg(mut app, flesh.ui.Msg.QueueRemove(qid), move cmds)
-        "q_resume" => handle_web_msg(mut app, flesh.ui.Msg.QueueResume, move cmds)
-        "q_clear_sel" => handle_web_msg(mut app, flesh.ui.Msg.QueueClearSelection, move cmds)
+        "q_force" | "q_select" | "q_edit" | "q_cancel" | "q_resume" | "q_clear_sel" => {
+            let msg = flesh.ui.queue_menu_action(app.state, act)
+            handle_web_msg(mut app, move msg, move cmds)
+        }
         // Chat & global canvas actions
         "chat_ws" => handle_web_msg(mut app, flesh.ui.Msg.ProjectOpenWorkspace(active_idx), move cmds)
         "chat_scroll_bot" => handle_web_msg(mut app, flesh.ui.Msg.ChatScrollToBottom, move cmds)
@@ -1514,11 +1512,24 @@ pub fn close_surface(handle: u64) {
     let _ = std.hot.try_box_drop<WebSession>(handle)
 }
 
-fn sync_chat_scroll_after_step(mut sess: WebSession, now_ns: u64, surface_count: u32) -> Option<ui.web.FrameHeader> {
-    let is_chat = !sess.app.state.active_subagent_id.is_empty() || sess.app.state.raw_chat_mode || sess.app.state.pane_layout.left == flesh.ui.PaneKind.Chat
-    if !is_chat {
-        return .None
-    }
+/// Rebuilds the frame. Uses invalidate + EV_TICK, not a synthetic key: any EV_KEY clears `pointer_focus`,
+/// which paints the last-clicked row as keyboard-focused (a stuck hover highlight).
+fn redraw_after_step(mut sess: WebSession, now_ns: u64) -> ui.web.FrameHeader {
+    sess.surface.win.invalidate()
+    sess.surface.step_with(
+        mut sess.app,
+        now_ns,
+        ui.engine.EV_TICK,
+        0u32,
+        0i32,
+        0i32,
+        draw_web_app,
+        handle_web_msg,
+    )
+}
+
+/// The slots of the last frame, layout probes included.
+fn read_surfaces(mut sess: WebSession, surface_count: u32) -> Vec<ui.web.SurfaceWire> {
     let zero_sw = ui.web.SurfaceWire {
         slot_id: 0u32
         flags: 0u32
@@ -1539,16 +1550,44 @@ fn sync_chat_scroll_after_step(mut sess: WebSession, now_ns: u64, surface_count:
     }
     let cap = if surface_count.to_u64() > 16u64 { surface_count.to_u64() } else { 16u64 }
     let buf: Vec<ui.web.SurfaceWire> = Vec.filled(cap, zero_sw)
-    let n = sess.surface.copy_surfaces(mut buf.items.slice_mut(0u64, cap)).to_u64()
+    let _ = sess.surface.copy_surfaces(mut buf.items.slice_mut(0u64, cap))
+    buf
+}
+
+/// Measures what floats at the bottom of the window, so that the chat above it can end in view. Popups do not count.
+fn sync_footer_height(mut sess: WebSession, now_ns: u64, surface_count: u32) -> Option<ui.web.FrameHeader> {
+    let top = -1.0f32
+    let popups = 0.0f32
+    for sw in read_surfaces(mut sess, surface_count) {
+        if sw.slot_id == flesh.ui.FOOTER_TOP_SLOT {
+            top = sw.y + sw.h + flesh.ui.FOOTER_GAP
+        } else if sw.slot_id == flesh.ui.PICKER_SLOT || sw.slot_id == flesh.ui.SUGGEST_SLOT {
+            popups += sw.h + flesh.ui.FOOTER_GAP
+        }
+    }
+    // Not on this page
+    if top < 0.0f32 { return .None }
+    let height = sess.last_h_16.to_f32() / 16.0f32 - top - popups
+    let diff = height - sess.app.state.footer_h
+    if diff < 0.5f32 && diff > -0.5f32 { return .None }
+    sess.app.state.footer_h = height
+    // The chat grows by the same amount; that is no new message
+    sess.app.state.chat_content_h = 0.0f32
+    .Some(redraw_after_step(mut sess, now_ns))
+}
+
+fn sync_chat_scroll_after_step(mut sess: WebSession, now_ns: u64, surface_count: u32) -> Option<ui.web.FrameHeader> {
+    let is_chat = !sess.app.state.active_subagent_id.is_empty() || sess.app.state.raw_chat_mode || sess.app.state.pane_layout.left == flesh.ui.PaneKind.Chat
+    if !is_chat {
+        return .None
+    }
     let got_vp = false
     let got_top = false
     let got_bot = false
     let vp_h = 0.0f32
     let top_y = 0.0f32
     let bot_y = 0.0f32
-    let lim = if n < cap { n } else { cap }
-    for i in 0..lim {
-        let sw = buf[i]
+    for sw in read_surfaces(mut sess, surface_count) {
         if sw.slot_id == 9001u32 {
             got_vp = true
             vp_h = sw.h
@@ -1598,22 +1637,7 @@ fn sync_chat_scroll_after_step(mut sess: WebSession, now_ns: u64, surface_count:
             need_restep = true
         }
     }
-    if need_restep {
-        // Rebuild via invalidate + EV_TICK, not a synthetic key: any EV_KEY clears `pointer_focus`,
-        // which paints the last-clicked row as keyboard-focused (a stuck hover highlight).
-        sess.surface.win.invalidate()
-        let h2 = sess.surface.step_with(
-            mut sess.app,
-            now_ns,
-            ui.engine.EV_TICK,
-            0u32,
-            0i32,
-            0i32,
-            draw_web_app,
-            handle_web_msg,
-        )
-        return .Some(h2)
-    }
+    if need_restep { return .Some(redraw_after_step(mut sess, now_ns)) }
     .None
 }
 
@@ -1635,19 +1659,7 @@ pub fn step_surface(
     }
     if sess.app.dirty {
         sess.app.dirty = false
-        // Rebuild via invalidate + EV_TICK, not a synthetic key: any EV_KEY clears `pointer_focus`,
-        // which paints the last-clicked row as keyboard-focused (a stuck hover highlight).
-        sess.surface.win.invalidate()
-        let _ = sess.surface.step_with(
-            mut sess.app,
-            now_ns,
-            ui.engine.EV_TICK,
-            0u32,
-            0i32,
-            0i32,
-            draw_web_app,
-            handle_web_msg,
-        )
+        let _ = redraw_after_step(mut sess, now_ns)
     }
     let h = sess.surface.step_with(
         mut sess.app,
@@ -1659,10 +1671,8 @@ pub fn step_surface(
         draw_web_app,
         handle_web_msg,
     )
-    let final_h = match sync_chat_scroll_after_step(mut sess, now_ns, h.surfaces) {
-        .Some(h2) => h2
-        .None => h
-    }
+    let measured = sync_footer_height(mut sess, now_ns, h.surfaces) ?? h
+    let final_h = sync_chat_scroll_after_step(mut sess, now_ns, measured.surfaces) ?? measured
     let out = ui.web.write_header(final_h, mut header)
     std.hot.box_put(handle, move sess)
     out
@@ -1852,6 +1862,7 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
         sess.app.state.orch.undo_what = snap.undo_what.clone()
         sess.app.state.orch.undo_done = snap.undo_done
         sess.app.state.orch.schedules = snap.schedules.clone()
+        flesh.ui.schedules_changed(mut sess.app.state)
         sess.app.state.orch.notifications = snap.notifications.clone()
         sess.app.state.orch.usage = snap.usage.clone()
 
@@ -2282,8 +2293,8 @@ fn step_panel_t(cur: f32, target_on: bool, dt: f32, open_ms: f32, close_ms: f32)
 }
 
 /// Advances smooth GPU animations (permission sideways pill slide, fractured bone yank,
-/// popovers/drawers open & close, radial pie bloom, sidebar collapse, thinking shimmer).
-/// Returns 1 while animating, 0 when idle.
+/// popovers/drawers open & close, radial pie bloom, sidebar collapse).
+/// 1 while moving, 2 while a notice is counting down without a visual change, 0 when done.
 @export("flesh_tick_fx")
 pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
@@ -2676,15 +2687,10 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
         sess.app.dirty = true
     }
 
-    // 7. Live Thinking / active phase shimmer sweep (~1.4s loop while an agent turn is running)
-    if sess.app.state.orch.is_running {
+    // 7. A reply whose run is still ending: only the moment it takes noticeably long changes the picture
+    if flesh.ui.finishing_tick(mut sess.app.state, dt) {
         active = true
-        if dt > 0.0f32 {
-            flesh.ui.finishing_tick(mut sess.app.state, dt)
-            let next_p = sess.app.state.thinking_phase + dt / 1450.0f32
-            sess.app.state.thinking_phase = if next_p >= 1.0f32 { next_p - 1.0f32 } else { next_p }
-            sess.app.dirty = true
-        }
+        if flesh.ui.finishing_shows(sess.app.state) { sess.app.dirty = true }
     }
 
     // 8. Smooth scroll-to-bottom glide & floating Scroll-to-Bottom button fade-in/out
@@ -2721,8 +2727,9 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
     sess.app.state.chat_scroll_btn_t = sb_next
     if sb_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
 
+    let waiting = active && !sess.app.dirty && dt > 0.0f32
     std.hot.box_put(handle, move sess)
-    if active { 1u32 } else { 0u32 }
+    if waiting { 2u32 } else if active { 1u32 } else { 0u32 }
 }
 
 /// Active CSS cursor code for the host browser:
@@ -2959,12 +2966,14 @@ pub fn flesh_apply_event(handle: u64, data: [u8]) -> u32 {
                 let txt = dc.str_or("text", "")?
                 let phase = dc.str_or("phase", "")?
                 let thinking = dc.bool_or("thinking", false)?
+                let different = !sess.app.state.orch.is_running || sess.app.state.orch.live_stream_text != txt
+                    || sess.app.state.orch.is_thinking != thinking || (!phase.is_empty() && phase != sess.app.state.orch.active_phase)
                 sess.app.state.orch.live_stream_text = txt
                 if !phase.is_empty() { sess.app.state.orch.active_phase = phase }
                 sess.app.state.orch.is_thinking = thinking
                 sess.app.state.orch.finishing = dc.bool_or("finishing", false)?
                 sess.app.state.orch.is_running = true
-                true
+                different
             } else { false }
         } else if kind == "reply" {
             if foreign_thread {
@@ -3120,19 +3129,37 @@ pub fn flesh_active_thread_id(handle: u64, mut out: [u8]) -> u32 {
 @derive(std.Json)
 struct PageClock { now: u64, offset_min: i64 }
 
-/// The page's clock, for times shown in the user's own time zone. 1 while something on the page counts down.
+/// The page's clock, for times shown in the user's own time zone. Returns 1 when the displayed time needs refreshing.
 @export("flesh_set_clock")
 pub fn flesh_set_clock(handle: u64, data: [u8]) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     let counting = false
     if (try std.json.decode_bytes<PageClock>(data)).ok() is .Some(c) {
+        // The folded clock shows a local date and time. Only the open list counts down.
+        let previous = sess.app.state.clock_unix
+        let off = c.offset_min * 60i64
+        let date_changed = previous == 0u64 || sess.app.state.clock_offset_min != c.offset_min
+            || (previous.to_i64() + off) / 86400i64 != (c.now.to_i64() + off) / 86400i64
         sess.app.state.clock_unix = c.now
         sess.app.state.clock_offset_min = c.offset_min
-        counting = sess.app.state.orch.schedules.any { x => x.status == "active" }
+        counting = (sess.app.state.show_schedules || date_changed) && sess.app.state.orch.schedules.any({ x => x.status == "active" })
         if counting { sess.app.dirty = true }
     }
     std.hot.box_put(handle, move sess)
     if counting { 1u32 } else { 0u32 }
+}
+
+@derive(std.Json)
+struct PageTooltip { text: str, x: f32, y: f32 }
+
+/// The tooltip to draw: its text, and the middle and top of the button it belongs to. 0 when there is none.
+@export("flesh_get_tooltip")
+pub fn flesh_get_tooltip(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let s = sess.app.state
+    let json = if flesh.ui.tooltip_shows(s) { std.json.encode(PageTooltip { text: s.tip_text.clone(), x: s.tip_x, y: s.tip_y }) } else { "" }
+    std.hot.box_put(handle, move sess)
+    copy_str_to_out(json, mut out)
 }
 
 /// Why the daemon did not take a changed queued message. The text goes back into the composer.
@@ -3265,6 +3292,15 @@ pub fn flesh_set_glyph_widths(handle: u64, data: [u8]) -> u32 {
     } catch { std.json.Bad { .. } => 0u32 }
     std.hot.box_put(handle, move sess)
     ok
+}
+
+/// Ink for the small activity canvas. No change to the window or its animation clock.
+@export("flesh_phase_rgb")
+pub fn flesh_phase_rgb(handle: u64, phase: f32) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let c = flesh.ui.phase_color(flesh.ui.theme_from_settings(sess.app.state.orch.settings), phase)
+    std.hot.box_put(handle, move sess)
+    ui.linear_to_srgb_u8(c.r).to_u32() * 65536u32 + ui.linear_to_srgb_u8(c.g).to_u32() * 256u32 + ui.linear_to_srgb_u8(c.b).to_u32()
 }
 
 /// Whether the page animates running marks: not when the user wants less motion. Returns 1 if that changed.

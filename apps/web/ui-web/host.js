@@ -6,11 +6,13 @@ import { createMarkdownPromptOverlay, isPromptControl, isPromptLabel } from './m
 import { createTextSelectionOverlay } from './selection.js'
 import { createBloodFluid } from './blood_fluid.js'
 import { createRadialOverlay } from './radial_overlay.js'
+import { createTooltip } from './tooltip.js'
 import { createModifierTracker } from './modifiers.js'
-import { createEmbedHost, isEmbedTarget } from './embeds.js'
+import { createEmbedHost, isEmbedTarget, surfaceStyle } from './embeds.js'
 import { createFleetView } from './fleet.js'
 import { createFeedbackView } from './feedback.js'
 import { createAttachmentImages } from './attachments.js'
+import { createActivityPulse } from './activity_pulse.js'
 import { createStatusMarks } from './status_marks.js'
 
 // Browsers wrap `setTimeout` delays past signed 32-bit int max to 1 ms.
@@ -66,7 +68,7 @@ const HOST_STYLE_CSS = `@layer blood-ui-host {
   :is(#access, #access-overlay) button { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   :is(#access, #access-overlay) button { margin: 0; background: none; border: 0; padding: 0; color: transparent; border-radius: 6px; }
   :is(#access, #access-overlay) button:focus-visible { outline: 1.5px solid #dee2e7; outline-offset: -5px; border-radius: 12px; }
-  :is(#access, #access-overlay) input { position: absolute; top: 0; left: 0; margin: 0; pointer-events: auto; user-select: text; touch-action: auto; background: transparent; border: 0; padding: 0 10px; font: 13px system-ui; color: #efeff1; caret-color: #b9d5ff; border-radius: 6px; min-width: 0; box-sizing: border-box; outline: none; }
+  :is(#access, #access-overlay) input { position: absolute; top: 0; left: 0; margin: 0; pointer-events: auto; user-select: text; touch-action: auto; background: transparent; border: 0; padding: 0 calc(10px * var(--ui-scale, 1)); font: calc(13px * var(--ui-scale, 1)) system-ui; color: #efeff1; caret-color: #b9d5ff; border-radius: 6px; min-width: 0; box-sizing: border-box; outline: none; }
   :is(#access, #access-overlay):not(.blood-focus) input:focus-visible,
   :is(#access, #access-overlay).no-shapes input:focus-visible { outline: none; }
   @media (forced-colors: none) {
@@ -322,7 +324,7 @@ const keyCode = key => key === 'Enter' ? 13
 // The DOM is a keyboard and accessibility surface split between base (`#access`) and overlay
 // (`#access-overlay`) containers. Pointer hits are resolved inside Window.input, even when
 // controls cross in the middle of a spring.
-export function semantics(access, accessOverlay, send, commit, getPointerMode = null) {
+export function semantics(access, accessOverlay, send, commit, getPointerMode = null, getScale = () => 1) {
   const containers = accessOverlay ? [access, accessOverlay] : [access]
   const nodes = new Map()
   const pendingMoves = new Map()
@@ -609,10 +611,10 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
           clearBlurDrop(b)
           unparkNode(b)
         }
-        const [x, y, w, h] = c.rect
-        b.style.transform = `translate3d(${x}px,${y}px,0)`
-        b.style.width = `${w}px`
-        b.style.height = `${h}px`
+        const at = surfaceStyle({ rect: c.rect }, getScale(), globalThis.devicePixelRatio || 1)
+        b.style.transform = at.transform
+        b.style.width = at.width
+        b.style.height = at.height
         const disabled = !!(c.flags & A11Y_FLAG.disabled)
         if (b.disabled !== disabled) b.disabled = disabled
         const readOnly = !!(c.flags & A11Y_FLAG.readOnly)
@@ -950,11 +952,12 @@ export async function start(opts = {}) {
 
   let bloodFluid = null
   let radialOverlay = null
+  let tooltip = null
   let embedHost = null
   let fleetView = null
   let feedbackView = null
   let attachedImages = null
-  let statusMarks = null
+  let statusMarks = null, activityPulse = null
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
   const MARK_CAP = 128
   let markPtr = 0
@@ -1143,6 +1146,7 @@ export async function start(opts = {}) {
       attachedImages.sync(frame, uiScale, br.exports.flesh_zoom_progress(br.handle) >>> 0)
     }
     statusMarks?.sync(frame, uiScale)
+    activityPulse?.sync(frame.runs, scale, uiScale, width, height)
   }
   let lastClickClient = {
     x: typeof window !== 'undefined' ? window.innerWidth * 0.72 : 900,
@@ -1230,6 +1234,8 @@ export async function start(opts = {}) {
     bloodFluid = null
     radialOverlay?.destroy()
     radialOverlay = null
+    tooltip?.destroy()
+    tooltip = null
     embedHost?.destroy()
     embedHost = null
     fleetView?.destroy()
@@ -1238,6 +1244,7 @@ export async function start(opts = {}) {
     feedbackView = null
     attachedImages?.destroy()
     attachedImages = null
+    activityPulse?.destroy()
     statusMarks?.destroy()
     statusMarks = null
     mdPrompt?.destroy()
@@ -1284,7 +1291,7 @@ export async function start(opts = {}) {
   }
 
   function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now()) {
-    if (tornDown || ui.dead) return null
+    if (tornDown || ui.dead || document.hidden) return null
     const mySeq = ++sendSeq
     let frame
     lastFrame = null
@@ -1336,6 +1343,7 @@ export async function start(opts = {}) {
         bloodFluid.setExtraEmitters(bleedList)
       }
       radialOverlay?.sync()
+      tooltip?.sync(uiScale, width, height)
     } catch (err) {
       failRuntime(err, serial === 0)
       return null
@@ -1378,26 +1386,14 @@ export async function start(opts = {}) {
   }
 
   let uiScale = 1
+  // Real elements over the canvas are laid out at their real size: a scale() would blur their text in WebKitGTK
   const applyAccessScale = () => {
-    for (const box of [access, accessOverlay]) {
-      if (!box?.style) continue
-      if (uiScale === 1) {
-        box.style.transform = ''
-        box.style.transformOrigin = ''
-        box.style.width = '100%'
-        box.style.height = '100%'
-      } else {
-        box.style.transformOrigin = '0 0'
-        box.style.transform = `scale(${uiScale})`
-        box.style.width = `${width}px`
-        box.style.height = `${height}px`
-      }
-    }
+    surface.style.setProperty?.('--ui-scale', String(uiScale))
     if (lastFrame) mdPrompt?.sync(lastFrame, uiScale)
   }
 
   function resize(force = false) {
-    if (tornDown || ui.dead) return
+    if (tornDown || ui.dead || document.hidden) return
     const cssW = posFinite(surface.clientWidth)
     const cssH = fixedHeight || posFinite(surface.clientHeight)
     const rawDpr = typeof devicePixelRatio === 'number' ? posFinite(devicePixelRatio) : 0
@@ -1411,7 +1407,7 @@ export async function start(opts = {}) {
     scale = nextS
     const pxW = Math.max(1, Math.round(cssW * baseDpr))
     const pxH = Math.max(1, Math.round(cssH * baseDpr))
-    for (const canvas of surface.querySelectorAll('canvas')) {
+    for (const canvas of surface.querySelectorAll(':scope > canvas')) {
       canvas.width = pxW
       canvas.height = pxH
     }
@@ -1472,7 +1468,7 @@ export async function start(opts = {}) {
         failRuntime(err)
         return false
       }
-    }, () => lastInputWasPointer)
+    }, () => lastInputWasPointer, () => uiScale)
     mdPrompt = createMarkdownPromptOverlay(
       surface,
       overlayLabels,
@@ -1541,6 +1537,7 @@ export async function start(opts = {}) {
       const marksUnder = markLayer('marks'), marksOver = markLayer('marks-over')
       embedsLayer.after(marksUnder)
       accessOverlay.before(marksOver)
+      activityPulse = createActivityPulse(marksUnder, marksOver)
       statusMarks = createStatusMarks({
         under: marksUnder, over: marksOver, still: () => reducedMotion.matches, read: readStatusMark,
       })
@@ -1565,6 +1562,7 @@ export async function start(opts = {}) {
     bloodFluid = createBloodFluid(el('blood-fluid'))
     if (typeof window !== 'undefined') window.__fleshBlood = bloodFluid
     radialOverlay = createRadialOverlay(surface, () => uiScale)
+    tooltip = createTooltip(surface)
     let lastBloodX = NaN
     let lastBloodY = NaN
     listen(window, 'pointermove', e => {
@@ -2308,15 +2306,15 @@ export async function start(opts = {}) {
     teardown.announce = announcer.announce
     const tickFx = now => {
       fxRaf = 0
-      if (tornDown || ui.dead) return
+      if (tornDown || ui.dead || document.hidden) return
       const br = typeof window !== 'undefined' ? window.__fleshWasm : null
       if (!br || typeof br.exports?.flesh_tick_fx !== 'function') return
       const dt = fxLastMs ? Math.min(48, Math.max(4, Math.round(now - fxLastMs))) : 16
       fxLastMs = now
-      const still = (br.exports.flesh_tick_fx(br.handle, dt) >>> 0) === 1
+      const still = br.exports.flesh_tick_fx(br.handle, dt) >>> 0
       inFxTick = true
       try {
-        send(EV.tick, 0, 0, 0)
+        if (still !== 2) send(EV.tick, 0, 0, 0)
       } finally {
         inFxTick = false
       }
@@ -2327,7 +2325,7 @@ export async function start(opts = {}) {
       }
     }
     ensureFxLoop = () => {
-      if (fxRaf || tornDown || ui.dead) return
+      if (fxRaf || tornDown || ui.dead || document.hidden) return
       const br = typeof window !== 'undefined' ? window.__fleshWasm : null
       if (!br || typeof br.exports?.flesh_tick_fx !== 'function') return
       if ((br.exports.flesh_tick_fx(br.handle, 0) >>> 0) === 1) {
@@ -2384,12 +2382,22 @@ export async function start(opts = {}) {
       })
     }
     window.__fleshCheckFx = ensureFxLoop
+    // External changes are already in WASM. The next input, animation or
+    // scheduled frame consumes all of them. send() cancels the redundant RAF.
     window.__fleshRedraw = () => {
-      if (!tornDown && !ui.dead) {
-        send(EV.tick, 0, 0, 0)
-        ensureFxLoop()
-      }
+      if (tornDown || ui.dead || document.hidden || raf || fxRaf) return
+      raf = requestAnimationFrame(() => { raf = 0; send(EV.tick) })
     }
+    listen(document, 'visibilitychange', () => {
+      if (document.hidden) {
+        clearSchedule()
+        cancelAnimationFrame(fxRaf)
+        fxRaf = fxLastMs = 0
+      } else {
+        window.__fleshRedraw()
+        resize() // Also consume a resize or scale change that happened while hidden.
+      }
+    })
     if (!showShapes) applyShapesVis()
     if (!showLabels) applyLabelsVis()
     resize()
