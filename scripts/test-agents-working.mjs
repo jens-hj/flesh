@@ -34,9 +34,9 @@ const cases = [
   ['all in the queue', 'idle', [agent('b', 'idle', waits)], [], 'Main, 1 agent queued', 'alpha, Agents working', '1 agent queued'],
   ['another machine', 'idle', [agent('a', 'archived', { environment_id: 'm2', below: { working: 2, queued: 0, asking: 0 } })], [], 'Main, 2 agents working', 'alpha, Agents working', '2 agents working'],
 ]
-for (const [w, h] of [[1300, 860], [400, 820]]) for (const [name, own, subagents, user_prompts, row, card, line] of cases) {
-  const what = `${name}, ${w} px`, phone = w < 780, page = await openPage(wasm, w, h)
-  const show = (status, more) => { page.send('flesh_apply_snapshot', snap({ is_running: status === 'running', subagents, user_prompts, ...more })); page.send('flesh_apply_threads', { threads: [thread('main/alpha', { status })] }) }
+for (const [w, h] of [[1300, 860], [400, 820]]) for (const [name, own, subagents, user_prompts, row, card, line] of cases) for (const shared of [true, false]) {
+  const what = `${name}, ${shared ? 'one row' : 'a heading'}, ${w} px`, phone = w < 780, page = await openPage(wasm, w, h)
+  const show = (status, more) => { page.send('flesh_apply_snapshot', snap({ is_running: status === 'running', subagents, user_prompts, ...more })); page.send('flesh_apply_threads', { threads: [thread('main/alpha', { status }), ...(shared ? [] : [thread('t1', { title: 'Other' })])] }) }
   show(own)
   page.send('flesh_radial_commit', 'glob_raw')
   let f = page.draw()
@@ -46,9 +46,11 @@ for (const [w, h] of [[1300, 860], [400, 820]]) for (const [name, own, subagents
   if (phone) page.press('Open menu')
   f = page.draw()
   const said = f.controls.map(c => c.value || c.name)
-  for (const text of [row, card + ", chat open"]) say(said.some(x => x === text), `${what}: no row says "${text}" but ${JSON.stringify(said.filter(x => /^(main|alpha),/i.test(x)))}`)
+  // One row has the mark of the project and the words for what goes on below
+  const one = `alpha, ${/asks|question/.test(name) ? row.replace(/, Running/, ', Waiting for you') : row}, chat open`
+  for (const text of shared ? [one] : [row + ', chat open', card]) say(said.some(x => x === text), `${what}: no row says "${text}" but ${JSON.stringify(said.filter(x => /^(main|alpha),/i.test(x)))}`)
   // The number stands for the agents that work, and there is none without any
-  const at = control(f, row)?.rect, n = subagents.filter(a => a.status === 'running' && !user_prompts.some(q => q.agent_id === a.id)).length + (subagents[0].below?.working ?? 0)
+  const at = control(f, shared ? one : row + ', chat open')?.rect, n = subagents.filter(a => a.status === 'running' && !user_prompts.some(q => q.agent_id === a.id)).length + (subagents[0].below?.working ?? 0)
   const numbers = at ? f.runs.filter(r => /^\d+$/.test(r.text) && r.y > at[1] && r.y < at[1] + at[3]).map(r => r.text) : []
   say(numbers.join() === (n ? `${n}` : ''), `${what}: the row shows "${numbers}" for ${n}`)
   page.close()
@@ -184,12 +186,12 @@ for (const [w, h] of [[1300, 860], [400, 820]]) {
   page.send('flesh_draft_arrived', { key: '|main/alpha', draft: { text: 'half a thought', attachments: [DOT], citations: [] } })
   say(page.draw().runs.some(r => r.text === 'QUEUED (1) · PAUSED') && page.read('flesh_get_prompt') === 'half a thought', `${what}: the open chat lost one of them`)
   if (w < 780) page.press('Open menu')
-  say(names(page).includes('Main, Queue paused'), `${what}: the open chat is ${names(page).filter(x => /^Main,/.test(x))}`)
+  say(names(page).includes('alpha, Main, Queue paused, chat open'), `${what}: the open chat is ${names(page).filter(x => /^alpha,/.test(x))}`)
   page.press('Expand subagents'); page.press('@a, Idle')
   page.send('flesh_draft_marks', ['main/alpha'])
   if (w < 780) page.press('Open menu')
-  say(names(page).includes('Main, Queue paused, unsent text'), `${what}: from elsewhere it is ${names(page).filter(x => /^Main,/.test(x))}`)
-  page.press('Main, Queue paused, unsent text')
+  say(names(page).includes('alpha, Main, Queue paused, unsent text'), `${what}: from elsewhere it is ${names(page).filter(x => /^alpha,/.test(x))}`)
+  page.press('alpha, Main, Queue paused, unsent text')
   page.exports.flesh_get_prompt_rev(page.handle)
   say(page.draw().runs.some(r => r.text === 'QUEUED (1) · PAUSED') && page.read('flesh_get_prompt') === 'half a thought', `${what}: after coming back one of them is gone`)
   page.close()
@@ -206,7 +208,7 @@ for (const [w, h] of [[1300, 860], [400, 820]]) for (const goes of [true, false]
   say(line === (goes ? '1 agent working, show who' : ''), `${what}: the chat says "${line}"`)
   if (w < 780) page.press('Open menu')
   page.press('Expand subagents')
-  for (const row of [goes ? 'Main, 1 agent working' : 'Main, Idle', '@a, Failed']) say(names(page).includes(row), `${what}: no row "${row}" in ${names(page).filter(x => /^(Main|@)/.test(x))}`)
+  for (const row of [goes ? 'alpha, Main, 1 agent working, chat open' : 'alpha, Main, Idle, chat open', '@a, Failed']) say(names(page).includes(row), `${what}: no row "${row}" in ${names(page).filter(x => /^(alpha|@)/.test(x))}`)
   page.press('@a, Failed')
   say(page.draw().runs.filter(r => r.text.includes('OpenAI refused this task')).length >= 1, `${what}: its page does not say why`)
   page.close()

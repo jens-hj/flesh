@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { EV } from '../apps/web/ui-web/abi.js'
 import { STATUS_MARK_SLOT } from '../apps/web/ui-web/embeds.js'
-import { boxes, control, openPage } from './page.mjs'
+import { boxes, control, MESH, openPage } from './page.mjs'
 
 const here = file => fileURLToPath(new URL(file, import.meta.url))
 const wasm = readFileSync(process.argv[2] ?? here('../apps/web/surface.wasm'))
@@ -167,6 +167,133 @@ for (const [w, h] of [[1300, 860], [400, 820]]) {
   f = page.draw()
   say(!text(row(f, 'runs')).includes('Reading files'), `${what}: the last change never shows`)
   say(places(f) === before, `${what}: a new icon moved the rows`)
+  page.close()
+}
+
+// The open project and its only thread share one row; with a second thread the project becomes a heading above them
+const agentOf = (id, thread_id = 'main/alpha') => ({ id, handle: id, title: id, project_id: 'alpha', project_path: '/home/me/alpha', parent_id: '', workspace_thread_id: thread_id, status: 'running', task: 'x', active_phase: 'Thinking', logs: [] })
+for (const [w, h] of [[1300, 860], [400, 820]]) {
+  const page = await openPage(wasm, w, h), what = `one row, ${w} px`, phone = w < 780
+  const base = { ...snapshot, queue: [], schedules: [], is_running: false, subagents: [agentOf('a'), agentOf('b')] }
+  const show = (list, more = {}, name = 'alpha') => {
+    page.send('flesh_apply_snapshot', { ...base, projects: projects(name), project_configs: configs(projects(name)), ...more })
+    page.send('flesh_apply_threads', { threads: list })
+  }
+  const main = more => thread('main/alpha', 'alpha', 'alpha', more), deploy = thread('t1', 'alpha', 'Deploy')
+  const said = c => c?.name || c?.value || '', row = (f, name) => f.controls.find(c => said(c).startsWith(name))
+  const sent = () => { const out = []; for (let k = 0; k < 40; k++) { const m = page.read('flesh_pop_outbound'); if (!m) break; out.push(m) } return out }
+  const inside = (f, c) => f.runs.filter(r => r.y > c.rect[1] && r.y < c.rect[1] + c.rect[3] && r.x > c.rect[0] && r.x < c.rect[0] + c.rect[2]).map(r => r.text)
+  const framed = (f, c) => boxes(f).some(b => b.x === c.rect[0] && b.y === c.rect[1] && b.w === c.rect[2] && b.h === c.rect[3])
+  const drawer = () => { if (phone && !control(page.draw(), 'Close menu')) page.press('Open menu') }
+  const away = () => page.event(EV.move, 0, phone ? 200 : 900, 640)
+  page.send('flesh_apply_mesh_snapshot', MESH)
+  show([main()]); drawer(); away()
+  let f = page.draw(), one = row(f, 'alpha, ')
+  say(said(one) === 'alpha, Main, 2 agents working' && !row(f, 'Main'), `${what}: it says "${said(one)}", and the thread ${row(f, 'Main') ? 'has' : 'has no'} row`)
+  say(inside(f, one).join(' ') === 'alpha / Main 2', `${what}: it shows "${inside(f, one).join(' ')}"`)
+  say(framed(f, one) && one.rect[3] === (phone ? 40 : 36), `${what}: no frame, or ${one.rect[3]} px high`)
+
+  // The agents hang directly below it, and folding moves only what follows
+  page.press('Expand subagents'); away(); f = page.draw()
+  say(row(f, '@a').rect[1] - one.rect[1] - one.rect[3] <= 2 && row(f, '@a').rect[0] === 42, `${what}: the agents are at ${row(f, '@a').rect}`)
+  page.press('Collapse subagents'); away()
+  say(!row(page.draw(), '@a'), `${what}: the agents stay unfolded`)
+  page.press('Expand subagents'); away()
+
+  // Pressing it opens Main, also from an agent's page
+  page.press(/^@a,/); drawer(); away(); f = page.draw()
+  say(!f.controls.some(c => /^alpha, /.test(said(c)) && boxes(f).some(b => b.x === c.rect[0] && b.y === c.rect[1] && b.h === 30)), `${what}: a second frame`)
+  sent(); page.press(/^alpha, Main/)
+  say(sent().some(m => m.includes('/api/projects/open') && m.includes('alpha')), `${what}: it does not open its project`)
+  drawer(); away()
+
+  // One menu for both. The thread's entries are in it only while the row is shared
+  const at = c => [c.rect[0] + 60, c.rect[1] + c.rect[3] / 2], entries = m => (m?.slices ?? []).flatMap(x => [x.action, ...x.subs.map(b => b.action)])
+  for (const [action, words] of [['th_fork', ['/api/threads/fork', 'main/alpha']], ['th_pin', ['/api/threads/organize', 'pin']]]) {
+    sent(); const menu = page.menuAt(...at(row(page.draw(), 'alpha, ')), action), got = sent().join(' ')
+    say(menu?.title === 'alpha' && ['proj_goal', 'proj_arch', 'proj_rm', 'th_fork', 'th_pin'].every(a => entries(menu).includes(a)), `${what}: the menu has ${entries(menu)}`)
+    say(words.every(x => got.includes(x)), `${what}: ${action} sends ${got}`)
+  }
+  show([main()], { subagents: [] })
+  sent(); say(entries(page.menuAt(...at(row(page.draw(), 'alpha, ')), 'th_settle')).includes('th_settle') && sent().join().includes('settle'), `${what}: an idle thread cannot be settled`)
+  show([main()], {}); away()
+
+  // From one row to a heading and back: nothing jumps, and the agents are only pushed
+  page.motion(1)
+  const film = list => {
+    page.draw(); const path = []
+    page.send('flesh_apply_threads', { threads: list })
+    for (let i = 0; i < 24; i++) { const f = page.frame(16); const r = ['@a', 'beta, ', 'alpha, '].map(n => row(f, n).rect); path.push([...r.map(x => x[1]), r[0][0] % 15 === 42 % 15 ? 0 : 1]) }
+    return path
+  }
+  const steps = (path, k) => path.slice(1).map((p, i) => p[k] - path[i][k])
+  for (const [way, list, sign] of [['splits', [deploy, main()], 1], ['joins', [main()], -1]]) {
+    const path = film(list)
+    for (const [k, name] of [[0, 'the first agent'], [1, 'the next project']]) {
+      const s = steps(path, k), total = path.at(-1)[k] - path[0][k]
+      say(Math.sign(total) === sign && Math.abs(total) >= 45 && Math.max(...s.map(Math.abs)) <= 24, `${what}, it ${way}: ${name} moves ${path.map(p => p[k])}`)
+      say(s.every(d => d * sign >= -.5), `${what}, it ${way}: ${name} turns round: ${s}`)
+    }
+    say(new Set(path.map(p => p[2])).size === 1, `${what}, it ${way}: the name moves`)
+    say(path.slice(0, 8).some(p => p[3] > 0) && path.at(-1)[3] === 0, `${what}, it ${way}: half-open rows ${path.map(p => p[3])}`)
+  }
+  page.motion(0)
+  const still = film([deploy, main()])
+  say(still.every(p => p.join() === still.at(-1).join()), `${what}: it moves although nothing should`)
+  page.motion(1); away(); f = page.draw()
+
+  // The heading has no frame and no thread's words; only the open thread is framed
+  const head = row(f, 'alpha, '), rows = ['Deploy, ', 'Main, '].map(n => row(f, n))
+  say(said(head) === 'alpha, Agents working' && inside(f, head).join() === 'alpha' && !framed(f, head), `${what}: the heading says "${said(head)}", shows "${inside(f, head)}"${framed(f, head) ? ' and has a frame' : ''}`)
+  say(rows.map(r => framed(f, r)).join() === 'false,true', `${what}: frames ${rows.map(r => framed(f, r))}`)
+  say(rows.every(r => r.rect[3] === (phone ? 36 : 30) && r.rect[0] === head.rect[0] + 15), `${what}: thread rows at ${rows.map(r => r.rect)}`)
+  say(!entries(page.menuAt(...at(head))).some(a => a.startsWith('th_')), `${what}: the heading has the menu of a thread`)
+  sent(); page.press(/^Deploy, /); drawer(); away(); f = page.draw()
+  say(framed(f, row(f, 'Deploy, ')) && !framed(f, row(f, 'Main, ')), `${what}: the frame does not follow the open thread`)
+  sent(); page.press(/^alpha, /); say(sent().some(m => m.includes('/api/projects/open')), `${what}: the heading opens nothing`)
+  drawer(); away()
+
+  // Several states, each in one row and in the heading
+  const says = (text, why) => { const got = said(row(page.draw(), 'alpha, ')); say(got === text, `${what}, ${why}: "${got}"`) }
+  show([main(), thread('t1', 'alpha', 'Deploy', { unread_count: 1 })], { subagents: [] }); says('alpha, Unread', 'an unread thread')
+  show([main({ settled_at: 5 })], { subagents: [] }); says('alpha, Main, Settled', 'a settled thread')
+  show([main({ status: 'failed' })], { subagents: [] }); says('alpha, Main, Failed', 'a failed thread')
+  show([{ ...main(), title: 'Release' }], { subagents: [] }); says('alpha, Release, Idle', 'another name')
+  say(inside(page.draw(), row(page.draw(), 'alpha, ')).join(' ') === 'alpha / Release', `${what}: another name does not show`)
+  page.send('flesh_apply_threads', { threads: [] }); says('alpha, Main, Idle', 'before the threads are known, as on another machine')
+  show([main(), { ...deploy, archived_at: 9 }], { subagents: [] }); says('alpha, Main, Idle', 'an archived thread')
+  page.press(/^Show archived/); away(); say(row(page.draw(), 'Deploy, ') && row(page.draw(), 'Main, '), `${what}: the archived thread does not come back`)
+  page.press(/^Hide archived/); away(); says('alpha, Main, Idle', 'archived threads hidden again')
+  show([main()], { subagents: [], archived_paths: ['/home/me/alpha'] })
+  page.press(/^Show archived/); away(); f = page.draw()
+  say(row(f, 'alpha, Main') && inside(f, row(f, 'alpha, ')).includes('ARCH'), `${what}: an archived project shows "${row(f, 'alpha, ') && inside(f, row(f, 'alpha, '))}"`)
+  page.press(/^Hide archived/); away()
+
+  // Unsent text: a pen in the row while another chat is open
+  show([main()]); page.press(/^@a,/); page.send('flesh_draft_marks', ['main/alpha']); drawer(); away()
+  says('alpha, Main, 2 agents working, unsent text', 'a draft'); page.send('flesh_draft_marks', [])
+
+  // A build adds its line, and nothing is cut
+  const before = row(page.draw(), 'alpha, ').rect[3]
+  show([main()], { builds: [{ thread: 'main/alpha', project: 'alpha', owner: 'alpha', gb: 6, since: 100, ahead: 0, blocker: '' }] }); f = page.draw(); one = row(f, 'alpha, ')
+  say(one.rect[3] === before + 16 && inside(f, one).some(t => /^Building/.test(t)), `${what}: with a build ${one.rect[3]} px, ${inside(f, one)}`)
+
+  // The name of the thread gives way first, then it goes, and only then is the project's name cut
+  const shownAt = list => { show(list[1], {}, list[0]); away(); const f = page.draw(), c = row(f, list[0]); return f.runs.filter(r => r.y > c.rect[1] && r.y < c.rect[1] + c.rect[3] && r.x > c.rect[0] && r.x < c.rect[0] + c.rect[2]).map(r => ({ ...r, end: Math.min(r.x + r.w, r.clip?.[2] ? r.clip[0] + r.clip[2] : Infinity), limit: control(f, 'Collapse subagents').rect[0] })) }
+  const longThread = shownAt(['alpha', [{ ...main(), title: LONG }]]), longBoth = shownAt([LONG, [{ ...main(), title: LONG }]])
+  say(longThread[0].text === 'alpha' && longThread[1].text === '/' && longThread[0].end < longThread[1].x, `${what}: with a long thread it shows ${longThread.map(r => r.text)}`)
+  if (!phone) say(!longBoth.some(r => r.text === '/'), `${what}: with two long names it shows ${longBoth.map(r => r.text)}`)
+  for (const r of [longThread, longBoth].flat()) say(/^\d$/.test(r.text) || r.end <= r.limit, `${what}: "${r.text}" runs into the buttons`)
+
+  // The rail folds away and comes back with the same row
+  if (!phone) {
+    show([main()]); page.press('Collapse sidebar'); page.draw(); say(!row(page.draw(), 'alpha, Main'), `${what}: it stays in the folded sidebar`)
+    page.press('Expand sidebar'); page.draw(); says('alpha, Main, 2 agents working', 'the sidebar unfolded')
+    // The buttons for the thread come where they cut no name, and move nothing
+    show([main()], { subagents: [] }); away(); const was = JSON.stringify(row(page.draw(), 'alpha, ').rect)
+    page.hover(/^alpha, /); f = page.draw()
+    say(control(f, 'Fork thread') && control(f, 'Settle thread') && JSON.stringify(row(f, 'alpha, ').rect) === was, `${what}: no buttons under the pointer, or they moved the row`)
+  } else say(control(page.draw(), 'Project menu'), `${what}: no button for the menu`)
   page.close()
 }
 

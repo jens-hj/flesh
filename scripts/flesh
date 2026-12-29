@@ -570,6 +570,31 @@ find_desktop_bin() {
   return 1
 }
 
+# The 0.2.0 installer discards a desktop that cannot find WebKit on its
+# own. Linux releases retain the same file under an unserved directory.
+# Only launch the binary pinned by this CLI, with the checkout's Nix roots.
+select_desktop() {
+  DESKTOP_BIN="$(find_desktop_bin || true)"
+  DESKTOP_LIBS=""
+  [ "$OS_NAME" = Linux ] && [ -e /etc/NIXOS ] && [ -z "${FLESH_DESKTOP_BIN:-}" ] || return 0
+  candidate="$FLESH_HOME/web/.linux/flesh-desktop"
+  [ -x "$candidate" ] && [ -d "$FLESH_HOME/desktop-libs" ] || return 0
+  digest='@LINUX_DESKTOP_SHA256@'
+  actual="$(sha256sum < "$candidate" 2>/dev/null || true)"
+  [ "${actual%% *}" = "$digest" ] || return 0
+  for installed in "$FLESH_HOME/bin/flesh-desktop" "$FLESH_HOME/bin/nix/flesh-desktop"; do
+    if [ -f "$installed" ] && cmp -s "$installed" "$candidate"; then return 0; fi
+  done
+  libs="${NIX_LD_LIBRARY_PATH:-}"
+  for lib in "$FLESH_HOME"/desktop-libs/lib*/lib; do
+    if [ -d "$lib" ]; then libs="$lib${libs:+:$libs}"; fi
+  done
+  if NIX_LD_LIBRARY_PATH="$libs" "$candidate" --version >/dev/null 2>&1; then
+    DESKTOP_BIN="$candidate"
+    DESKTOP_LIBS="$libs"
+  fi
+}
+
 # Prints how this machine runs the daemon: launchd, systemd, or direct.
 daemon_manager() {
   if [ "$OS_NAME" = "Darwin" ] && [ -f "$AGENT_PLIST" ] && command -v launchctl >/dev/null 2>&1; then
@@ -866,6 +891,19 @@ run_installer() {
 }
 
 # Only installed assets are replaceable. Projects, configuration and databases stay in place.
+# Download or verification can fail before the installer changes anything.
+# In that case rollback must not stop a healthy daemon.
+release_unchanged() {
+  [ "$(local_version || true)" = "$cur" ] && cmp -s "$backup/cli" "$cli" || return 1
+  for asset in bin lib web fonts icon.svg .version .version.pending; do
+    if [ -e "$FLESH_HOME/$asset" ] || [ -e "$backup/$asset" ]; then
+      diff -qr "$backup/$asset" "$FLESH_HOME/$asset" >/dev/null 2>&1 || return 1
+    fi
+  done
+  if [ "$OS_NAME" = Darwin ]; then diff -qr "$backup/FLESH.app" "$app" >/dev/null 2>&1 || return 1; fi
+  return 0
+}
+
 managed_update() {
   [ -f "$FLESH_HOME/.version" ] || die "managed update requires an installed release"
   [ -n "$cur" ] && [ "$cur" != "$target_ver" ] || die "expected a newer release"
@@ -898,6 +936,11 @@ managed_update() {
       tries=$((tries+1))
       sleep 1
     done
+  fi
+  if release_unchanged; then
+    warn "Managed update failed. FLESH v$cur is unchanged and running."
+    rm -rf "$backup"
+    return 1
   fi
   warn "Managed update failed. Restoring v$cur from $backup"
   daemon_stop || warn "Could not stop the daemon before rollback."
@@ -1160,9 +1203,9 @@ cmd_open_plan() {
       if [ -d "$app" ]; then would "open -a $app"; dry_footer; return 0; fi
     done
   fi
-  DESKTOP_BIN="$(find_desktop_bin || true)"
+  select_desktop
   if [ -n "$DESKTOP_BIN" ]; then
-    if [ "$OS_NAME" != "Linux" ] || "$DESKTOP_BIN" --version >/dev/null 2>&1; then
+    if [ -n "$DESKTOP_LIBS" ] || [ "$OS_NAME" != "Linux" ] || "$DESKTOP_BIN" --version >/dev/null 2>&1; then
       case "${1:-}" in
         flesh-pair://*) would "exec $DESKTOP_BIN $(pair_redacted "$1")" ;;
         *) would "exec $DESKTOP_BIN${*:+ $*}" ;;
@@ -1252,10 +1295,11 @@ if [ "$OS_NAME" = "Darwin" ]; then
   fi
 fi
 
-DESKTOP_BIN="$(find_desktop_bin || true)"
+select_desktop
 if [ -n "$DESKTOP_BIN" ]; then
-  if [ "$OS_NAME" != "Linux" ] || "$DESKTOP_BIN" --version >/dev/null 2>&1; then
+  if [ -n "$DESKTOP_LIBS" ] || [ "$OS_NAME" != "Linux" ] || "$DESKTOP_BIN" --version >/dev/null 2>&1; then
     wake_daemon
+    if [ -n "$DESKTOP_LIBS" ]; then export NIX_LD_LIBRARY_PATH="$DESKTOP_LIBS"; fi
     exec "$DESKTOP_BIN" "$@"
   else
     echo "note: native flesh-desktop cannot run on this system (missing GTK4/WebKitGTK6 shared libraries); falling back to browser/PWA app." >&2
