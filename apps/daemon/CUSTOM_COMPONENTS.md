@@ -122,8 +122,8 @@ character that did not come through there. What is not on a list is left out wit
 |---|---|---|
 | Elements | Text, layout, lists, tables, `button`, `img`, `progress`, `meter`, `input`, `textarea`; `svg` with shapes, text and gradients | A table in a table, `details`, `select`, `pattern`, `mask`, `clipPath`, `use` |
 | Attributes | Each with a type, a range and a length. `colspan`, `rowspan` and `span` up to 20 | `stroke-dasharray`, `pathLength`, `textLength`, everything unknown |
-| CSS properties | Boxes, flex, grid, position, colours, borders, flat shadows, text, transform, transition, animation | `float`, `content`, `quotes`, `columns`, filters, masks, blend modes, `writing-mode`, `overflow: auto`, own variables |
-| CSS values | Colours, theme variables, three kinds of gradient, `calc()` with + and -, `min()`, `max()`, `clamp()`. Lengths up to 2000 px, 24 grid columns, 7 stops in a gradient, 3 gradients, 2 shadows | `var()` of anything else, `url()`, texts, nested functions |
+| CSS properties | Boxes, flex, grid, position, colours, borders, flat shadows, text, transform, transition, animation | `float`, `content`, `quotes`, `columns`, filters, masks, blend modes, `writing-mode`, `overflow: auto`, `dense`, own variables |
+| CSS values | Colours, theme variables, three kinds of gradient, `calc()` with + and -, `min()`, `max()`, `clamp()`. Lengths up to 2000 px, 24 grid columns, `span` up to 12, 7 stops in a gradient, 3 gradients, 2 shadows | `var()` of anything else, `url()`, texts, nested functions |
 | Rules | Tags, classes, ids, `data-` attributes, a few states, `@media` on sizes, `@keyframes`. 300 selectors of 4 parts | `::before`, `:has()`, `~`, nesting, `@layer`, `@container`, `@import` |
 | Motion | `transform`, `opacity` and colours | Everything that needs a new layout |
 | Pictures | PNG and JPEG that is not progressive, 20 of them with 1 million pixels together. Only the parts that are needed to show them are kept | GIF and WebP: one frame can be far larger than the picture says |
@@ -133,7 +133,8 @@ What is allowed is counted (`LIMITS` in `component_frame.js`):
 - **Before it is built:** 100 KB, 1200 elements and texts, 12 levels, 20 000 characters, 400 different ones outside Latin
   letters (each is looked for in all fonts), 20 000 characters of paths, 2000 table cells including what they span, 60 fields.
 - **Grid and flex** double the work with every level inside each other. They work in the first six levels; further in, every
-  element has its usual display.
+  element has its usual display. `aspect-ratio` does not count on them, because each level would be measured many times. An element
+  spans at most 12 rows and columns, or all 24 from the first line to the last.
 - **Before it is painted:** how many pixels all elements cover together, whether or not they can be seen now, because they
   could move or scroll into view. 120 times the card at most, and 40 million. Gradients, shadows, clipped, turned and
   see-through boxes count more, and there may be 800 such things in all.
@@ -142,7 +143,7 @@ What is allowed is counted (`LIMITS` in `component_frame.js`):
 - **Motion** of more than 40 elements, or of more than four cards full, is turned off, and so is motion that comes out at less
   than about 20 pictures a second.
 - **Slow all the same:** the next drawing waits ten times as long as the last one took, painting included. Three drawings in a
-  row above 0.4 s, or one above 1.5 s, end the component.
+  row above 0.4 s, or one above 1.5 s, end the component, and this version of it waits from then on (see below).
 - **Memory:** the worker has no typed arrays, buffers, blobs, WebAssembly or canvas, and sends no drawing above 100 KB. No
   answer for three seconds ends it. Browsers offer no limit for the rest.
 
@@ -168,7 +169,15 @@ Longest pause of the page and the memory it cost: with the limits of the round b
 
 An idle page shows 10 to 25 ms as well. In Firefox a page can go on while the browser's own window stands still, which this does
 not show. The other attacks, those of the first round included, stay below 60 ms now, and as much as the limits allow
-(`FULL` in the same file) below 100 ms, also when it is drawn again all the time.
+(`FULL` in the same file) below 100 ms, also when it is drawn again all the time. Only grids with 1180 elements that span as much
+as they may, five more grids deep, take up to 0.4 s in WebKitGTK. The third review found grids with `dense` and spans of 100
+(no answer for 19 s) and `aspect-ratio` on six levels of flex or grid (6 s); now they take 56 ms and 0.5 s there.
+
+## After a drawing that took too long
+
+Such a drawing holds up FLESH and then ends by itself. The frame measures it, stops the component, and the page tells the
+daemon (`slow`). The daemon pauses exactly this code in this project, by its hash, so the next start is not held up again. It is not
+counted as an end, and nothing else waits for it. The card says so and has **Start again**. Changed code runs.
 
 ## After an end without a goodbye
 
@@ -177,8 +186,8 @@ happens once, and FLESH does not guess which one it was:
 
 1. Each page that shows components keeps a note in `localStorage` of their projects, and holds a Web Lock while it lives.
    Closing the page, loading it again and closing the desktop window take the note away.
-2. A page that finds a note whose page is gone, or does not answer within six seconds, tells the daemon (`ended`). A page in
-   the background does not count, because phones end those.
+2. A page that finds a note whose page is gone, or does not answer within six seconds, tells the daemon (`ended`). On a
+   phone, a page in the background does not count, because phones end those. A hidden tab on a computer does.
 3. The daemon pauses **every** component that can run in that project (`ComponentPause`, kept in `paused.json` by the hash of the
    code). Nothing pushes a pause out. Each shows a still card with its name, "FLESH stopped unexpectedly while custom parts
    were running" and **Start**.
@@ -209,6 +218,11 @@ second argument picks tests by name. `FLESH_MEASURE=all` prints the numbers of t
 - **A worker that fills the memory quickly ends the page the first time** (measured: 3 GB within a few seconds, in Firefox and
   WebKitGTK). Browsers give a page no way to see or limit that. At the next start nothing custom runs by itself.
 - A worker can use one processor core without being noticed.
+- **An agent can hold FLESH up again on purpose.** On Auto it can start what is paused, or save it with one space more, which is new
+  code. After an end that works for the first and the second time within an hour, and also skips the 20 seconds; the third stops it.
+  A drawing that ends by itself is not counted, so that can be repeated, once per start or saved version.
+- A computer's browser that unloads a hidden tab to save memory looks like an end. Then the components wait for a start.
+- Several components that each stay just below 1.5 s add up at every start.
 - What is not on the lists is left out silently. The guide tells agents to look at the result.
 - A component starts again, without its state, after it was out of sight for 10 seconds.
 - A paired machine that was off hears nothing until the component is sent again.
