@@ -1917,7 +1917,10 @@ fn next_file_seq(dir: str, prefix: str) -> u64 needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 1u64 }
     let seq = 1u64
     for entry in entries {
-        if entry.name.starts_with(prefix) { seq = next_after_id(seq, entry.name) }
+        if !entry.name.starts_with(prefix) { continue }
+        let next = next_after_id(seq, entry.name)
+        // Files that came with a thread from another machine have long random numbers
+        if next < 1000000000u64 { seq = next }
     }
     seq
 }
@@ -2981,6 +2984,7 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
                     from_id: ""
                     from_handle: "user"
                     mode: if is_q { "queue" } else { "steer" }
+                    attachments: req.attachments.clone()
                     citations: req.citations.clone()
                 }, typed_by)
                 match res {
@@ -3269,7 +3273,7 @@ pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: 
             same_author = false
         }
         parts.push(join_quotes(mut all_cits, std.text.join(parts, sep), m.prompt.trim(), m.citations))
-        for ai in 0..m.attachments.len() { all_atts.push(m.attachments[ai].clone()) }
+        add_attachments(mut all_atts, m.attachments)
     }
     let merged_id = o.next_queue_id
     o.next_queue_id += 1u64
@@ -3496,10 +3500,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     }
 
     // Append inline attachment metadata / small text excerpts for LLM vessels.
-    if !job.attachments.is_empty() && kind != AgentKind.Shell && !is_raw_slash {
-        let att_block = format_attachments_block(job.attachments)
-        eff_prompt = "$eff_prompt\n\n$att_block"
-    }
+    if kind != AgentKind.Shell { eff_prompt = join_prompt_blocks(eff_prompt, format_attachments_block(job.attachments)) }
 
     o.is_running = true
     o.stop_requested = false
@@ -3520,6 +3521,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
         shown.model = model.clone()
         o.logs.push(turn_start_line(o, shown, tag))
     }
+    if kind == AgentKind.Shell && !job.attachments.is_empty() { o.logs.push(shell_without_files(job.attachments)) }
     flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/status", flesh.a2ui.json_str("Running"))
     flesh.a2ui.store_set_data_path(mut o.store, "workspace", "/agent/badge", flesh.a2ui.json_str("$vessel · Running"))
     flesh.a2ui.store_set_data_path(mut o.store, "agent-console", "/agent/progress", flesh.a2ui.json_float(0.35))
@@ -3631,7 +3633,7 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
 /// Adds the prompt and its reply to the project's chat history.
 fn record_turn(mut o: Orchestrator, job: QueuedMessage, pid: str, vessel: str, kind: AgentKind, reply: str) {
     let turn = ChatTurn { project_id: pid.clone(), role: "user", agent: vessel.clone(), model: job.model.clone(),
-        text: if job.private_delivery { "[Private reply]" } else { message_with_quotes(job.prompt.trim(), job.citations) } }
+        text: if job.private_delivery { "[Private reply]" } else { history_text(message_with_quotes(job.prompt.trim(), job.citations), job.attachments) } }
     if !turn.text.is_empty() { o.chat_history.push(turn.clone()) }
     if reply.is_empty() { return }
     turn.role = if kind == AgentKind.Shell { "shell" } else { "assistant" }

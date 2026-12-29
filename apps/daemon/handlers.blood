@@ -270,7 +270,7 @@ fn dispatch(
         if rid >= ROUTE_OPT_BASE {
             return protected_response(http.Response.no_content())
         }
-        if rid != ROUTE_ATTACH_UPLOAD && req.body_bytes().len() > 1048576u64 {
+        if rid != ROUTE_ATTACH_UPLOAD && !task_with_files(rid) && req.body_bytes().len() > 1048576u64 {
             return protected_response(http.Response.error_json(413u16, "body_too_large", "Request exceeds 1 MiB"))
         }
         let method_str = if req.method() == http.Method.Get { "GET" } else { "POST" }
@@ -697,6 +697,10 @@ fn legacy(
             let body = try { req.json<flesh.agents.MessageAgentReq>()? } catch {
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\", \"message\": \"...\"}"))
             }
+            if message_remote_agent(state, mesh, body) is .Some(reply) {
+                if reply.status != 200u16 { return protected_response(http.Response.error_json(reply.status, "message_failed", refusal(reply.status, reply.json))) }
+                return json_ok(std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_snapshot(o) }))
+            }
             let res = std.sync.Shared.with_mutex(state, { mut o =>
                 let r = flesh.agents.orchestrator_message_agent(mut o, body.clone(), typed_by)
                 (move r, flesh.agents.orchestrator_snapshot(o))
@@ -974,6 +978,10 @@ fn legacy(
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"prompt\": \"...\"}"))
             }
             let ceiling = flesh.mesh.mesh_access_to_permission_mode(access)
+            if ceiling == "full-access" && std.sync.Shared.with_mutex(state, { o => flesh.agents.remote_addressed(o, body) }) is .Some(direct) {
+                if message_remote_agent(state, mesh, direct) is .Some(reply) && reply.status != 200u16 { return db_response(reply) }
+                return json_ok(std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_snapshot(o) }))
+            }
             let submitted = std.sync.Shared.with_mutex(state, { mut o =>
                 if !thread_id.is_empty() && thread_id!="main/${flesh.agents.orchestrator_active_profile(o).id}" {
                     return Result.Err(db_error(409,"select this project before submitting to its main thread"))
@@ -1258,7 +1266,10 @@ fn legacy(
                 flesh.agents.orchestrator_save_attachment(mut o, body.clone())
             })
             match move res {
-                .Ok(att) => return json_ok(att)
+                .Ok(att) => {
+                    if body.draft { let _ = Store.call(DbCommand { op: "upload_new", thread: att.id.clone() }) }
+                    return json_ok(att)
+                }
                 .Err(msg) => return protected_response(http.Response.error_json(400u16, "upload_failed", msg))
             }
         }
@@ -1344,7 +1355,7 @@ fn legacy(
         if rid == ROUTE_MESH_PING {
             let reply = std.sync.Shared.with_mutex(mesh, { m =>
                 flesh.mesh.PingResp {
-                    caps: ["query_sig","sse","tasks1","handoff1","self_update1"]
+                    caps: ["query_sig","sse","tasks1","handoff1","self_update1","task_files1"]
                     version: flesh.agents.DAEMON_VERSION
                     ok: true
                     machine_id: m.local.machine_id.clone()
