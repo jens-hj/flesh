@@ -58,7 +58,7 @@ snapshot.components = [part('alpha', 'burndown'), part('', 'release-train')]
 const openTemplate = name => (p, w, h) => { p.tap(...(w < 780 ? [w - 25, 24] : [230, h - 30])); p.press('Templates'); p.press(`Try the template ${name}`) }
 const openPart = (name, then = () => {}) => (p, w, h) => {
   p.tap(...(w < 780 ? [w - 25, 24] : [230, h - 30])); p.press('Templates')
-  p.send('flesh_apply_components', { components: snapshot.components, uses: [{ owner: 'alpha', name: 'burndown', project_id: 'alpha', place: 'workspace', title: 'alpha' }], removed: [], paired: 2 })
+  p.send('flesh_apply_components', { components: snapshot.components, uses: [{ owner: 'alpha', name: 'burndown', project_id: 'alpha', place: 'workspace', title: 'alpha' }, { owner: '', name: 'release-train', project_id: '', place: 'template', title: 'Weekly overview' }], removed: [], paired: 2 })
   p.press(`Show the component ${name}`); then(p)
 }
 const schedules = /scheduled, next|^Scheduled: /
@@ -73,6 +73,8 @@ const screens = [
   ['open custom component, 1300 px', 1300, 2600, openPart('burndown')],
   ['open shared component, 1300 px', 1300, 2600, openPart('release-train')],
   ['removed custom component, 1300 px', 1300, 2600, openPart('burndown', p => p.press('Remove'))],
+  ['removed component that a template still has, 1300 px', 1300, 2600, openPart('release-train', p => p.press('Remove'))],
+  ['removed component that a template still has, phone', 400, 3600, openPart('release-train', p => p.press('Remove'))],
   ['open custom component, phone', 400, 3600, openPart('burndown')],
   ['open shared component, phone', 400, 3600, openPart('release-train')],
   ['workspace, phone', 400, 820, () => {}],
