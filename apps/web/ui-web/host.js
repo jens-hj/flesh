@@ -11,6 +11,7 @@ import { createEmbedHost, isEmbedTarget } from './embeds.js'
 import { createFleetView } from './fleet.js'
 import { createFeedbackView } from './feedback.js'
 import { createAttachmentImages } from './attachments.js'
+import { createActivityPulse } from './activity_pulse.js'
 import { createStatusMarks } from './status_marks.js'
 
 // Browsers wrap `setTimeout` delays past signed 32-bit int max to 1 ms.
@@ -954,7 +955,7 @@ export async function start(opts = {}) {
   let fleetView = null
   let feedbackView = null
   let attachedImages = null
-  let statusMarks = null
+  let statusMarks = null, activityPulse = null
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
   const MARK_CAP = 128
   let markPtr = 0
@@ -1143,6 +1144,7 @@ export async function start(opts = {}) {
       attachedImages.sync(frame, uiScale, br.exports.flesh_zoom_progress(br.handle) >>> 0)
     }
     statusMarks?.sync(frame, uiScale)
+    activityPulse?.sync(frame.runs, scale, uiScale, width, height)
   }
   let lastClickClient = {
     x: typeof window !== 'undefined' ? window.innerWidth * 0.72 : 900,
@@ -1238,6 +1240,7 @@ export async function start(opts = {}) {
     feedbackView = null
     attachedImages?.destroy()
     attachedImages = null
+    activityPulse?.destroy()
     statusMarks?.destroy()
     statusMarks = null
     mdPrompt?.destroy()
@@ -1411,7 +1414,7 @@ export async function start(opts = {}) {
     scale = nextS
     const pxW = Math.max(1, Math.round(cssW * baseDpr))
     const pxH = Math.max(1, Math.round(cssH * baseDpr))
-    for (const canvas of surface.querySelectorAll('canvas')) {
+    for (const canvas of surface.querySelectorAll(':scope > canvas')) {
       canvas.width = pxW
       canvas.height = pxH
     }
@@ -1541,6 +1544,7 @@ export async function start(opts = {}) {
       const marksUnder = markLayer('marks'), marksOver = markLayer('marks-over')
       embedsLayer.after(marksUnder)
       accessOverlay.before(marksOver)
+      activityPulse = createActivityPulse(marksUnder, marksOver)
       statusMarks = createStatusMarks({
         under: marksUnder, over: marksOver, still: () => reducedMotion.matches, read: readStatusMark,
       })
