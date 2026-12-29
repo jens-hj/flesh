@@ -59,6 +59,13 @@ fn project_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.
     }
     let h = std.json.decode<ProjectPacket>(c.payload) ?? return db_error(400,"Invalid project")
     let pid = h.project_id
+    let receipt = "mesh-receipt/$peer/$id"
+    if h.action!="project-info" {
+        if sql"SELECT value FROM kv WHERE key=$receipt".scalar_opt<str>()? is .Some(saved) {
+            if !saved.starts_with("${c.fingerprint}/") { return db_error(409,"Project request id already used") }
+            return DbReply { json: saved[65..saved.len()].clone(),event: "replay" }
+        }
+    }
     let p = flesh.store.Project.find(pid)?
     let known = "mesh-head/$peer/$pid"
     if p is .Some(row) {
@@ -69,7 +76,11 @@ fn project_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.
             let top = sql"SELECT value FROM kv WHERE key=$known".scalar_opt<str>()? ?? ""
             return DbReply { root: row.path.clone(),run: top }
         }
-        if row.path!=c.run { return db_error(409,"Project changed during transfer") }
+        if row.path!=c.run {
+            let conflict = db_error(409,"Project changed during transfer")
+            if c.event=="new" { conflict.event = "retry" }
+            return conflict
+        }
     } else {
         if c.op=="copy_info" { return DbReply {} }
         if c.event!="new" { return db_error(409,"Project removed during transfer") }
@@ -88,16 +99,19 @@ fn project_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.
     }
     let top = h.git.head_oid
     let _ = sql"INSERT OR REPLACE INTO kv(key,value) VALUES($known,$top)".exec()?
-    if h.action=="project-seed" { return DbReply {} }
-    if h.thread {
+    let reply = DbReply {}
+    if h.thread && h.action!="project-seed" {
         let t = flesh.store.Thread { id: db_uuid()?,project_id: pid.clone(),title: if h.title.is_empty() { h.name.clone() } else { h.title.clone() },
             isolation: "worktree",worktree_path: c.session.clone(),base_ref: top.clone(),branch: "flesh/handoff-$id",
             harness: h.harness.clone(),model: h.model.clone(),effort: h.effort.clone(),permission_ceiling: "plan",created_at: now,last_activity_at: now }
         let _ = flesh.store.Thread.insert(t)?
-        return thread_result(t)
+        reply = thread_result(t)
+    } else if h.action!="project-seed" {
+        keep_copy(peer,id,ProjectCopy { project: pid.clone(),root: c.run.clone(),path: c.session.clone(),top: top.clone() })?
     }
-    keep_copy(peer,id,ProjectCopy { project: pid.clone(),root: c.run.clone(),path: c.session.clone(),top: top.clone() })?
-    DbReply {}
+    let value = "${c.fingerprint}/${reply.json}"
+    let _ = sql"INSERT INTO kv(key,value) VALUES($receipt,$value)".exec()?
+    reply
 }
 
 fn mesh_folder(home: str) -> Option<str> needs { std.sys.Fs,flesh.mesh.Crypto } {
@@ -106,8 +120,10 @@ fn mesh_folder(home: str) -> Option<str> needs { std.sys.Fs,flesh.mesh.Crypto } 
     if !flesh.mesh.valid_hex(nonce,32) { return .None }
     for part in [".flesh","projects","mesh-$nonce"] {
         root = std.path.join(root,part)
-        if part.starts_with("mesh-") && (try std.sys.Fs.lstat(root)).is_ok() { return .None }
-        if (try std.sys.Fs.make_dir_all(root)).is_err() || (std.sys.Fs.resolve(root) ?? "")!=root { return .None }
+        if part.starts_with("mesh-") {
+            if (try std.sys.Fs.create_dir_mode(root,448u32)).is_err() { return .None }
+        } else if (try std.sys.Fs.make_dir_all(root)).is_err() { return .None }
+        if (std.sys.Fs.resolve(root) ?? "")!=root { return .None }
     }
     .Some(root)
 }
@@ -122,29 +138,53 @@ fn receive_project(peer: str,home: str,env: Vec<(str,str)>,raw: str) -> DbReply
     h.git.bundle = ""
     h.git.patch = ""
     let c = DbCommand { op: "copy_info",scope_id: peer.clone(),thread: h.id.clone(),payload: std.json.encode(h) }
+    if h.action!="project-info" {
+        c.fingerprint = flesh.mesh.Crypto.sha256_hex(raw)
+        if !flesh.mesh.valid_hex(c.fingerprint,64) { return db_error(500,"Could not identify project request") }
+    }
+    let out = receive_copy(home,env,h,x,c)
+    if out.event=="retry" { return receive_copy(home,env,h,x,c) }
+    out
+}
+
+fn receive_copy(home: str,env: Vec<(str,str)>,h: ProjectPacket,x: flesh.gitops.Transfer,request: DbCommand) -> DbReply
+    needs { Store,std.sys.Fs,std.sys.Process,flesh.mesh.Crypto } {
+    let c = request.clone()
     let info = Store.call(c.clone())
-    if info.status!=200 { return info }
+    if info.status!=200 || info.event=="replay" { return info }
     let fresh = info.root.is_empty()
     let repo = flesh.gitops.Repo { root: info.root.clone(),env: env.clone() }
     if !fresh && !flesh.gitops.is_checkout(repo) { return db_error(409,"This project has no Git checkout here") }
     if h.action=="project-info" {
-        let known = if fresh { "" } else if info.run.is_empty() { flesh.gitops.head(repo) } else { info.run.clone() }
-        let recent: Vec<str> = if !fresh && info.run.is_empty() { flesh.gitops.mesh_recent(repo) } else { [] }
+        let remembered = !fresh && flesh.gitops.mesh_has_commit(repo,info.run)
+        let known = if fresh { "" } else if remembered { info.run.clone() } else { flesh.gitops.head(repo) }
+        let recent: Vec<str> = if !fresh && !remembered { flesh.gitops.mesh_recent(repo) } else { [] }
         return DbReply { json: "{\"head\":${std.json.encode(known)},\"recent\":${std.json.encode(recent)}}" }
     }
     let seed = h.action=="project-seed"
     if (!seed && h.action!="project-copy") || x.bundle.len()+x.patch.len()>11184812 { return db_error(413,"Invalid transfer or Git data over 8 MiB") }
     let folder = mesh_folder(home) ?? return db_error(409,"Cannot create a safe folder under ~/.flesh/projects")
+    let path = "$folder/work"
+    let keep = false
+    let attached = false
+    defer {
+        if !keep {
+            if attached && !fresh { flesh.gitops.remove_transfer(repo,path,h.id) }
+            let _ = try std.sys.Fs.remove_tree(folder)
+        }
+    }
     if fresh {
         repo.root = "$folder/source"
         if (try std.sys.Fs.make_dir_all(repo.root)).is_err() || !flesh.gitops.mesh_init(repo) { return db_error(409,"Cannot initialize Git on this machine") }
     }
-    let path = "$folder/work"
     if !flesh.gitops.import_transfer(repo,path,h.id,x,seed) { return db_error(409,"Could not create an isolated Git checkout") }
+    attached = !seed
     if fresh && !flesh.gitops.mesh_checkout(repo,x.head_oid) { return db_error(409,"Could not check out the project") }
     c.run = repo.root.clone()
     c.session = path.clone()
     c.event = if fresh { "new" } else { "" }
     c.op = "copy_bind"
-    Store.call(move c)
+    let out = Store.call(move c)
+    keep = (out.status==200 && out.event!="replay" && (fresh || !seed)) || out.status>=500
+    out
 }
