@@ -1428,6 +1428,16 @@ test('glyph widths: as many per face as Blood expects', async () => {
   assert.equal(all.length, 6 * perFace)
   assert.equal(all[0], 0.6)
 })
+test('the label of a small button keeps the tails of its letters', async () => {
+  const { paintRun } = await import(new URL('render.js', DIR))
+  const clips = [], state = { measureText: t => ({ width: t.length * 6, actualBoundingBoxAscent: 9 }), rect: (...r) => clips.push(r), fillText: (...t) => { state.at = t[2] } }
+  const ink = new Proxy(state, { get: (o, k) => o[k] ?? (() => {}), set: (o, k, v) => { o[k] = v; return true } })
+  // "Try again" as the goal bar sends it: 12.5 px text in a box of 12 px
+  paintRun(ink, { text: 'Try again', face: 0, size: 12.5, align: 1, ink: '#fff', x: 100, y: 721, w: 60, h: 12, bounds: [0, 0, 0, 0] }, 1)
+  const [, top, , height] = clips.at(-1)
+  assert.ok(top + height >= state.at + 12.5 * 0.25, `cut at ${top + height}, the baseline is ${state.at}`)
+  assert.ok(top <= state.at - 9, 'cut at the top')
+})
 
 // ---------------------------------------------------------------------------------- feedback
 test('an open page loads a new version once, when nothing is lost, and returns to the same chat', async () => {
