@@ -1,16 +1,5 @@
 namespace flesh.daemon
 
-fn release_parts(v: str) -> Option<Vec<u64>> {
-    let parts: Vec<u64> = []
-    for field in v.split(".") {
-        let n = std.num.parse_u64(field) ?? return .None
-        if "$n"!=field { return .None }
-        parts.push(n)
-    }
-    if parts.len()!=3 { return .None }
-    .Some(parts)
-}
-
 fn update_allowed(args: flesh.a2ui.JsonVal,machine: str,current: str,managed: bool,busy: bool) -> bool {
     let version = arg(args,"version")
     if !managed || machine.is_empty() || arg(args,"confirm")!="$machine:$version" { return false }
@@ -20,22 +9,51 @@ fn update_allowed(args: flesh.a2ui.JsonVal,machine: str,current: str,managed: bo
         if !keys.contains(f.key) { return false }
     }
     if busy || (!arg(args,"when_busy").is_empty() && arg(args,"when_busy")!="refuse") { return false }
-    let next = release_parts(version) ?? return false
-    let old = release_parts(current) ?? return false
-    for i in 0..3u64 { if old[i]!=next[i] { return next[i]>old[i] } }
-    false
+    flesh.mesh.newer_release(version,current)
 }
 
-fn self_update(args: flesh.a2ui.JsonVal,machine: str,home: str,web: str,env: Vec<(str,str)>) -> DbReply
-    needs { std.sys.Fs,std.sys.Process,Store } {
+fn installation(home: str,web: str) -> str needs { std.sys.Fs } {
     let root = std.path.join(home,".flesh")
+    if web=="apps/web" || web.ends_with("/apps/web") || web.ends_with("/apps/web/") { return "source" }
+    let in_place = web==std.path.join(root,"web") || (std.os.macos() &&
+        (web=="/Applications/FLESH.app/Contents/Resources/web" || web=="$home/Applications/FLESH.app/Contents/Resources/web"))
+    if !in_place { return "manual" }
     let marker = (std.sys.Fs.read_text(std.path.join(root,".version")) ?? "").trim()
-    let managed = (marker==flesh.agents.DAEMON_VERSION || marker=="v${flesh.agents.DAEMON_VERSION}") &&
-        (web==std.path.join(root,"web") || (std.os.macos() && (web=="/Applications/FLESH.app/Contents/Resources/web" || web=="$home/Applications/FLESH.app/Contents/Resources/web")))
-    if !update_allowed(args,machine,flesh.agents.DAEMON_VERSION,managed,Store.call(DbCommand { op: "busy" }).json!="0") {
+    if marker==flesh.agents.DAEMON_VERSION || marker=="v${flesh.agents.DAEMON_VERSION}" { "managed" } else { "manual" }
+}
+
+fn self_update(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,args: flesh.a2ui.JsonVal,machine: str,home: str,web: str,env: Vec<(str,str)>) -> DbReply
+    needs { std.sys.Fs,std.sys.Process,Store,flesh.mesh.Crypto } {
+    let managed = installation(home,web)=="managed"
+    if !update_allowed(args,machine,flesh.agents.DAEMON_VERSION,managed,false) {
         return db_error(409,"requires a managed idle daemon, a newer release and exact confirmation")
     }
+    // Stop taking new jobs before checking the store. A claim already in flight
+    // will be counted by the serialized busy query.
+    let until = flesh.mesh.Crypto.now_unix_sec()+UPDATE_TIMEOUT
+    let reserved = std.sync.Shared.with_mutex(state,{ mut o =>
+        if o.install_until>0 || o.is_running || o.subagents.any({ a => a.status=="running" }) { return false }
+        o.install_until = until
+        true
+    })
+    if !reserved { return db_error(423,"Agents are working") }
+    if Store.call(DbCommand { op: "busy" }).json!="0" {
+        std.sync.Shared.with_mutex(state,{ mut o => o.install_until = 0 })
+        return db_error(423,"Agents are working")
+    }
     let version = arg(args,"version")
+    let marker = "$home/.cache/flesh/update-target"
+    let _ = try std.sys.write_text(marker,version)
+    let reply = launch_update(home,env,version)
+    if reply.status!=202 {
+        std.sync.Shared.with_mutex(state,{ mut o => o.install_until = 0 })
+        let _ = try std.sys.Fs.remove(marker)
+    }
+    reply
+}
+
+fn launch_update(home: str,env: Vec<(str,str)>,version: str) -> DbReply needs { std.sys.Process } {
+    let root = std.path.join(home,".flesh")
     let cli = "$home/.local/bin/flesh"
     let command = std.sys.command(if std.os.windows() { "powershell.exe" } else if std.os.linux() { "systemd-run" } else { cli.clone() })
     if std.os.linux() {

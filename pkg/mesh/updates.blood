@@ -1,0 +1,95 @@
+namespace flesh.mesh
+
+// Strict release numbers only. A peer can report arbitrary text in its ping.
+pub fn release_parts(v: str) -> Option<Vec<u64>> {
+    if v.len()>32 { return .None }
+    let parts: Vec<u64> = []
+    for field in v.split(".") {
+        let n = std.num.parse_u64(field) ?? return .None
+        if "$n"!=field { return .None }
+        parts.push(n)
+    }
+    if parts.len()!=3 { return .None }
+    .Some(parts)
+}
+
+pub fn newer_release(candidate: str,current: str) -> bool {
+    let a = release_parts(candidate) ?? return false
+    if current.is_empty() { return true }
+    let b = release_parts(current) ?? return false
+    for i in 0..3u64 { if a[i]!=b[i] { return a[i]>b[i] } }
+    false
+}
+
+@derive(std.Json, Eq)
+pub struct Update {
+    pub target: str = ""
+    pub phase: str = ""
+    pub note: str = ""
+    pub available: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct UpdateJob {
+    pub id: str
+    pub target: str
+    pub phase: str = "queued"
+    pub reason: str = ""
+    pub started: u64 = 0
+}
+
+pub fn pending(phase: str) -> bool {
+    phase=="queued" || phase=="waiting" || phase=="updating" || phase=="restarting"
+}
+
+pub fn latest_version(st: State) -> str {
+    let best = st.local_version.clone()
+    if newer_release(st.release,best) { best = st.release.clone() }
+    for sp in st.stored_peers {
+        if sp.peer.status!="offline" && newer_release(sp.peer.version,best) { best = sp.peer.version.clone() }
+    }
+    best
+}
+
+pub fn update_note(job: UpdateJob) -> str {
+    match job.phase {
+        "queued" => "Waiting to update"
+        "waiting" => "Updates when its agents are done"
+        "updating" => "Updating to v${job.target}…"
+        "restarting" => "Restarting…"
+        "done" => "Updated to v${job.target}"
+        _ => job.reason.clone()
+    }
+}
+
+pub fn update_block(st: State,p: Peer) -> str {
+    if !p.is_local && p.status=="offline" { return "Offline" }
+    if p.install=="source" { return "Own build · update from source" }
+    if p.install=="manual" { return "Not installed by the FLESH installer" }
+    if !p.is_local && (!st.local_enabled || mesh_access_rank(mesh_link_access(st,st.local.machine_id,p.machine_id))<5) {
+        return "Full access required"
+    }
+    if p.install!="managed" && p.install!="legacy" { return "This version cannot update itself" }
+    ""
+}
+
+fn update_view(st: State,p: Peer,best: str) -> Update {
+    let behind = !p.version.is_empty() && newer_release(best,p.version)
+    let why = update_block(st,p)
+    let view = Update { target: best.clone(),available: behind && why.is_empty() }
+    for j in st.updates {
+        if j.id!=p.machine_id { continue }
+        if pending(j.phase) || (j.phase=="failed" && j.target==best && behind) ||
+            (j.phase=="done" && j.target==p.version && !behind) {
+            view.phase = j.phase.clone()
+            view.note = update_note(j)
+            if pending(j.phase) { view.available = false }
+            return view
+        }
+    }
+    if behind {
+        view.phase = if why.is_empty() { "ready" } else { "blocked" }
+        view.note = why.clone()
+    }
+    view
+}

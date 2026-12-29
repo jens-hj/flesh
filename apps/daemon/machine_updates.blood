@@ -1,0 +1,245 @@
+namespace flesh.daemon
+
+const UPDATE_CHECK: u32 = 210
+const UPDATE_ONE: u32 = 211
+const UPDATE_ALL: u32 = 212
+const UPDATE_CANCEL: u32 = 213
+const UPDATE_TIMEOUT: u64 = 600
+
+@derive(std.Json)
+struct ReleaseTag { tag_name: str }
+
+fn release_tag(raw: str) -> str {
+    let v = (std.json.decode<ReleaseTag>(raw) ?? return "").tag_name
+    if !v.starts_with("v") { return "" }
+    let version = v[1..v.len()].clone()
+    if flesh.mesh.release_parts(version).is_some() { version } else { "" }
+}
+
+// Same public endpoint as the installer. No CLI configuration, account, token or machine identifier.
+fn public_release() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(if std.os.windows() { "curl.exe" } else { "curl" })
+    cmd.args = ["-q","-fsS","--max-time","8","--user-agent","FLESH-release-check",
+        "https://api.github.com/repos/jens-hj/flesh/releases/latest"]
+    cmd.timeout_ns = 10000000000
+    let out = std.sys.run_bytes(cmd,1048576) ?? return ""
+    if out.status!=(std.sys.Exit.Code { code: 0 }) { return "" }
+    release_tag(std.text.from_utf8(out.stdout) ?? "")
+}
+
+fn update_request(mut m: flesh.mesh.State,rid: u32,id: str) -> DbReply needs { flesh.mesh.Crypto } {
+    if rid==UPDATE_CHECK {
+        m.check_release = true
+    } else if rid==UPDATE_CANCEL {
+        let kept: Vec<flesh.mesh.UpdateJob> = []
+        for j in m.updates {
+            if j.id==id && (j.phase=="queued" || j.phase=="waiting") { continue }
+            kept.push(j.clone())
+        }
+        m.updates = move kept
+    } else {
+        let view = flesh.mesh.mesh_snapshot(m)
+        let added = false
+        for p in view.peers {
+            if rid==UPDATE_ONE && p.machine_id!=id { continue }
+            if !p.update.available { continue }
+            let kept: Vec<flesh.mesh.UpdateJob> = []
+            for j in m.updates { if j.id!=p.machine_id { kept.push(j.clone()) } }
+            kept.push(flesh.mesh.UpdateJob { id: p.machine_id.clone(), target: p.update.target.clone() })
+            m.updates = move kept
+            added = true
+        }
+        if !added { return db_error(409,"No available update. Check the version and access.") }
+    }
+    DbReply { json: std.json.encode(flesh.mesh.mesh_snapshot(m)) }
+}
+
+// One installer at a time. Never start the local restart until the remote jobs are finished.
+fn next_update(m: flesh.mesh.State) -> Option<flesh.mesh.UpdateJob> {
+    let local: Option<flesh.mesh.UpdateJob> = .None
+    let remote: Option<flesh.mesh.UpdateJob> = .None
+    for j in m.updates {
+        if j.phase=="updating" || j.phase=="restarting" { return .Some(j.clone()) }
+        if !flesh.mesh.pending(j.phase) { continue }
+        if j.id==m.local.machine_id { local = .Some(j.clone()) }
+        else if remote.is_none() { remote = .Some(j.clone()) }
+    }
+    if remote.is_some() { remote } else { local }
+}
+
+fn update_stage(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>, job: flesh.mesh.UpdateJob,
+    phase: str, reason: str = "") -> bool needs { flesh.mesh.Crypto } {
+    std.sync.Shared.with_mutex(mesh,{ mut m =>
+        for j in mut m.updates {
+            if j.id==job.id && j.phase==job.phase && j.target==job.target {
+                j.phase = phase.clone()
+                j.reason = reason.clone()
+                if phase=="updating" && j.started==0 { j.started = flesh.mesh.Crypto.now_unix_sec() }
+                return true
+            }
+        }
+        false
+    })
+}
+
+@derive(std.Json)
+struct InstallRequest {
+    environment_id: str
+    version: str
+    confirm: str
+    when_busy: str = "refuse"
+}
+
+fn legacy_busy(local: str,sp: flesh.mesh.StoredPeer) -> bool needs { flesh.mesh.Crypto,http.Client } {
+    let r = send_signed_mesh_request(local,sp,"GET","/api/telemetry/local","") ?? return false
+    let data = r.json<flesh.telemetry.MachineTelemetry>() ?? return false
+    data.workloads.any { w => w.status=="running" || w.status=="waiting" || w.status=="queued" }
+}
+
+fn advance_update(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
+    job: flesh.mesh.UpdateJob,home: str,web: str,env: Vec<(str,str)>)
+    needs { std.sys.Fs,std.sys.Process,Store,flesh.mesh.Crypto,http.Client } {
+    let now = flesh.mesh.Crypto.now_unix_sec()
+    let (local,found) = std.sync.Shared.with_mutex(mesh,{ m => (m.local.machine_id.clone(),flesh.mesh.mesh_find_stored_peer(m,job.id)) })
+    let here = local==job.id
+    let started = job.phase=="updating" || job.phase=="restarting"
+    if started && now>=job.started+UPDATE_TIMEOUT {
+        let _ = update_stage(mesh,job,"failed","The new version did not start")
+        return
+    }
+    let busy = false
+    if here {
+        if started { return }
+        busy = Store.call(DbCommand { op: "busy" }).json!="0"
+    } else {
+        let .Some(sp) = found else { let _ = update_stage(mesh,job,"failed","Machine removed")
+            return }
+        let allowed = std.sync.Shared.with_mutex(mesh,{ m => m.local_enabled && flesh.mesh.mesh_access_rank(flesh.mesh.mesh_link_access(m,local,job.id))==5 })
+        if !allowed { let _ = update_stage(mesh,job,"failed","Full access required")
+            return }
+        let ping = send_signed_mesh_post(local,sp,"/api/mesh/ping","{}")
+        let answer: Option<flesh.mesh.PingResp> = .None
+        if ping is .Some(resp) && resp.status==200 { answer = (try resp.json<flesh.mesh.PingResp>()).ok() }
+        let .Some(pr) = answer else {
+            if started { let _ = update_stage(mesh,job,"restarting") }
+            else {
+                std.sync.Shared.with_mutex(mesh,{ mut m => flesh.mesh.mesh_mark_status(mut m,job.id,"offline",0) })
+                let _ = update_stage(mesh,job,"offline")
+            }
+            return
+        }
+        if !pr.ok || pr.machine_id!=job.id || flesh.mesh.release_parts(pr.version).is_none() {
+            let _ = update_stage(mesh,job,"failed","Could not verify this machine")
+            return
+        }
+        std.sync.Shared.with_mutex(mesh,{ mut m =>
+            for peer in mut m.stored_peers {
+                if peer.peer.machine_id==job.id {
+                    peer.peer.status = "standby"
+                    peer.peer.version = pr.version.clone()
+                    peer.peer.install = peer_install(pr)
+                    peer.caps = pr.caps.clone()
+                }
+            }
+        })
+        if !flesh.mesh.newer_release(job.target,pr.version) {
+            let _ = update_stage(mesh,job,"done")
+            return
+        }
+        if started {
+            if job.phase=="restarting" { let _ = update_stage(mesh,job,"failed","Restarted with v${pr.version}") }
+            return
+        }
+        if !pr.caps.contains("self_update1") || pr.install=="source" || pr.install=="manual" {
+            let _ = update_stage(mesh,job,"failed","This installation cannot update itself")
+            return
+        }
+        busy = pr.agents_busy || (pr.install.is_empty() && legacy_busy(local,sp))
+    }
+    if busy { let _ = update_stage(mesh,job,"waiting")
+        return }
+    // A cancellation can win during the network probe.
+    if !update_stage(mesh,job,"updating") { return }
+    let raw = std.json.encode(InstallRequest { environment_id: job.id.clone(), version: job.target.clone(), confirm: "${job.id}:${job.target}" })
+    let status: u16 = 503
+    if here {
+        let args = flesh.a2ui.parse_json_val(raw) ?? return
+        status = self_update(state,args,local,home,web,env).status
+    } else if found is .Some(sp) {
+        if send_signed_mesh_post(local,sp,"/api/mesh/self-update",raw) is .Some(resp) { status = resp.status }
+    }
+    let running = job.clone()
+    running.phase = "updating"
+    if status==423 { let _ = update_stage(mesh,running,"waiting") }
+    else if status!=202 {
+        let why = match status {
+            403 => "This machine refused access"
+            409 => "Update refused. Check the installation"
+            _ => "Could not start the updater"
+        }
+        let _ = update_stage(mesh,running,"failed",why)
+    }
+}
+
+fn peer_install(pr: flesh.mesh.PingResp) -> str {
+    if !pr.caps.contains("self_update1") { return "unsupported" }
+    if pr.install.is_empty() { "legacy" } else { pr.install.clone() }
+}
+
+fn updates_loop(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
+    home: str,web: str,env: Vec<(str,str)>,stop: std.sync.Channel<u64>)
+    needs { std.sys.Fs,std.sys.Process,Store,flesh.mesh.Crypto,http.Client } {
+    let due = 0u64
+    loop {
+        let now = flesh.mesh.Crypto.now_unix_sec()
+        let check = std.sync.Shared.with_mutex(mesh,{ mut m => std.mem.replace(mut m.check_release,false) })
+        if check || now>=due {
+            let v = public_release()
+            if !v.is_empty() {
+                std.sync.Shared.with_mutex(mesh,{ mut m => m.release = v.clone() })
+                let _ = try std.sys.write_text("$home/.cache/flesh/latest-release",v)
+            }
+            due = now+14400
+        }
+        if std.sync.Shared.with_mutex(mesh,{ m => next_update(m) }) is .Some(j) {
+            advance_update(mesh,state,j,home,web,env)
+        }
+        std.sync.Shared.with_mutex(state,{ mut o => if o.install_until<=now { o.install_until = 0 } })
+        if stop.recv_timeout(2000000000) is .Err(.Closed) { return }
+    }
+}
+
+fn prepare_updates(mut m: flesh.mesh.State,home: str,web: str) needs { std.sys.Fs } {
+    m.local_version = flesh.agents.DAEMON_VERSION
+    m.local_install = installation(home,web)
+    let _ = try std.sys.Fs.make_dir_all("$home/.cache/flesh")
+    let cached = std.sys.Fs.read_text("$home/.cache/flesh/latest-release") ?? ""
+    if flesh.mesh.release_parts(cached).is_some() { m.release = cached.clone() }
+    let marker = "$home/.cache/flesh/update-target"
+    let target = std.sys.Fs.read_text(marker) ?? return
+    let _ = try std.sys.Fs.remove(marker)
+    if flesh.mesh.release_parts(target).is_none() { return }
+    m.updates.push(flesh.mesh.UpdateJob { id: m.local.machine_id.clone(), target: target.clone(),
+        phase: if m.local_version==target { "done" } else { "failed" }, reason: "Restarted with v${m.local_version}" })
+}
+
+test "machine updates compare stable releases and keep own builds out of the queue" {
+    assert release_tag(r#"{"tag_name":"v0.2.10","other":42}"#)=="0.2.10"
+    for bad in ["v0.2.3-beta","v0.2.03","latest","v0.2","v0.2.3/../../","1.0.0"] {
+        assert release_tag(std.json.encode(ReleaseTag { tag_name: bad.clone() })).is_empty()
+    }
+    assert flesh.mesh.newer_release("0.2.10","0.2.9") && !flesh.mesh.newer_release("0.2.0","0.2.1")
+    provide { std.sys.MemFs, flesh.mesh.Crypto.Stub("dev","host",1700000000) } {
+        let local = flesh.mesh.mesh_demo_snapshot().local
+        let m = flesh.mesh.State { local: local.clone(),active_machine_id: local.machine_id.clone(),local_version: "0.2.0",
+            local_install: installation("/home","/src/apps/web"), release: "0.2.1" }
+        assert m.local_install=="source" && update_request(mut m,UPDATE_ALL,"").status==409
+        m.local_install = "managed"
+        assert update_request(mut m,UPDATE_ALL,"").status==200
+        m.updates.push(flesh.mesh.UpdateJob { id: "remote",target: "0.2.1",phase: "waiting" })
+        let .Some(j) = next_update(m) else { assert false }
+        assert j.id=="remote" && flesh.mesh.update_note(j)=="Updates when its agents are done"
+        assert update_request(mut m,UPDATE_CANCEL,"remote").status==200
+        assert m.updates.len()==1 && m.updates[0].id==local.machine_id
+    }
+}
