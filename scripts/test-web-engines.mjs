@@ -1791,3 +1791,13 @@ test('an HTML preview keeps its own sizes', () => {
   const style = { getPropertyValue: k => (k === '--cite-shadow' ? '0 calc(4px * 1.5) 0 calc(2px * 1.5) rgba(0, 0, 0, 0.42)' : '') }
   assert.match(R.html.themeCss(style, false), /--cite-shadow:0 4px 0 2px rgba\(0, 0, 0, 0\.42\)/)
 })
+
+test('fleet: idle placeholders from older peers never create a provider or inflate counts', () => {
+  const g = fl.buildFleetGraph({ machines: [{ ...FLEET.machines[0], workloads: [
+    work('empty', '', '', 'idle'), work('old', 'claude', '', 'archived'),
+    work('idle', 'codex', '', 'idle'), work('busy', '', '', 'running'),
+  ] }] }, { expanded: ['a'] })
+  assert.equal(g.rows.size, 2)
+  assert.ok(g.rows.has('w|a|busy') && g.rows.has('w|a|idle'))
+  assert.equal(g.machines[0].total, 2)
+})

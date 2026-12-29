@@ -1,0 +1,79 @@
+namespace flesh.agents
+
+// Who a message is from and what it is, read from the header FLESH puts in front of everything the user did not type.
+// Only for showing it: what is sent, copied, edited and merged keeps the header.
+
+@derive(Eq)
+pub struct MessageSender {
+    /// "@handle", the title of a schedule, "PR watch", … Empty when `what` says it all.
+    pub who: str = ""
+    /// "Result", "Message", "Scheduled", …
+    pub what: str = ""
+    /// Name of the glyph for `what`
+    pub icon: str = ""
+    /// The whole thing in words, such as "Result from @helper"
+    pub text: str = ""
+    /// The message itself, without its header
+    pub body: str = ""
+}
+
+priv fn from_agent(who: str, what: str, body: str) -> MessageSender {
+    MessageSender { who: who.clone(), what: what.clone(), icon: if what == "Result" { "check" } else { "relay" }, text: "$what from $who", body: body.clone() }
+}
+
+/// What a watched pull request reports arrives as JSON for the agent: "#12 · ci fail" says it here.
+priv fn event_line(body: str) -> str {
+    let v = try { flesh.a2ui.parse_json_val(body)? } catch { flesh.a2ui.ParseError { .. } => return body.clone() }
+    let kind = jv_obj_str(v, "kind").replace("_", " ")
+    if kind.is_empty() { return body.clone() }
+    let parts = jv_obj_str(v, "url").split("/")
+    let number = if parts.is_empty() { "" } else { parts[parts.len() - 1u64].clone() }
+    if number.is_empty() { kind } else { "#$number · $kind" }
+}
+
+/// `read_sender`, also for a header with nothing behind it.
+priv fn read_any_sender(text: str) -> Option<TurnLine> {
+    let t = text.trim()
+    if !t.ends_with("]") && !t.ends_with("]:") { return read_sender(t) }
+    if read_sender(t) is .Some(line) { return .Some(line) }
+    let line = read_sender("$t -")?
+    if line.body == "-" { line.body = "" }
+    .Some(line)
+}
+
+/// `.None` for the user's own words, also when they only look like a header. `from` is the sender the queue has on
+/// record, `typed_by` the person who typed the message.
+pub fn message_sender(from: str, typed_by: str, text: str) -> Option<MessageSender> {
+    let by_user = from.is_empty() || from == "user" || !typed_by.is_empty()
+    if read_any_sender(text) is .Some(line) {
+        let named = line.from.clone()
+        let body = line.body.clone()
+        if text.trim().starts_with("The user triggered A2UI action '") {
+            let where_ = if line.meta.is_empty() { "" } else { " in ${line.meta}" }
+            return .Some(MessageSender { what: "Panel button", icon: "templates", text: "Panel button$where_", body })
+        }
+        if typed_by.is_empty() {
+            if named == "Scheduled task" { return .Some(MessageSender { who: line.meta.clone(), what: "Scheduled", icon: "clock", text: "Scheduled task ${line.meta}", body }) }
+            if named == "Goal mode" { return .Some(MessageSender { what: "Goal", icon: "goal", text: "Goal mode, ${line.meta}", body }) }
+            if named == "FLESH" { return .Some(MessageSender { what: line.meta.clone(), icon: "feedback", text: line.meta.clone(), body }) }
+            if line.meta == "System event" {
+                let who = if named == "pr-watch" { "PR watch" } else { named }
+                return .Some(MessageSender { who: who.clone(), what: "Event", icon: if named == "pr-watch" { "branch" } else { "flesh" }, text: "System event from $who", body: event_line(body) })
+            }
+        }
+        if !by_user && (line.meta == "Result" || line.meta == "Message") { return .Some(from_agent(named, line.meta, body)) }
+    }
+    if by_user { return .None }
+    let body = text.trim()
+    if from == "scheduler" { return .Some(MessageSender { what: "Scheduled", icon: "clock", text: "Scheduled task", body }) }
+    if from == "pr-watch" { return .Some(MessageSender { who: "PR watch", what: "Event", icon: "branch", text: "System event from PR watch", body }) }
+    .Some(from_agent(if from.starts_with("@") { from.clone() } else { "@$from" }, "Message", body))
+}
+
+/// A message as one line of plain words, for places that have only its text: "Result from @helper: it works".
+pub fn message_line(text: str) -> str {
+    let .Some(line) = read_any_sender(text) else { return text.clone() }
+    let from = if line.from.starts_with("@") { line.from.clone() } else { "user" }
+    let sent = message_sender(from, "", text) ?? return text.clone()
+    if sent.body.is_empty() { sent.text } else { "${sent.text}: ${sent.body}" }
+}

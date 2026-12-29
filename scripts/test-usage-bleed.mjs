@@ -28,6 +28,16 @@ const open = async (w, h = 860) => {
   page.press('Usage')
   return page
 }
+for (const w of [250, 375, 390]) {
+  const page = await open(w)
+  for (const n of [88, 100]) {
+    show(page, [[n, 24]])
+    const pct = page.draw().runs.find(r => r.text === n + '%')
+    say(pct && pct.x + pct.w <= w - 23 && pct.w >= 66, 'Phone usage needs room for ' + n + '% at ' + w)
+  }
+  page.close()
+}
+
 /** The page's side on a clock of our own */
 function rig(at = [0, 0]) {
   const r = { now: 0, still: false }
@@ -45,6 +55,9 @@ const cases = [ // used, pace, ahead
 ]
 for (const w of [1300, 400]) {
   const page = await open(w)
+  // Measure the full bar first. Drawing another frame invalidates the WASM views read by rig.of.
+  show(page, [[100, 0.6]], { left: false })
+  const full = page.draw().surfaces.find(s => s.slotId > BLEED_SLOT_BASE).rect, whole = full[2] / 0.994, start = full[0] - whole * 0.006
   for (const [used, pace, ahead] of cases) for (const left of [false, true]) {
     show(page, [[used, pace]], { left })
     const frame = page.draw(), slots = frame.surfaces.filter(s => s.slotId > BLEED_SLOT_BASE && s.slotId <= BLEED_SLOT_BASE + 100), what = `${used} % used, pace ${pace} %, "${left ? '% left' : '% used'}", ${w} wide`
@@ -52,9 +65,6 @@ for (const w of [1300, 400]) {
     say(slots.length === (bleeds ? 1 : 0), `${what}: ${slots.length} bleeding parts`)
     say(words(frame)[0] === (ahead ? 'above pace' : pace ? 'on pace' : undefined), `${what} says "${words(frame)[0]}"`)
     if (!bleeds || !slots.length) continue
-    // Measured against a bar that is full
-    show(page, [[100, 0.6]], { left: false })
-    const full = page.draw().surfaces.find(s => s.slotId > BLEED_SLOT_BASE).rect, whole = full[2] / 0.994, start = full[0] - whole * 0.006
     const [from, to] = left ? [0, 1 - used / 100] : [pace / 100, used / 100], r = slots[0].rect
     say(near(r[0], start + from * whole, 1) && near(r[0] + r[2], start + to * whole, 1), `${what}: bleeds from ${r[0]} to ${r[0] + r[2]}, not ${start + from * whole} to ${start + to * whole}`)
     for (const scale of [1, 1.5]) {

@@ -141,6 +141,94 @@ for (const [name, view] of Object.entries(views)) for (const waiting of [0, 2]) 
   say(look(settle(page), 860).bar?.text.startsWith('Main · '), "the main chat's run has no bar on a subagent's page")
   page.close()
 }
+// Coming and going, frame by frame: the bar stays one whole piece, slides behind the composer and never jumps
+for (const [w, h] of [[1300, 860], [400, 820]]) for (const waiting of [0, 2]) {
+  const page = await openPage(wasm, w, h), what = `${w} px, ${waiting} queued`, at = [w > 780 ? 700 : 200, 300]
+  page.motion(1)
+  page.send('flesh_apply_snapshot', { ...base, queue: queue(waiting) }); page.send('flesh_radial_commit', 'glob_raw'); settle(page)
+  const inside = (c, y, hgt) => !c || (c[1] <= y + .6 && c[1] + c[3] >= y + hgt - .6)
+  /** One frame: the box around the bar, its text, and where the footer begins. */
+  const shot = f => {
+    const { bar, composer, tray, stops } = look(f, h), all = boxes(f)
+    // Alone, the box is as wide as the composer and in front of the chat; over a queue the tray is the box
+    const box = waiting ? tray : all.filter(b => bar && Math.abs(b.w - composer.w) < 1 && b.y <= bar.y && b.y + b.h >= bar.y + bar.h && b.i < composer.i).at(-1)
+    return { bar, box, composer, stops, y: waiting ? tray?.y : box?.y ?? composer.y, end: f.surfaces.find(x => x.slotId === CHAT_END)?.rect[1] }
+  }
+  const whole = (g, when) => {
+    if (g.box) {
+      say(g.box.r.every(r => Math.abs(r - 13) < .1), `${when}: corners of ${g.box.r}`)
+      say(inside(g.box.clip, g.box.y, g.box.h), `${when}: the border is cut, ${JSON.stringify(g.box)}`)
+    }
+    if (!g.bar) return
+    say(g.box, `${when}: the text has no box`)
+    say(inside(g.bar.clip, g.bar.y, g.bar.h), `${when}: the text is cut`)
+    if (!g.box) return
+    say(g.bar.y >= g.box.y && g.bar.y + g.bar.h <= g.box.y + g.box.h, `${when}: the text leaves its box`)
+    if (!waiting) say(Math.abs(g.box.h - 40) < .1, `${when}: the box is ${g.box.h} px high`)
+  }
+  const move = (name, by, turn) => {
+    wheel(page, at, by)
+    const seen = []
+    for (let i = 0; i < 40; i++) {
+      if (turn && seen.length === turn) { wheel(page, at, -by * 13); turn = 0 }
+      const g = shot(page.frame(12)); whole(g, `${what}, ${name}, frame ${i}`)
+      if (g.bar || seen.length) seen.push(g)
+    }
+    // A place that opens by smoothstep in 125 ms or more moves at most 1.5 × 12 / 125 of its height in a frame
+    for (let i = 1; i < seen.length; i++) if (seen[i].y != null && seen[i - 1].y != null && (waiting || seen[i].box && seen[i - 1].box))
+      say(Math.abs(seen[i].y - seen[i - 1].y) < (waiting ? 15 : 8), `${what}, ${name}: ${Math.round(seen[i].y - seen[i - 1].y)} px in one frame`)
+    return seen
+  }
+  const up = move('coming', 700).filter(g => g.bar), down = move('going', -9000).filter(g => g.bar)
+  say(up.length >= 20 && down.length >= 4, `${what}: the bar showed in ${up.length} and ${down.length} frames`)
+  if (!waiting) say(new Set(up.map(g => Math.round(g.y))).size >= 5, `${what}: the bar did not move`)
+  say(!shot(settle(page)).bar, `${what}: the bar is still there`)
+  move('turning round', 700, 4)
+  settle(page); wheel(page, at, -9000); settle(page)
+
+  // On its way out it takes no presses
+  wheel(page, at, 700); settle(page); wheel(page, at, -9000)
+  for (let i = 0; i < 25; i++) {
+    const g = shot(page.frame(12)), leaving = i > 9 && g.bar
+    if (leaving) say(!g.stops.some(c => Math.abs(c.rect[1] + 14 - g.bar.y - g.bar.h / 2) < 6), `${what}: Stop can be pressed on a bar that leaves`)
+  }
+  page.close()
+}
+{ // With less motion the bar is there or it is not
+  const page = await openPage(wasm, 1300, 860)
+  page.motion(0)
+  page.send('flesh_apply_snapshot', base); page.send('flesh_radial_commit', 'glob_raw'); settle(page)
+  wheel(page, [700, 300], 700)
+  const ys = new Set()
+  for (let i = 0; i < 40; i++) { const g = look(page.frame(12), 860); if (g.bar) ys.add(Math.round(g.bar.y)) }
+  say(ys.size <= 2, `with less motion the bar moved through ${ys.size} places`)
+  page.close()
+}
+// A run that the user stops, and one that ends under the opened preview of the workspace: the box closes as a whole too
+for (const no_gore of [false, true]) for (const how of ['stop', 'preview']) {
+  const page = await openPage(wasm, 1300, 860), what = `${how}${no_gore ? ', Business' : ''}`
+  const settings = { ...snapshot.settings, no_gore }, end = { ...base, is_running: false, is_thinking: false, active_phase: '', live_activities: [], settings }
+  page.motion(1)
+  page.send('flesh_apply_snapshot', { ...base, settings }); settle(page)
+  const at = look(settle(page), 860), y = at.bar.y + 7
+  if (how === 'preview') { page.event(EV.move, 0, 700, y); settle(page) }
+  const find = f => { const { composer } = look(f, 860); return { composer, box: boxes(f).filter(b => Math.abs(b.w - composer.w) < 1 && Math.abs(b.x - composer.x) < 1 && Math.abs(b.r[0] - Math.min(13, b.h / 2)) < .1 && b.i < composer.i).at(-1) } }
+  const start = find(page.frame()).box
+  if (how === 'preview') say(start.h > 60, `${what}: the preview is not open`)
+  if (how === 'stop') page.tap(at.stops[0].rect[0] + 14, at.stops[0].rect[1] + 14); else page.send('flesh_apply_snapshot', end)
+  let last = null, n = 0
+  for (let i = 0; i < 70; i++) {
+    const { box, composer } = find(page.frame(12))
+    if (box) {
+      n++
+      say(!box.clip || (box.clip[1] <= box.y + .6 && box.clip[1] + box.clip[3] >= box.y + box.h - .6), `${what}, frame ${i}: the border is cut`)
+      if (last) say(Math.abs(box.y - last.y) < start.h / 5 + 1, `${what}, frame ${i}: ${Math.round(box.y - last.y)} px in one frame`)
+    } else if (last) say(composer.y - last.y < start.h / 4 + 2, `${what}: ${Math.round(composer.y - last.y)} px closed at once at the end`)
+    last = box
+  }
+  say(n >= 5, `${what}: gone after ${n} frames`)
+  page.close()
+}
 if (bad) console.log(`${bad} of ${checked} checks failed`)
 else console.log(`ok: ${checked} checks, the activity bar is there only when it is needed`)
 process.exit(bad ? 1 : 0)

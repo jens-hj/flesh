@@ -103,5 +103,15 @@ for (const w of [390, 1300]) {
   assert.ok(control(q.draw(), 'Pursue'))
   q.close()
 }
+// A 1600px window at 150% fits all five compact chips without pagination.
+for (const w of [1066, 1067]) {
+  const page = await openPage(wasm, w, 706)
+  page.send('flesh_apply_snapshot', base)
+  for (let i = 1; i <= 5; i++) page.send('flesh_add_attachment', { id: 'att-' + i, name: 'image.png', size: 45834, is_image: true })
+  const frame = page.draw()
+  assert.equal(frame.runs.filter(r => /^IMG #/.test(r.text)).length, 5)
+  assert.ok(!control(frame, /^Next attachments/))
+  page.close()
+}
 assert.deepEqual(failures, [])
 console.log('ok: folding cards, phone settings, agent headers and short quotes')
