@@ -108,7 +108,9 @@ test "mesh bundles protect credentials and existing branches" {
         assert git(repo,["add","."]).is_some() && git(repo,["commit","-qm","first"]).is_some()
         let base = head(repo)
         std.sys.write_text("$root/.env","secret")?
-        assert mesh_export(repo,"",true).is_err()
+        let .Ok(clean) = mesh_export(repo,"",true) else { assert false }
+        assert clean.patch.is_empty()
+        assert mesh_untracked(repo).contains(".env")
         std.sys.write_text("$root/.gitignore",".env\n")?
         assert mesh_export(repo,"",true).is_ok()
         assert git(repo,["add","."]).is_some() && git(repo,["commit","-qm","second"]).is_some()
@@ -121,5 +123,76 @@ test "mesh bundles protect credentials and existing branches" {
         assert git(repo,["add","-f",".env"]).is_some() && git(repo,["commit","-qm","private"]).is_some()
         assert git(repo,["rm",".env"]).is_some() && git(repo,["commit","-qm","removed"]).is_some()
         assert mesh_export(repo,base,true).is_err()
+    }
+}
+
+test "mesh checks real history and tracked changes without leaking the value" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("screen")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let repo = Repo { root: root.clone() }
+        assert mesh_init(repo)
+        for path in ["prod.env","terraform.tfvars","terraform.tfstate","kubeconfig",".pgpass",".docker/config.json",
+            "secrets.yaml","id_ecdsa","a.ppk","b.jks","c.kdbx"] { assert private_path(path) }
+        std.sys.Fs.make_dir_all("$root/.claude")?
+        std.sys.write_text("$root/.claude/settings.json","{}")?
+        std.sys.write_text("$root/.env.example","const API_KEY = process.env.API_KEY_VALUE\n")?
+        let holder = "YOUR_ACCESS_TOKEN_HERE"
+        std.sys.write_text("$root/.env.sample","Bearer $holder\n")?
+        std.sys.write_text("$root/.npmrc","audit=false\n")?
+        std.sys.write_text("$root/config",".sk-loading-placeholder-row")?
+        assert git(repo,["add","."]).is_some() && git(repo,["commit","-qm","fine"]).is_some()
+        let base = head(repo)
+        assert mesh_export(repo,"",true).is_ok()
+        let fake = std.text.join(["only","For","This","Test","123456"],"")
+        let url = "postgres://demo"
+        let short = fake[0..6]
+        for line in ["Password: '$short'","api_key = '$fake'","AWS_SECRET_ACCESS_KEY=$fake","{\"password\":\"$fake\"}",
+            "$url:$fake@invalid","sk_live_$fake","AIza$fake","glpat-$fake","npm_$fake","eyJ$fake.$fake.$fake"] {
+            std.sys.write_text("$root/config",line)?
+            let .Err(why) = mesh_export(repo,base,true) else { assert false }
+            assert why.contains("config") && why.contains(base) && !why.contains(fake)
+        }
+        std.sys.write_text("$root/config","aPi_KeY = '$fake'")?
+        assert git(repo,["commit","-qam","hidden"]).is_some()
+        let hidden = head(repo)
+        assert git(repo,["replace",hidden.clone(),base.clone()]).is_some()
+        let .Err(reason) = mesh_export(repo,"",false) else { assert false }
+        assert reason.contains("config") && reason.contains(hidden) && !reason.contains(fake)
+        std.sys.write_text("$root/.git/shallow","$base\n")?
+        let .Err(shallow) = mesh_export(repo,hidden,false) else { assert false }
+        assert shallow.contains("shallow")
+    }
+}
+
+test "mesh checks bundle head and disables filters and diff.noprefix on arrival" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("arrival")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let repo = Repo { root: root.clone() }
+        assert mesh_init(repo)
+        std.sys.write_text("$root/.gitattributes","*.txt filter=demo\n")?
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.write_text("$root/sub/file.txt","initial\n")?
+        assert git(repo,["add","."]).is_some() && git(repo,["commit","-qm","first"]).is_some()
+        let base = head(repo)
+        assert git(repo,["commit","--allow-empty","-qm","second"]).is_some()
+        assert git(repo,["config","diff.noprefix","true"]).is_some()
+        std.sys.write_text("$root/sub/file.txt","changed\n")?
+        let .Ok(x) = mesh_export(repo,base,true) else { assert false }
+        let id = "0123456789abcdef0123456789abcdef"
+        let path = "$root/other"
+        let wrong = x.clone()
+        wrong.head_oid = base.clone()
+        wrong.patch = ""
+        assert !import_transfer(repo,path,id,wrong)
+        assert mesh_return(repo,wrong,id).is_none()
+        assert git(repo,["config","filter.demo.smudge","echo ran >> '$root/ran' && cat"]).is_some()
+        assert git(repo,["config","filter.demo.required","true"]).is_some()
+        assert import_transfer(repo,path,id,x)
+        assert !std.sys.Fs.exists("$root/ran")?
+        assert std.sys.Fs.read_text("$path/sub/file.txt")?=="changed\n"
     }
 }

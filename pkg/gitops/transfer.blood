@@ -15,31 +15,47 @@ fn transfer_file(path: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 pub fn export_transfer(repo: Repo,known: Option<str> = .None,changes: bool = true) -> Option<Transfer> needs { std.sys.Fs,std.sys.Process } {
-    if !is_checkout(repo) { return .None }
-    let dir = provide { std.sys.Env.Empty } { std.r#test.TempDir.with_prefix("transfer") ?? return .None }
+    match tracked_transfer(repo,known,changes) { .Ok(x) => .Some(x)
+        .Err(_) => .None }
+}
+
+fn tracked_transfer(repo: Repo,known: Option<str>,changes: bool) -> Result<Transfer,str> needs { std.sys.Fs,std.sys.Process } {
+    let error = "Cannot share this checkout. Check Git or reduce the transfer to 8 MiB"
+    if (git(repo,["rev-parse","--is-shallow-repository"]) ?? "").trim()!="false" { return .Err("Cannot send a shallow repository") }
+    if !is_checkout(repo) { return .Err(error) }
+    let dir = provide { std.sys.Env.Empty } { std.r#test.TempDir.with_prefix("transfer") ?? return .Err(error) }
     defer std.r#test.TempDir.close_quiet(move dir)
     let top = head(repo)
-    if top.is_empty() { return .None }
+    if top.is_empty() { return .Err(error) }
     let base = known.clone() ?? (git(repo,["merge-base","HEAD","@{upstream}"]) ?? "").trim()
     let x = Transfer { head_oid: top.clone(),base,branch: (git(repo,["branch","--show-current"]) ?? "").trim() }
     let bundle = "${dir.path()}/commits"
     if top!=x.base {
         let args: Vec<str> = ["bundle","create",bundle.clone(),"HEAD"]
         if !x.base.is_empty() { args.push("^${x.base}") }
-        if git(repo,args).is_none() { return .None }
-        x.bundle = transfer_file(bundle) ?? return .None
+        if git(repo,args).is_none() { return .Err(error) }
+        x.bundle = transfer_file(bundle) ?? return .Err(error)
     }
-    if !changes { return .Some(x) }
-    // A scratch index includes untracked files without modifying staging in the source.
+    if !changes { return .Ok(x) }
+    // Start from the tracked index, including staged additions. Never add untracked files.
     let scratch = repo.clone()
     scratch.index = "${dir.path()}/index"
     let patch = "${dir.path()}/changes"
-    if git(scratch,["read-tree",top.clone()]).is_none() || git(scratch,["add","-A","--","."]).is_none() ||
-        (known.is_some() && !clean_index(scratch)) ||
-        git(scratch,["diff","--cached","--binary","--full-index","--no-ext-diff","--no-textconv","--output=$patch",top.clone(),"--"]).is_none() ||
-        head(repo)!=top { return .None }
-    x.patch = transfer_file(patch) ?? return .None
-    .Some(x)
+    let index = (git(repo,["rev-parse","--path-format=absolute","--git-path","index"]) ?? return .Err(error)).trim()
+    let data = std.sys.Fs.read_regular_bounded_nofollow(index,67108864) ?? return .Err(error)
+    if (try std.sys.Fs.write(scratch.index,std.bytes.Bytes.into_vec(move data))).is_err() || git(scratch,["add","-u","--","."]).is_none() { return .Err(error) }
+    if known.is_some() {
+        let names = git(scratch,["ls-files","-z"]) ?? return .Err(error)
+        for name in names.split("\u{0}") {
+            if !name.is_empty() && private_path(name) { return .Err("Private file $name in tracked changes at $top") }
+        }
+        let reason = screen_files(scratch,top,true)
+        if !reason.is_empty() { return .Err(reason) }
+    }
+    if git(scratch,["diff","--src-prefix=a/","--dst-prefix=b/","--cached","--binary","--full-index","--no-ext-diff","--no-textconv","--output=$patch",top.clone(),"--"]).is_none() ||
+        head(repo)!=top { return .Err(error) }
+    x.patch = transfer_file(patch) ?? return .Err(error)
+    .Ok(x)
 }
 
 pub fn remove_transfer(repo: Repo,path: str,id: str) needs { std.sys.Process } {

@@ -9,43 +9,104 @@ pub fn mesh_base(repo: Repo, known: str) -> str needs { std.sys.Process } {
 }
 
 fn private_path(path: str) -> bool {
-    if !safe_relative(path,true) { return true }
-    for p in path.lower().split("/") {
-        let names: Vec<str> = [".ssh",".aws",".gnupg",".netrc",".npmrc",".pypirc","id_rsa","id_ed25519","auth.json","credentials.json","credentials",".git-credentials",".codex",".claude"]
-        if names.contains(p)
-            || p.ends_with(".key") || p.ends_with(".pem") || p.ends_with(".p12") || p.ends_with(".pfx") { return true }
+    if !safe_relative(path) || path.contains("\n") || path.contains("\r") { return true }
+    let lower = path.lower()
+    if ("/$lower").ends_with("/.docker/config.json") { return true }
+    for p in lower.split("/") {
+        if p==".env.example" || p==".env.sample" { continue }
+        let names: Vec<str> = [".ssh",".aws",".gnupg",".netrc",".pgpass",".pypirc","id_rsa","id_ed25519","id_ecdsa","id_dsa","auth.json",
+            "credentials.json","credentials",".git-credentials",".codex","kubeconfig","secrets.yaml","secrets.yml","secrets.json"]
+        if names.contains(p) || p.starts_with(".env") || p.contains(".tfstate") { return true }
+        for ext in [".key",".pem",".p12",".pfx",".ppk",".jks",".kdbx",".env",".tfvars",".tfvars.json"] {
+            if p.ends_with(ext) { return true }
+        }
     }
     false
 }
 
-// A file removed in a later commit is still in a bundle. Never log matches.
-const PRIVATE_PATTERN: str = r"-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----|(^|[^[:alnum:]])(sk-|gh[pousr]_[A-Za-z0-9]{20}|github_pat_|xox[baprs]-|AKIA)[a-zA-Z0-9_-]{16,}|(TOKEN|PASSWORD|API_KEY|SECRET|Bearer)[ =:]+[A-Za-z0-9_./+-]{16,}|https?://[[:alpha:]][^ /:@]+:[^ /@]{8,}@"
+// Use the same case-insensitive expression for history and the exact index
+// used to create the patch. Match values are never included in an error.
+const PRIVATE_PATTERN: str = r#"-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----|(^|[^[:alnum:].])sk-[a-z0-9_-]{16,}|(^|[^[:alnum:]])((sk_live_|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|AIza|glpat-|npm_)[a-z0-9_-]{16,}|eyJ[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}\.[a-z0-9_-]{6,})|(token|password|api[_-]?key|secret|secret[_-]?access[_-]?key|_auth)["']?[[:blank:]]*[:=][[:blank:]]*(["'][a-z0-9_./+!@%#&*?-]{4,}|[a-z0-9_./+!@%#&*?-]{8,})|Bearer[[:blank:]]+[a-z0-9_./+-]{12,}|[a-z][a-z0-9+.-]*://[^ /:@]+:[^ /@]+@"#
 
-fn clean_history(repo: Repo,top: str,base: str) -> bool needs { std.sys.Process } {
-    if base==top { return true }
-    let range = if base.is_empty() { top.clone() } else { "$base..$top" }
-    let names = git(repo,["log","--full-history","-m","--root","--no-renames","--format=","--name-only","-z",range.clone(),"--"]) ?? return false
-    for name in names.split("\u{0}") { if !name.is_empty() && private_path(name) { return false } }
-    for filter in ["-G$PRIVATE_PATTERN","--grep=$PRIVATE_PATTERN"] {
-        let found = git(repo,["log","--no-ext-diff","--no-textconv","--full-history","-m","--root","-E","--format=%H","--text",filter.clone(),range.clone(),"--"]) ?? return false
-        if !found.is_empty() { return false }
+fn placeholder(hit: str) -> bool {
+    let v = hit.lower()
+    let value = v.clone()
+    for sep in ["=",":","bearer "] {
+        let parts = v.split(sep)
+        if parts.len()==2 {
+            value = parts[1].trim()
+            break
+        }
     }
-    true
+    if value.starts_with("\"") || value.starts_with("'") { value = value[1..value.len()].clone() }
+    let examples: Vec<str> = ["your_access_token_here","your_api_key_here","your_token_here","your_password_here","your_api_key",
+        "your_password","your_token","changeme","placeholder","example_value","get_password_from_env"]
+    examples.contains(value) || value.starts_with("process.env.") || value.starts_with("os.environ") || value=="os.getenv"
 }
 
-fn clean_index(repo: Repo) -> bool needs { std.sys.Process } {
-    let names = git(repo,["ls-files","-z"]) ?? return false
-    for name in names.split("\u{0}") { if !name.is_empty() && private_path(name) { return false } }
-    (git(repo,["ls-files","-ci","--exclude-standard"]) ?? "error").is_empty()
-        && git(repo,["grep","-a","-q","--cached","-E","-e",PRIVATE_PATTERN,"--"],1).is_some()
+fn screen_files(repo: Repo,id: str,index: bool) -> str needs { std.sys.Process } {
+    let at = if index { "tracked changes at $id" } else { id.clone() }
+    let args: Vec<str> = ["grep","--threads=1","--no-color","--no-textconv","-a","-z","-o","-i","-E","-e",PRIVATE_PATTERN]
+    args.push(if index { "--cached" } else { id.clone() })
+    args.push("--")
+    let .Some(hits) = git(repo,args.clone()) else {
+        if git(repo,args,1).is_some() { return "" }
+        return "Cannot check files in $at"
+    }
+    for hit in hits.lines() {
+        let fields = hit.split("\u{0}")
+        if fields.len()!=2 { return "Cannot check files in $at" }
+        if !placeholder(fields[1]) { return "Possible credential in ${fields[0]} ($at)" }
+    }
+    ""
+}
+
+// Inspect every version, including files deleted later. NUL separates paths,
+// and an extra NUL marks commit boundaries independently of file names.
+fn screen_history(repo: Repo,top: str,base: str) -> str needs { std.sys.Process } {
+    if base==top { return "" }
+    let range = if base.is_empty() { top.clone() } else { "$base..$top" }
+    let error = "Cannot check Git history at $top"
+    let names = git(repo,["log","--full-history","-m","--root","--no-renames","--format=%x00%H%x00","--name-only","-z",range.clone(),"--"]) ?? return error
+    let id = ""
+    let header = true
+    for field in names.split("\u{0}") {
+        if field.is_empty() { header = true
+            continue }
+        if header && mesh_oid(field) { id = field.clone()
+            header = false
+            continue }
+        let name = if header && field.starts_with("\n") { field[1..field.len()].clone() } else { field.clone() }
+        header = false
+        if private_path(name) { return "Private file $name in $id" }
+    }
+    for filter in ["-G$PRIVATE_PATTERN","--grep=$PRIVATE_PATTERN"] {
+        let found = git(repo,["log","--no-ext-diff","--no-textconv","--no-renames","--full-history","-m","--root","-i","-E","--format=%H","--text",filter.clone(),range.clone(),"--"]) ?? return error
+        for commit in found.lines() {
+            if !mesh_oid(commit) { return error }
+            if filter.starts_with("--grep") { return "Possible credential in commit message $commit" }
+            let reason = screen_files(repo,commit,false)
+            if !reason.is_empty() { return reason }
+        }
+    }
+    ""
+}
+
+pub fn mesh_untracked(repo: Repo) -> Vec<str> needs { std.sys.Process } {
+    let paths = git(repo,["ls-files","--others","--exclude-standard","-z"]) ?? return ["Too many untracked files to list"]
+    paths.split("\u{0}").filter { p => !p.is_empty() }
 }
 
 pub fn mesh_export(repo: Repo,base: str,changes: bool) -> Result<Transfer,str> needs { std.sys.Fs,std.sys.Process } {
     let top = head(repo)
     if !mesh_oid(top) || !is_checkout(repo) { return .Err("The main source must be a Git checkout with a commit") }
     if !base.is_empty() && mesh_base(repo,base)!=base { return .Err("The project histories differ") }
-    if !clean_history(repo,top,base) { return .Err("Cannot share this Git history. Check for private files or credentials") }
-    let x = export_transfer(repo,.Some(base.clone()),changes) ?? return .Err("Cannot share this checkout. Check for private files, credentials or changes over 8 MiB")
+    let reason = screen_history(repo,top,base)
+    if !reason.is_empty() { return .Err(reason) }
+    let x = match tracked_transfer(repo,.Some(base.clone()),changes) {
+        .Ok(value) => value
+        .Err(why) => return .Err(why)
+    }
     if x.head_oid!=top || head(repo)!=top { return .Err("The checkout changed during transfer") }
     x.branch = ""
     if x.bundle.len()+x.patch.len()>11184812 { return .Err("The Git transfer exceeds 8 MiB") }
