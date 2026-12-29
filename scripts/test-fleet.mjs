@@ -97,13 +97,13 @@ for (const scale of [0.75, 1, 1.5]) {
       page.send('flesh_apply_fleet', liveWork())
       const frame = switchTab(page, 'Live')
       check(frame, width, where)
-      for (const [said, line] of [['Agents working', /· Agents working$/], ['Queued', /· Queued$/], ['Running', /· Editing files$/], ['Waiting for you', null], ['Failed', null], ['Idle', null]]) {
+      for (const [said, line] of [['Agents working', /^Agents working$/], ['Queued', /^Queued$/], ['Running', /^Editing files$/], ['Waiting for you', null], ['Failed', null], ['Idle', null]]) {
         const row = frame.controls.find(c => `${c.name}${c.value}`.startsWith('Job ') && `${c.name}${c.value}`.endsWith(`, ${said}`))
         if (!row) { failures.set(`no row says "${said}"`, where); continue }
         const [x, y, w, h] = row.rect, own = frame.runs.filter(r => r.x >= x && r.y >= y && r.y < y + h)
         if (h > 70) failures.set(`the row "${said}" is ${h} px high`, where)
         // A long project name must not push out what the agent does
-        if (line && !own.some(r => line.test(r.text) && !r.cut && r.x + r.w <= x + w)) failures.set(`the state "${said}" cannot be read: ${own.map(r => r.text.slice(-24))}`, where)
+        if (line && !own.some(r => line.test(r.text) && !r.cut && r.align === 2 && r.x + r.w <= x + w)) failures.set(`the state "${said}" cannot be read: ${own.map(r => r.text.slice(-24))}`, where)
       }
     } catch (error) { failures.set(error.message, where) } finally { page.close() }
   }
