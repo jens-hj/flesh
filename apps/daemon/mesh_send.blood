@@ -5,6 +5,30 @@ fn project_post(local: str,sp: flesh.mesh.StoredPeer,h: ProjectPacket) -> DbRepl
     DbReply { status: resp.status,json: resp.text() ?? "{}" }
 }
 
+// Model choices travel with a single task. The receiver's policy stays live.
+fn project_defaults(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,pid: str,harness: str) -> (str,str,str) {
+    std.sync.Shared.with_mutex(state,{ o =>
+        for cfg in o.project_configs {
+            if cfg.project_id==pid && cfg.settings_override is .Some(s) {
+                let provider = if harness.is_empty() { flesh.agents.orchestrator_active_provider_id(o) } else { harness.clone() }
+                return (provider.clone(),flesh.agents.orchestrator_provider_model(o,s,provider),s.effort_level.clone())
+            }
+        }
+        (harness.clone(),"","")
+    })
+}
+
+// Only the local caller gets file names. Nothing from this list goes in a task.
+fn local_files(reply: DbReply,repo: flesh.gitops.Repo) -> DbReply needs { std.sys.Process } {
+    if reply.status!=200 { return reply.clone() }
+    let paths = flesh.gitops.mesh_untracked(repo)
+    if paths.is_empty() { return reply.clone() }
+    let body = flesh.a2ui.parse_json_val(reply.json) ?? return reply.clone()
+    let out = reply.clone()
+    out.json = flesh.a2ui.json_encode_val(flesh.a2ui.json_obj_set(move body,"untracked_files_left_here",flesh.a2ui.parse_json_val(std.json.encode(paths)) ?? .Null))
+    out
+}
+
 // Negotiate a base before reading Git. No network or subprocess under either lock.
 fn prepare_project(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,local: str,sp: flesh.mesh.StoredPeer,
     env: Vec<(str,str)>,request: ProjectPacket,source: str = "",dry: bool = false) -> DbReply
@@ -20,16 +44,11 @@ fn prepare_project(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrat
             for link in cfg.links {
                 if link.target!=p.path { links.push(flesh.agents.truncate_str_safe(link.label,80)) }
             }
-            let models: Option<ProjectModels> = .None
-            if cfg.settings_override is .Some(s) {
-                models = .Some(ProjectModels { claude: s.claude_model.clone(),codex: s.codex_model.clone(),
-                    agy: s.agy_model.clone(),opencode: s.opencode_model.clone(),effort: s.effort_level.clone() })
-            }
-            return Option.Some((p.name.clone(),p.path.clone(),links,models))
+            return Option.Some((p.name.clone(),p.path.clone(),links))
         }
         Option.None
     })
-    let .Some((name,root,links,models)) = info else { return db_error(404,"Open this project before sending it") }
+    let .Some((name,root,links)) = info else { return db_error(404,"Open this project before sending it") }
     h.name = name.clone()
     h.action = "project-info"
     let ready = project_post(local,sp,h)
@@ -49,12 +68,18 @@ fn prepare_project(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrat
     }
     h.git = match flesh.gitops.mesh_export(repo,base,true) { .Ok(x) => x
         .Err(reason) => return db_error(409,reason) }
-    if dry { return DbReply { json: "{\"blockers\":[],\"warnings\":[]}" } }
-    h.models = models
+    if dry { return local_files(DbReply { json: "{\"blockers\":[],\"warnings\":[]}" },repo) }
+    if h.thread {
+        let (provider,model,effort) = project_defaults(state,h.project_id,h.harness)
+        h.harness = provider
+        if h.model.is_empty() { h.model = model }
+        if h.effort.is_empty() { h.effort = effort }
+    }
     let patch = h.git.patch.clone()
     h.action = if source.is_empty() { "project-copy" } else { "project-seed" }
     if !source.is_empty() { h.git.patch = "" }
     let result = project_post(local,sp,h)
+    if h.thread { return local_files(result,repo) }
     if !source.is_empty() {
         h.git.patch = patch
         h.git.bundle = ""
