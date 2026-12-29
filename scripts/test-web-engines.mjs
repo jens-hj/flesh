@@ -4,7 +4,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { promisify } from 'node:util'
 import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
@@ -1503,11 +1503,11 @@ test('a tooltip is the last thing in the page, above the text fields', async () 
   const css = readFileSync(new URL('../index.html', DIR), 'utf8'), plate = /\.flesh-tip \{[^}]*\}/.exec(css)[0]
   assert.ok(Number(/z-index: (\d+)/.exec(plate)[1]) > 0)
   // Opaque in every theme, with a hard shadow
-  const fills = [...css.matchAll(/--tip-bg: (.*);/g)].map(m => m[1]), shadows = [...css.matchAll(/--tip-shadow: (.*);/g)].map(m => m[1])
+  const fills = [...css.matchAll(/--tip-bg: (.*);/g)].map(m => m[1]), shades = [...css.matchAll(/--tip-shade: (.*);/g)].map(m => m[1])
   assert.equal(fills.length, 4)
   for (const fill of fills) assert.match(fill, /^#[0-9a-f]{6}$/)
-  assert.equal(shadows.length, 4)
-  for (const shadow of shadows) assert.match(shadow, /^0 4px 0 0 rgba/)
+  assert.equal(shades.length, 4)
+  assert.match(plate, /box-shadow: 0 calc\(4px \* var\(--ui-scale, 1\)\) 0 0 var\(--tip-shade\);/)
 })
 
 // WebKitGTK stretches the picture of an element with a scale(), so its text goes soft; so does text between two pixels
@@ -1541,12 +1541,53 @@ test('the composer lies on whole pixels and is never stretched', async () => {
   })
 })
 
-test('other text fields lie on whole pixels and are never stretched', async () => {
-  const host = readFileSync(new URL('host.js', DIR), 'utf8')
-  assert.doesNotMatch(host, /`scale\(/)
-  assert.match(host, /surfaceStyle\(\{ rect: c\.rect \}, getScale\(\)/)
-  const { surfaceStyle } = await import(new URL('embeds.js', DIR))
-  everySize((rect, s, dpr, where) => atRealSize({ style: surfaceStyle({ rect }, s, dpr) }, rect, s, dpr, where))
+test('other text fields and buttons lie on whole pixels and are never stretched', async () => {
+  document.getElementById ??= () => null // host.js looks for its page when it loads
+  const { semantics } = await import(new URL('host.js', DIR)), { ROLE } = await import(new URL('abi.js', DIR))
+  const surface = new Element('div'), boxes = [new Element('div'), new Element('div')]
+  surface.append(...boxes)
+  let scale = 1
+  const sync = semantics(...boxes, () => {}, () => {}, null, () => scale)
+  everySize((rect, s, dpr, where) => {
+    scale = s
+    const at = (id, role, flags) => ({ id, role, flags, name: `c${id}`, value: '', rect })
+    sync({ controls: [at(1n, ROLE.textField, 0), at(2n, ROLE.button, 0)], focus: 0n }, false)
+    assert.equal(boxes[0].children.length, 2)
+    for (const el of boxes[0].children) atRealSize(el, rect, s, dpr, where)
+    for (const box of boxes) assert.ok(!box.style.transform)
+  })
+})
+
+test('the tooltip is at its real size and stays inside the window at every interface size', async () => {
+  const { createTooltip } = await import(new URL('tooltip.js', DIR)), win = globalThis.window, memory = new WebAssembly.Memory({ initial: 1 })
+  let tip
+  const read = (_, ptr) => { const b = new TextEncoder().encode(JSON.stringify(tip)); new Uint8Array(memory.buffer, ptr).set(b); return b.length }
+  globalThis.window = { __fleshWasm: { handle: 1, exports: { memory, blood_alloc: () => 16, blood_free() {}, flesh_get_tooltip: read } } }
+  try {
+    const surface = new Element('div'), view = createTooltip(surface), el = surface.children[0]
+    everySize((rect, s, dpr, where) => {
+      const w = (rect[0] + rect[2] + 22.75), h = rect[1] + 100
+      el.offsetWidth = Math.round(120 * s); el.offsetHeight = Math.round(28 * s)
+      for (const x of [20, w / 2, w - 20]) {
+        tip = { text: 'Attach files', x, y: h - 55 }
+        view.sync(s, w, h)
+        const tw = el.offsetWidth / s, th = el.offsetHeight / s
+        el.style.width = `${el.offsetWidth}px`; el.style.height = `${el.offsetHeight}px`
+        const near = [Math.max(10, Math.min(x - tw / 2, w - tw - 10)), h - 55 - th - 8, tw, th]
+        atRealSize(el, near, s, dpr, where)
+      }
+    })
+  } finally { globalThis.window = win }
+})
+
+test('nothing on the page is stretched, so no text goes soft in the Linux app', () => {
+  const css = [readFileSync(new URL('../index.html', DIR), 'utf8').replace(/@keyframes [^{]*\{(?:[^{}]*\{[^}]*\})*\s*\}/g, '')] // they end at scale(1)
+  const files = readdirSync(DIR, { recursive: true }).filter(f => /\.(js|css)$/.test(f))
+  for (const [name, text] of [['index.html', css[0]], ...files.map(f => [f, readFileSync(new URL(f, DIR), 'utf8')])]) {
+    const code = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$|\s\/\/ .*$/gm, '')
+    const found = code.split('\n').filter(l => /(?<![.\w])(?:scale(?:3d|X|Y)?|matrix(?:3d)?)\(|(?:^|[\s;{'"])(?:zoom|scale)\s*:\s*[^;]*(?:var\(|\$\{|\d)|style\.(?:zoom|scale)\b/.test(l))
+    assert.deepEqual(found, [], `${name}: use var(--ui-scale) and surfaceStyle instead`)
+  }
 })
 
 test('the composer measures its height in window points at every interface size', async () => {
@@ -1575,7 +1616,6 @@ test('what lies on the canvas as a real text field grows with the interface', ()
   assert.ok(rules.length > 20)
   for (const [, sel, body] of rules) {
     const bare = body.replace(/\/\*.*?\*\//g, '').replace(/calc\([^;]*?--ui-scale, 1\)\)/g, '').match(/[\d.]+px/g)?.filter(x => parseFloat(x)) ?? []
-    // Borders and hard shadows of the tooltip stay as they are in every size
-    assert.ok(!bare.length || /flesh-tip/.test(sel), `${sel.trim()}: ${bare}`)
+    assert.ok(!bare.length, `${sel.trim()}: ${bare}`)
   }
 })
