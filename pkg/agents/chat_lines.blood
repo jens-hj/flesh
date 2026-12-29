@@ -1,0 +1,142 @@
+namespace flesh.agents
+
+// The log of a chat holds the conversation and, between it, lines about what happened: a run ended, an agent started, a
+// message was sent. `chat_lines` picks what a chat shows. The log itself keeps every line.
+
+/// Lines that repeat what a page did by itself. Nobody needs them, not even among the event logs.
+fn is_page_echo(t: str) -> bool { t.starts_with("Settings updated (mode=") || t.starts_with("Refreshed provider model catalogs (") }
+
+/// "[Claude Code] Claude finished" and the like: a run that ended well.
+fn is_finished_line(t: str) -> bool {
+    if !t.starts_with("[") || t.starts_with("[subagent] ") { return false }
+    let .Some((_, rest)) = split_first(t, "] ") else { return false }
+    if rest.contains("\n") || is_failure(rest) { return false }
+    rest == "Claude finished" || rest.contains(") finished (") && rest.ends_with(")")
+}
+
+/// Whether the one-line summary of a run or an agent says that it went wrong.
+fn is_failure(summary: str) -> bool {
+    let s = summary.trim()
+    if s.contains("\n") || s.len() > 400u64 { return false }
+    s.ends_with(" failed") || s.contains(") failed: ") || s.contains(" failed to launch") || s.contains("exited with code ")
+        || s.ends_with("timed out") || s.contains("superseded before launch") || s.starts_with("Isolation failed") || s.starts_with("Could not ")
+}
+
+/// Lines that only report an event. Each has its own place on the page: the agents in the sidebar, their results as cards,
+/// the queue, settings. Whatever went wrong or waits for the user is not one of them.
+pub fn is_event_line(line: str) -> bool {
+    let t = line.trim()
+    if is_page_note(t) || is_finished_line(t) || is_steer_interrupt(t) || read_marker(t).is_some() { return true }
+    if text_after(t, "[subagent] ") is .Some(rest) {
+        if rest.starts_with("Spawned @") || rest.starts_with("Messaged @") { return true }
+        // Older logs call a failed agent completed as well
+        if rest.starts_with("@") && split_first(rest, ") completed: ") is .Some((_, summary)) { return !is_failure(summary) }
+        return false
+    }
+    for head in [
+        "[worktree] ", "[auto-unarchived by ", "[returned result & auto-archived]", "[- cancelled ", "[merged ", "!! STOP requested",
+        "+ Linked [", "- Unlinked lnk-", "Unarchived @", "Removed project from sidebar: /", "Archived project: /", "Restored project: /", "Reset workspace layout for ",
+        "◎ Pursuing persistent goal: ", "◎ Cleared persistent goal", "◎ Goal not yet achieved — continuing",
+    ] { if t.starts_with(head) { return true } }
+    t == "[unarchived]" || t == "[archived]" || t == "[interrupted for steering]"
+}
+
+fn is_steer_interrupt(t: str) -> bool { t.starts_with("[") && t.ends_with("] Interrupted (steered)") }
+
+/// Events in words that an agent may use too. Right after a reply such a line could belong to it, so it stays there.
+fn is_event_wording(t: str) -> bool {
+    for head in ["Created project: ", "Saved provider ", "Deleted provider ", "Enabled provider ", "Disabled provider "] { if t.starts_with(head) { return true } }
+    false
+}
+
+/// A message without the note about its attachments.
+fn without_note(text: str) -> str {
+    if !text.ends_with("]") { return text.trim() }
+    let at = try { text.rfind(" [+")? } catch { NotFound { .. } => return text.trim() }
+    if text[at..text.len()].contains(" attached: ") { text[0u64..at].trim() } else { text.trim() }
+}
+
+fn sender_form(text: str) -> str {
+    // ">> STEER [from @bob] …" names the sender where a started turn has the header that `read_sender` knows
+    if text_after(text, "[from @") is .Some(rest) {
+        if split_first(rest, "] ") is .Some((who, body)) { return "[Message from @$who]: ${text_after(body, "interrupting active turn -> ") ?? body}" }
+    }
+    if split_first(text, "] interrupting active turn -> ") is .Some((label, body)) { "$label] $body" } else { text.clone() }
+}
+
+/// Reads the note that a message was handed to the worker, as the line that the message gets when its turn starts.
+fn read_marker(t: str) -> Option<str> {
+    if !t.starts_with(">> ") { return .None }
+    if text_after(t, ">> STEER (promoted #") is .Some(rest) {
+        let (_, text) = split_first(rest, " -> ")?
+        return .Some("> [STEER] $text")
+    }
+    if text_after(t, ">> PROMOTED #") is .Some(rest) {
+        let (_, text) = split_first(rest, " -> ")?
+        return .Some("> [QUEUED] $text")
+    }
+    if text_after(t, ">> STEER [") is .Some(rest) { return .Some("> [STEER] ${sender_form("[$rest")}") }
+    if text_after(t, ">> DISPATCH [") is .Some(rest) { return .Some("> ${sender_form("[$rest")}") }
+    .None
+}
+
+/// What a message line says, without how it was sent and who sent it.
+fn message_text(line: str) -> str {
+    let body = if read_turn_line(line) is .Some(turn) { turn.body } else { line.trim() }
+    without_note(strip_msg_sender_prefix(body))
+}
+
+/// A message to an agent as its own log keeps it: ">> [STEER] [Message from @user]: text".
+fn agent_message(t: str) -> Option<str> {
+    for head in [">> [STEER] ", ">> [FORCE SEND] ", "+ [QUEUED] "] { if text_after(t, head) is .Some(rest) { return .Some(rest) } }
+    .None
+}
+
+fn is_reply_text(t: str) -> bool { !t.starts_with("> [") && !t.starts_with("[") && !t.starts_with(">> ") && !t.starts_with("+ [") && read_turn_line(t).is_none() }
+
+/// What a chat shows of `log`. With `events` also the lines that only report an event. `waiting` are the messages in the
+/// queue: they show there, not here.
+pub fn chat_lines(log: Vec<str>, events: bool, waiting: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let queued = waiting.map { w => message_text(w) }
+    let turns: Vec<u64> = []
+    for i in 0..log.len() { if log[i].starts_with("> [") { turns.push(i) } }
+    let stopped = false
+    // A reply that follows another without a line between them is a new one all the same
+    let new_reply = false
+    let after_text = false
+    for i in 0..log.len() {
+        let t = log[i].trim()
+        let was_text = after_text
+        after_text = is_reply_text(t)
+        if is_page_echo(t) { continue }
+        if t.starts_with("> [") { stopped = false }
+        if t.starts_with("!! STOP requested") { stopped = true }
+        if t.starts_with(">> STEER ") { stopped = false }
+        if read_marker(t) is .Some(msg) {
+            if events { out.push(log[i].clone()) }
+            let text = message_text(msg)
+            if queued.contains(text) { continue }
+            // Without a turn of its own, this is the only place that has the message
+            if !turns.any({ at => at > i && log[at].contains(text) }) { out.push(msg) }
+            continue
+        }
+        // Older logs call every interruption a steer
+        if stopped && is_steer_interrupt(t) { out.push(t.replace("(steered)", "(stopped)")); continue }
+        if !events && (is_event_line(t) || is_event_wording(t) && !was_text) {
+            if is_finished_line(t) { new_reply = true }
+            after_text = was_text
+            continue
+        }
+        if agent_message(t) is .Some(msg) {
+            if queued.contains(without_note(strip_msg_sender_prefix(msg))) { continue }
+            if msg.starts_with("[Message from @user]: ") { out.push("> [STEER] ${strip_msg_sender_prefix(msg)}"); continue }
+        }
+        if new_reply {
+            new_reply = false
+            if after_text && !out.is_empty() && is_reply_text(out[out.len() - 1u64]) { out.push("") }
+        }
+        out.push(log[i].clone())
+    }
+    out
+}

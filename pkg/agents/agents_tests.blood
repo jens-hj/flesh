@@ -419,8 +419,83 @@ test "a chat line names whoever wrote it" {
 
     assert is_page_note("+ QUEUED (#1 · Claude Code · Opus 5.6) later") && is_page_note("+ QUEUED [from @bob] later")
     assert is_page_note("+ Attached image.png (93 KB) -> /tmp/att-29-image.png") && is_page_note("⏰ Cancelled schedule: Check") && is_page_note("Merged 2 queued messages into #9")
-    assert !is_page_note("Merged the two branches") && !is_page_note("[Claude Code] Claude finished") && !is_page_note("✕ No such provider")
+    assert !is_page_note("Merged the two branches") && !is_page_note("✕ No such provider")
     assert !is_page_note("+ [QUEUED] [Message from @bob]: later") && !is_page_note("+ Attached a.png")
+}
+
+test "lines that only report an event are told apart from what a chat has to show" {
+    let missed: Vec<str> = [
+        "[Claude Code] Claude finished", "[Claude Code] Claude (Opus 5.6) finished (0 A2UI updates)", "[Codex] Codex (GPT-6) finished (2 A2UI updates)"
+        "[OpenCode] OpenCode (x) finished (0 A2UI updates, 1 skipped)", "[Codex] Interrupted (steered)", "[interrupted for steering]"
+        "[subagent] Spawned @helper (ag-1) in flesh: Look", "[subagent] Messaged @helper [queued]: Look", "[subagent] @helper (ag-1) completed: Fixed the failed test"
+        "[worktree] /tmp/x (branch flesh/x)", "[auto-unarchived by message from @bob]", "[unarchived]", "[archived]", "[- cancelled 2 queued message(s)]"
+        "[merged 2 queued messages into #4]", "[returned result & auto-archived] Done", "!! STOP requested — cancelling active turn"
+        "+ Linked [dir] a -> /a", "- Unlinked lnk-3", "Unarchived @helper", "Archived project: /a", "Restored project: /a", "Reset workspace layout for a"
+        "◎ Pursuing persistent goal: x", "◎ Cleared persistent goal", "◎ Goal not yet achieved — continuing automatically (Round #2)"
+        ">> STEER [Claude Code · Opus 5.6] interrupting active turn -> hi", ">> STEER (promoted #3) interrupting active turn -> hi", ">> PROMOTED #3 -> hi"
+        ">> DISPATCH [Claude Code · Opus 5.6] hi", ">> STEER [from @bob] interrupting active turn -> hi", "+ QUEUED (#1 · Claude Code · Opus 5.6) later"
+        "Active vessel -> Codex (x)", "⏰ Cancelled schedule: Check"
+    ].filter { l => !is_event_line(l) }
+    assert missed.is_empty()
+    let wrong: Vec<str> = [
+        "[Claude Code] Claude failed", "[Codex] Codex (x) failed: no quota", "[Codex] Codex (x) exited with code 1", "[Codex] Codex (x) timed out", "[Codex] Codex failed to launch"
+        "[Claude Code] Interrupted (stopped)", "[stopped]", "[message not applied] x", "[FLESH] The run broke off", "[subagent] @helper (ag-1) failed: no quota"
+        "[subagent] @helper (ag-1) completed: Isolation failed: no repository", "[subagent] @helper (ag-1) completed: Claude failed", "stderr: no such file", "✕ No such provider"
+        "⚠ Approval requested [high]: x", "🔔 [info] Done", "◎ GOAL ACHIEVED: x", "◎ Goal reached safety limit (50 rounds) — steer or re-set /goal to continue"
+        "> [Claude Code · Opus 5.6] hi", "[Result from subagent @a (ag-1)]: ok", "[work] Worked for 5s · Used 1 other tool", "The run finished (see above)", "Merged the two branches"
+        "FLESH could not save chat state. Check storage and directory permissions."
+    ].filter { l => is_event_line(l) }
+    assert wrong.is_empty()
+}
+
+const TEST_STEER: str = ">> STEER [Claude Code · Opus 5.6] interrupting active turn -> stop, do B [+1 attached: a.png]"
+
+test "a chat leaves the event logs out, whole and without a gap, and the setting brings them back" {
+    let none: Vec<str> = []
+    // The user steered: the picture of the report
+    let log: Vec<str> = [
+        "> [Claude Code · Opus 5.6] do A", TEST_STEER, "[work] Worked for 5s · Used 1 other tool", "I began with", "[Claude Code] Interrupted (steered)"
+        "> [STEER] [Claude Code · Opus 5.6] stop, do B", "[work] Worked for 9s", "[Claude Code] Claude finished", "First answer", "[Claude Code] Claude finished", "Second answer"
+        "[subagent] Messaged @helper [queued]: Look", "Created project: x"
+    ]
+    let quiet = chat_lines(log, false, none)
+    assert quiet == ["> [Claude Code · Opus 5.6] do A", "[work] Worked for 5s · Used 1 other tool", "I began with", "> [STEER] [Claude Code · Opus 5.6] stop, do B", "[work] Worked for 9s", "First answer", "", "Second answer"]
+    assert chat_lines(log, true, none) == log
+    // What a page did by itself is noise even there
+    assert chat_lines(["Settings updated (mode=plan, slash_pipe=on)"], true, none).is_empty()
+}
+
+test "a message whose turn never started shows as a message" {
+    let none: Vec<str> = []
+    let first: Vec<str> = ["> [Claude Code · Opus 5.6] do A", TEST_STEER]
+    let sent = chat_lines(first, false, none)
+    assert sent == [first[0].clone(), "> [STEER] [Claude Code · Opus 5.6] stop, do B [+1 attached: a.png]"]
+    assert chat_lines(first, true, none).len() == 3
+    // Held in the queue it shows there
+    assert chat_lines(first, false, ["stop, do B"]).len() == 1
+    // Another turn started instead
+    let lost: Vec<str> = [first[0].clone(), first[1].clone(), "> [Claude Code · Opus 5.6] do C"]
+    assert chat_lines(lost, false, none).len() == 3 && chat_lines(lost, false, none)[1].starts_with("> [STEER] ")
+    // Every way in which a message is handed over
+    for (line, shown) in [
+        (">> DISPATCH [Codex · x] hi", "> [Codex · x] hi"), (">> STEER (promoted #3) interrupting active turn -> hi", "> [STEER] hi"), (">> PROMOTED #3 -> hi", "> [QUEUED] hi")
+        (">> STEER [from @bob] interrupting active turn -> hi", "> [STEER] [Message from @bob]: hi"), (">> DISPATCH [from @bob] hi", "> [Message from @bob]: hi")
+    ] {
+        assert chat_lines([line.clone()], false, none) == [shown.clone()]
+        assert chat_lines([line.clone(), "> [QUEUED] [Codex · x] hi"], false, none).len() == 1
+    }
+}
+
+test "a stopped run says so, also in logs that called it a steer" {
+    let none: Vec<str> = []
+    let old: Vec<str> = ["> [Codex · x] go", "!! STOP requested — cancelling active turn", "[Codex] Interrupted (steered)"]
+    assert chat_lines(old, false, none) == ["> [Codex · x] go", "[Codex] Interrupted (stopped)"]
+}
+
+test "an agent's log shows the user's messages as theirs and keeps queued ones in the queue" {
+    let log: Vec<str> = [">> [STEER] [Message from @user]: go", "[work] Worked for 5s", "[interrupted for steering]", "+ [QUEUED] [Message from @bob]: later", ">> [STEER] [Message from @workspace]: hi", "[worktree] /x (branch y)"]
+    assert chat_lines(log, false, ["[Message from @bob]: later"]) == ["> [STEER] go", "[work] Worked for 5s", ">> [STEER] [Message from @workspace]: hi"]
+    assert chat_lines(log, false, []).len() == 4
 }
 
 fn tree_agent(id: str, parent: str, thread: str, status: str) -> AgentNode {
