@@ -727,6 +727,12 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
             }
             remote_push_active_settings(mut app)
         }
+        Msg.SetShowEventLogs(on) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.SetShowEventLogs(on), mut cmds)
+            }
+            remote_push_active_settings(mut app)
+        }
         Msg.SetUiScale { pct, dragging, commit } => {
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 handle_msg(mut app.state, Msg.SetUiScale { pct, dragging, commit }, mut cmds)
@@ -1000,12 +1006,7 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
             }
         }
         Msg.CancelActiveRun => {
-            app.state.dying_prompt = if app.state.orch.active_prompt.is_empty() {
-                "Active turn"
-            } else {
-                app.state.orch.active_prompt.clone()
-            }
-            app.state.active_die_t = 0.001f32
+            bar_dies(mut app.state, app.state.orch.active_prompt.clone())
             app.state.orch.is_running = false
             app.state.orch.active_prompt = ""
             trigger_blood_swell(mut app.state, 1.45f32, -0.35f32)
@@ -1014,8 +1015,11 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
             remote_push(mut app, ep, "{}")
         }
         Msg.QueuePromote(id) => {
-            app.state.status_banner = "Steering with queued message #$id..."
             remote_push(mut app, remote_thread_endpoint("/api/agent/queue/promote", app.state), std.json.encode(flesh.agents.QueueItemReq { id }))
+            queue_changes(mut app.state)
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                handle_msg(mut app.state, Msg.QueuePromote(id), mut cmds)
+            }
         }
         Msg.QueueRemove(id) => {
             app.state.status_banner = "Removing queued message #$id..."
@@ -1030,6 +1034,7 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
             if ids.len() >= 2u64 {
                 remote_push(mut app, remote_thread_endpoint("/api/agent/queue/merge", app.state), std.json.encode(flesh.agents.QueueIdsReq { ids }))
             }
+            queue_changes(mut app.state)
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 handle_msg(mut app.state, Msg.QueueMergeSelected, mut cmds)
             }
@@ -1039,6 +1044,7 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
             if !ids.is_empty() {
                 remote_push(mut app, remote_thread_endpoint("/api/agent/queue/force-send", app.state), std.json.encode(flesh.agents.QueueIdsReq { ids }))
             }
+            queue_changes(mut app.state)
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 handle_msg(mut app.state, Msg.QueueForceSendSelected, mut cmds)
             }
@@ -1048,6 +1054,7 @@ pub fn remote_handle_msg(mut app: RemoteClientState, move msg: Msg, mut cmds: ui
             if !ids.is_empty() {
                 remote_push(mut app, remote_thread_endpoint("/api/agent/queue/cancel", app.state), std.json.encode(flesh.agents.QueueIdsReq { ids }))
             }
+            queue_changes(mut app.state)
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 handle_msg(mut app.state, Msg.QueueCancelSelected, mut cmds)
             }
@@ -1690,7 +1697,10 @@ pub fn remote_apply_snapshot_value(mut state: FleshState, snap: flesh.agents.Wor
     state.orch.skills = snap.skills.clone()
     state.orch.available_agents = snap.available_agents.clone()
     state.orch.is_running = snap.is_running
+    state.orch.finishing = snap.finishing
     state.orch.active_run_id = snap.active_run_id
+    state.orch.turn_id = snap.turn_id
+    state.orch.waits_for = snap.waits_for.clone()
     state.orch.active_prompt = snap.active_prompt.clone()
     state.orch.is_thinking = snap.is_thinking
     state.orch.active_phase = snap.active_phase.clone()
@@ -1706,6 +1716,7 @@ pub fn remote_apply_snapshot_value(mut state: FleshState, snap: flesh.agents.Wor
     state.orch.archived_paths = snap.archived_paths.clone()
     state.orch.subagents = snap.subagents.clone()
     queue_edit_check(mut state)
+    arriving_sync(mut state, prev_running || snap.is_running)
     state.orch.project_goals = snap.goals.clone()
     state.orch.user_prompts = snap.user_prompts.clone()
     state.orch.approval_rules = snap.approval_rules.clone()
@@ -1915,7 +1926,7 @@ pub fn remote_apply_import_resp(mut state: FleshState, json_text: str) -> bool {
     } }
 }
 
-priv fn remote_step_panel(cur: f32, target_on: bool, dt: f32, open_ms: f32, close_ms: f32) -> (f32, bool) {
+fn remote_step_panel(cur: f32, target_on: bool, dt: f32, open_ms: f32, close_ms: f32) -> (f32, bool) {
     let goal = if target_on { 1.0f32 } else { 0.0f32 }
     let diff = goal - cur
     if diff > 0.004f32 || diff < -0.004f32 {
@@ -1936,12 +1947,14 @@ priv fn remote_step_panel(cur: f32, target_on: bool, dt: f32, open_ms: f32, clos
 }
 
 /// Advances all smooth 60fps UI animations (drawers, popovers, Boney White sliding pills,
-/// sidebar collapse/expand, thinking shimmer, flatline death sequence). Returns `true` if
+/// sidebar collapse/expand, flatline death sequence). Returns `true` if
 /// any visual state changed and needs a redraw.
 pub fn remote_tick_fx(mut state: FleshState, dt_ms: f32) -> bool {
     let dt = if dt_ms > 50.0f32 { 50.0f32 } else if dt_ms < 0.0f32 { 0.0f32 } else { dt_ms }
     let changed = false
 
+    if feedback_step(mut state, dt) { changed = true }
+    if zoom_step(mut state, dt) { changed = true }
     if schedule_step(mut state, dt) { changed = true }
     if templates_step(mut state, dt) { changed = true }
     let (mp_next, mp_act) = remote_step_panel(state.model_picker_t, state.show_model_picker, dt, 185.0f32, 135.0f32)
@@ -2000,6 +2013,13 @@ pub fn remote_tick_fx(mut state: FleshState, dt_ms: f32) -> bool {
     let (ap_next, ap_act) = remote_step_panel(state.add_proj_t, state.show_add_project, dt, 165.0f32, 125.0f32)
     state.add_proj_t = ap_next
     if ap_act { changed = true }
+
+    let (nt_next, nt_act) = remote_step_panel(state.new_thread_t, !state.show_new_thread_for.is_empty(), dt, 165.0f32, 125.0f32)
+    state.new_thread_t = nt_next
+    if nt_act { changed = true }
+
+    let (_bar_going, bar_changed) = activity_bar_tick(mut state, dt)
+    if bar_changed { changed = true }
 
     let (_imp_active, imp_changed) = import_tick(mut state, dt)
     if imp_changed { changed = true }
@@ -2153,6 +2173,7 @@ pub fn remote_tick_fx(mut state: FleshState, dt_ms: f32) -> bool {
         if next_d >= 1.0f32 {
             state.active_die_t = 0.0f32
             state.dying_prompt = ""
+            state.activity_bar_t = 0.0f32
         } else {
             state.active_die_t = next_d
         }
@@ -2178,12 +2199,7 @@ pub fn remote_tick_fx(mut state: FleshState, dt_ms: f32) -> bool {
         changed = true
     }
 
-    // Thinking shimmer while agent is running
-    if state.orch.is_running {
-        let next_p = state.thinking_phase + dt / 1450.0f32
-        state.thinking_phase = if next_p >= 1.0f32 { next_p - 1.0f32 } else { next_p }
-        changed = true
-    }
-
+    if finishing_tick(mut state, dt) { changed = true }
+    if arriving_tick(mut state, dt).1 { changed = true }
     changed
 }

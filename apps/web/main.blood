@@ -519,6 +519,12 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
             }
             push_active_settings_outbound(mut app)
         }
+        flesh.ui.Msg.SetShowEventLogs(on) => {
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetShowEventLogs(on), mut cmds)
+            }
+            push_active_settings_outbound(mut app)
+        }
         flesh.ui.Msg.SetUiScale { pct, dragging, commit } => {
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.SetUiScale { pct, dragging, commit }, mut cmds)
@@ -718,14 +724,16 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                     let tgt = app.state.active_subagent_id.clone()
                     let cits = app.state.pending_citations.clone()
                     flesh.ui.draft_send(mut app.state)
-                    push_outbound(mut app, "/api/agents/message", std.json.encode(flesh.agents.MessageAgentReq {
+                    let body = std.json.encode(flesh.agents.MessageAgentReq {
                         target: tgt
-                        message: prompt
+                        message: prompt.clone()
                         from_id: ""
                         from_handle: "user"
                         mode: "steer"
-                        citations: move cits
-                    }))
+                        citations: cits.clone()
+                    })
+                    flesh.ui.sent_agent_message(mut app.state, prompt, cits, body)
+                    push_outbound(mut app, "/api/agents/message", body)
                     app.state.chat_pinned_bottom = true
                     app.state.chat_has_unread = false
                     app.state.chat_scroll_anim = false
@@ -752,14 +760,17 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
                         "Running ${flesh.ui.active_provider_name(app.state.orch)} ($m_lbl)..."
                     }
                     let ep = thread_scoped_endpoint("/api/agent/prompt", app.state)
-                    push_outbound(mut app, ep, std.json.encode(flesh.agents.PromptReq {
+                    let ask = flesh.agents.PromptReq {
                         prompt
                         agent: flesh.agents.orchestrator_active_provider_id(app.state.orch)
                         model: m
                         mode: "steer"
                         attachments: move atts
                         citations: move cits
-                    }))
+                    }
+                    let body = std.json.encode(ask)
+                    flesh.ui.sent_prompt(mut app.state, ask, body)
+                    push_outbound(mut app, ep, body)
                 }
             }
         }
@@ -805,12 +816,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
             }
         }
         flesh.ui.Msg.CancelActiveRun => {
-            app.state.dying_prompt = if app.state.orch.active_prompt.is_empty() {
-                "Active turn"
-            } else {
-                app.state.orch.active_prompt.clone()
-            }
-            app.state.active_die_t = 0.001f32
+            flesh.ui.bar_dies(mut app.state, app.state.orch.active_prompt.clone())
             app.state.orch.is_running = false
             app.state.orch.active_prompt = ""
             flesh.ui.trigger_blood_swell(mut app.state, 1.45f32, -0.35f32)
@@ -819,8 +825,11 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
             push_outbound(mut app, ep, "{}")
         }
         flesh.ui.Msg.QueuePromote(id) => {
-            app.state.status_banner = "Steering with queued message #$id..."
             push_outbound(mut app, thread_scoped_endpoint("/api/agent/queue/promote", app.state), std.json.encode(flesh.agents.QueueItemReq { id }))
+            flesh.ui.queue_changes(mut app.state)
+            provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+                flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.QueuePromote(id), mut cmds)
+            }
         }
         flesh.ui.Msg.QueueRemove(id) => {
             app.state.status_banner = "Removing queued message #$id..."
@@ -835,6 +844,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
             if ids.len() >= 2u64 {
                 push_outbound(mut app, thread_scoped_endpoint("/api/agent/queue/merge", app.state), std.json.encode(flesh.agents.QueueIdsReq { ids }))
             }
+            flesh.ui.queue_changes(mut app.state)
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.QueueMergeSelected, mut cmds)
             }
@@ -844,6 +854,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
             if !ids.is_empty() {
                 push_outbound(mut app, thread_scoped_endpoint("/api/agent/queue/force-send", app.state), std.json.encode(flesh.agents.QueueIdsReq { ids }))
             }
+            flesh.ui.queue_changes(mut app.state)
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.QueueForceSendSelected, mut cmds)
             }
@@ -853,6 +864,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
             if !ids.is_empty() {
                 push_outbound(mut app, thread_scoped_endpoint("/api/agent/queue/cancel", app.state), std.json.encode(flesh.agents.QueueIdsReq { ids }))
             }
+            flesh.ui.queue_changes(mut app.state)
             provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
                 flesh.ui.handle_msg(mut app.state, flesh.ui.Msg.QueueCancelSelected, mut cmds)
             }
@@ -1556,6 +1568,25 @@ fn sync_footer_height(mut sess: WebSession, now_ns: u64, surface_count: u32) -> 
     .Some(redraw_after_step(mut sess, now_ns))
 }
 
+/// Looks where the last line of the live card is. `activity_bar_tick` moves the bar by it.
+fn sync_live_card(mut sess: WebSession, surface_count: u32) {
+    let bar = 0.0f32
+    let end: Option<ui.web.SurfaceWire> = .None
+    let footer = false
+    for sw in read_surfaces(mut sess, surface_count) {
+        if sw.slot_id == flesh.ui.LIVE_END_SLOT { end = .Some(sw) }
+        else if sw.slot_id == flesh.ui.BAR_SLOT { bar = sw.h }
+        else if sw.slot_id == flesh.ui.FOOTER_TOP_SLOT { footer = true }
+    }
+    if !footer { return }
+    if end is .Some(sw) {
+        let view_end = sess.last_h_16.to_f32() / 16.0f32 - sess.app.state.footer_h + bar
+        flesh.ui.live_card_measured(mut sess.app.state, sw.y, sw.y + sw.h, sw.clip_y, view_end)
+    } else {
+        flesh.ui.live_card_missing(mut sess.app.state)
+    }
+}
+
 fn sync_chat_scroll_after_step(mut sess: WebSession, now_ns: u64, surface_count: u32) -> Option<ui.web.FrameHeader> {
     let is_chat = !sess.app.state.active_subagent_id.is_empty() || sess.app.state.raw_chat_mode || sess.app.state.pane_layout.left == flesh.ui.PaneKind.Chat
     if !is_chat {
@@ -1653,6 +1684,7 @@ pub fn step_surface(
     )
     let measured = sync_footer_height(mut sess, now_ns, h.surfaces) ?? h
     let final_h = sync_chat_scroll_after_step(mut sess, now_ns, measured.surfaces) ?? measured
+    sync_live_card(mut sess, final_h.surfaces)
     let out = ui.web.write_header(final_h, mut header)
     std.hot.box_put(handle, move sess)
     out
@@ -1817,7 +1849,10 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
         sess.app.state.orch.skills = snap.skills.clone()
         sess.app.state.orch.available_agents = snap.available_agents.clone()
         sess.app.state.orch.is_running = snap.is_running
+        sess.app.state.orch.finishing = snap.finishing
         sess.app.state.orch.active_run_id = snap.active_run_id
+        sess.app.state.orch.turn_id = snap.turn_id
+        sess.app.state.orch.waits_for = snap.waits_for.clone()
         sess.app.state.orch.active_prompt = snap.active_prompt.clone()
         sess.app.state.orch.is_thinking = snap.is_thinking
         sess.app.state.orch.active_phase = snap.active_phase.clone()
@@ -1868,13 +1903,15 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
         sess.app.state.orch.projects = move projs
         sess.app.state.orch.active_idx = active_idx
         let m_lbl = flesh.ui.active_model_name(sess.app.state.orch, if hold { flesh.agents.orchestrator_active_model(sess.app.state.orch) } else { snap.active_model.clone() })
+        let waiting = flesh.agents.main_waiting(sess.app.state.orch)
         let run_note = if snap.is_running {
-            " · RUNNING (${snap.queue.len()} queued)"
-        } else if !snap.queue.is_empty() {
-            " · ${snap.queue.len()} queued"
+            " · RUNNING ($waiting queued)"
+        } else if waiting > 0u64 {
+            " · $waiting queued"
         } else {
             ""
         }
+        flesh.ui.arriving_sync(mut sess.app.state, prev_running || snap.is_running)
         sess.app.state.status_banner = "${snap.project_name} · ${flesh.ui.active_provider_name(sess.app.state.orch)} ($m_lbl)$run_note"
         if !sess.app.state.tip_text.is_empty()
             && (snap.queue.len() != prev_q_len
@@ -2272,8 +2309,8 @@ fn step_panel_t(cur: f32, target_on: bool, dt: f32, open_ms: f32, close_ms: f32)
 }
 
 /// Advances smooth GPU animations (permission sideways pill slide, fractured bone yank,
-/// popovers/drawers open & close, radial pie bloom, sidebar collapse, thinking shimmer).
-/// Returns 1 while animating, 0 when idle.
+/// popovers/drawers open & close, radial pie bloom, sidebar collapse).
+/// 1 while moving, 2 while a notice is counting down without a visual change, 0 when done.
 @export("flesh_tick_fx")
 pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
@@ -2341,6 +2378,10 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
     let (ap_next, ap_act) = step_panel_t(sess.app.state.add_proj_t, sess.app.state.show_add_project, dt, 165.0f32, 125.0f32)
     sess.app.state.add_proj_t = ap_next
     if ap_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
+
+    let (nt_next, nt_act) = step_panel_t(sess.app.state.new_thread_t, !sess.app.state.show_new_thread_for.is_empty(), dt, 165.0f32, 125.0f32)
+    sess.app.state.new_thread_t = nt_next
+    if nt_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
 
     let (imp_active, imp_changed) = flesh.ui.import_tick(mut sess.app.state, dt)
     if imp_active { active = true }
@@ -2619,6 +2660,7 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
             if next_d >= 1.0f32 {
                 sess.app.state.active_die_t = 0.0f32
                 sess.app.state.dying_prompt = ""
+                sess.app.state.activity_bar_t = 0.0f32
             } else {
                 sess.app.state.active_die_t = next_d
             }
@@ -2667,15 +2709,19 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
         sess.app.dirty = true
     }
 
-    // 7. Live Thinking / active phase shimmer sweep (~1.4s loop while an agent turn is running)
-    if sess.app.state.orch.is_running {
+    // 7. A reply whose run is still ending: only the moment it takes noticeably long changes the picture
+    if flesh.ui.finishing_tick(mut sess.app.state, dt) {
         active = true
-        if dt > 0.0f32 {
-            let next_p = sess.app.state.thinking_phase + dt / 1450.0f32
-            sess.app.state.thinking_phase = if next_p >= 1.0f32 { next_p - 1.0f32 } else { next_p }
-            sess.app.dirty = true
-        }
+        if flesh.ui.finishing_shows(sess.app.state) { sess.app.dirty = true }
     }
+
+    let (start_going, start_changed) = flesh.ui.arriving_tick(mut sess.app.state, dt)
+    if start_going { active = true }
+    if start_changed { sess.app.dirty = true }
+
+    let (bar_going, bar_changed) = flesh.ui.activity_bar_tick(mut sess.app.state, dt)
+    if bar_going { active = true }
+    if bar_changed { sess.app.dirty = true }
 
     // 8. Smooth scroll-to-bottom glide & floating Scroll-to-Bottom button fade-in/out
     let is_chat_vp = !sess.app.state.active_subagent_id.is_empty() || sess.app.state.raw_chat_mode
@@ -2711,8 +2757,9 @@ pub fn flesh_tick_fx(handle: u64, dt_ms: u32) -> u32 {
     sess.app.state.chat_scroll_btn_t = sb_next
     if sb_act { active = true; if dt > 0.0f32 { sess.app.dirty = true } }
 
+    let waiting = active && !sess.app.dirty && dt > 0.0f32
     std.hot.box_put(handle, move sess)
-    if active { 1u32 } else { 0u32 }
+    if waiting { 2u32 } else if active { 1u32 } else { 0u32 }
 }
 
 /// Active CSS cursor code for the host browser:
@@ -2955,11 +3002,23 @@ pub fn flesh_apply_event(handle: u64, data: [u8]) -> u32 {
                 let txt = dc.str_or("text", "")?
                 let phase = dc.str_or("phase", "")?
                 let thinking = dc.bool_or("thinking", false)?
+                let different = !sess.app.state.orch.is_running || sess.app.state.orch.live_stream_text != txt
+                    || sess.app.state.orch.is_thinking != thinking || (!phase.is_empty() && phase != sess.app.state.orch.active_phase)
                 sess.app.state.orch.live_stream_text = txt
                 if !phase.is_empty() { sess.app.state.orch.active_phase = phase }
                 sess.app.state.orch.is_thinking = thinking
+                sess.app.state.orch.finishing = dc.bool_or("finishing", false)?
                 sess.app.state.orch.is_running = true
-                true
+                different
+            } else { false }
+        } else if kind == "reply" {
+            if foreign_thread {
+                false
+            } else if d_opt is .Some(dc) {
+                if dc.get_field("logs")? is .Some(lc) {
+                    let raw_l = std.text.from_utf8_slice(lc.raw()?) ?? "[]"
+                    flesh.ui.reply_arrived(mut sess.app.state, std.json.decode<Vec<str>>(raw_l) ?? [])
+                } else { false }
             } else { false }
         } else if kind == "a2ui_delta" {
             if foreign_thread {
@@ -2973,7 +3032,9 @@ pub fn flesh_apply_event(handle: u64, data: [u8]) -> u32 {
                     if flesh.a2ui.store_get_surface(st, "agent-console").is_none() {
                         if flesh.a2ui.store_get_surface(sess.app.state.orch.store, "agent-console") is .Some(chat) { st.surfaces.push(chat) }
                     }
+                    let before = flesh.ui.chat_log(sess.app.state)
                     sess.app.state.orch.store = move st
+                    flesh.ui.chat_log_replaced(mut sess.app.state, before)
                     flesh.ui.embeds_sync_descriptors(mut sess.app.state)
                     true
                 } else { false }
@@ -3000,6 +3061,7 @@ pub fn flesh_apply_event(handle: u64, data: [u8]) -> u32 {
                         let is_act = ts.id == flesh.ui.active_thread_id(sess.app.state)
                         if is_act {
                             sess.app.state.orch.is_running = ts.status == "running"
+                            if ts.status != "running" { sess.app.state.orch.finishing = false }
                         }
                         flesh.ui.threads_upsert(mut sess.app.state, move ts)
                         true
@@ -3029,19 +3091,73 @@ struct QueueView {
     queue: Vec<flesh.agents.QueuedMessage> = []
     queue_paused: bool = false
     is_running: bool = false
+    finishing: bool = false
+    subagents: Option<Vec<flesh.agents.AgentNode>> = .None
+    /// The chat of the same moment: a message leaves the queue and enters the chat in one step
+    logs: Option<Vec<str>> = .None
+    turn_id: u64 = 0
+    waits_for: str = ""
+    active_prompt: str = ""
+    live_stream_text: str = ""
+    live_activities: Vec<flesh.agents.ActivityItem> = []
+    active_phase: str = ""
+    is_thinking: bool = false
 }
 
-/// Updates only the queue and run state, leaving streamed text and activity alone.
+/// Updates the chat, the queue, the run state and the agents. Streamed text and activity stay, unless another turn started:
+/// the page may have newer ones than this.
 @export("flesh_apply_queue")
 pub fn flesh_apply_queue(handle: u64, data: [u8]) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     let ok = try {
         let view = std.json.decode_bytes<QueueView>(data)?
-        if sess.app.state.drag_queue_id == 0u64 { sess.app.state.orch.message_queue = view.queue }
-        flesh.ui.queue_edit_check(mut sess.app.state)
-        sess.app.state.orch.queue_paused = view.queue_paused
-        sess.app.state.orch.is_running = view.is_running
-        true
+        let ran = sess.app.state.orch.is_running
+        // A reply that the page has already and this state has not: a newer state follows
+        if view.logs is .Some(logs) && flesh.ui.reply_is_ahead(sess.app.state, logs, view.is_running && !view.finishing) {
+            false
+        } else {
+            if sess.app.state.drag_queue_id == 0u64 { sess.app.state.orch.message_queue = view.queue.clone() }
+            sess.app.state.orch.queue_paused = view.queue_paused
+            sess.app.state.orch.is_running = view.is_running
+            sess.app.state.orch.waits_for = view.waits_for.clone()
+            sess.app.state.orch.active_prompt = view.active_prompt.clone()
+            if view.subagents is .Some(agents) { sess.app.state.orch.subagents = agents.clone() }
+            let before = flesh.ui.chat_log(sess.app.state)
+            if view.logs is .Some(logs) { flesh.ui.chat_log_set(mut sess.app.state, logs) }
+            if view.turn_id == sess.app.state.orch.turn_id {
+                flesh.ui.chat_log_replaced(mut sess.app.state, before)
+            } else {
+                sess.app.state.orch.turn_id = view.turn_id
+                sess.app.state.orch.finishing = view.finishing
+                sess.app.state.orch.live_stream_text = view.live_stream_text.clone()
+                sess.app.state.orch.live_activities = view.live_activities.clone()
+                sess.app.state.orch.active_phase = view.active_phase.clone()
+                // An extra thread's steps only come as events
+                sess.app.state.orch.is_thinking = view.is_thinking || view.active_phase.is_empty()
+            }
+            flesh.ui.queue_edit_check(mut sess.app.state)
+            flesh.ui.arriving_sync(mut sess.app.state, ran || view.is_running)
+            true
+        }
+    } catch { std.json.Bad { .. } => false }
+    if ok { sess.app.dirty = true }
+    std.hot.box_put(handle, move sess)
+    if ok { 1u32 } else { 0u32 }
+}
+
+@derive(std.Json)
+struct SentAnswer {
+    body: str
+    error: str = ""
+}
+
+/// The daemon answered a request that sent a message. Call before its reply is applied.
+@export("flesh_sent_answered")
+pub fn flesh_sent_answered(handle: u64, data: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let ok = try {
+        let got = std.json.decode_bytes<SentAnswer>(data)?
+        flesh.ui.sent_answered(mut sess.app.state, got.body, got.error)
     } catch { std.json.Bad { .. } => false }
     if ok { sess.app.dirty = true }
     std.hot.box_put(handle, move sess)
@@ -3103,15 +3219,20 @@ pub fn flesh_active_thread_id(handle: u64, mut out: [u8]) -> u32 {
 @derive(std.Json)
 struct PageClock { now: u64, offset_min: i64 }
 
-/// The page's clock, for times shown in the user's own time zone. 1 while something on the page counts down.
+/// The page's clock, for times shown in the user's own time zone. Returns 1 when the displayed time needs refreshing.
 @export("flesh_set_clock")
 pub fn flesh_set_clock(handle: u64, data: [u8]) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     let counting = false
     if (try std.json.decode_bytes<PageClock>(data)).ok() is .Some(c) {
+        // The folded clock shows a local date and time. Only the open list counts down.
+        let previous = sess.app.state.clock_unix
+        let off = c.offset_min * 60i64
+        let date_changed = previous == 0u64 || sess.app.state.clock_offset_min != c.offset_min
+            || (previous.to_i64() + off) / 86400i64 != (c.now.to_i64() + off) / 86400i64
         sess.app.state.clock_unix = c.now
         sess.app.state.clock_offset_min = c.offset_min
-        counting = sess.app.state.orch.schedules.any { x => x.status == "active" }
+        counting = (sess.app.state.show_schedules || date_changed) && sess.app.state.orch.schedules.any({ x => x.status == "active" })
         if counting { sess.app.dirty = true }
     }
     std.hot.box_put(handle, move sess)
@@ -3317,6 +3438,15 @@ pub fn flesh_set_glyph_widths(handle: u64, data: [u8]) -> u32 {
     } catch { std.json.Bad { .. } => 0u32 }
     std.hot.box_put(handle, move sess)
     ok
+}
+
+/// Ink for the small activity canvas. No change to the window or its animation clock.
+@export("flesh_phase_rgb")
+pub fn flesh_phase_rgb(handle: u64, phase: f32) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
+    let c = flesh.ui.phase_color(flesh.ui.theme_from_settings(sess.app.state.orch.settings), phase)
+    std.hot.box_put(handle, move sess)
+    ui.linear_to_srgb_u8(c.r).to_u32() * 65536u32 + ui.linear_to_srgb_u8(c.g).to_u32() * 256u32 + ui.linear_to_srgb_u8(c.b).to_u32()
 }
 
 /// Whether the page animates running marks: not when the user wants less motion. Returns 1 if that changed.

@@ -706,7 +706,7 @@ fn run_io_turn(
         run_acp_streaming(req, base_env, io)
     } else {
         let driver = request_driver(req)
-        let use_stream = driver==.ClaudeCli && (req.session_epoch!=0 || !req.thread_id.is_empty())
+        let use_stream = warm_claude(req)
         if (driver==.ClaudeCli || driver==.AgyCli) && (mcp_enabled(req) || !req.mcp_servers.is_empty()) {
             let path = claude_config(req, base_env)
             if path.is_empty() { return acp_failed_result(req, "Could not create private MCP config") }
@@ -1359,6 +1359,31 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
     }
 }
 
+/// The reply as chat entries, without the workspace changes in it.
+fn reply_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() && !t.starts_with("{") && t != "```a2ui" && t != "```" { out.push(t) }
+    }
+    out
+}
+
+/// Whether the request goes to a Claude process that stays open between turns.
+fn warm_claude(req: AgentRequest) -> bool {
+    request_driver(req) == .ClaudeCli && (req.session_epoch != 0 || !req.thread_id.is_empty())
+}
+
+fn finished_summary(req: AgentRequest, updates: u64) -> str {
+    if warm_claude(req) { return "Claude finished" }
+    "${request_label(req)} (${request_model_label(req)}) finished ($updates A2UI updates)"
+}
+
+/// The part of a result that `hand_over` has not put into the chat yet.
+fn unseen_text(res: AgentRunResult) -> str { res.stdout[res.handed..res.stdout.len()].clone() }
+
+fn unseen_work(res: AgentRunResult) -> str { if res.handed == 0 { res.work.clone() } else { res.rest_work.clone() } }
+
 pub fn apply_agent_result_with_curation(
     mut store: flesh.a2ui.SurfaceStore,
     agent_name: str,
@@ -1367,15 +1392,11 @@ pub fn apply_agent_result_with_curation(
     locked_keys: Vec<str>,
     liked_keys: Vec<str>,
 ) -> u64 {
-    if !res.work.is_empty() { logs.push(res.work.clone()) }
-    logs.push("[$agent_name] ${res.summary}")
-    let out_lines = res.stdout.lines()
-    for i in 0..out_lines.len() {
-        let trimmed = out_lines[i].trim()
-        if !trimmed.is_empty() && !trimmed.starts_with("{") && trimmed != "```a2ui" && trimmed != "```" {
-            logs.push(trimmed)
-        }
-    }
+    let work = unseen_work(res)
+    let reply = reply_lines(unseen_text(res))
+    if !work.is_empty() { logs.push(work.clone()) }
+    if res.handed == 0 || !res.ok || !work.is_empty() || !reply.is_empty() { logs.push("[$agent_name] ${res.summary}") }
+    for line in reply { logs.push(line.clone()) }
     if !res.stderr.trim().is_empty() {
         let err_lines = res.stderr.lines()
         for i in 0..err_lines.len() {

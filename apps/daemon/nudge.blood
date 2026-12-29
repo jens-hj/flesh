@@ -1,0 +1,46 @@
+namespace flesh.daemon
+
+const NUDGE_QUIET_NS: u64 = 30_000_000
+
+/// WebKit's network code keeps the last bytes of a burst until the connection gets more, so the event that
+/// ends a turn waited for the next heartbeat, up to 15 s away. Every event rings `bell`, and `nudge_loop`
+/// answers with a frame that pages ignore.
+layer Nudged(bell: std.sync.Channel<u64>): http.SseHub needs { http.SseHub } {
+    fn is_active() -> bool { http.SseHub.is_active() }
+    fn subscribe(conn: http.ConnId, topic: str) -> bool { http.SseHub.subscribe(conn,topic) }
+    fn unsubscribe(conn: http.ConnId, topic: str) { http.SseHub.unsubscribe(conn,topic) }
+    fn unsubscribe_all(conn: http.ConnId) { http.SseHub.unsubscribe_all(conn) }
+    fn publish(topic: str, frame: http.SseFrame) -> u64 {
+        let sent = http.SseHub.publish(topic,frame)
+        if sent>0 { let _ = bell.try_send(1) }
+        sent
+    }
+    fn push_to(conn: http.ConnId, frame: http.SseFrame) -> bool {
+        let rings = frame.event!="nudge"
+        let sent = http.SseHub.push_to(conn,frame)
+        if sent && rings { let _ = bell.try_send(1) }
+        sent
+    }
+    fn drain_pending() -> Vec<http.SseDelivery> { http.SseHub.drain_pending() }
+    fn subscriber_count(topic: str) -> u64 { http.SseHub.subscriber_count(topic) }
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool { http.SseHub.claim_reactor(id,move wake) }
+    fn release_reactor(id: u64) { http.SseHub.release_reactor(id) }
+}
+
+/// Later events push earlier ones out by themselves, so one nudge follows each burst.
+fn nudge_loop(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>, bell: std.sync.Channel<u64>) needs { http.SseHub } {
+    loop {
+        let open = try { let _ = bell.recv()?
+            true } catch { std.sync.ChannelClosed { .. } => false }
+        if !open { return }
+        loop {
+            match bell.recv_timeout(NUDGE_QUIET_NS) {
+                .Ok(_) => {}
+                .Err(.Timeout) => break
+                .Err(.Closed) => return
+            }
+        }
+        let clients = std.sync.Shared.with_mutex(cursor,{ h => h.clients.clone() })
+        for sub in clients { let _ = http.SseHub.push_to(sub.conn,http.SseFrame { event: "nudge" }) }
+    }
+}

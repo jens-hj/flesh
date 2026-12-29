@@ -36,10 +36,10 @@ export function unpackColor(packed, ansi, fallback) {
   return `#${level.map(c => c.toString(16).padStart(2, '0')).join('')}`
 }
 
-export function gridSize(width, height, cell) {
+export function gridSize(width, height, cell, pad = PAD) {
   return {
-    rows: Math.max(2, Math.min(500, Math.floor((height - PAD * 2) / cell.h))),
-    cols: Math.max(8, Math.min(1000, Math.floor((width - PAD * 2) / cell.w))),
+    rows: Math.max(2, Math.min(500, Math.floor((height - pad * 2) / cell.h))),
+    cols: Math.max(8, Math.min(1000, Math.floor((width - pad * 2) / cell.w))),
   }
 }
 
@@ -111,7 +111,7 @@ export function keyRequest(e) {
 export function mount(root, ctx) {
   const screen = createScreen()
   let d = ctx.descriptor, id = '', conn = null, dead = false, visible = true, focused = false
-  let size = { w: ctx.width, h: ctx.height }, grid = null, cell = { w: 8, h: 18, base: 13 }, colours = null
+  let size = { w: ctx.width, h: ctx.height }, grid = null, cell = { w: 8, h: 18, base: 13 }, pad = PAD, line = 1, colours = null
   let raf = 0, blinkOn = true, blinkTimer = null, resizeTimer = null, scrollAcc = 0, sticky = false, sel = null
 
   const canvas = h('canvas', { class: 'fx-canvas', 'aria-hidden': 'true' })
@@ -185,18 +185,20 @@ export function mount(root, ctx) {
       font: read('--flesh-font-mono', 'monospace'),
     }
   }
-  const fontFor = attrs => `${attrs & ATTR.italic ? 'italic ' : ''}${attrs & ATTR.bold ? 600 : 400} ${FONT_PX}px ${colours.font}`
+  const fontFor = attrs => `${attrs & ATTR.italic ? 'italic ' : ''}${attrs & ATTR.bold ? 600 : 400} ${FONT_PX * ctx.uiScale}px ${colours.font}`
   function measure() {
+    pad = Math.round(PAD * ctx.uiScale)
+    line = Math.max(1, Math.round(ctx.uiScale))
     g.font = fontFor(0)
     const w = g.measureText('MMMMMMMMMM').width / 10
-    cell = { w: w > 0 ? w : 8, h: Math.round(FONT_PX * LINE), base: Math.round(FONT_PX * LINE * 0.74) }
+    cell = { w: w > 0 ? w : 8, h: Math.round(FONT_PX * LINE * ctx.uiScale), base: Math.round(FONT_PX * LINE * 0.74 * ctx.uiScale) }
   }
   function layout() {
     theme()
     measure()
-    const barOn = size.w < KEYBAR_BELOW && !readOnly()
+    const barOn = size.w / ctx.uiScale < KEYBAR_BELOW && !readOnly()
     bar.classList.toggle('is-on', barOn)
-    const vh = size.h - (barOn ? KEYBAR_H : 0)
+    const vh = size.h - (barOn ? KEYBAR_H * ctx.uiScale : 0)
     const dpr = globalThis.devicePixelRatio || 1
     canvas.width = Math.max(1, Math.round(size.w * dpr))
     canvas.height = Math.max(1, Math.round(vh * dpr))
@@ -207,7 +209,7 @@ export function mount(root, ctx) {
     g.fillRect(0, 0, size.w, vh)
     screen.touchAll()
     schedule()
-    const next = gridSize(size.w, vh, cell)
+    const next = gridSize(size.w, vh, cell, pad)
     if (grid && next.rows === grid.rows && next.cols === grid.cols) return
     grid = next
     clearTimeout(resizeTimer)
@@ -218,9 +220,9 @@ export function mount(root, ctx) {
     const { rows, cols } = grid
     api(at('resize'), { rows, cols, xpixel: Math.round(cols * cell.w), ypixel: rows * cell.h }).catch(() => {})
   }
-  const edge = c => Math.round(PAD + c * cell.w)
+  const edge = c => Math.round(pad + c * cell.w)
   function paintRow(i) {
-    const y = PAD + i * cell.h, row = screen.lines[i] ?? {}
+    const y = pad + i * cell.h, row = screen.lines[i] ?? {}
     g.fillStyle = colours.bg
     g.fillRect(0, y, size.w, cell.h)
     for (const [a, b, packed] of row.bg ?? []) { g.fillStyle = unpackColor(packed, colours.ansi, colours.bg); g.fillRect(edge(a), y, edge(b) - edge(a), cell.h) }
@@ -233,21 +235,21 @@ export function mount(root, ctx) {
       g.font = fontFor(attrs)
       if (pinned) {
         const list = graphemes(text), step = (b - a) / (list.length || 1)
-        list.forEach((ch, k) => g.fillText(ch, PAD + (a + k * step) * cell.w, y + cell.base))
-      } else g.fillText(text, PAD + a * cell.w, y + cell.base)
+        list.forEach((ch, k) => g.fillText(ch, pad + (a + k * step) * cell.w, y + cell.base))
+      } else g.fillText(text, pad + a * cell.w, y + cell.base)
       const kind = Number(ul) || (attrs & ATTR.undercurl ? 3 : attrs & ATTR.underline ? 1 : 0)
-      const x0 = edge(a), w = edge(b) - x0, low = y + cell.h - 2
+      const x0 = edge(a), w = edge(b) - x0, low = y + cell.h - 2 * line
       if (kind === 3) {
         g.strokeStyle = fg
-        g.lineWidth = 1
+        g.lineWidth = line
         g.beginPath()
         g.moveTo(x0, low)
-        for (let x = x0, up = true; x < x0 + w; x += 2, up = !up) g.lineTo(x + 2, up ? low - 2 : low)
+        for (let x = x0, up = true; x < x0 + w; x += 2 * line, up = !up) g.lineTo(x + 2 * line, up ? low - 2 * line : low)
         g.stroke()
-      } else if (kind >= 4) for (let x = x0, on = kind === 4 ? 1 : 4; x < x0 + w; x += on * 2) g.fillRect(x, low, on, 1)
-      else if (kind) { g.fillRect(x0, low, w, 1); if (kind === 2) g.fillRect(x0, low - 2, w, 1) }
-      if (attrs & ATTR.strike) g.fillRect(x0, y + Math.round(cell.h / 2), w, 1)
-      if (attrs & ATTR.overline) g.fillRect(x0, y, w, 1)
+      } else if (kind >= 4) for (let x = x0, on = (kind === 4 ? 1 : 4) * line; x < x0 + w; x += on * 2) g.fillRect(x, low, on, line)
+      else if (kind) { g.fillRect(x0, low, w, line); if (kind === 2) g.fillRect(x0, low - 2 * line, w, line) }
+      if (attrs & ATTR.strike) g.fillRect(x0, y + Math.round(cell.h / 2), w, line)
+      if (attrs & ATTR.overline) g.fillRect(x0, y, w, line)
       g.globalAlpha = 1
     }
     const span = selectedCols(i)
@@ -258,14 +260,14 @@ export function mount(root, ctx) {
     const { c, shape, blink } = screen.cursor
     const x = edge(c), w = Math.max(2, edge(c + 1) - x), kind = String(shape).toLowerCase()
     g.fillStyle = g.strokeStyle = colours.cursor
-    if (!focused) { g.lineWidth = 1; g.strokeRect(x + 0.5, y + 0.5, w - 1, cell.h - 1); return }
+    if (!focused) { g.lineWidth = line; g.strokeRect(x + line / 2, y + line / 2, w - line, cell.h - line); return }
     if (blink && !blinkOn) return
-    if (kind === '1' || kind === 'underline') g.fillRect(x, y + cell.h - 2, w, 2)
-    else if (kind === '2' || kind === 'bar') g.fillRect(x, y, 2, cell.h)
+    if (kind === '1' || kind === 'underline') g.fillRect(x, y + cell.h - 2 * line, w, 2 * line)
+    else if (kind === '2' || kind === 'bar') g.fillRect(x, y, 2 * line, cell.h)
     else {
       g.fillRect(x, y, w, cell.h)
       const ch = screen.text(screen.cursor.r)[c]
-      if (ch?.trim()) { g.fillStyle = colours.bg; g.font = fontFor(0); g.fillText(ch, PAD + c * cell.w, y + cell.base) }
+      if (ch?.trim()) { g.fillStyle = colours.bg; g.font = fontFor(0); g.fillText(ch, pad + c * cell.w, y + cell.base) }
     }
   }
   function schedule() {
@@ -273,7 +275,7 @@ export function mount(root, ctx) {
       raf = 0
       for (const i of screen.take()) paintRow(i)
       // The IME candidate window anchors to the textarea, so it follows the cursor cell.
-      input.style.setProperty('transform', `translate(${edge(screen.cursor.c)}px, ${PAD + screen.cursor.r * cell.h}px)`)
+      input.style.setProperty('transform', `translate(${edge(screen.cursor.c)}px, ${pad + screen.cursor.r * cell.h}px)`)
     })
   }
   function blink() {
@@ -318,8 +320,8 @@ export function mount(root, ctx) {
     const box = canvas.getBoundingClientRect()
     const scale = box.width / size.w || 1
     return [
-      Math.max(0, Math.min(screen.rows - 1, Math.floor(((e.clientY - box.top) / scale - PAD) / cell.h))),
-      Math.max(0, Math.min(screen.cols, Math.round(((e.clientX - box.left) / scale - PAD) / cell.w))),
+      Math.max(0, Math.min(screen.rows - 1, Math.floor(((e.clientY - box.top) / scale - pad) / cell.h))),
+      Math.max(0, Math.min(screen.cols, Math.round(((e.clientX - box.left) / scale - pad) / cell.w))),
     ]
   }
   let anchor = null

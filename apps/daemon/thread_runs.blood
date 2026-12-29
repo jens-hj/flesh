@@ -27,12 +27,15 @@ fn queue_thread(c: DbCommand, now: i64) -> DbReply needs { sql.Db, std.sys.Rando
     let mode = if steer { "steer" } else { "queue" }
     let number = sql.scalar<i64>("SELECT coalesce(max(rowid),0)+1 FROM queue_items",[])?
     let msg = flesh.agents.QueuedMessage {
-        project_id: t.project_id.clone(), id: number.to_u64(), prompt: req.prompt, permission_ceiling: t.permission_ceiling,
+        project_id: t.project_id.clone(), id: number.to_u64(), prompt: flesh.agents.text_or_default(req.prompt.trim(),req.citations), permission_ceiling: t.permission_ceiling,
         agent: if req.agent.is_empty() { t.harness } else { req.agent },
         model: if req.model.is_empty() { t.model } else { req.model }, mode: mode.clone(), typed_by: arg(c.args,"typed_by"),
         attachments: req.attachments, citations: req.citations
     }
-    let pos = if steer { sql"SELECT coalesce(min(position),0)-1 FROM queue_items WHERE thread_id=$id".scalar<i64>()? }
+    // Behind the steering messages that are on their way already, in front of everything that waits
+    let first = sql"SELECT coalesce((SELECT min(position) FROM queue_items WHERE thread_id=$id AND mode<>'steer'),(SELECT max(position)+1 FROM queue_items WHERE thread_id=$id),0)".scalar<i64>()?
+    if steer { let _ = sql"UPDATE queue_items SET position=position-1 WHERE thread_id=$id AND position<$first".exec()? }
+    let pos = if steer { first-1 }
         else { sql"SELECT coalesce(max(position),0)+1 FROM queue_items WHERE thread_id=$id".scalar<i64>()? }
     let _ = flesh.store.QueueItem.insert(flesh.store.QueueItem { id: qid, thread_id: id.clone(), message_json: std.json.encode(msg), mode, position: pos, created_at: now })?
     let _ = sql"UPDATE threads SET status=CASE WHEN status='running' THEN status ELSE 'queued' END,last_activity_at=$now,settled_at=NULL WHERE id=$id".exec()?
@@ -46,6 +49,29 @@ fn claim_thread(now: i64) -> DbReply needs { sql.Db, std.sys.Random } fails { sq
     let key = "rollback/${checkout_path(t)?}"
     if sql"SELECT value FROM kv WHERE key=$key".scalar_opt<str>()?.is_some() { return DbReply {} }
     let m = std.json.decode<flesh.agents.QueuedMessage>(item.message_json) ?? fail sql.Error.Decode
+    // Several quick steering messages start one turn together
+    let parts: Vec<flesh.agents.QueuedMessage> = [m.clone()]
+    if m.mode=="steer" {
+        for next in flesh.store.queue(t.id)? {
+            if next.id==item.id || next.state!="queued" { continue }
+            let b = std.json.decode<flesh.agents.QueuedMessage>(next.message_json) ?? break
+            if !flesh.agents.steers_join(m,b) { break }
+            m = flesh.agents.join_steers(m,b)
+            parts.push(move b)
+            let _ = sql"DELETE FROM queue_items WHERE id=${next.id}".exec()?
+        }
+        let joined = std.json.encode(m)
+        let _ = sql"UPDATE queue_items SET message_json=$joined WHERE id=${item.id}".exec()?
+        // What could not join waits
+        for next in flesh.store.queue(t.id)? {
+            if next.id==item.id || next.state!="queued" { continue }
+            if next.mode!="steer" { break }
+            let b = std.json.decode<flesh.agents.QueuedMessage>(next.message_json) ?? break
+            b.mode = "queue"
+            let held = std.json.encode(b)
+            let _ = sql"UPDATE queue_items SET mode='queue',message_json=$held WHERE id=${next.id}".exec()?
+        }
+    }
     let work = ThreadJob { t: t.clone(), job: m.clone() }
     for h in flesh.store.sessions(t.id)? {
         work.sessions.push(flesh.agents.HarnessSession { project_id: t.project_id.clone(), harness: h.harness.clone(), session_id: h.session_id.clone(), synced_turn_count: h.synced_turn_count.to_u64() })
@@ -58,7 +84,10 @@ fn claim_thread(now: i64) -> DbReply needs { sql.Db, std.sys.Random } fails { sq
     let _ = sql"UPDATE queue_items SET state='claimed' WHERE id=${item.id}".exec()?
     let _ = sql"UPDATE threads SET status='running' WHERE id=${t.id}".exec()?
     let _ = flesh.store.Run.insert(flesh.store.Run { id: run.clone(), thread_id: t.id.clone(), turn_id: run.clone(), queue_item_id: .Some(item.id.clone()), started_at: now, permission_mode: t.permission_ceiling.clone(), harness: m.agent.clone(), model: m.model.clone() })?
-    let _ = flesh.store.Message.insert(flesh.store.Message { id: "$run/user", thread_id: t.id.clone(), run_id: .Some(run.clone()), role: "user", meta_json: if m.private_delivery { "{}" } else { std.json.encode(m.attachments) }, text: if m.private_delivery { m.prompt.clone() } else { flesh.agents.message_with_quotes(m.prompt,m.citations) }, agent: m.agent, model: m.model, created_at: now })?
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        let _ = flesh.store.Message.insert(flesh.store.Message { id: if i==0 { "$run/user" } else { "$run/user/${i+1}" }, thread_id: t.id.clone(), run_id: .Some(run.clone()), role: "user", meta_json: if p.private_delivery { "{}" } else { std.json.encode(p.attachments) }, text: if p.private_delivery { p.prompt.clone() } else { flesh.agents.message_with_quotes(p.prompt,p.citations) }, agent: p.agent, model: p.model, created_at: now })?
+    }
     DbReply { claimed: if m.private_delivery { item.id } else { "" }, thread: t.id, event: "thread_update", run, work: .Some(move work) }
 }
 

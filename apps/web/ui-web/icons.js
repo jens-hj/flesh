@@ -39,10 +39,11 @@ export const ICONS = Object.freeze({
 export function icon(kind, size = 14) {
   const svg = document.createElementNS(SVG_NS, 'svg')
   for (const [k, v] of Object.entries({
-    viewBox: '0 0 14 14', width: size, height: size, fill: 'none', stroke: 'currentColor',
+    viewBox: '0 0 14 14', fill: 'none', stroke: 'currentColor',
     'stroke-width': size <= 12 ? 1.25 : 1.35, 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
     'aria-hidden': 'true', class: 'flesh-ico',
   })) svg.setAttribute(k, String(v))
+  for (const k of ['width', 'height']) svg.style.setProperty(k, `calc(${size}px * var(--ui-scale, 1))`)
   const path = document.createElementNS(SVG_NS, 'path')
   path.setAttribute('d', ICONS[kind] ?? ICONS.file)
   svg.appendChild(path)

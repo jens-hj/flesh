@@ -587,6 +587,10 @@ pub fn apply_single_setting_field(
             dst.no_gore = src.no_gore
             true
         }
+        "show_event_logs" => {
+            dst.show_event_logs = src.show_event_logs
+            true
+        }
         _ => false
     }
 }
@@ -834,7 +838,8 @@ pub fn run_one_subagent_job(
 fn run_finish(res: flesh.agents.AgentRunResult) -> flesh.store.RunFinish {
     flesh.store.RunFinish {
         status: if res.interrupted { "canceled" } else if res.ok { "ok" } else { "failed" },
-        final_text: if res.stdout.is_empty() { res.summary.clone() } else { res.stdout.clone() },
+        // "Interrupted for steering" is not an answer
+        final_text: if res.stdout.is_empty() && !res.interrupted { res.summary.clone() } else { res.stdout.clone() },
         activities_json: if res.work.is_empty() { "[]" } else { res.work.clone() },
         error: if res.ok { "" } else { res.summary.clone() }, ended_at: 0
     }
@@ -1005,7 +1010,10 @@ fn serve() -> u8 needs { pty.PtySys, std.os.Libc, std.tasks.Tasks, std.sys.Signa
         defer std.sync.Shared.release_mutex(move cursor)
         let shared = std.sync.Shared.new_mutex(flesh.agents.Orchestrator { projects: [] })
         defer std.sync.Shared.release_mutex(move shared)
-        scope {
+        let bell = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move bell)
+        provide { Nudged(bell) } { scope {
+            let nudging = fork { nudge_loop(cursor,bell) }
             let owner = fork {
                 try {
                     serve_store(home_dir,export_dir,shared,inbox,ready,cursor)?
@@ -1033,8 +1041,11 @@ fn serve() -> u8 needs { pty.PtySys, std.os.Libc, std.tasks.Tasks, std.sys.Signa
                 }
             }
             std.sync.Channel.close(inbox)
-            if owner.join_ok() { status } else { 1u8 }
-        }
+            let stored = owner.join_ok()
+            std.sync.Channel.close(bell)
+            nudging.join_ok()
+            if stored { status } else { 1u8 }
+        } }
     }
 }
 

@@ -38,6 +38,8 @@ pub struct StreamParserState {
     pub block_id: str = ""
     pub block_start: u64 = 0
     pub thinking_id: str = ""
+    /// The harness said its last message is complete. The run itself can still go on, with a Stop hook for example.
+    pub reply_done: bool = false
 }
 
 /// Parser for the harness `req` actually launches.
@@ -342,6 +344,7 @@ priv fn upsert_activity(
         p.active_tool_idx -= 1
     }
     let idx = p.activities.len()
+    p.reply_done = false
     // Every frame carries the whole list, so only recent steps keep their output
     if idx >= MAX_DETAILED_ACTIVITIES { p.activities[idx - MAX_DETAILED_ACTIVITIES].detail = "" }
     p.activities.push(ActivityItem {
@@ -394,10 +397,20 @@ fn finish_running_thinking(mut p: StreamParserState) {
     }
 }
 
+/// Call when the harness says the turn ends with the text so far.
+fn mark_reply_done(mut p: StreamParserState) {
+    if p.stream_text.trim().is_empty() || !p.run_error.is_empty() { return }
+    if p.activities.any({ a => a.kind != "thinking" && a.status == "running" }) { return }
+    finish_running_thinking(mut p)
+    p.reply_done = true
+    p.dirty = true
+}
+
 fn append_stream_text(mut p: StreamParserState, chunk: str) {
     if chunk.is_empty() {
         return
     }
+    p.reply_done = false
     finish_running_thinking(mut p)
     p.active_phase = "Responding"
     if p.stream_text.len() < 128u64 * 1024u64 {
@@ -459,8 +472,20 @@ fn extract_tool_result_text(v: flesh.a2ui.JsonVal) -> str {
     }
 }
 
-fn handle_claude_stream_event(mut p: StreamParserState, ev: flesh.a2ui.JsonVal) {
+fn handle_claude_stream_event(mut p: StreamParserState, ev: flesh.a2ui.JsonVal, nested: bool) {
     let etype = jv_obj_str(ev, "type")
+    if etype == "message_start" && !nested && p.reply_done {
+        p.reply_done = false
+        p.is_thinking = true
+        p.active_phase = "Thinking"
+        p.dirty = true
+        return
+    }
+    if etype == "message_delta" && !nested {
+        let stop = jv_obj_str(jv_obj_get(ev, "delta") ?? flesh.a2ui.JsonVal.Null, "stop_reason")
+        if stop == "end_turn" || stop == "stop_sequence" { mark_reply_done(mut p) }
+        return
+    }
     if etype == "content_block_start" {
         if jv_obj_get(ev, "content_block") is .Some(cb) {
             let ctype = jv_obj_str(cb, "type")
@@ -772,6 +797,8 @@ fn handle_agy_event(mut p: StreamParserState, ev_name: str, obj: flesh.a2ui.Json
             let err_s = jv_obj_str(res_obj, "error")
             if !err_s.is_empty() {
                 let _ = upsert_activity(mut p, ActivityItem { id: "err-final", kind: "error", title: truncate_str_safe(err_s, 96u64), detail: err_s, status: "error" })
+            } else {
+                mark_reply_done(mut p)
             }
         }
         p.dirty = true
@@ -853,7 +880,10 @@ fn handle_pi_event(mut p: StreamParserState, ev: flesh.a2ui.JsonVal) {
             let out = extract_tool_result_text(jv_obj_get(result, "content") ?? result)
             mark_tool_done(mut p, jv_obj_str(ev, "toolCallId"), out, jv_obj_bool(ev, "isError"))
         }
-        "agent_end" => finish_all_activities(mut p)
+        "agent_end" => {
+            finish_all_activities(mut p)
+            mark_reply_done(mut p)
+        }
         _ => {}
     }
 }
@@ -1097,7 +1127,7 @@ pub fn stream_parser_feed_line(mut p: StreamParserState, raw_line: str) {
     let ev_type = jv_obj_str(parsed, "type")
     if ev_type == "stream_event" {
         if jv_obj_get(parsed, "event") is .Some(inner) {
-            handle_claude_stream_event(mut p, inner)
+            handle_claude_stream_event(mut p, inner, !jv_obj_str(parsed, "parent_tool_use_id").is_empty())
         }
         return
     }
@@ -1222,6 +1252,7 @@ pub fn stream_parser_feed_line(mut p: StreamParserState, raw_line: str) {
             p.usage_delta.thinking_tokens = jv_obj_u64(u, "reasoning_output_tokens")
             p.has_usage_delta = true
         }
+        mark_reply_done(mut p)
         p.dirty = true
         return
     }

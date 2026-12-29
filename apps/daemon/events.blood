@@ -75,18 +75,19 @@ fn thread_log(id: str,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchest
     let rows = sql"SELECT * FROM (SELECT rowid AS pos,* FROM messages WHERE thread_id=$id ORDER BY rowid DESC LIMIT 100) ORDER BY pos".query_as<flesh.store.Message>()?
     let out: Vec<str> = []
     for m in rows {
+        let steps = if m.run_id is .Some(run) { sql"SELECT activities_json FROM runs WHERE id=$run AND ended_at IS NOT NULL OR id=$run AND final_text<>''".scalar_opt<str>()? ?? "" } else { "" }
         if m.role=="user" {
             let label = std.sync.Shared.with_mutex(state,{ o => flesh.agents.turn_label(o,m.agent,m.model) })
-            out.push("> [$label] ${m.text}")
+            let files = std.json.decode<Vec<flesh.agents.AttachmentRef>>(m.meta_json) ?? []
+            out.push("> [$label] ${m.text}${flesh.agents.attachment_note(files)}")
+            // A turn that was cut short may have no reply to stand above
+            if steps.starts_with("[work] ") && !rows.any({ r => r.role!="user" && r.run_id==m.run_id }) { out.push(steps) }
             continue
         }
-        if m.run_id is .Some(run) {
-            let steps = sql"SELECT activities_json FROM runs WHERE id=$run".scalar_opt<str>()? ?? ""
-            if steps.starts_with("[work] ") { out.push(steps) }
-        }
+        if steps.starts_with("[work] ") { out.push(steps) }
         if !m.text.trim().is_empty() { out.push(m.text.clone()) }
     }
-    if sql"SELECT error FROM runs WHERE thread_id=$id ORDER BY rowid DESC LIMIT 1".scalar_opt<str>()? is .Some(error) && !error.is_empty() { out.push("[FLESH] $error") }
+    if sql"SELECT error FROM runs WHERE thread_id=$id ORDER BY rowid DESC LIMIT 1".scalar_opt<str>()? is .Some(error) && !error.is_empty() { out.push("[FLESH] ${if error.ends_with("interrupted for steering") { "Stopped" } else { error }}") }
     out
 }
 
@@ -131,8 +132,15 @@ fn bootstrap(c: DbCommand, state: std.sync.Shared<std.sync.Mutex<flesh.agents.Or
             snap.active_agent = t.harness
             snap.active_model = t.model
             snap.live_stream_text = ""
+            snap.finishing = snap.is_running && (sql"SELECT final_text<>'' FROM runs WHERE thread_id=$id AND status='running' ORDER BY rowid DESC LIMIT 1".scalar_opt<bool>()? ?? false)
             snap.active_prompt = ""
             snap.live_activities = []
+            snap.turn_id = sql"SELECT coalesce(max(rowid),0) FROM runs WHERE thread_id=$id".scalar<i64>()?.to_u64()
+            // Only the main chats share one worker and one pause
+            if !id.starts_with("main/") {
+                snap.waits_for = ""
+                snap.queue_paused = false
+            }
             snap.queue = []
             for item in flesh.store.queue(id)? {
                 if item.state=="queued" {
@@ -224,13 +232,24 @@ layer RunEvents(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>): flesh.age
                 delta.event = "activity_patch"
                 delta.data = "{\"pid\":$pid}"
             }
-            .Frame { text, activities, phase, thinking, final_frame } => {
+            .Frame { text, activities, phase, thinking, final_frame, settled } => {
                 if final_frame { std.sync.Shared.with_mutex(cursor,{ mut h => let _ = h.pids.remove(req.run_id) }) }
                 delta.event = "stream_delta"
-                delta.data = "{\"text\":${std.json.encode(text)},\"replace\":true,\"phase\":${std.json.encode(phase)},\"thinking\":$thinking}"
+                delta.data = "{\"text\":${std.json.encode(text)},\"replace\":true,\"phase\":${std.json.encode(phase)},\"thinking\":$thinking,\"finishing\":$settled}"
                 publish_delta(epoch,delta,db_now(),true)
                 delta.event = "activity_patch"
                 delta.data = "{\"activities\":${std.json.encode(activities)}}"
+            }
+            .HandedOver { text, work, logs } => {
+                // The page shows it from this event. Saving it comes second, since a busy disk can take seconds.
+                if !logs.is_empty() {
+                    delta.event = "reply"
+                    delta.data = "{\"logs\":${std.json.encode(logs)}}"
+                    publish_delta(epoch,delta,db_now(),true)
+                }
+                let finish = flesh.store.RunFinish { status: "running", final_text: text.clone(), activities_json: work.clone(), ended_at: 0 }
+                let _ = Store.call(DbCommand { op: "reply", event: if logs.is_empty() { "thread_update" } else { "a2ui_delta" }, thread: req.thread_id.clone(), run: req.run_id.clone(), finish: .Some(finish) })
+                return
             }
             .Ask(_) | .Withdraw(_) => {
                 let _ = Store.call(DbCommand { op: "sync", event: "prompt_event", thread: req.thread_id.clone(), run: req.run_id.clone() })

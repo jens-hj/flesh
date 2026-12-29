@@ -49,6 +49,8 @@ export async function openPage(wasm, width, height) {
       for (let k = 0; k < 40; k++) { e.flesh_tick_fx(handle, 40); now += 40 }
       return ui.step(now += 16, EV.resize, 0, width * 16, height * 16)
     },
+    /** Lets `ms` pass and draws one frame. `draw` waits until everything has settled. */
+    frame(ms = 16) { e.flesh_tick_fx(handle, ms); return ui.step(now += ms, EV.resize, 0, width * 16, height * 16) },
     /** Presses `left` px to the left of the first control with this text; icons and rows carry no text themselves. */
     press(name, left = 0) {
       const c = control(page.draw(), name)
@@ -69,6 +71,7 @@ export async function openPage(wasm, width, height) {
     /** One event in window points, and the frame it leads to. */
     event: (kind, mods, ...at) => ui.step(now += 16, kind, mods, ...at.map(v => Math.round(v * 16))),
     exports: e,
+    handle,
     /** Reads what an export writes into a buffer. */
     read(name) {
       const cap = 65536, ptr = e.blood_alloc(cap, 16) >>> 0, n = e[name](handle, ptr, cap) >>> 0

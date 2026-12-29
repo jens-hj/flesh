@@ -1,7 +1,84 @@
 namespace flesh.agents
 
-fn publish_cli_stream(mut o: Orchestrator, agent_id: str, parser: StreamParserState, text: str, final_frame: bool) {
+/// The part of a turn that the chat already shows as a finished reply.
+struct HandedOver {
+    text: str = ""
+    steps: Set<str> = Set.new()
+    at: u64 = 0
+}
+
+/// Where the text after `shown` starts.
+fn shown_len(text: str, shown: str) -> u64 {
+    if text.starts_with(shown) { return shown.len() }
+    let n: u64 = 0
+    while n < text.len() && n < shown.len() && text.byte(n) == shown.byte(n) { n += 1 }
+    text.floor_char_boundary(n)
+}
+
+fn unseen_steps(all: Vec<ActivityItem>, done: HandedOver) -> Vec<ActivityItem> {
+    all.filter { a => !done.steps.contains(a.id) }
+}
+
+fn is_main_run(req: AgentRequest, agent_id: str) -> bool {
+    agent_id.is_empty() && (req.thread_id.is_empty() || req.thread_id.starts_with("main/"))
+}
+
+/// Moves what is new in `text` from the live card into the chat. The run goes on until its harness reports the result.
+fn hand_over(req: AgentRequest, orch: std.sync.Shared<std.sync.Mutex<Orchestrator>>, agent_id: str, project: str,
+    mut done: HandedOver, text: str, activities: Vec<ActivityItem>, started: u64, finished: str,
+) needs { std.sys.Clock, std.sys.Fs, RunObserver } {
+    let fresh = text[shown_len(text, done.text)..text.len()].trim()
+    if fresh.is_empty() { return }
+    let now = std.sys.Clock.now()
+    let work = work_line(unseen_steps(activities, done), now - (if done.at == 0 { started } else { done.at }))
+    let summary = if finished.is_empty() { finished_summary(req, flesh.a2ui.extract_a2ui_lines(fresh).len()) } else { finished.clone() }
+    let logs: Vec<str> = []
+    if !work.is_empty() { logs.push(work) }
+    if is_main_run(req, agent_id) {
+        let vessel = std.sync.Shared.with_mutex(orch, { o => provider_label(provider_or_placeholder(o, if req.provider_id.is_empty() { agent_slug(req.kind) } else { req.provider_id.clone() })) })
+        logs.push("[$vessel] $summary")
+        for line in reply_lines(fresh) { logs.push(line.clone()) }
+        std.sync.Shared.with_mutex(orch, { mut o => show_reply(mut o, project, logs, summary) })
+    } else if agent_id.is_empty() {
+        logs.push(fresh)
+    } else {
+        for line in reply_lines(fresh) { logs.push(line.clone()) }
+        std.sync.Shared.with_mutex(orch, { mut o => show_agent_reply(mut o, agent_id, logs) })
+        logs = []
+    }
+    for a in activities { let _ = done.steps.insert(a.id.clone()) }
+    done.text = text.clone()
+    done.at = now
+    RunObserver.event(req, .HandedOver { text: text.clone(), work: work_line(activities, now - started), logs })
+}
+
+fn show_reply(mut o: Orchestrator, project: str, logs: Vec<str>, summary: str) needs { std.sys.Fs } {
+    let .Some(idx) = project_index(o, project) else { return }
+    let prev = enter_project(mut o, idx)
+    for line in logs { o.logs.push(line.clone()) }
+    sync_console_logs(mut o, summary)
+    leave_project(mut o, move prev)
+    o.live_stream_text = ""
+    o.live_activities = []
+    o.is_thinking = false
+    o.active_phase = ""
+    o.finishing = true
+    o.store.revision += 1u64
+}
+
+fn show_agent_reply(mut o: Orchestrator, agent_id: str, logs: Vec<str>) {
+    let .Some(i) = find_agent_idx(o.subagents, agent_id) else { return }
+    if o.subagents[i].status != "running" { return }
+    push_agent_lines(mut o.subagents[i].logs, logs)
+    finish_subagent_activity(mut o.subagents[i])
+    o.subagents[i].live_activities = []
+    o.subagents[i].finishing = true
+    o.store.revision += 1u64
+}
+
+fn publish_cli_stream(mut o: Orchestrator, agent_id: str, parser: StreamParserState, text: str, final_frame: bool, settled: bool) {
     if agent_id.is_empty() {
+        o.finishing = settled
         o.live_activities = parser.activities.clone()
         if !final_frame || !text.is_empty() {
             o.live_stream_text = text.clone()
@@ -13,6 +90,7 @@ fn publish_cli_stream(mut o: Orchestrator, agent_id: str, parser: StreamParserSt
     } else {
         for idx in 0..o.subagents.len() {
             if o.subagents[idx].id == agent_id && o.subagents[idx].status == "running" {
+                o.subagents[idx].finishing = settled
                 o.subagents[idx].live_activities = parser.activities.clone()
                 o.subagents[idx].live_stream_text = text.clone()
                 o.subagents[idx].is_thinking = !final_frame && parser.is_thinking
@@ -64,9 +142,14 @@ fn emit_frame(req: AgentRequest,io: RunIo, p: StreamParserState, text: str, fina
         a.detail = redact_run(req,a.detail)
         a.id = redact_run(req,a.id)
     }
+    if p.reply_done && !final_frame {
+        // Unlike a frame this must arrive: nothing repeats it
+        let _ = io.sink.send(.Reply { text: redact_run(req,text), activities })
+        return
+    }
     let msg = RunMsg.Frame {
         text: redact_run(req,text), activities, phase: redact_run(req,p.active_phase),
-        thinking: p.is_thinking, final_frame
+        thinking: p.is_thinking, final_frame, settled: false
     }
     if final_frame {
         let _ = io.sink.send(move msg)
@@ -102,6 +185,7 @@ fn run_streaming_turn(
         let last: u64 = 0
         let started = std.sys.Clock.now()
         let steps: Vec<ActivityItem> = []
+        let done = HandedOver {}
         loop {
             if !io.cancelled() && (superseded() || RunObserver.cancelled(req)) {
                 // The durable queue owns the replacement prompt until the interrupted run
@@ -124,20 +208,32 @@ fn run_streaming_turn(
                 std.sync.RecvTimeoutError.Timeout => continue
                 std.sync.RecvTimeoutError.Closed => break
             }
-            if msg is .Frame { final_frame, activities, .. } {
+            if msg is .Reply { text, activities } {
+                steps = activities.clone()
+                hand_over(req, orch, agent_id, project, mut done, text, activities, started, "")
+                continue
+            }
+            if msg is .Frame { text, activities, phase, thinking, final_frame, .. } {
                 if !activities.is_empty() { steps = activities.clone() }
                 let now = std.sys.Clock.now()
                 if !final_frame && now - last < 33_000_000 { continue }
                 last = now
+                if !done.text.is_empty() {
+                    // Only what came after the reply is still live
+                    let rest = text[shown_len(text, done.text)..text.len()].trim()
+                    let fresh = unseen_steps(activities, done)
+                    let settled = rest.is_empty() && fresh.is_empty() && !thinking
+                    msg = .Frame { text: rest, activities: fresh, phase: if settled { "" } else { phase.clone() }, thinking, final_frame, settled }
+                }
             }
             match msg {
-                .Frame { text, activities, phase, thinking, final_frame } => {
+                .Frame { text, activities, phase, thinking, final_frame, settled } => {
                     let p = stream_parser_new(req.kind)
                     p.activities = move activities
                     p.is_thinking = thinking
                     p.active_phase = move phase
-                    if req.thread_id.is_empty() || req.thread_id.starts_with("main/") || !agent_id.is_empty() {
-                        std.sync.Shared.with_mutex(orch, { mut o => publish_cli_stream(mut o, agent_id, p, text, final_frame) })
+                    if is_main_run(req, agent_id) || !agent_id.is_empty() {
+                        std.sync.Shared.with_mutex(orch, { mut o => publish_cli_stream(mut o, agent_id, p, text, final_frame, settled) })
                     }
                 }
                 .Usage(delta) => std.sync.Shared.with_mutex(orch, { mut o => usage_record_delta(mut o.usage, delta, 0) })
@@ -160,7 +256,26 @@ fn run_streaming_turn(
             RunObserver.event(req, msg)
         }
         let res = child.join_ok()
-        res.work = work_line(steps, std.sys.Clock.now() - started)
+        if res.stdout.len() < done.text.len() && done.text.starts_with(res.stdout) { res.stdout = done.text.clone() }
+        let late = !done.text.is_empty() && res.stdout[shown_len(res.stdout, done.text)..res.stdout.len()].trim().is_empty() && unseen_steps(steps, done).is_empty()
+        if res.interrupted && late {
+            // The reply was complete before the interrupt, so nothing was cut off
+            res.interrupted = false
+            res.stopped_late = true
+            res.ok = true
+            res.exit_code = 0
+            res.stderr = ""
+            res.extracted_a2ui = flesh.a2ui.extract_a2ui_lines(res.stdout)
+            res.summary = finished_summary(req, res.extracted_a2ui.len())
+        }
+        // Saving a checkpoint can take a while, and a harness without a mark for its last message is only known to be done now
+        if res.ok && agent_id.is_empty() { hand_over(req, orch, agent_id, project, mut done, res.stdout, steps, started, res.summary) }
+        let now = std.sys.Clock.now()
+        res.work = work_line(steps, now - started)
+        if !done.text.is_empty() {
+            res.handed = shown_len(res.stdout, done.text)
+            res.rest_work = work_line(unseen_steps(steps, done), now - done.at)
+        }
         res
     }
 }

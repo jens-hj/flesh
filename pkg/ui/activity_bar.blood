@@ -1,0 +1,133 @@
+namespace flesh.ui
+
+// The bar above the composer that says what an agent is doing. It is there only while the live card of that run is out of
+// sight; otherwise the last line of the card says the same and carries the Stop button.
+
+/// Layout probes: the Stop button on the last line of the live card, and the bar with the space it takes.
+pub const LIVE_END_SLOT: u32 = 9007
+pub const BAR_SLOT: u32 = 9008
+
+/// The card has to be out of sight for this long before the bar comes, and back for this long before it goes.
+const BAR_COMES_MS: f32 = 180.0
+const BAR_GOES_MS: f32 = 80.0
+
+/// Which run the bar is about.
+pub enum BarSubject { None, Main, Agent(flesh.agents.AgentNode) }
+
+fn page_agent(s: FleshState) -> Option<flesh.agents.AgentNode> {
+    if s.active_subagent_id.is_empty() { return .None }
+    let .Some(i) = flesh.agents.find_agent_idx(s.orch.subagents, s.active_subagent_id.clone()) else { return .None }
+    .Some(s.orch.subagents[i].clone())
+}
+
+/// The agent of this page while it works.
+fn working_page_agent(s: FleshState) -> Option<flesh.agents.AgentNode> {
+    let .Some(ag) = page_agent(s) else { return .None }
+    if ag.status == "running" { .Some(ag) } else { .None }
+}
+
+/// The run on this page comes first. On an agent's page the main chat is out of sight, so its run has the bar otherwise.
+pub fn bar_subject(s: FleshState) -> BarSubject {
+    if working_page_agent(s) is .Some(ag) {
+        if !s.live_seen { return .Agent(ag) }
+        return if s.orch.is_running { .Main } else { .None }
+    }
+    if !s.orch.is_running { return .None }
+    if s.active_subagent_id.is_empty() && s.live_seen { .None } else { .Main }
+}
+
+/// Whether the chat stands beside the workspace.
+fn chat_in_split(s: FleshState) -> bool {
+    s.viewport_w >= 780.0f32 && s.pane_layout.right.is_some() && s.pane_layout.right == .Some(PaneKind.Chat)
+        && s.viewport_w - s.sidebar_anim_w - 1.0f32 >= 721.0f32
+}
+
+/// A workspace without anything in it shows the chat.
+fn workspace_is_chat(s: FleshState) -> bool {
+    let n = s.orch.store.surfaces.len()
+    n > 0u64 && !s.orch.store.surfaces.any { x => x.id != "agent-console" }
+}
+
+/// Whether this page has a place for the live card at all.
+fn has_live_card(s: FleshState) -> bool {
+    !s.active_subagent_id.is_empty() || s.raw_chat_mode || chat_in_split(s)
+        || (s.viewport_w < 780.0f32 && s.pane_layout.left == PaneKind.Chat)
+        || (s.pane_layout.left == PaneKind.Workspace && workspace_is_chat(s))
+}
+
+/// Compares the last line of the live card, from `top` to `end`, with what shows of the chat: from `view_top` down to where
+/// the bar would begin if it were not there. So the bar itself changes nothing here, and a few pixels at the edge do not count.
+pub fn live_card_measured(mut s: FleshState, top: f32, end: f32, view_top: f32, view_end: f32) {
+    let slack = if s.live_seen_now { 8.0f32 } else { -4.0f32 }
+    s.live_seen_now = top >= view_top - slack && end <= view_end + slack
+}
+
+/// The page draws no live card. A reply that has just moved into the chat leaves none for a moment.
+pub fn live_card_missing(mut s: FleshState) {
+    let short = if working_page_agent(s) is .Some(_) { false } else { s.orch.finishing && !finishing_shows(s) }
+    if !short { s.live_seen_now = false }
+}
+
+/// Moves the bar. `(still going on, something to draw)`
+pub fn activity_bar_tick(mut s: FleshState, dt: f32) -> (bool, bool) {
+    let going = false
+    let changed = false
+    let runs = if s.active_subagent_id.is_empty() { s.orch.is_running } else { working_page_agent(s).is_some() }
+    if s.native_mode { s.live_seen_now = has_live_card(s) && s.chat_pinned_bottom }
+    if !runs {
+        // The next run starts where the user is looking
+        s.live_seen = true
+        s.live_seen_now = true
+        s.live_seen_ms = 0.0f32
+    } else if s.live_seen_now == s.live_seen {
+        s.live_seen_ms = 0.0f32
+    } else {
+        s.live_seen_ms += dt
+        going = true
+        if dt > 0.0f32 && (!has_live_card(s) || s.live_seen_ms >= (if s.live_seen { BAR_COMES_MS } else { BAR_GOES_MS })) {
+            s.live_seen = s.live_seen_now
+            s.live_seen_ms = 0.0f32
+            changed = true
+        }
+    }
+    let subject = bar_subject(s)
+    let dying = s.active_die_t > 0.0f32
+    let want = match subject { .None => dying, _ => true }
+    let text = bar_text(s, subject)
+    if !text.is_empty() && s.bar_last != text { s.bar_last = text }
+    let (next, moves) = remote_step_panel(s.activity_bar_t, want, dt, 165.0f32, 125.0f32)
+    s.activity_bar_t = next
+    if moves { going = true; if dt > 0.0f32 { changed = true } }
+    (going, changed)
+}
+
+/// Starts the end of a run that the user stopped. Without the bar there is nothing to tear apart.
+pub fn bar_dies(mut s: FleshState, prompt: str) {
+    s.dying_prompt = if prompt.is_empty() { "Active turn" } else { prompt.clone() }
+    s.arriving_held = false
+    s.active_die_t = if s.activity_bar_t > 0.5f32 { 0.001f32 } else { 0.0f32 }
+}
+
+/// One line about the run. Empty when there is none.
+pub fn bar_text(s: FleshState, subject: BarSubject) -> str {
+    match subject {
+        .None => ""
+        .Main => {
+            let (_icon, sum) = flesh_activity_pill_summary(s)
+            let text = if !sum.is_empty() { sum } else if !s.orch.active_prompt.is_empty() { s.orch.active_prompt.clone() } else { "Running turn..." }
+            cut_line_text(if s.active_subagent_id.is_empty() { text } else { "Main · $text" })
+        }
+        .Agent(ag) => {
+            let sum = flesh.agents.step_summary(ag.live_activities)
+            cut_line_text("@${ag.handle} · ${if sum.is_empty() { "" } else { "$sum · " }}${subagent_phase(ag)}")
+        }
+    }
+}
+
+/// The Stop button at the right of the last line of a live card, with the probe that says whether the line is on screen.
+fn live_stop_button(mut v: ui.View<Msg>, th: Theme, label: str, move stop: Msg) {
+    v.stack("live_stop", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
+        v.surface("live_end", LIVE_END_SLOT, .Fill, .Fill)
+        flesh_icon_button(mut v, th, "live_stop_btn", "stop", label, false, "danger", 28.0, move stop)
+    }
+}

@@ -1,8 +1,9 @@
 // Real daemons on throwaway folders and ports, and devices that use them: each device is a browser profile of its own.
 import { spawn } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { guard } from './guard.mjs'
 
 export const sleep = ms => new Promise(r => setTimeout(r, ms))
 /** Waits until `f` returns something true, and returns that, or the last value after `ms`. */
@@ -35,21 +36,16 @@ require('readline').createInterface({ input: process.stdin }).on('line', l => {
 })
 `
 
-export async function openRig({ daemon, web, browser = process.env.BROWSER_BIN ?? 'brave', port = 18940, agent = AGENT }) {
-  const root = mkdtempSync(join(tmpdir(), 'flesh-drafts-')), procs = [], env = { ...process.env }
+export async function openRig(options) {
+  const root = mkdtempSync(join(tmpdir(), 'flesh-drafts-')), end = guard(root)
+  try { return await start(root, end, options) } catch (e) { await end(); throw e }
+}
+
+async function start(root, end, { daemon, web, browser = process.env.BROWSER_BIN ?? 'brave', port = 18940, agent = AGENT }) {
+  const env = { ...process.env, FLESH_TEST_DIR: root }
   delete env.FLESH_RUN_TOKEN
   let ws
-  const stop = async () => {
-    ws?.close()
-    // The browser is often started by a script, so the whole group has to go
-    const end = signal => { for (const p of procs) try { process.kill(-p.pid, signal) } catch { /* gone already */ } }
-    end('SIGTERM')
-    await sleep(500)
-    end('SIGKILL')
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
-  }
-  process.once('SIGINT', () => stop().then(() => process.exit(1)))
-  process.once('SIGTERM', () => stop().then(() => process.exit(1)))
+  const stop = () => { ws?.close(); return end() }
 
   async function machine(name, at) {
     const home = join(root, name), url = `http://127.0.0.1:${at}`
@@ -64,7 +60,7 @@ export async function openRig({ daemon, web, browser = process.env.BROWSER_BIN ?
         })
         // The system can hold on to the port for a moment after a restart
         for (let i = 0; i < 40; i++) {
-          procs.push(m.proc = run())
+          m.proc = run()
           await sleep(400)
           if (m.proc.exitCode === null) break
         }
@@ -85,10 +81,9 @@ export async function openRig({ daemon, web, browser = process.env.BROWSER_BIN ?
   }
 
   // One browser for all devices
-  const b = spawn(browser, ['--headless=new', `--user-data-dir=${join(root, 'browser')}`, `--remote-debugging-port=${port + 50}`, '--no-first-run', '--hide-scrollbars', '--disable-gpu', 'about:blank'], { detached: true, stdio: 'ignore', env })
-  procs.push(b)
+  spawn(browser, ['--headless=new', `--user-data-dir=${join(root, 'browser')}`, `--remote-debugging-port=${port + 50}`, '--no-first-run', '--hide-scrollbars', '--disable-gpu', 'about:blank'], { detached: true, stdio: 'ignore', env })
   const address = await until(() => fetch(`http://127.0.0.1:${port + 50}/json/version`).then(r => r.json()).then(j => j.webSocketDebuggerUrl, () => ''), 20000)
-  if (!address) { await stop(); throw Error(`${browser} did not start; set BROWSER_BIN to a Chromium`) }
+  if (!address) throw Error(`${browser} did not start; set BROWSER_BIN to a Chromium`)
   ws = new WebSocket(address)
   await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no })
   let id = 0

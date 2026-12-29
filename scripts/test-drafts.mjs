@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Unsent text on several devices, with real daemons and a real browser:
-//   node scripts/test-drafts.mjs <daemon> [web root] [one|two|agents|pair ...]
+//   node scripts/test-drafts.mjs <daemon> [web root] [one|two|agents|busy|pair ...]
 // The web root needs the built surface.wasm. BROWSER_BIN names a Chromium. The parts run side by side.
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { openRig, sleep, until } from './drafts-rig.mjs'
+import { openPage } from './page.mjs'
 
 const daemon = resolve(process.argv[2] ?? 'flesh-daemon')
 const web = resolve(process.argv[3] ?? fileURLToPath(new URL('../apps/web', import.meta.url)))
@@ -15,6 +16,16 @@ const MAIN = 'main/alpha', OTHER = '^Other draft'
 let bad = 0, checked = 0
 const say = (ok, text) => { checked++; if (!ok) { bad++; console.log('✖', text) } }
 const saved = (m, thread = MAIN) => m.api(`/api/drafts?thread=${encodeURIComponent(thread)}`)
+
+/** How often a page with the machine's present state has this text on it, and whether something waits in its queue. */
+async function drawn(m, ...texts) {
+  const page = await openPage(readFileSync(join(web, 'surface.wasm')), 1300, 1600)
+  page.send('flesh_apply_snapshot', JSON.stringify(await m.api('/api/workspace')))
+  page.send('flesh_radial_commit', 'glob_raw'); page.draw()
+  const { runs } = page.draw()
+  page.close()
+  return JSON.stringify([...texts.map(t => runs.filter(r => r.text.includes(t)).length), runs.some(r => /^QUEUED/.test(r.text))])
+}
 
 const parts = {
   /** Two devices on one machine. */
@@ -174,6 +185,51 @@ const parts = {
     if (readFileSync(join(m.home, 'log'), 'utf8').includes('zyzzyva')) seen.push('log')
     say(!seen.length, `the draft is in ${seen}`)
     say((await fetch(`${m.url}/api/drafts?thread=${MAIN}`)).status === 401, 'drafts can be read without the token')
+  },
+
+  /** Where drafts meet messages on their way: Enter while the agent works, a stopped message sent again, and changing a
+   *  queued message next to a draft. */
+  async busy({ machine, device, port }) {
+    const m = await machine('desk', port), [a, b] = await Promise.all([device(m), device(m)])
+    const none = async () => { const d = await saved(m); return !d.shown.draft.text && !d.others.length }
+    const queue = async () => (await m.api('/api/workspace')).queue.map(q => q.prompt)
+    await a.type('stay busy one'); await a.send(); await until(() => m.turns().length === 1)
+    await a.type('other way '); await a.quote('zebrafish quote'); await b.shows(/other way/)
+    await a.send()
+    say(await a.shows('') && await b.shows('') && await until(none), `Enter while the agent works leaves a draft: ${JSON.stringify(await saved(m))}`)
+    say(await until(() => m.turns().length === 2) && /zebrafish/.test(m.turns()[1]) && /other way/.test(m.turns()[1]), 'the steering message did not arrive with its quote')
+    await until(async () => await drawn(m, 'other way') === '[1,false]', 4000)
+    say(await drawn(m, 'other way') === '[1,false]', `after Enter the chat has the message ${await drawn(m, 'other way')}`)
+
+    // Stopped while a message waits, then that message is sent again
+    await a.type('stay busy two'); await a.send(); await until(() => m.turns().length === 3)
+    await a.type('waiting words '); await a.quote('axolotl quote'); await a.queue(); await a.shows('')
+    await until(async () => (await queue()).length === 1)
+    await m.api('/api/agent/cancel', {})
+    await until(async () => (await m.api('/api/workspace')).queue_paused)
+    say(await drawn(m, 'waiting words') === '[1,true]', `stopped, the queue has the message ${await drawn(m, 'waiting words')}`)
+    await a.type('a new thought'); await b.shows('a new thought')
+    await a.press('^Steer now')
+    say(await until(() => m.turns().length === 4) && /waiting words/.test(m.turns()[3]) && /axolotl/.test(m.turns()[3]), 'the stopped message was not sent again with its quote')
+    await until(async () => await drawn(m, 'waiting words') === '[1,false]', 4000)
+    say(await drawn(m, 'waiting words') === '[1,false]', `sent again, the chat has the message ${await drawn(m, 'waiting words')}`)
+    await sleep(1500)
+    const d = await saved(m)
+    say(d.shown.draft.text === 'a new thought' && !d.others.length && await a.text() === 'a new thought' && await b.text() === 'a new thought', `sent again, the drafts are ${JSON.stringify(d)}`)
+
+    // A queued message is changed while a draft exists, and then steers
+    await a.clear(); await a.type('stay busy three'); await a.send(); await until(() => m.turns().length === 5)
+    await a.type('first version'); await a.queue(); await a.shows('')
+    await a.type('my own draft'); await b.shows('my own draft')
+    await a.press('^(Edit|Change).*message'); await a.shows('first version')
+    await a.clear(); await a.type('second version'); await a.send()
+    say(await a.shows('my own draft') && await until(async () => String(await queue()) === 'second version'), `changed, the queue is ${await queue()} and the text "${await a.text()}"`)
+    say(await drawn(m, 'first version', 'second version') === '[0,1,true]', `changed, the page has both versions ${await drawn(m, 'first version', 'second version')}`)
+    await a.press('^Steer now')
+    say(await until(() => /second version/.test(m.turns()[5] ?? '')), 'the changed message did not steer')
+    await until(async () => await drawn(m, 'first version', 'second version') === '[0,1,false]', 4000)
+    say(await drawn(m, 'first version', 'second version') === '[0,1,false]', `after "Steer now" the chat has both versions ${await drawn(m, 'first version', 'second version')}`)
+    say(await a.text() === 'my own draft' && (await saved(m)).shown.draft.text === 'my own draft', 'the draft did not survive the change')
   },
 
   /** Two paired machines: a chat of one, open on both. */

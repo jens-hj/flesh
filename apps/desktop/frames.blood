@@ -1,0 +1,149 @@
+namespace flesh.desktop
+
+// An idle timeout wakes Runner.next without dispatching a message. Dispatch would
+// rebuild even if our only change was uploading pixels to the same texture slot.
+const FRAME_NS: u64 = 16_666_667u64
+const FLUID_NS: u64 = 32_000_000u64
+
+@derive(Copy)
+struct DesktopFrames {
+    focused: bool = false
+    repaint: bool = false
+    last_fx: u64 = 0u64
+    fx_due: u64 = 0u64
+    phase_due: u64 = 0u64
+    last_fluid: u64 = 0u64
+    fluid_due: u64 = 0u64
+    notice_due: u64 = 0u64
+}
+
+fn frame_wait_ms(f: DesktopFrames, now: u64) -> u64 {
+    let wait = ui.app.DEFAULT_IDLE_WAIT_MS
+    for due in [f.fx_due, f.phase_due, f.fluid_due, f.notice_due] {
+        if due == 0u64 { continue }
+        if due <= now { return 0u64 }
+        let ms = (due - now + 999_999u64) / 1_000_000u64
+        if ms < wait { wait = ms }
+    }
+    wait
+}
+
+priv fn advance_desktop(mut a: DesktopApp, now: u64, focused: bool, input: bool) {
+    // Blood exposes key-window focus but not NSWindow occlusion.
+    if !focused {
+        a.frames = DesktopFrames {}
+        return
+    }
+    let check = input || a.client.dirty || !a.frames.focused
+    a.frames.focused = true
+    a.frames.repaint = false
+    let notice = a.frames.notice_due != 0u64 && now >= a.frames.notice_due
+    if (check && a.frames.fx_due == 0u64) || (a.frames.fx_due != 0u64 && now >= a.frames.fx_due) || notice {
+        let elapsed = if a.frames.last_fx == 0u64 { FRAME_NS } else { now - a.frames.last_fx }
+        let dt = std.f32.clamp(elapsed.to_f32() / 1000000.0f32, 4.0f32, 33.0f32)
+        a.frames.last_fx = now
+        a.frames.fx_due = 0u64
+        if notice { a.client.state.import_notice_ms = 0.0f32 }
+        if flesh.ui.remote_tick_fx(mut a.client.state, dt) {
+            a.client.dirty = true
+            a.frames.fx_due = now + FRAME_NS
+        }
+        // While the notice is stationary sleep until its expiry, even across input.
+        if a.client.state.import_notice.is_empty() {
+            a.frames.notice_due = 0u64
+        } else if a.frames.notice_due == 0u64 {
+            a.frames.notice_due = now + (a.client.state.import_notice_ms * 1000000.0f32).to_u64()
+        }
+    }
+
+    if check {
+        let light = a.client.state.orch.settings.theme_mode == "light"
+        let off = a.client.state.orch.settings.no_gore
+        let fade = a.client.state.orch.settings.blood_fade_reach_pct
+        a.fluid.seep_speed_pct = a.client.state.orch.settings.blood_seep_speed_pct
+        if a.fluid.light_mode != light || a.fluid.no_gore != off || a.fluid.fade_reach_pct != fade {
+            a.fluid.light_mode = light
+            a.fluid.no_gore = off
+            a.fluid.fade_reach_pct = fade
+            if !off {
+                flesh.ui.blood_fluid_render_rgba(mut a.fluid)
+                a.fluid_uploaded = false
+            }
+        }
+        if off {
+            a.client.state.blood_swell_pending = false
+            a.frames.fluid_due = 0u64
+            a.frames.last_fluid = 0u64
+            return
+        }
+        a.fluid.extra_emitters = flesh.ui.usage_active_bleed_emitters(a.client.state, 1340.0f32, 860.0f32)
+        if a.client.state.blood_swell_pending {
+            a.client.state.blood_swell_pending = false
+            flesh.ui.blood_fluid_trigger_swell(mut a.fluid, a.client.state.blood_swell_dir_x, a.client.state.blood_swell_strength)
+            a.frames.fluid_due = now
+        }
+        if a.frames.fluid_due == 0u64 && fluid_moving(a.fluid) { a.frames.fluid_due = now + FLUID_NS }
+    }
+    if a.frames.fluid_due == 0u64 || now < a.frames.fluid_due { return }
+    let elapsed = now - a.frames.last_fluid
+    let step = if a.frames.last_fluid == 0u64 || elapsed > 50_000_000u64 { 0.032f32 } else { elapsed.to_f32() / 1000000000.0f32 }
+    flesh.ui.blood_fluid_step(mut a.fluid, step)
+    a.fluid_uploaded = false
+    a.frames.last_fluid = now
+    a.frames.fluid_due = if fluid_moving(a.fluid) { now + FLUID_NS } else { 0u64 }
+}
+
+fn fluid_moving(f: flesh.ui.BloodFluid) -> bool {
+    if f.seep_speed_pct > 0u64 || !f.extra_emitters.is_empty() { return true }
+    // With no new dye, let existing swells dissipate below the shader's visible threshold.
+    for i in 0..f.dye_r.len() {
+        if f.dye_r[i] > 0.00006f32 || f.dye_g[i] > 0.00006f32 { return true }
+    }
+    false
+}
+
+fn animate_phase(mut r: ui.app.Runner<ui.app.Main, flesh.ui.Msg>, mut a: DesktopApp, now: u64, input: bool) {
+    if !a.frames.focused || !a.client.state.orch.is_running {
+        a.frames.phase_due = 0u64
+        return
+    }
+    // Piggyback on texture presents when the blood is moving. An independent
+    // pulse timer would interleave two Metal submissions for the same refresh.
+    if now < a.frames.phase_due && a.frames.last_fluid != now { return }
+    let next = if a.frames.fluid_due != 0u64 { a.frames.fluid_due } else { now + FRAME_NS }
+    let phase = (now % 1_450_000_000u64).to_f32() / 1450000000.0f32
+    a.client.state.thinking_phase = phase
+    // A rebuild will replace the text runs. Check its result on the next frame.
+    a.frames.phase_due = next
+    if input || a.client.dirty { return }
+    let c = flesh.ui.phase_color(flesh.ui.theme_from_settings(a.client.state.orch.settings), phase)
+    let red = ui.linear_to_srgb_u8(c.r)
+    let green = ui.linear_to_srgb_u8(c.g)
+    let blue = ui.linear_to_srgb_u8(c.b)
+    a.frames.phase_due = 0u64
+    let _ = r.with_window(ui.app.MAIN, { mut win =>
+        for i in 0..win.core.fb.runs.len() {
+            if win.core.fb.runs[i].face != flesh.ui.FACE_PHASE { continue }
+            a.frames.phase_due = next
+            let rgba = win.core.fb.runs[i].rgba
+            if rgba[0] != red || rgba[1] != green || rgba[2] != blue {
+                win.core.fb.runs[i].rgba = [red, green, blue, rgba[3]]
+                a.frames.repaint = true
+            }
+        }
+    })
+}
+
+// Re-submit retained instances with fresh texture or text colour. Leave the
+// runner in charge of actual scene work, outstanding submits and display link.
+fn present_cached(mut r: ui.app.Runner<ui.app.Main, flesh.ui.Msg>) needs { ui.WindowHost } {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(ix, move lw)
+        if !lw.session.has_work() && !lw.sh.has_pending_submit() {
+            let active = lw.session.scene.wants_frame_now()
+            let _ = lw.sh.present(mut lw.session.scene, ui.engine.FrameKind.Paint, active)
+        }
+    }
+}

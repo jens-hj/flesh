@@ -61,7 +61,8 @@ const runs = points => points.reduce((out, p) => {
 
 export function mount(root, ctx) {
   const st = ctx.state
-  let chart = null, width = ctx.width || 480, height = 240, active = -1, hit = null, table = null
+  // The drawing is in window points and grows through its viewBox
+  let chart = null, width = (ctx.width || 480) / ctx.uiScale, height = 240, active = -1, hit = null, table = null, drawn = 0
 
   const title = h('span', { class: 'fe-path' })
   const toggle = iconButton('table', 'Show as table', () => { st.table = !st.table; paint() })
@@ -80,7 +81,7 @@ export function mount(root, ctx) {
     tip.classList.add('is-on')
     // Placed from known sizes, not measured: flips to the left half once the pointer passes the middle.
     const left = x > width / 2
-    tip.style.setProperty('transform', `translate(${Math.round(left ? x - 12 : x + 12)}px, ${Math.round(y)}px)${left ? ' translateX(-100%)' : ''}`)
+    tip.style.setProperty('transform', `translate(${Math.round((left ? x - 12 : x + 12) * ctx.uiScale)}px, ${Math.round(y * ctx.uiScale)}px)${left ? ' translateX(-100%)' : ''}`)
     live.textContent = `${heading}: ${items.map(it => `${it.name} ${it.text}`).join(', ')}`
   }
   function clearTip() {
@@ -104,7 +105,7 @@ export function mount(root, ctx) {
     const band = iw / labels.length
     const x = i => PAD.left + (type === 'bar' || labels.length === 1 ? band * (i + 0.5) : iw * i / (labels.length - 1))
     const zero = y(Math.max(lo, Math.min(hi, 0)))
-    const svg = s('svg', { class: 'fch-svg', width, height, viewBox: `0 0 ${width} ${height}`, tabindex: '0', role: 'img', 'aria-label': `${chart.title || `${type} chart`}. ${series.length} series, ${labels.length} points. Arrow keys read values.` })
+    const svg = s('svg', { class: 'fch-svg', width: width * ctx.uiScale, height: height * ctx.uiScale, viewBox: `0 0 ${width} ${height}`, tabindex: '0', role: 'img', 'aria-label': `${chart.title || `${type} chart`}. ${series.length} series, ${labels.length} points. Arrow keys read values.` })
     for (const t of ticks) {
       svg.append(s('line', { class: t === 0 ? 'fch-axis' : 'fch-grid', x1: PAD.left, x2: width - PAD.right, y1: Math.round(y(t)) + 0.5, y2: Math.round(y(t)) + 0.5 }),
         s('text', { class: 'fch-label', x: PAD.left - 8, y: y(t) + 4, 'text-anchor': 'end' }, Math.abs(t) >= 10000 ? compact.format(t) : full.format(t)))
@@ -169,7 +170,7 @@ export function mount(root, ctx) {
   function paintPie(parts) {
     const total = parts.reduce((a, p) => a + p.value, 0)
     const r = Math.max(20, Math.min(width / 2 - 16, height / 2 - 14)), cx = width / 2, cy = height / 2 - 3
-    const svg = s('svg', { class: 'fch-svg', width, height, viewBox: `0 0 ${width} ${height}`, tabindex: '0', role: 'img', 'aria-label': `${chart.title || 'Pie chart'}. ${parts.length} parts. Arrow keys read values.` })
+    const svg = s('svg', { class: 'fch-svg', width: width * ctx.uiScale, height: height * ctx.uiScale, viewBox: `0 0 ${width} ${height}`, tabindex: '0', role: 'img', 'aria-label': `${chart.title || 'Pie chart'}. ${parts.length} parts. Arrow keys read values.` })
     svg.append(s('circle', { class: 'fch-plate', cx, cy: cy + 4, r: r + 1 }))
     let angle = -Math.PI / 2
     const mid = []
@@ -205,6 +206,7 @@ export function mount(root, ctx) {
   const key = (slot, name, extra) => h('span', { class: 'fch-key' }, h('i', { class: chart.type === 'line' ? 'is-line' : '', style: { background: colour(slot) } }), name, extra ? h('b', null, extra) : null)
 
   function paint() {
+    drawn = ctx.uiScale
     clearTip()
     title.textContent = chart.title
     toggle.setAttribute('aria-pressed', String(!!st.table))
@@ -233,7 +235,7 @@ export function mount(root, ctx) {
   plot.addEventListener('pointermove', e => {
     if (!hit) return
     const box = plot.getBoundingClientRect()
-    go(hit.at(e.clientX - box.left, e.clientY - box.top))
+    go(hit.at((e.clientX - box.left) / ctx.uiScale, (e.clientY - box.top) / ctx.uiScale))
   })
   plot.addEventListener('pointerleave', clearTip)
   plot.addEventListener('focusout', clearTip)
@@ -252,7 +254,12 @@ export function mount(root, ctx) {
   update(ctx.descriptor)
   return {
     update,
-    resize(w) { if (Math.abs(w - width) >= 1) { width = w; paint() } },
+    resize(w) {
+      const next = w / ctx.uiScale
+      if (Math.abs(next - width) < 1 && drawn === ctx.uiScale) return
+      width = next
+      paint()
+    },
     destroy() { table?.destroy() },
   }
 }
