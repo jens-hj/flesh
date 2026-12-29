@@ -24,7 +24,7 @@ export function walk(d, check) {
   const drawer = d.find('Open menu')
   if (drawer) d.tap('Open menu')
   check('drawer', ['Search projects...', 'Usage', 'Environments', 'Settings', 'Close menu'], {
-    list: projects.projects.map(p => p.name + ' '), x: drawer ? d.width / 2 : 100,
+    list: projects.projects.map(p => p.name + ','), x: drawer ? d.width / 2 : 100,
   })
   if (drawer) d.tap('Close menu')
   d.apply(prompt)
