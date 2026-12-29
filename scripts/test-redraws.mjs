@@ -25,22 +25,26 @@ async function exercise() {
     await frame()
   }
   const { exports: e, handle: h } = window.__fleshWasm
-  const send = (name, data) => {
+  const send = (name, data, expectChange = true) => {
     const bytes = new TextEncoder().encode(JSON.stringify(data))
     const p = e.blood_alloc(bytes.length, 16)
     new Uint8Array(e.memory.buffer, p, bytes.length).set(bytes)
     const changed = e[name](h, p, bytes.length)
     e.blood_free(p, bytes.length)
-    if (!changed) throw Error('Rejected ' + name)
-    window.__fleshRedraw()
+    if (!!changed !== expectChange) throw Error('Unexpected redraw result for ' + name)
+    if (changed) window.__fleshRedraw()
   }
   const snap = await (await fetch('/snapshot')).json()
-  const run = is_running => send('flesh_apply_snapshot', { ...snap, queue: [], schedules: [], is_running, is_thinking: is_running })
+  const run = is_running => send('flesh_apply_snapshot', { ...snap, queue: [], is_running, is_thinking: is_running })
   const stream = text => send('flesh_apply_event', { type: 'stream_delta', d: { text, thinking: true } })
   const counts = {}
   const count = async name => {
     await wait(650) // let fonts, pills and any panel transition settle
     frames = pulses = 0
+    if (name === 'chat') {
+      if (!document.querySelector('#marks canvas')) throw Error('Missing running mark')
+      send('flesh_set_clock', { now: 1800000020, offset_min: 0 }, false)
+    }
     for (let i = 0; i < 24; i++) await frame()
     counts[name] = frames
     return pulses
@@ -64,6 +68,7 @@ async function exercise() {
   run(true)
   await count('workspace')
   send('flesh_resume', { project_id: 'alpha', raw_chat: true })
+  send('flesh_set_clock', { now: 1800000000, offset_min: 0 })
   const moving = await count('chat')
   frames = 0
   for (let i = 0; i < 5; i++) {
