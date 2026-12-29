@@ -13,6 +13,7 @@ export const EMBED_SLOT_MIN = 0x10000 // lower slots are layout probes (chat scr
 export const FLEET_SLOT = 0xF0001 // owned by fleet.js
 export const FEEDBACK_SLOT = 0xF0002 // owned by feedback.js
 export const STATUS_MARK_SLOT = 0xF0003 // owned by status_marks.js; every running mark uses it
+export const BLEED_SLOT_BASE = 0xF1000 // owned by usage_bleed.js, plus the strength from 1 to 100
 export const THUMB_SLOT_BASE = 0xD0000 // owned by attachments.js, plus the attachment's number
 export const ZOOM_SLOT_BASE = 0xE0000
 const GRACE_MS = 10000
