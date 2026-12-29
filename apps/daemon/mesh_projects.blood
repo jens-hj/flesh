@@ -3,11 +3,21 @@ namespace flesh.daemon
 // This goes over the signed, full-access handoff route. No peer-chosen paths,
 // settings JSON, agent environment, Git configuration or project links.
 @derive(std.Json)
+struct ProjectModels {
+    claude: str
+    codex: str
+    agy: str
+    opencode: str
+    effort: str
+}
+
+@derive(std.Json)
 struct ProjectPacket {
     action: str
     id: str
     project_id: str
     name: str = ""
+    models: Option<ProjectModels> = .None
     git: flesh.gitops.Transfer = flesh.gitops.Transfer {}
     thread: bool = false
     title: str = ""
@@ -69,7 +79,18 @@ fn project_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.
         prof.name = h.name.clone()
         let added = std.sync.Shared.with_mutex(state,{ mut o =>
             if (o.projects.any { other => other.id==pid || other.path==prof.path }) || flesh.agents.find_project_config_idx(o.project_configs,pid).is_some() { return false }
-            o.project_configs.push(flesh.agents.ProjectConfig { project_id: pid.clone(),name: h.name.clone(),root_override: prof.path.clone() })
+            let cfg = flesh.agents.ProjectConfig { project_id: pid.clone(),name: h.name.clone(),root_override: prof.path.clone() }
+            // Keep local tools, permissions and paths, even for an override.
+            if h.models is .Some(m) {
+                let settings = o.settings.clone()
+                settings.claude_model = m.claude.clone()
+                settings.codex_model = m.codex.clone()
+                settings.agy_model = m.agy.clone()
+                settings.opencode_model = m.opencode.clone()
+                settings.effort_level = m.effort.clone()
+                cfg.settings_override = .Some(settings)
+            }
+            o.project_configs.push(move cfg)
             o.projects.push(prof.clone())
             true
         })
@@ -78,6 +99,7 @@ fn project_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.
     }
     let top = h.git.head_oid
     let _ = sql"INSERT OR REPLACE INTO kv(key,value) VALUES($known,$top)".exec()?
+    if h.action=="project-seed" { return DbReply {} }
     if h.thread {
         let t = flesh.store.Thread { id: db_uuid()?,project_id: pid.clone(),title: if h.title.is_empty() { h.name.clone() } else { h.title.clone() },
             isolation: "worktree",worktree_path: c.session.clone(),base_ref: top.clone(),branch: "flesh/handoff-$id",
@@ -118,16 +140,18 @@ fn receive_project(peer: str,home: str,env: Vec<(str,str)>,raw: str) -> DbReply
     if !fresh && !flesh.gitops.is_checkout(repo) { return db_error(409,"This project has no Git checkout here") }
     if h.action=="project-info" {
         let known = if fresh { "" } else if info.run.is_empty() { flesh.gitops.head(repo) } else { info.run.clone() }
-        return DbReply { json: "{\"head\":${std.json.encode(known)}}" }
+        let recent: Vec<str> = if !fresh && info.run.is_empty() { flesh.gitops.mesh_recent(repo) } else { [] }
+        return DbReply { json: "{\"head\":${std.json.encode(known)},\"recent\":${std.json.encode(recent)}}" }
     }
-    if h.action!="project-copy" || x.bundle.len()+x.patch.len()>11184812 { return db_error(413,"Invalid transfer or Git data over 8 MiB") }
+    let seed = h.action=="project-seed"
+    if (!seed && h.action!="project-copy") || x.bundle.len()+x.patch.len()>11184812 { return db_error(413,"Invalid transfer or Git data over 8 MiB") }
     let folder = mesh_folder(home) ?? return db_error(409,"Cannot create a safe folder under ~/.flesh/projects")
     if fresh {
         repo.root = "$folder/source"
         if (try std.sys.Fs.make_dir_all(repo.root)).is_err() || !flesh.gitops.mesh_init(repo) { return db_error(409,"Cannot initialize Git on this machine") }
     }
     let path = "$folder/work"
-    if !flesh.gitops.import_transfer(repo,path,h.id,x) { return db_error(409,"Could not create an isolated Git checkout") }
+    if !flesh.gitops.import_transfer(repo,path,h.id,x,seed) { return db_error(409,"Could not create an isolated Git checkout") }
     if fresh && !flesh.gitops.mesh_checkout(repo,x.head_oid) { return db_error(409,"Could not check out the project") }
     c.run = repo.root.clone()
     c.session = path.clone()

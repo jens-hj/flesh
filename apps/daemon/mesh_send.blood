@@ -8,7 +8,7 @@ fn project_post(local: str,sp: flesh.mesh.StoredPeer,h: ProjectPacket) -> DbRepl
 // Negotiate a base before reading Git. No network or subprocess under either lock.
 fn prepare_project(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,local: str,sp: flesh.mesh.StoredPeer,
     env: Vec<(str,str)>,request: ProjectPacket,source: str = "",dry: bool = false) -> DbReply
-    needs { std.sys.Fs,std.sys.Process,http.Client,flesh.mesh.Crypto } {
+    needs { Store,std.sys.Fs,std.sys.Process,http.Client,flesh.mesh.Crypto } {
     if !sp.caps.contains("projects1") { return db_error(409,"Update FLESH on ${sp.peer.hostname} first") }
     if !transport_ok(sp.peer.endpoint,false) { return db_error(403,"A secure mesh connection is required") }
     let h = request.clone()
@@ -20,11 +20,16 @@ fn prepare_project(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrat
             for link in cfg.links {
                 if link.target!=p.path { links.push(flesh.agents.truncate_str_safe(link.label,80)) }
             }
-            return Option.Some((p.name.clone(),p.path.clone(),links))
+            let models: Option<ProjectModels> = .None
+            if cfg.settings_override is .Some(s) {
+                models = .Some(ProjectModels { claude: s.claude_model.clone(),codex: s.codex_model.clone(),
+                    agy: s.agy_model.clone(),opencode: s.opencode_model.clone(),effort: s.effort_level.clone() })
+            }
+            return Option.Some((p.name.clone(),p.path.clone(),links,models))
         }
         Option.None
     })
-    let .Some((name,root,links)) = info else { return db_error(404,"Open this project before sending it") }
+    let .Some((name,root,links,models)) = info else { return db_error(404,"Open this project before sending it") }
     h.name = name.clone()
     h.action = "project-info"
     let ready = project_post(local,sp,h)
@@ -33,12 +38,29 @@ fn prepare_project(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrat
     let repo = flesh.gitops.Repo { root: if source.is_empty() { root.clone() } else { source.clone() },env: env.clone() }
     let known = arg(remote,"head")
     let base = flesh.gitops.mesh_base(repo,known)
+    if !known.is_empty() && base.is_empty() { base = flesh.gitops.mesh_common(repo,str_list(remote,"recent")) }
     if !known.is_empty() && base.is_empty() { return db_error(409,"This project id has a different Git history on ${sp.peer.hostname}") }
+    if known.is_empty() && !dry {
+        let now = flesh.mesh.Crypto.now_unix_sec()
+        std.sync.Shared.with_mutex(state,{ mut o =>
+            let _ = flesh.agents.orchestrator_notify_user(mut o,flesh.agents.NotifyUserReq { title: "Setting up $name on ${sp.peer.hostname}" },now)
+        })
+        let _ = Store.call(DbCommand { op: "sync",event: "notify" })
+    }
     h.git = match flesh.gitops.mesh_export(repo,base,true) { .Ok(x) => x
         .Err(reason) => return db_error(409,reason) }
     if dry { return DbReply { json: "{\"blockers\":[],\"warnings\":[]}" } }
-    h.action = "project-copy"
+    h.models = models
+    let patch = h.git.patch.clone()
+    h.action = if source.is_empty() { "project-copy" } else { "project-seed" }
+    if !source.is_empty() { h.git.patch = "" }
     let result = project_post(local,sp,h)
+    if !source.is_empty() {
+        h.git.patch = patch
+        h.git.bundle = ""
+        result.data = std.json.encode(h.git)
+        return result
+    }
     result.root = root.clone()
     result.run = h.git.head_oid.clone()
     result.data = if links.is_empty() { "" } else { "\nOnly the main Git checkout is here. These links exist only on the sending machine: ${std.text.join(links,", ")}." }

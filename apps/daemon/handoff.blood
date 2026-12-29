@@ -130,7 +130,8 @@ fn receive_handoff(peer: str,home: str,env: Vec<(str,str)>,raw: str) -> DbReply
         if !flesh.gitops.is_checkout(repo) { return db_error(409,"target must be a Git checkout") }
         return out
     }
-    let path = "$home/.flesh/projects/${h.id}/worktrees/handoff"
+    let folder = mesh_folder(home) ?? return db_error(409,"Cannot create a safe handoff folder")
+    let path = "$folder/handoff"
     let created = false
     let done = false
     let written: Vec<str> = []
@@ -187,7 +188,7 @@ fn handoff_post(local: str,sp: flesh.mesh.StoredPeer,h: Handoff) -> DbReply need
     DbReply { status: resp.status,json: resp.text() ?? "{}" }
 }
 
-fn send_handoff(local: str,sp: flesh.mesh.StoredPeer,a: flesh.a2ui.JsonVal,env: Vec<(str,str)>,home: str,caller: flesh.agents.RunScope)
+fn send_handoff(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,local: str,sp: flesh.mesh.StoredPeer,a: flesh.a2ui.JsonVal,env: Vec<(str,str)>,home: str,caller: flesh.agents.RunScope)
     -> DbReply needs { std.sys.Fs,std.sys.Process,Store,http.Client,flesh.mesh.Crypto } {
     let dry = caller.run_id!=0 || arg(a,"dry_run")=="true"
     if !transport_ok(sp.peer.endpoint,caller.run_id==0 && arg(a,"allow_insecure")=="true") { return db_error(403,"unsafe transport") }
@@ -198,10 +199,16 @@ fn send_handoff(local: str,sp: flesh.mesh.StoredPeer,a: flesh.a2ui.JsonVal,env: 
     if !flesh.gitops.is_checkout(repo) { return db_error(409,"source must be a Git checkout") }
     let x = std.json.decode<ThreadTransfer>(out.json) ?? return db_error(500,"cannot export thread")
     let target = arg(a,"remote_project_id")
-    let h = Handoff { id: flesh.mesh.Crypto.random_hex(16),action: "preflight",project_id: if target.is_empty() { x.thread.project_id.clone() } else { target } }
-    let ready = handoff_post(local,sp,h)
-    if ready.status!=200 || dry { return ready }
-    x.git = flesh.gitops.export_transfer(repo) ?? return db_error(409,"cannot export Git changes")
+    let h = Handoff { id: flesh.mesh.Crypto.random_hex(16),action: "preflight",project_id: if target.is_empty() { x.thread.project_id.clone() } else { target.clone() } }
+    if target.is_empty() {
+        let ready = prepare_project(state,local,sp,env,ProjectPacket { action: "",id: h.id.clone(),project_id: h.project_id.clone() },out.root,dry)
+        if ready.status!=200 || dry { return ready }
+        x.git = std.json.decode<flesh.gitops.Transfer>(ready.data) ?? return db_error(409,"Invalid project setup")
+    } else {
+        let ready = handoff_post(local,sp,h)
+        if ready.status!=200 || dry { return ready }
+        x.git = flesh.gitops.export_transfer(repo) ?? return db_error(409,"cannot export Git changes")
+    }
     let seen: Set<str> = Set.new()
     for msg in mut x.messages {
         let items = std.json.decode<Vec<flesh.agents.AttachmentRef>>(msg.meta_json) ?? []
