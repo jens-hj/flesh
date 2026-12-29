@@ -167,6 +167,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
 - **Autocomplete:** While suggestions are open, plain Enter and Tab take the selected item. Up and Down wrap, Escape dismisses. The web textarea owns focus, so route these keys through `flesh_completion_key` before submit. Keep Shift+Enter and Ctrl/Cmd+Enter unchanged. Test with `node scripts/test-completion.mjs <daemon> <web-root>`.
 - **Phone / Mobile (`v.width() < 780.0f32`):**
   - Collapses sidebar into hamburger drawer, collapses multi-column A2UI `Grid`s to 1 column, wraps 3+ button `Row`s into 2-column grids, switches Settings to top tabs and Environments to List view, shows `+Queue` next to `Steer` when running, supports 1-finger touch-drag scrolling (`host.js`), `visualViewport` keyboard resize, and tap-to-inspect Edit Mode (no `Leave` clear on mobile).
+  - An iPhone at 150 % interface size has only 213 to 287 points. What stands above the composer, and rows with a control beside their label, use the helpers in `pkg/ui/phone.blood` (`flesh_note` for text that wraps, `phone_narrow`, `phone_or_row`), so nothing overlaps and no text is cut without a way to read it. `node scripts/test-cards.mjs [surface.wasm]` checks this at 320 to 430 px, at 100 and 150 %.
 
 ---
 
