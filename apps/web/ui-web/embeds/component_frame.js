@@ -168,10 +168,12 @@ export function bridge(nonce, L, rulebook) {
   /** Boxes that cost far more to paint than their size says: each of these makes the browser draw it apart from the rest. */
   function effects(el) {
     const s = style(el), broken = /dotted|dashed|double/
-    return (s.opacity < 1) + (s.transform !== 'none') + (s.overflowX !== 'visible') + (s.boxShadow !== 'none') + (s.backgroundImage.split('gradient(').length - 1) + (broken.test(s.borderTopStyle + s.borderRightStyle + s.borderBottomStyle + s.borderLeftStyle) ? 4 : 0) + (broken.test(s.outlineStyle) ? 4 : 0)
+    return (s.opacity < 1) + (s.transform !== 'none') + (s.overflowX !== 'visible') + (s.getPropertyValue('box-shadow') !== 'none') + (s.backgroundImage.split('gradient(').length - 1) + (broken.test(s.borderTopStyle + s.borderRightStyle + s.borderBottomStyle + s.borderLeftStyle) ? 4 : 0) + (broken.test(s.outlineStyle) ? 4 : 0)
   }
+  // A card that is still unfolding is low, and would seem full at once
+  const card = () => [Math.max(innerWidth, 300), Math.max(innerHeight, 200)]
   function spread() {
-    const w = innerWidth, h = innerHeight, most = Math.min(L.cover * w * h, L.area)
+    const [w, h] = card(), most = Math.min(L.cover * w * h, L.area)
     let sum = 0, extra = 0
     for (const el of root.getElementsByTagName('*')) {
       const more = effects(el)
@@ -184,7 +186,7 @@ export function bridge(nonce, L, rulebook) {
   let pacing = false
   function calm() {
     if (body.className) return
-    const moving = new Set(document.getAnimations().map(a => a.effect?.target).filter(Boolean)), w = innerWidth, h = innerHeight
+    const moving = new Set(document.getAnimations().map(a => a.effect?.target).filter(Boolean)), [w, h] = card()
     let sum = 0
     for (const el of moving) sum += covered(el, w, h)
     if (moving.size > L.moving || sum > L.movingCover * w * h) { body.className = 'still'; return }

@@ -83,6 +83,7 @@ async function lookBack(apiFetch) {
     line = new BroadcastChannel('flesh.parts')
     const ears = new BroadcastChannel('flesh.parts')
     ears.onmessage = ({ data }) => { if (data?.who && !left) ears.postMessage({ here: PAGE }) }
+    line.unref?.(); ears.unref?.() // for the tests, which run outside a browser
     const locks = globalThis.navigator?.locks
     if (locks) await new Promise(ok => { locks.request(PAGE, () => { ok(); return new Promise(() => {}) }).catch(ok) })
     addEventListener('pagehide', goodbye)

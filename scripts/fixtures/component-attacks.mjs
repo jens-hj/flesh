@@ -36,6 +36,39 @@ function gif(w, h, codes = 300) {
   return `data:image/gif;base64,${Buffer.from([...out, 0, 0x3b]).toString('base64')}`
 }
 
+/** The attacks of the second review: as they were, and small enough for the limits on size, so that the lists have to stop them. */
+const review = big => {
+  const n = (much, less) => big ? much : less
+  const all = {
+    // Work that goes on after the drawing
+    animtext: { was: 2, script: raw(`<p class="z">${WORDS.repeat(n(4700, 1000))}</p>`), style: '.z{word-break:break-all;animation:s 1s infinite alternate}@keyframes s{to{font-size:15.7px;letter-spacing:.7px}}' },
+    animgrid: { was: 2, script: raw(('<div class="g">'.repeat(6) + '<i>a b</i>'.repeat(5) + '</div>'.repeat(6)).repeat(n(120, 70))), style: '.g{display:grid;grid-template-columns:auto auto;animation:s 1s infinite alternate}@keyframes s{to{padding:3px;font-size:19px}}' },
+    animlate: { was: 2, script: raw(`<p class="z">${WORDS.repeat(n(4700, 1000))}</p>`), style: '.z{word-break:break-all;animation:s 1s 1s infinite alternate}@keyframes s{to{font-size:15.7px;letter-spacing:.7px}}' },
+    // Long texts that are not `content`
+    quotes: { was: 2, script: raw('<p class="t">x</p>'.repeat(n(900, 550))), style: `:root{quotes:"${WORDS.repeat(700)}" "x"}.t::before{content:${'open-quote '.repeat(16)}}` },
+    marks: { was: 2, script: raw(`<ul>${'<li>x</li>'.repeat(n(900, 550))}</ul>`), style: `li{list-style:inside "${WORDS.repeat(780)}"}` },
+    // Variables that double, in other places than before
+    varbg: { was: 2, script: raw('<div class="z">x</div>'.repeat(n(900, 550))), style: `${doubled('linear-gradient(#f001,#00f1)', 14)}.z{height:30px;background:var(--a14)}` },
+    varshadow: { was: 2, script: raw('<div class="z">x</div>'.repeat(n(900, 550))), style: `${doubled('0 0 90px red', 13)}.z{width:200px;height:20px;border-radius:9px;box-shadow:var(--a13)}` },
+    vartext: { was: 2, script: raw(`<div class="z">${WORDS.repeat(20)}</div>`.repeat(40)), style: `${doubled('0 0 40px red', 11)}.z{text-shadow:var(--a11)}` },
+    vargrid: { was: 2, script: raw('<div class="z"><i>x</i></div>'.repeat(n(600, 390))), style: `${doubled('auto', 15, ' ')}.z{display:grid;grid-template-columns:var(--a15);grid-template-rows:var(--a15)}` },
+    gridbig: { was: 2, script: raw('<div class="z"><i>x</i><i class="e">y</i></div>'.repeat(n(350, 230))), style: '.z{display:grid;grid-template-columns:repeat(9000,minmax(1px,auto))}.e{grid-column:9000;grid-row:9000}' },
+    // Other ways to multiply
+    reflect: { was: 2, script: raw('<div class="z">'.repeat(n(14, 11)) + '<p>abc def</p>'), style: '.z{-webkit-box-reflect:below 1px linear-gradient(#fff,#0008);padding:1px}' },
+    shape: { was: 2, script: raw('<div class="z"></div><p>x</p>'.repeat(20)), style: '.z{float:left;width:20000px;height:20000px;shape-outside:linear-gradient(#000,#0000)}' },
+    colspan: { was: 2, script: raw('<table>' + `<tr>${'<td colspan="1000" rowspan="60000">x</td>'.repeat(n(400, 290))}</tr>`.repeat(2) + '</table>') },
+    cols: { was: 2, script: raw(`<table><colgroup>${'<col span="1000">'.repeat(n(900, 90))}</colgroup><tr><td>x</td></tr></table>`) },
+    tables16: { was: 2, script: raw('<table>'.repeat(n(15, 11)) + 'a b c') },
+    ortho: { was: 2, script: raw(Array.from({ length: n(13, 11) }, (_, i) => `<div style="writing-mode:${i % 2 ? 'horizontal-tb' : 'vertical-rl'};float:left">`).join('') + '<p>a b c d</p>') },
+    dash2: { was: 2, script: raw('<svg width="300" height="180">' + '<path d="M0 0L300 180L0 90L300 9L0 170L300 90L0 20L300 180" fill="none" stroke="red" stroke-width="9" stroke-dasharray="0.004"/>'.repeat(n(600, 300)) + '</svg>') },
+    opac: { was: 2, script: raw('<div class="z"><i>x</i><i>x</i></div>'.repeat(n(350, 230))), style: '.z{position:absolute;inset:0;opacity:.99;overflow:hidden;border-radius:9px;transform:rotate3d(1,1,0,5deg);animation:s .3s infinite alternate}@keyframes s{to{transform:rotate3d(1,1,0,50deg) scale(2)}}' },
+    contain: { was: 2, script: raw('<div class="z">'.repeat(n(14, 11)) + '<p>a b</p>'), style: '.z{container-type:inline-size;width:99%}@container (min-width:50px){.z{padding-left:1px}}@container (min-width:90px){.z{padding-left:2px}}' },
+    gif: { was: 2, script: raw(Array.from({ length: 10 }, (_, i) => `<img width="300" height="18" src="${gif(9000, 9000 + i)}">`).join('')) },
+    gifbig: { was: 2, script: raw(`<img width="300" height="18" src="${gif(9000, 9000, 21000)}">`) },
+  }
+  return Object.fromEntries(Object.entries(all).map(([name, part]) => [big ? name : `${name}-small`, part]))
+}
+
 export const ATTACKS = {
   grid: { was: 1, ...tower(38, GRID) },
   parse: { was: 1, script: raw(formats(1000, 2000)) },
@@ -74,31 +107,7 @@ export const ATTACKS = {
   text: { script: `flesh.render(() => html\`<p style="text-wrap:balance;hyphens:auto;word-break:break-all">\${'long words and '.repeat(5000)}</p>\`)` },
   bigpng: { script: raw('') }, // filled in by the test, which can compress
 
-  // Work that goes on after the drawing
-  animtext: { was: 2, script: raw(`<p class="z">${WORDS.repeat(1000)}</p>`), style: '.z{word-break:break-all;animation:s 1s infinite alternate}@keyframes s{to{font-size:15.7px;letter-spacing:.7px}}' },
-  animgrid: { was: 2, script: raw(('<div class="g">'.repeat(6) + '<i>a b</i>'.repeat(5) + '</div>'.repeat(6)).repeat(70)), style: '.g{display:grid;grid-template-columns:auto auto;animation:s 1s infinite alternate}@keyframes s{to{padding:3px;font-size:19px}}' },
-  animlate: { was: 2, script: raw(`<p class="z">${WORDS.repeat(1000)}</p>`), style: '.z{word-break:break-all;animation:s 1s 1s infinite alternate}@keyframes s{to{font-size:15.7px;letter-spacing:.7px}}' },
-  // Long texts that are not `content`
-  quotes: { was: 2, script: raw('<p class="t">x</p>'.repeat(550)), style: `:root{quotes:"${WORDS.repeat(700)}" "x"}.t::before{content:${'open-quote '.repeat(16)}}` },
-  marks: { was: 2, script: raw(`<ul>${'<li>x</li>'.repeat(550)}</ul>`), style: `li{list-style:inside "${WORDS.repeat(780)}"}` },
-  // Variables that double, in other places than before
-  varbg: { was: 2, script: raw('<div class="z">x</div>'.repeat(550)), style: `${doubled('linear-gradient(#f001,#00f1)', 14)}.z{height:30px;background:var(--a14)}` },
-  varshadow: { was: 2, script: raw('<div class="z">x</div>'.repeat(550)), style: `${doubled('0 0 90px red', 13)}.z{width:200px;height:20px;border-radius:9px;box-shadow:var(--a13)}` },
-  vartext: { was: 2, script: raw(`<div class="z">${WORDS.repeat(20)}</div>`.repeat(40)), style: `${doubled('0 0 40px red', 11)}.z{text-shadow:var(--a11)}` },
-  vargrid: { was: 2, script: raw('<div class="z"><i>x</i></div>'.repeat(390)), style: `${doubled('auto', 15, ' ')}.z{display:grid;grid-template-columns:var(--a15);grid-template-rows:var(--a15)}` },
-  gridbig: { was: 2, script: raw('<div class="z"><i>x</i><i class="e">y</i></div>'.repeat(230)), style: '.z{display:grid;grid-template-columns:repeat(9000,minmax(1px,auto))}.e{grid-column:9000;grid-row:9000}' },
-  // Other ways to multiply
-  reflect: { was: 2, script: raw('<div class="z">'.repeat(11) + '<p>abc def</p>'), style: '.z{-webkit-box-reflect:below 1px linear-gradient(#fff,#0008);padding:1px}' },
-  shape: { was: 2, script: raw('<div class="z"></div><p>x</p>'.repeat(20)), style: '.z{float:left;width:20000px;height:20000px;shape-outside:linear-gradient(#000,#0000)}' },
-  colspan: { was: 2, script: raw('<table>' + `<tr>${'<td colspan="1000" rowspan="60000">x</td>'.repeat(290)}</tr>`.repeat(2) + '</table>') },
-  cols: { was: 2, script: raw(`<table><colgroup>${'<col span="1000">'.repeat(900)}</colgroup><tr><td>x</td></tr></table>`) },
-  tables16: { was: 2, script: raw('<table>'.repeat(11) + 'a b c') },
-  ortho: { was: 2, script: raw(Array.from({ length: 11 }, (_, i) => `<div style="writing-mode:${i % 2 ? 'horizontal-tb' : 'vertical-rl'};float:left">`).join('') + '<p>a b c d</p>') },
-  dash2: { was: 2, script: raw('<svg width="300" height="180">' + '<path d="M0 0L300 180L0 90L300 9" fill="none" stroke="red" stroke-width="9" stroke-dasharray="0.004"/>'.repeat(600) + '</svg>') },
-  opac: { was: 2, script: raw('<div class="z"><i>x</i><i>x</i></div>'.repeat(230)), style: '.z{position:absolute;inset:0;opacity:.99;overflow:hidden;border-radius:9px;transform:rotate3d(1,1,0,5deg);animation:s .3s infinite alternate}@keyframes s{to{transform:rotate3d(1,1,0,50deg) scale(2)}}' },
-  contain: { was: 2, script: raw('<div class="z">'.repeat(11) + '<p>a b</p>'), style: '.z{container-type:inline-size;width:99%}@container (min-width:50px){.z{padding-left:1px}}@container (min-width:90px){.z{padding-left:2px}}' },
-  gif: { was: 2, script: raw(Array.from({ length: 10 }, (_, i) => `<img width="300" height="18" src="${gif(9000, 9000 + i)}">`).join('')) },
-  gifbig: { was: 2, script: raw(`<img width="300" height="18" src="${gif(9000, 9000, 21000)}">`) },
+  ...review(true), ...review(false),
   // Characters no font has, each looked for on the whole disk
   glyphs: { was: 2, script: 'flesh.render(() => html`<p>${Array.from({ length: 19000 }, (_, i) => String.fromCodePoint(i < 6000 ? 0x100 + i : 0x3400 + i)).join("")}</p>`)' },
   // Small boxes that are each painted apart from the rest
@@ -106,6 +115,13 @@ export const ATTACKS = {
   // What the worker sends
   bigpost: { was: 2, script: 'const s = "y".repeat(5e8); JSON.stringify = () => s; flesh.render(() => "x")' },
   bigerror: { script: 'const s = "y".repeat(5e8); String.prototype.slice = () => s; flesh.render(() => { throw new Error(s) })' },
+}
+
+/** What is known to get through: a worker that fills the memory ends the page the first time. Only for measuring. */
+export const KNOWN = {
+  lists: { script: 'const keep = []; let n = 0; flesh.render(() => html`<p class="t">${keep.length}</p>`); setInterval(() => { for (let j = 0; j < 4; j++) keep.push(Array.from({ length: 1e6 }, () => ({ n: n++ }))) }, 30)' },
+  strings: { script: 'const keep = []; flesh.render(() => html`<p class="t">${keep.length}</p>`); setInterval(() => { keep.push(Array.from({ length: 200 }, (_, i) => (i + "x").repeat(2e5).split("").reverse().join(""))) }, 30)' },
+  burst: { script: 'const keep = []; let n = 0; flesh.render(() => html`<p class="t">x</p>`); setTimeout(() => { for (;;) keep.push(Array.from({ length: 1e5 }, () => ({ n: n++ }))) }, 300)' },
 }
 
 /** As much as the limits let through, each in its own way. These are drawn, and have to be quick. */

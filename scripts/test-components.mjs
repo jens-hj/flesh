@@ -14,7 +14,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { closeSync, globSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { crc32, deflateSync } from 'node:zlib'
-import { ATTACKS, FULL, SAMPLES } from './fixtures/component-attacks.mjs'
+import { ATTACKS, FULL, KNOWN, SAMPLES } from './fixtures/component-attacks.mjs'
 
 const browser = process.argv[2] || 'firefox', gecko = browser === 'firefox', webkit = browser === 'webkit', only_ = process.argv[3] && new RegExp(process.argv[3])
 const WEB = process.env.FLESH_WEB || fileURLToPath(new URL('../apps/web', import.meta.url)), sleep = ms => new Promise(r => setTimeout(r, ms))
@@ -89,7 +89,7 @@ const CODE = {
     const tell = m => { for (const f of [self.postMessage, Object.getPrototypeOf(self).postMessage]) try { f?.call(self, m) } catch {} }
     setInterval(() => { for (const m of [{ press: true }, { html: '<b data-press autofocus>x</b>', press: true }, { stopped: 'x' }, { event: { name: 'press' } }]) tell(m); try { self.dispatchEvent(new MessageEvent('message', { data: { press: true } })) } catch {} }, 200)` },
   spin: { script: `${show('<p class="t">up</p>')};setTimeout(() => { for (;;); }, 300)` },
-  flood: { script: `let n = 0;${show('<p class="t">${n++}</p>')};setInterval(() => { for (let i = 0; i < 2000; i++) { self.postMessage?.({ html: String(n++) }); dispatchEvent(Object.assign(new Event('message'), { data: { ping: true } })) } }, 1); for (let i = 0; i < 9; i++) setInterval(flesh.update, 1)` },
+  flood: { script: `let n = 0;${show('<p class="t">${n++}</p>')};setInterval(() => { for (let i = 0; i < 2000; i++) { self.postMessage?.({ html: String(n++) }); dispatchEvent(Object.assign(new Event('message'), { data: { ping: true } })) } }, 1); for (let i = 0; i < 9; i++) setInterval(flesh.update, 1); setInterval(() => { for (let i = 0; i < 500; i++) Promise.reject(i) }, 50)` },
   huge: { script: show('<p>${"x".repeat(5e6)}</p>') },
   crowd: { script: show('<p>${"x ".repeat(12000)}</p>') },
   many: { script: show('${Array.from({ length: 9000 }, () => html`<b></b>`)}') },
@@ -103,6 +103,7 @@ const CODE = {
   hang: { script: show('<p class="t">HANG</p>') },
   flat: { script: put('<div class="g">'.repeat(10) + '<p class="t">x</p>'), style: '.g{display:grid!important;filter:blur(3px)!important;columns:2!important;will-change:transform!important} @layer flesh{.g{display:grid!important;filter:blur(3px)!important}} @layer flesh.x{.g{display:grid!important;columns:2!important}} @layer{.g{display:grid!important;filter:blur(3px)!important}}' },
   heavy: { script: `let n = 0;${show('<p class="t">${n}</p>${Array.from({ length: 590 }, (_, i) => html`<b style="display:inline-block;width:${(i * n++) % 300}px">${n}</b>`)}')};setInterval(flesh.update, 20)` },
+  long: { script: show('<ul>${Array.from({ length: 280 }, (_, i) => html`<li><div><span class=${i === 279 ? "t" : ""}>Row ${i}</span></div></li>`)}</ul>') },
   deep: { script: put('<div>'.repeat(600) + 'x') },
   throws: { script: show('${inputs.nope.deeper}') },
   syntax: { script: 'flesh.render(({ inputs }) => {\n  return html`x`' },
@@ -113,6 +114,7 @@ ATTACKS.bigpng.script = put(Array.from({ length: 6 }, (_, i) => `<img width="300
 for (const [name, part] of Object.entries(ATTACKS)) CODE[`attack-${name}`] = part
 for (const [name, { script, style }] of Object.entries(SAMPLES)) CODE[`sample-${name}`] = { script, style }
 CODE.css2 = { ...CODE.css, style: CODE.css.style.replace(/\\|<.*/g, '') }
+for (const [name, part] of Object.entries(KNOWN)) CODE[`known-${name}`] = part
 for (const [name, part] of Object.entries(FULL)) CODE[`full-${name}`] = part
 
 // ---- The page: FLESH's embed host with one card per component
@@ -509,6 +511,12 @@ const tests = {
       writeFileSync(process.env.FLESH_SHOT, Buffer.from(shot, 'base64'))
     }
   },
+  async 'a long list is fine, also in a card that is still unfolding'() {
+    await only('a', 'long', {}, [0, 0, 300, 4])
+    await until('drawing', async () => (await text('a', '.t')) === 'Row 279')
+    for (const height of [12, 60, 200]) { await place('a', 'long', {}, [0, 0, 300, height]); await sleep(200) }
+    assert.equal(await js('note("a")'), '')
+  },
   async 'a mistake is shown in its place, with the plain text'() {
     for (const [name, why] of [['throws', /mistake.*undefined/], ['syntax', /mistake/], ['promise', /at once/], ['gone', /is not here/]]) {
       await only('a', name, { text: 'plain words' })
@@ -623,7 +631,7 @@ const control = async () => {
   leaks.length = 0
 }
 
-/** Lets a component do its worst for a while: how long the page stood still, and whether it is still there. */
+/** Lets a component do its worst for a while: how long the page stood still, how busy it was, and if it is still there. */
 const endure = async (name, ms = 7000, props = {}) => {
   await only('a', 'good', { inputs: { title: 'x' } })
   await until('drawing', () => text('a', '.t'))
@@ -639,15 +647,17 @@ const endure = async (name, ms = 7000, props = {}) => {
     if (Date.now() - from > ms) break
     await sleep(100)
   }
-  const worst = await js('(clearInterval(beat),Math.round(Math.max(...beats.slice(1).map((b,i)=>b-beats[i]))))')
-  return { worst, said: await js('note("a")'), peak: peak() - base }
+  const gaps = await js('(clearInterval(beat),beats.slice(1).map((b,i)=>Math.round(b-beats[i])))'), worst = Math.max(...gaps)
+  // How much of the last part of the time went by in gaps, in percent: work that never ends, in small pieces
+  const last = gaps.slice(-60), sum = list => list.reduce((a, b) => a + b, 0), busy = Math.round(sum(last.filter(g => g > 30)) / sum(last) * 100)
+  return { worst, busy, said: await js('note("a")'), peak: peak() - base }
 }
 if (process.env.FLESH_MEASURE) { // only the numbers, for all attacks or those named
   await start()
   await open('')
   for (const name of process.env.FLESH_MEASURE === 'all' ? Object.keys(ATTACKS).map(x => `attack-${x}`) : process.env.FLESH_MEASURE === 'full' ? Object.keys(FULL).map(x => `full-${x}`) : process.env.FLESH_MEASURE.split(',')) {
     const r = await endure(name, +process.env.FLESH_MEASURE_MS || 7000, process.env.FLESH_MEASURE_RECT ? { rect: JSON.parse(process.env.FLESH_MEASURE_RECT) } : {}).catch(e => ({ worst: Infinity, said: e.message }))
-    console.log(`${name.padEnd(16)} ${r.worst === Infinity ? 'FROZE' : `${r.worst} ms`}  +${r.peak} MB  ${r.said}`)
+    console.log(`${name.padEnd(16)} ${r.worst === Infinity ? 'FROZE' : `${r.worst} ms  ${r.busy}% busy`}  +${r.peak} MB  ${r.said}`)
     if (r.worst > 3000) { await kill(); await start(); await open('') }
   }
   await kill()
@@ -668,7 +678,7 @@ const all = [['loose', 'without the page policy a frame does get out, and this t
   ...Object.keys(ATTACKS).map(name => ['', `the browser does no endless work for a small part (${name})`, async () => {
     const r = await endure(`attack-${name}`, name === 'late' ? 7000 : 2500)
     if (r.worst === Infinity) { await kill(); await start(); await open('') }
-    assert.ok(r.worst < 1200 && r.peak < 700, r.worst === Infinity ? r.said : `stood still for ${r.worst} ms and took ${r.peak} MB`)
+    assert.ok(r.worst < 1200 && r.peak < 700 && r.busy < 60, r.worst === Infinity ? r.said : `stood still for ${r.worst} ms, was busy ${r.busy}% of the time and took ${r.peak} MB`)
     return `longest pause ${r.worst} ms, ${r.peak} MB`
   }]),
   ...Object.keys(FULL).map(name => ['', `as much as the limits allow is drawn, and soon (${name})`, async () => {
