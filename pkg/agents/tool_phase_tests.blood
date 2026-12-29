@@ -70,7 +70,7 @@ test "what a command is for comes from its description, or is the name of its pr
 
 fn at_work(kind: str, title: str, id: str, status: str = "running") -> ActivityItem { ActivityItem { id: id.clone(), kind: kind.clone(), title: title.clone(), status: status.clone() } }
 
-fn about_step(id: str, tool: str, about: str, since: u64) -> LiveStep { LiveStep { id: id.clone(), step: 1, tool: tool.clone(), about: about.clone(), since } }
+fn about_step(id: str, tool: str, about: str, since: u64) -> LiveStep { LiveStep { id: id.clone(), tool: tool.clone(), about: about.clone(), since } }
 
 test "words, icon and time come from one step, and only from what was said about that one" {
     let search = at_work("search", "Search `x`", "a")
@@ -105,23 +105,18 @@ test "the general phase is that of the newest step that still runs" {
     assert general_phase([], "Responding") == "Responding"
 }
 
-test "each step of a run has its own number and start" {
+test "each step of a run has its own start" {
     let c = StepClock {}
     let a = at_work("command", "x", "a")
     let b = at_work("command", "x", "b")
-    count_steps(mut c, [a.clone()], 100)
-    count_steps(mut c, [a.clone(), b.clone()], 100)
+    time_steps(mut c, [a.clone()], 100)
+    time_steps(mut c, [a.clone(), b.clone()], 130)
     let of_a = about_step("a", "", "", 0)
     let of_b = about_step("b", "", "", 0)
-    // Two in the same second
-    assert timed_step(c, of_a, [a.clone(), b.clone()]).step == 1u64 && timed_step(c, of_b, [a.clone(), b.clone()]).step == 2u64
-    // Under its old id it is a new step
+    assert timed_step(c, of_a, [a.clone(), b.clone()]).since == 100u64 && timed_step(c, of_b, [a.clone(), b.clone()]).since == 130u64
     let over = at_work("command", "x", "a", "done")
-    count_steps(mut c, [over.clone(), b.clone()], 130)
-    assert timed_step(c, of_a, [over, b.clone()]) == LiveStep {}
-    count_steps(mut c, [a.clone(), b.clone()], 150)
-    let again = timed_step(c, of_a, [a.clone(), b.clone()])
-    assert again.step == 3u64 && again.since == 150u64 && timed_step(c, of_b, [a, b.clone()]).since == 100u64
+    time_steps(mut c, [over.clone(), b.clone()], 150)
+    assert timed_step(c, of_a, [over.clone(), b.clone()]) == LiveStep {} && timed_step(c, of_b, [over, b]).since == 130u64
     // After a reply the steps before it are not shown any more
     assert timed_step(c, of_b, []) == LiveStep {}
 }
@@ -184,6 +179,46 @@ test "ACP names the tool, but never shows its title as one" {
 }
 
 fn codex_command(kind: str, command: str, out: str) -> str { "{\"type\":\"item.$kind\",\"item\":{\"id\":\"a\",\"type\":\"command_execution\",\"command\":\"$command\",\"aggregated_output\":\"$out\"}}" }
+
+/// The steps of a run as "id kind status", the newest last
+fn rows_of(p: StreamParserState) -> str { std.text.join(p.activities.map { a => "${a.id} ${a.kind} ${a.status}" }, "|") }
+
+fn acp_call(mut t: AcpTurn, kind: str, rest: str) { let _ = acp_talk(mut t, ["{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"$kind\",\"toolCallId\":\"c1\"$rest}}}"]) }
+
+test "an id that a harness uses twice names two steps" {
+    // Nothing says what the second command is for, so the first one must not
+    let once: Vec<str> = [codex_command("started", "make", ""), codex_command("completed", "make", "")]
+    let p = fed(.Codex, once)
+    let first = live_of(fed(.Codex, [once[0].clone()]))
+    // All of it can come in one read, with no frame between the two
+    stream_parser_feed_line(mut p, codex_command("started", "cd /tmp", ""))
+    assert rows_of(p) == "1 command done|2 command running" && p.activities[0].title.contains("make") && first.about == "make"
+    assert live_of(p) == LiveStep { id: "2" } && line_of(p) == ("Running command", "command")
+    // What the page still has from the first is not about the second
+    assert chat_step(p.activities, p.active_phase, false, LiveStep { id: "1", about: "make", since: 100 }, []) == ("Running command", "command", 0u64)
+    let c = StepClock {}
+    time_steps(mut c, fed(.Codex, [once[0].clone()]).activities, 100)
+    time_steps(mut c, p.activities, 160)
+    assert timed_step(c, live_of(p), p.activities).since == 160u64
+    // Its end is the end of the newest
+    stream_parser_feed_line(mut p, codex_command("completed", "cd /tmp", ""))
+    assert rows_of(p) == "1 command done|2 command done"
+
+    // While another command goes on, the one that began last counts
+    let b = r#"{"type":"item.started","item":{"id":"b","type":"command_execution","command":"npm test"}}"#
+    let both = fed(.Codex, [once[0].clone(), b, once[1].clone(), codex_command("started", "node x.js", "")])
+    assert rows_of(both) == "1 command done|2 command running|3 command running" && live_of(both).id == "3" && live_of(both).about == "node"
+
+    // The same in ACP, where a repeated end is no new step
+    let t = acp_prompting("full-access")
+    acp_call(mut t, "tool_call", r#","title":"x","kind":"execute","status":"pending","rawInput":{"command":"make","description":"Build it"}"#)
+    acp_call(mut t, "tool_call_update", r#","status":"completed""#)
+    acp_call(mut t, "tool_call_update", r#","status":"completed""#)
+    acp_call(mut t, "tool_call", r#","kind":"execute","status":"completed""#)
+    assert rows_of(t.parser) == "1 command done"
+    acp_call(mut t, "tool_call", r#","title":"y","kind":"execute","status":"pending""#)
+    assert rows_of(t.parser) == "1 command done|2 command running" && live_of(t.parser) == LiveStep { id: "2" }
+}
 
 test "a step keeps the shape and the sizes it had" {
     assert std.json.encode(ActivityItem { id: "a", kind: "command", title: "t" }) == r#"{"id":"a","kind":"command","title":"t","detail":"","status":"running","done_count":0,"total_count":0}"#

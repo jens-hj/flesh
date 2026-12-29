@@ -27,6 +27,8 @@ pub struct StreamParserState {
     /// What the harness called the tool of the open block. Its step gets a readable title instead.
     pub active_tool_name: str = ""
     pub next_act_seq: u64 = 1
+    /// The newest step under each id that the harness gave. A harness can use one twice, so a step has its own.
+    names: Map<str, str> = Map.new()
     pub final_result_text: str = ""
     pub session_id: str = ""
     pub usage_delta: RunUsageDelta = RunUsageDelta { provider: "" }
@@ -367,15 +369,10 @@ fn summarize_tool_call(name: str, kind: str, input: flesh.a2ui.JsonVal) -> (str,
     (title, detail)
 }
 
-fn find_activity_idx(acts: Vec<ActivityItem>, id: str) -> Option<u64> {
-    if id.is_empty() {
-        return .None
-    }
-    for i in 0..acts.len() {
-        if acts[i].id == id {
-            return .Some(i)
-        }
-    }
+/// The newest step that the harness calls `name`.
+fn find_step(p: StreamParserState, name: str) -> Option<u64> {
+    let .Some(id) = p.names.lookup(name) else { return .None }
+    for i in 0..p.activities.len() { if p.activities[i].id == id { return .Some(i) } }
     .None
 }
 
@@ -383,20 +380,19 @@ priv fn upsert_activity(
     mut p: StreamParserState,
     item: ActivityItem,
 ) -> u64 {
-    let real_id = if item.id.is_empty() {
-        let n = p.next_act_seq
-        p.next_act_seq += 1u64
-        "act-$n"
-    } else {
-        item.id.clone()
-    }
-    if find_activity_idx(p.activities, real_id) is .Some(idx) {
+    let known = find_step(p, item.id)
+    // A step that is over does not run again: this is another one with its id. Only the entry of a plan can be taken up again.
+    if known is .Some(i) { if item.status == "running" && item.kind != "task" && p.activities[i].status != "running" { known = .None } }
+    if known is .Some(idx) {
         if !item.title.is_empty() { p.activities[idx].title = item.title.clone() }
         if !item.detail.is_empty() { p.activities[idx].detail = truncate_str_safe(item.detail, 2400u64) }
         if !item.status.is_empty() { p.activities[idx].status = item.status.clone() }
         p.dirty = true
         return idx
     }
+    let own_id = "${p.next_act_seq}"
+    p.next_act_seq += 1u64
+    if !item.id.is_empty() { let _ = p.names.insert(item.id.clone(), own_id.clone()) }
     if p.activities.len() >= MAX_ACTIVITIES {
         let trimmed: Vec<ActivityItem> = []
         for i in 1..p.activities.len() {
@@ -410,7 +406,7 @@ priv fn upsert_activity(
     // Every frame carries the whole list, so only recent steps keep their output
     if idx >= MAX_DETAILED_ACTIVITIES { p.activities[idx - MAX_DETAILED_ACTIVITIES].detail = "" }
     p.activities.push(ActivityItem {
-        id: real_id
+        id: own_id
         kind: item.kind.clone()
         title: item.title.clone()
         detail: truncate_str_safe(item.detail, 2400u64)
@@ -482,7 +478,7 @@ fn append_stream_text(mut p: StreamParserState, chunk: str) {
 }
 
 fn mark_tool_done(mut p: StreamParserState, tool_id: str, output: str, is_err: bool) {
-    let target_idx: Option<u64> = find_activity_idx(p.activities, tool_id)
+    let target_idx: Option<u64> = find_step(p, tool_id)
     if target_idx is .None {
         // Fallback: latest running non-thinking tool activity
         let i = p.activities.len()
@@ -1020,7 +1016,7 @@ fn handle_roo_event(mut p: StreamParserState, ev: flesh.a2ui.JsonVal) {
             let key = if id.is_empty() { "" } else { "roo-$id" }
             if done || id.is_empty() {
                 mark_tool_done(mut p, key, out, failed)
-            } else if find_activity_idx(p.activities, key) is .Some(idx) {
+            } else if find_step(p, key) is .Some(idx) {
                 p.activities[idx].detail = truncate_str_safe("${p.activities[idx].detail}\n${hide_values(out, p.secrets)}", 2400u64)
                 p.dirty = true
             }

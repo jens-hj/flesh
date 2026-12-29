@@ -143,7 +143,7 @@ async function exercise() {
   // A long command: its time goes on in a small canvas, and the window rests
   const long = { type: 'stream_delta', d: { text: '', phase: 'Running command', thinking: false } }
   send('flesh_apply_event', { type: 'activity_patch', d: { activities: [{ id: 'c1', kind: 'command', title: 'Run `make`', detail: '$ make', status: 'running' }] } })
-  send('flesh_apply_event', { type: 'live_step', run_id: 'r1', d: { id: 'c1', step: 1, tool: '', about: 'Build the site', since: Math.floor(Date.now() / 1000) - 42 } })
+  send('flesh_apply_event', { type: 'live_step', run_id: 'r1', d: { id: 'c1', tool: '', about: 'Build the site', since: Math.floor(Date.now() / 1000) - 42 } })
   send('flesh_apply_event', long)
   const { daemonClock } = await import('/ui-web/step_time.js')
   daemonClock.set(Date.now(), true)
