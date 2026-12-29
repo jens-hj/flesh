@@ -424,8 +424,13 @@ spin_stop() {
 }
 
 TMP_PATH=""
+ROLLBACK=""
 on_exit() {
   spin_stop
+  if [ -n "$ROLLBACK" ] && ! restore_systemd; then
+    warn "Could not verify the previous service. Check flesh status. Recovery files kept in $TMP_DIR/previous."
+    TMP_PATH=""
+  fi
   if [ -n "$TMP_PATH" ]; then rm -rf "$TMP_PATH"; fi
 }
 trap on_exit EXIT
@@ -1066,6 +1071,45 @@ stop_local() {
 }
 # <<< Local daemon checks
 
+# A previous CLI may run this installer without any rollback of its own.
+# Save only the release files we replace. Projects and user data stay live.
+systemd_files() {
+  _mode="$1"
+  for _file in web icon.svg bin/flesh-daemon bin/flesh-desktop .version.pending .version \
+      cli/flesh cli/flesh-daemon cli/flesh-desktop flesh-daemon.service; do
+    case "$_file" in
+      cli/*) _dest="$BIN_DIR/${_file#cli/}" ;;
+      flesh-daemon.service) _dest="$UNIT" ;;
+      *) _dest="$FLESH_HOME/$_file" ;;
+    esac
+    _saved="$TMP_DIR/previous/$_file"
+    if [ "$_mode" = save ]; then
+      if [ -e "$_dest" ] || [ -L "$_dest" ]; then cp -a "$_dest" "$_saved" || return 1; fi
+    else
+      if [ "$_file" = web ]; then rm -rf "${FLESH_HOME:?}/web" || return 1; fi
+      if [ -e "$_saved" ] || [ -L "$_saved" ]; then
+        mv -fT "$_saved" "$_dest" || return 1
+      else
+        rm -f "$_dest" || return 1
+      fi
+    fi
+  done
+}
+
+restore_systemd() {
+  systemd_files restore || return 1
+  if [ "$ROLLBACK" = restart ]; then
+    systemctl --user daemon-reload && systemctl --user restart flesh-daemon.service || return 1
+  fi
+  wait_release "$RUNNING_VER" || return 1
+  warn "Restored FLESH v$RUNNING_VER and verified it is running."
+}
+
+start_failed() {
+  if [ -n "$ROLLBACK" ]; then die "FLESH $TAG did not start. Restoring v$RUNNING_VER."; fi
+  not_running "$VER"
+}
+
 case "$PORT" in ''|*[!0-9]*) die "Invalid port: $PORT" ;; esac
 [ "$PORT" -gt 0 ] && [ "$PORT" -le 65535 ] || die "Invalid port: $PORT"
 LOCAL_URL="http://127.0.0.1:$PORT"
@@ -1397,6 +1441,15 @@ EOF
   WEB_ROOT="$APP_DST/Contents/Resources/web"
 else
   say "$(gore "Grafting" "Installing") FLESH binaries into ${FLESH_HOME} and ${BIN_DIR}..."
+  if [ "$MANAGER" = systemd ]; then
+    UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    UNIT="$UNIT_DIR/flesh-daemon.service"
+    if [ -f "$UNIT" ] && [ -n "$RUNNING_VER" ] && systemctl --user is-active --quiet flesh-daemon.service; then
+      mkdir -p "$TMP_DIR/previous/bin" "$TMP_DIR/previous/cli"
+      systemd_files save || die "Could not save the previous release. Nothing was replaced."
+      ROLLBACK=files
+    fi
+  fi
   rm -rf "$FLESH_HOME/web"
   cp -R "$TMP_DIR/extract/web" "$FLESH_HOME/web"
   cp "$TMP_DIR/extract/icon.svg" "$FLESH_HOME/icon.svg"
@@ -1441,12 +1494,10 @@ EOF
   DAEMON="$FLESH_HOME/bin/flesh-daemon"
   WEB_ROOT="$FLESH_HOME/web"
   if [ "$MANAGER" = systemd ]; then
-    UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     mkdir -p "$UNIT_DIR"
     # flesh-ctl.sh starts a checkout with an advertised address and project.
     # Keep those arguments (also on later updates), but switch both executable
     # and web root to the installed release. Never evaluate unit text as shell.
-    UNIT="$UNIT_DIR/flesh-daemon.service"
     EXTRA_ARGS=""
     if [ -f "$UNIT" ]; then
       EXTRA_ARGS="$(awk -v port="$PORT" '
@@ -1481,20 +1532,21 @@ fi
 # repairable without downloading anything again, even on a first install.
 printf '%s\n' "$VER" > "$FLESH_HOME/.version.pending"
 if [ "$MANAGER" = systemd ]; then
-  systemctl --user daemon-reload || { warn "systemctl --user daemon-reload failed."; not_running "$VER"; }
+  if [ -n "$ROLLBACK" ]; then ROLLBACK=restart; fi
+  systemctl --user daemon-reload || { warn "systemctl --user daemon-reload failed."; start_failed; }
   systemctl --user enable flesh-daemon.service || warn "Could not enable flesh-daemon at login."
 fi
-stop_local "$MANAGER" || not_running "$VER"
+stop_local "$MANAGER" || start_failed
 case "$MANAGER" in
   launchd)
     launchctl bootstrap "gui/$(id -u)" "$PLIST" || {
       warn "launchctl bootstrap failed (sh.flesh.daemon)."
-      not_running "$VER"
+      start_failed
     } ;;
   systemd)
     systemctl --user restart flesh-daemon.service || {
       warn "systemctl --user restart flesh-daemon.service failed."
-      not_running "$VER"
+      start_failed
     } ;;
   direct)
     nohup "$DAEMON" --port "$PORT" --web-root "$WEB_ROOT" >"$HOME/.cache/flesh/daemon.log" 2>&1 </dev/null & ;;
@@ -1506,9 +1558,10 @@ if [ -n "$SERVER_URL" ]; then
 fi
 
 spin_start "$(gore 'Waking the heart (flesh-daemon)' 'Waiting for flesh-daemon')"
-wait_release "$VER" || not_running "$VER"
+wait_release "$VER" || start_failed
 spin_stop
 mv -f "$FLESH_HOME/.version.pending" "$FLESH_HOME/.version"
+ROLLBACK=""
 case "$MANAGER" in
   launchd) good "Started macOS LaunchAgent (sh.flesh.daemon)" ;;
   systemd) good "Started Linux systemd user service (flesh-daemon.service)" ;;

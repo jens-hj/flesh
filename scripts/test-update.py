@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the shipped updater against local releases, real sockets and fake service managers."""
 import hashlib
+import http.client
+import json
 import os
 from pathlib import Path
 import shutil
@@ -49,13 +51,14 @@ echo "$0 $*" >> "$HOME/calls"
 case "$1" in --user) shift;; esac
 case "$1" in
     print) [ -e "$HOME/loaded" ]; exit $? ;;
-    is-active) exit 3 ;;
+    is-active) [ "$MODE" = active ]; exit $? ;;
     bootout)
         [ -e "$HOME/loaded" ] || exit 3
         kill -TERM "$(cat "$HOME/loaded")"
         exit 0 ;;
     bootstrap|restart|start|kickstart)
         [ "$MODE" != fail ] || exit 42
+        if [ -e "$HOME/fail-once" ]; then rm "$HOME/fail-once"; exit 42; fi
         [ ! -e "$HOME/loaded" ] || exit 43
         "$HOME/.local/bin/flesh-daemon" --port "$FLESH_PORT" >"$HOME/log" 2>&1 </dev/null & ;;
 esac
@@ -204,6 +207,43 @@ class Update(unittest.TestCase):
         self.assertIn(expected, unit.read_text().splitlines())
         self.invoke("update", "--force")
         self.assertIn(expected, unit.read_text().splitlines())
+
+    def running_install(self):
+        self.env["MODE"] = "active"
+        self.holder()
+        root = self.marker.parent
+        (root / "web").mkdir()
+        (root / "web/index.html").write_text("previous")
+        (root / "bin").mkdir()
+        daemon = root / "bin/flesh-daemon"
+        script(daemon, 'exec "$HOME/flesh-daemon" "$HOME/server.py" 1.0.0')
+        (self.cli.parent / "flesh-daemon").symlink_to(daemon)
+        unit, _ = self.source_unit()
+        return unit, unit.read_text()
+
+    def check_restored(self, unit, original):
+        output = self.invoke("update", success=False)
+        self.assertIn("Restored FLESH v1.0.0", output)
+        self.assertEqual(self.marker.read_text(), "1.0.0\n")
+        self.assertFalse(self.marker.with_name(".version.pending").exists())
+        self.assertEqual((self.marker.parent / "web/index.html").read_text(), "previous")
+        self.assertEqual(unit.read_text(), original)
+        client = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+        self.addCleanup(client.close)
+        client.request("GET", "/api/health")
+        self.assertEqual(json.load(client.getresponse())["daemon_version"], "1.0.0")
+
+    def test_restore_after_restart_failure(self):
+        unit, original = self.running_install()
+        (self.home / "fail-once").touch()
+        self.check_restored(unit, original)
+        self.assertIn("updated to v2.0.0", self.invoke("update"))
+
+    def test_restore_after_partial_copy(self):
+        unit, original = self.running_install()
+        script(self.home / "mock/install", "exit 32")
+        self.check_restored(unit, original)
+        self.assertFalse((self.home / "terminated").exists())
 
     def test_first_direct(self):
         self.cli.unlink()
