@@ -4,7 +4,7 @@
 //   node scripts/test-live-step.mjs [surface.wasm]
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { openPage } from './page.mjs'
+import { MESH, openPage } from './page.mjs'
 import { createDaemonClock, createStepTime, nextChange, stepTime } from '../apps/web/ui-web/step_time.js'
 
 const here = file => fileURLToPath(new URL(file, import.meta.url))
@@ -25,7 +25,7 @@ const line = f => {
 }
 const event = (page, type, d, run = 'r1', thread_id = THREAD) => page.send('flesh_apply_event', { type, thread_id, run_id: run, d })
 /** What the daemon says about the running step, to the page that has the chat open. */
-const live = (page, d, run, thread) => event(page, 'live_step', { id: 's1', step: 1, tool: '', about: 'Build the site', since: NOW - 42, ...d }, run, thread)
+const live = (page, d, run, thread) => event(page, 'live_step', { id: 's1', tool: '', about: 'Build the site', since: NOW - 42, ...d }, run, thread)
 /** A whole frame of the daemon: first about the step, then the text and the steps. */
 const frame = (page, run, about, activities, delta = {}) => {
   live(page, about, run)
@@ -78,27 +78,27 @@ for (const w of [1300, 400, 267]) {
   let page = await open(1300)
   const names = more => ({ about: '', ...more })
   // Between two steps nothing runs a command
-  says(frame(page, 'r1', { id: '', about: '', since: 0, step: 0 }, [step({ status: 'done' })]), 'Thinking', '', 'after a command')
+  says(frame(page, 'r1', { id: '', about: '', since: 0 }, [step({ status: 'done' })]), 'Thinking', '', 'after a command')
   const measure = step({ id: 's2', kind: 'tool', title: 'mcp__draftbench__measure' })
-  says(frame(page, 'r1', names({ id: 's2', step: 2, tool: 'draftbench/measure', since: NOW - 90 }), [step({ status: 'done' }), measure], { phase: 'Using tool' }), 'Measure · draftbench', NOW - 90, 'a tool')
-  says(frame(page, 'r1', names({ id: 's2', step: 2, tool: 'a private title', since: NOW - 90 }), [measure], { phase: 'Using tool' }), 'Using tool', NOW - 90, 'a name that is none')
-  says(frame(page, 'r1', names({ id: 's2', step: 2, tool: 'flesh/private_demo', since: NOW - 90 }), [measure], { phase: 'Using tool' }), 'Using tool', NOW - 90, 'a tool that FLESH has not')
-  says(frame(page, 'r1', names({ id: 's3', step: 3, tool: 'flesh/message_agent' }), [step({ id: 's3', kind: 'tool', title: 'mcp__flesh__flesh_message_agent · @ship' })], { phase: 'Using tool' }), 'Message Agent · @ship', NOW - 42, "one of FLESH's own")
+  says(frame(page, 'r1', names({ id: 's2', tool: 'draftbench/measure', since: NOW - 90 }), [step({ status: 'done' }), measure], { phase: 'Using tool' }), 'Measure · draftbench', NOW - 90, 'a tool')
+  says(frame(page, 'r1', names({ id: 's2', tool: 'a private title', since: NOW - 90 }), [measure], { phase: 'Using tool' }), 'Using tool', NOW - 90, 'a name that is none')
+  says(frame(page, 'r1', names({ id: 's2', tool: 'flesh/private_demo', since: NOW - 90 }), [measure], { phase: 'Using tool' }), 'Using tool', NOW - 90, 'a tool that FLESH has not')
+  says(frame(page, 'r1', names({ id: 's3', tool: 'flesh/message_agent' }), [step({ id: 's3', kind: 'tool', title: 'mcp__flesh__flesh_message_agent · @ship' })], { phase: 'Using tool' }), 'Message Agent · @ship', NOW - 42, "one of FLESH's own")
   // Two at once: words and time are those of the newest that still runs
   const search = more => step({ id: 's4', kind: 'search', title: 'Search `x`', ...more }), build = more => step({ id: 's5', ...more })
-  const ofSearch = names({ id: 's4', step: 4, tool: 'web_search', since: NOW - 80 }), ofBuild = { id: 's5', step: 5, since: NOW - 30 }
+  const ofSearch = names({ id: 's4', tool: 'web_search', since: NOW - 80 }), ofBuild = { id: 's5', since: NOW - 30 }
   says(frame(page, 'r1', ofBuild, [search(), build()]), 'Running command · Build the site', NOW - 30, 'a search and a command')
   says(frame(page, 'r1', ofBuild, [search({ status: 'done' }), build()]), 'Running command · Build the site', NOW - 30, 'the search is over')
   says(frame(page, 'r1', ofSearch, [search(), build({ status: 'done' })], { phase: 'Searching' }), 'Searching the web', NOW - 80, 'the command is over')
   // The next command of the same second, first heard of before its step is on the page
-  live(page, { id: 's7', step: 7, about: 'Check the site', since: NOW - 30 })
+  live(page, { id: 's7', about: 'Check the site', since: NOW - 30 })
   event(page, 'activity_patch', { activities: [build()] })
   says(line(page.draw()), 'Running command', '', 'the words of the next step beside the last')
-  says(frame(page, 'r1', { id: 's7', step: 7, about: 'Check the site', since: NOW - 30 }, [build({ status: 'done' }), step({ id: 's7' })]), 'Running command · Check the site', NOW - 30, 'the next command')
-  says(frame(page, 'r1', names({ id: 't', step: 8, since: NOW - 60 }), [step({ id: 't', kind: 'thinking', title: 'Hm' })], { phase: 'Thinking', thinking: true }), 'Thinking', NOW - 60, 'a thought')
-  says(frame(page, 'r1', { id: '', about: '', since: 0, step: 0 }, [], { phase: 'Responding' }), 'Responding', '', 'an answer')
+  says(frame(page, 'r1', { id: 's7', about: 'Check the site', since: NOW - 30 }, [build({ status: 'done' }), step({ id: 's7' })]), 'Running command · Check the site', NOW - 30, 'the next command')
+  says(frame(page, 'r1', names({ id: 't', since: NOW - 60 }), [step({ id: 't', kind: 'thinking', title: 'Hm' })], { phase: 'Thinking', thinking: true }), 'Thinking', NOW - 60, 'a thought')
+  says(frame(page, 'r1', { id: '', about: '', since: 0 }, [], { phase: 'Responding' }), 'Responding', '', 'an answer')
   // A state without the new words does not take them away, and its steps count
-  frame(page, 'r1', { id: 's9', step: 9 }, [step({ id: 's9' })])
+  frame(page, 'r1', { id: 's9' }, [step({ id: 's9' })])
   page.send('flesh_apply_snapshot', { ...base, live_activities: [step({ id: 's9' })] })
   says(line(page.draw()), 'Running command · Build the site', NOW - 42, 'after a whole state')
   // The reply is in the chat, and a hook goes on
@@ -139,6 +139,48 @@ for (const w of [1300, 400, 267]) {
   say(!line(page.draw()).since.length, 'a time while nothing runs')
   page.send('flesh_apply_queue', queue({ turn_id: 6, live_activities: [step()], active_phase: 'Running command' }))
   says(line(page.draw()), 'Running command', '', 'a state of the next turn with the old id')
+  page.close()
+}
+{ // Another machine is open, with the same project, the same turn and a step with the same id
+  const page = await open(1300)
+  page.send('flesh_apply_mesh_snapshot', MESH)
+  says(line(page.draw()), 'Running command · Build the site', NOW - 42, 'the machines are known')
+  page.send('flesh_apply_mesh_snapshot', { ...MESH, active_machine_id: 'm2' })
+  page.send('flesh_apply_snapshot', base)
+  says(line(page.draw()), 'Running command', '', 'another machine')
+  live(page, {})
+  says(line(page.draw()), 'Running command', '', 'a late word about this machine')
+  // Back again: what was said before may be over
+  page.send('flesh_apply_mesh_snapshot', MESH); page.send('flesh_apply_snapshot', base)
+  says(line(page.draw()), 'Running command', '', 'back from another machine')
+  says(frame(page, 'r1', {}, [step()]), 'Running command · Build the site', NOW - 42, 'back, and the daemon says it again')
+  page.close()
+}
+{ // An agent that rests is open while the chat it belongs to works
+  const page = await open(1300, { subagents: [agent({ status: 'idle', live_activities: [], active_phase: '' })] })
+  const has = f => f.runs.some(r => clean(r.text).includes('Build the site')) || line(f).since.length > 0
+  say(has(page.draw()), 'the chat itself says nothing')
+  page.send('flesh_resume', { project_id: 'alpha', raw_chat: true, subagent_id: 'ag-1' })
+  page.press('Expand subagents'); page.press(/helper/)
+  say(!has(page.draw()), 'the page of an idle agent shows the step of its chat')
+  page.close()
+}
+{ // The first turn of a page that rests: its first step comes before the state that tells of the turn
+  const page = await open(1300, { is_running: false, live_activities: [], active_phase: '' }, null)
+  const begins = run => event(page, 'thread_update', { thread: { id: THREAD, title: 'Main', project_id: 'alpha', status: 'running', created_at: 1, last_activity_at: 1 } }, run)
+  begins('r1')
+  frame(page, 'r1', { id: 'r1/1' }, [step({ id: 'r1/1' })])
+  // What an older run still says
+  frame(page, 'r0', { id: 'r0/9', about: 'Older', since: NOW - 300 }, [step({ id: 'r0/9' })])
+  page.send('flesh_apply_queue', { queue: [], is_running: true, turn_id: 6, live_activities: [], active_phase: '' })
+  says(line(page.draw()), 'Running command · Build the site', NOW - 42, 'the first step of the first turn')
+  // The next one, whose state comes before its first step
+  event(page, 'thread_update', { thread: { id: THREAD, title: 'Main', project_id: 'alpha', status: 'idle', created_at: 1, last_activity_at: 1 } })
+  begins('r2')
+  page.send('flesh_apply_queue', { queue: [], is_running: true, turn_id: 7, live_activities: [], active_phase: '' })
+  const got = line(page.draw())
+  say(!got.since.length && !/Build|command/.test(got.text ?? ''), `before its first step the next turn shows "${got.text}" since ${got.since}`)
+  says(frame(page, 'r2', { id: 'r2/1', about: 'Second' }, [step({ id: 'r2/1' })]), 'Running command · Second', NOW - 42, 'the first step of the turn after that')
   page.close()
 }
 { // An older daemon says nothing about the step

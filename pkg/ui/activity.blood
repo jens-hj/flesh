@@ -161,25 +161,53 @@ pub struct LiveNews {
     pub run: str = ""
     /// The run of the turn the page shows. Another `run` belongs to a turn it has not heard of yet.
     pub turn_run: str = ""
+    /// The daemon said that `run` started, so what another run still says does not count
+    pub bound: bool = false
+    /// The text and the steps on the page are those of `run`
+    pub heard: bool = false
     pub step: flesh.agents.LiveStep = flesh.agents.LiveStep {}
 }
 
+/// Nothing on the page of an agent or while another machine is open: what was said is about a chat of this one.
 priv fn live_now(s: FleshState) -> flesh.agents.LiveStep {
-    if s.live_news.thread == active_thread_id(s) && s.orch.is_running { s.live_news.step.clone() } else { flesh.agents.LiveStep {} }
+    if s.live_news.thread == active_thread_id(s) && s.orch.is_running && s.active_subagent_id.is_empty() && draft_machine(s).is_empty() { s.live_news.step.clone() } else { flesh.agents.LiveStep {} }
 }
 
-/// Call for every event of a run in the open chat. The first one of another run takes away what the last one left.
-pub fn live_heard(mut s: FleshState, thread: str, run: str) {
-    if run.is_empty() || (s.live_news.thread == thread && s.live_news.run == run) { return }
-    let known = s.live_news.thread == thread && !s.live_news.run.is_empty()
-    if s.live_news.thread != thread { s.live_news = LiveNews { thread: thread.clone() } }
-    if known {
+/// Call after the page may have gone to another machine. `from` is the `draft_machine` it came from.
+pub fn live_moved(mut s: FleshState, from: str) { if draft_machine(s) != from { s.live_news = LiveNews {} } }
+
+/// Call for every event of a run in the open chat. False when it is from a run that is not the one on the page. The first
+/// one of another run takes away what the last one left.
+pub fn live_heard(mut s: FleshState, thread: str, run: str) -> bool {
+    if run.is_empty() { return true }
+    if s.live_news.thread != thread || s.live_news.run != run {
+        if s.live_news.thread == thread && s.live_news.bound { return false }
+        let first = s.live_news.thread != thread || s.live_news.run.is_empty()
+        live_run(mut s, thread, run)
+        s.live_news.heard = first
+    }
+    if !s.live_news.heard {
         s.orch.live_activities = []
         s.orch.live_stream_text = ""
+        s.live_news.heard = true
     }
+    true
+}
+
+/// The daemon started a run in the open chat. Call before the page counts the chat as running: if it did already, a state
+/// has told of this turn, and otherwise that state is still to come.
+pub fn live_started(mut s: FleshState, thread: str, run: str) {
+    if run.is_empty() || (s.live_news.thread == thread && s.live_news.run == run) { return }
+    live_run(mut s, thread, run)
+    s.live_news.bound = true
+}
+
+priv fn live_run(mut s: FleshState, thread: str, run: str) {
+    if s.live_news.thread != thread { s.live_news = LiveNews { thread: thread.clone() } }
     s.live_news.run = run.clone()
     s.live_news.step = flesh.agents.LiveStep {}
-    if s.live_news.turn_run.is_empty() && s.orch.is_running { s.live_news.turn_run = run.clone() }
+    s.live_news.heard = false
+    if s.live_news.turn_run.is_empty() && s.orch.is_running { s.live_news.turn_run = run.clone(); s.live_news.heard = true }
 }
 
 pub fn live_step_arrived(mut s: FleshState, step: flesh.agents.LiveStep) -> bool {
@@ -192,10 +220,20 @@ pub fn live_step_arrived(mut s: FleshState, step: flesh.agents.LiveStep) -> bool
 priv fn live_ahead(s: FleshState) -> bool { s.live_news.thread == active_thread_id(s) && !s.live_news.run.is_empty() && s.live_news.run != s.live_news.turn_run }
 
 /// The page learned of another turn. True when it has heard of its run already, so that what is on the page belongs to it.
+/// Otherwise the text and the steps of the new state must replace it.
 pub fn live_turn(mut s: FleshState) -> bool {
-    let ahead = live_ahead(s)
-    if ahead { s.live_news.turn_run = s.live_news.run.clone() } else { s.live_news = LiveNews {} }
-    ahead
+    if !live_ahead(s) { s.live_news = LiveNews {}; return false }
+    let heard = s.live_news.heard
+    s.live_news.turn_run = s.live_news.run.clone()
+    s.live_news.heard = true
+    heard
+}
+
+/// The daemon said that the chat runs no more, which also ends a turn that no state has told of.
+pub fn live_ended(mut s: FleshState) {
+    s.live_news.turn_run = s.live_news.run.clone()
+    s.live_news.bound = false
+    live_over(mut s)
 }
 
 /// No turn runs any more, so none of its steps does. A state from before the run on the page says nothing about it.
