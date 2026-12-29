@@ -24,6 +24,7 @@ const lines = snapshot.a2ui_jsonl.split('\n').map(line => {
 const queue = n => Array.from({ length: n }, (_, i) => ({ ...snapshot.queue[i % 3], id: 50 + i }))
 const quotes = (p, n, from = 1) => { for (let i = 0; i < n; i++) p.send('flesh_add_citation', { id: `quote-${from + i}`, source: 'agent', text: 'A quoted line', context: '' }) }
 const file = (p, n, is_image) => p.send('flesh_add_attachment', { id: `att-${n}`, name: is_image ? 'image.png' : 'notes.txt', size: 2048, is_image })
+const openSchedules = p => p.press(/scheduled, next/)
 const goal = p => p.send('flesh_radial_commit', 'glob_goal')
 
 const FULL = 'five quotes, an image, ten queued and the goal editor'
@@ -36,6 +37,8 @@ const states = {
   'three queued': [3],
   'twenty queued': [20],
   'goal editor': [0, goal],
+  'the scheduled messages open': [0, openSchedules],
+  'five quotes, ten queued and the scheduled messages open': [10, p => { quotes(p, 5); openSchedules(p) }],
   [FULL]: [10, p => { quotes(p, 5); file(p, 1, true); goal(p) }],
 }
 let bad = 0, checked = 0

@@ -255,6 +255,7 @@ pub enum Msg {
     RevokeApprovalRule(str)
     CancelSchedule(str)
     ToggleSchedule(str)
+    ToggleSchedules
     DismissNotification(str)
     // Phase 1B-UI & Phase 2: Links, Chat History, Threads, Split Panes, Command Palette, Fleet
     OpenExternalUrl(str)
@@ -402,6 +403,8 @@ pub struct FleshState {
     pub queue_edit: QueueEdit = QueueEdit {}
     /// The last change sent to the daemon, kept until it is known to have arrived
     pub queue_edit_sent: ComposerDraft = ComposerDraft {}
+    pub show_schedules: bool = false
+    pub schedules_t: f32 = 0.0
     pub sched_open_id: str = ""
     pub sched_open: bool = false
     pub sched_open_t: f32 = 0.0
@@ -3186,9 +3189,9 @@ fn quote_rows_height(s: FleshState, window_h: f32) -> f32 {
     rows_height(s.pending_citations.len(), composer_chip_height(false), QUOTE_GAP, window_h * 0.17f32)
 }
 
-/// The queue gets less room when there are quotes too, and least when scheduled messages or questions wait above it.
+/// The queue gets less room when there are quotes too, and least when questions wait above it or the scheduled messages are open.
 fn queue_rows_height(s: FleshState, window_h: f32) -> f32 {
-    let waiting = !flesh.agents.orchestrator_pending_prompts(s.orch).is_empty() || !flesh.agents.orchestrator_list_schedules(s.orch, false).is_empty()
+    let waiting = !flesh.agents.orchestrator_pending_prompts(s.orch).is_empty() || s.show_schedules
     let shared = if waiting { 0.22f32 } else { 0.3f32 }
     let room = std.f32.min(window_h * 0.2f32, window_h * shared - quote_rows_height(s, window_h))
     rows_height(s.orch.message_queue.len(), 28.0f32, 6.0f32, room)
@@ -4866,6 +4869,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                     }
                     if pad_has_goal { popup_h -= 42.0f32 }
                 }
+                // The scheduled messages leave a readable part of the chat
+                let sched_h = schedules_height(s, is_mobile, std.f32.min(vp_h * 0.36f32, popup_h - vp_h * 0.2f32))
+                if s.show_schedules { popup_h -= sched_h + FOOTER_GAP }
                 if popup_h < 120.0f32 { popup_h = 120.0f32 }
                 let picker_h = if is_mobile { 360.0f32 } else { 318.0f32 }
                 if picker_h > popup_h { picker_h = popup_h }
@@ -5589,6 +5595,14 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                         }
                     }
 
+                    if s.show_schedules || s.schedules_t > 0.006f32 {
+                        flesh_anim_reveal(mut v, "sched_rev", s.schedules_t, s.show_schedules, sched_h, true) { mut v, _e =>
+                            v.scroll("sched_tray", ui.Box { w: .Fill, h: .Hug, max_h: sched_h }) { mut v =>
+                                draw_schedules(s, mut v, th, is_mobile, main_w - (if is_mobile { 20.0f32 } else { 40.0f32 }), flesh.agents.orchestrator_list_schedules(s.orch, false))
+                            }
+                        }
+                    }
+
                     // Inline Set Goal editor popover (smooth animated rise/collapse)
                     if s.show_goal_editor || s.goal_editor_t > 0.006f32 {
                         let ge_t = if s.show_goal_editor && s.goal_editor_t < 0.04f32 { 0.04f32 } else { s.goal_editor_t }
@@ -5756,9 +5770,12 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                     32.0,
                                     Msg.ToggleGoalEditor,
                                 )
+                                draw_schedule_button(s, mut v, th)
                             }
                             // Right: singular atomic selector (Model · Effort) + Edit Workspace pen + morphing Steer/Queue icon
-                            v.row("ct_right", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            // A phone has no room for the mode as well while +Queue and the clock are both there
+                            let crowded = is_mobile && s.orch.is_running && s.orch.schedules.any({ x => x.status == "active" })
+                            v.row("ct_right", ui.Box { w: .Hug, align: .Center, gap: if crowded { 4.0f32 } else { 6.0f32 } }) { mut v =>
                                 let eff_lbl = flesh.agents.effort_label(s.orch.settings.effort_level)
                                 let is_plan_m = ui_effective_interaction_mode(s.orch.settings) == "plan"
                                 let provider_id = flesh.agents.orchestrator_active_provider_id(s.orch)
@@ -5769,7 +5786,9 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                 } else {
                                     "$provider · $active_model_lbl"
                                 }
-                                let sub_lbl = if is_sh || is_mobile {
+                                let sub_lbl = if crowded {
+                                    ""
+                                } else if is_sh || is_mobile {
                                     if is_plan_m { "Plan" } else { "" }
                                 } else if !flesh.agents.is_core_provider(provider_id) {
                                     if is_plan_m { "Plan" } else { "" }
@@ -5782,7 +5801,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                     mut v,
                                     th,
                                     "model_sel",
-                                    settings_truncate_label(title, if is_mobile { 13u64 } else { 34u64 }),
+                                    settings_truncate_label(title, if crowded { 8u64 } else if is_mobile { 13u64 } else { 34u64 }),
                                     sub_lbl,
                                     s.show_model_picker,
                                     false,
@@ -7124,6 +7143,8 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
                     s.picker_search_field.set("")
                 } else if s.show_goal_editor {
                     s.show_goal_editor = false
+                } else if s.show_schedules {
+                    s.show_schedules = false
                 } else if s.zoom_open {
                     s.zoom_open = false
                 } else if s.queue_edit.id != 0u64 {
@@ -7608,6 +7629,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         Msg.ToggleGoalEditor => {
             s.show_goal_editor = !s.show_goal_editor
             if s.show_goal_editor {
+                s.show_schedules = false
                 s.show_model_picker = false
                 s.show_agent_picker = false
                 let cur_g = match flesh.agents.orchestrator_active_goal(s.orch) {
@@ -8119,6 +8141,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.orch.undo_done = snap.undo_done
             templates_sync(mut s)
             s.orch.schedules = snap.schedules
+            schedules_changed(mut s)
             s.orch.notifications = snap.notifications
             s.orch.usage = snap.usage
             s.status_banner = "Synced ${snap.project_name}"
@@ -8648,7 +8671,15 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
         }
         Msg.CancelSchedule(sid) => {
             let _ = flesh.agents.orchestrator_cancel_schedule(mut s.orch, sid)
+            schedules_changed(mut s)
             s.status_banner = "Cancelled schedule"
+        }
+        Msg.ToggleSchedules => {
+            s.show_schedules = !s.show_schedules
+            if s.show_schedules {
+                s.show_goal_editor = false
+                s.show_model_picker = false
+            }
         }
         Msg.ToggleSchedule(id) => {
             s.sched_open = !(s.sched_open && s.sched_open_id == id)
@@ -9208,8 +9239,7 @@ fn clear_prompt_selections(mut s: FleshState, prompt_id: str) {
 
 fn draw_user_prompts_tray(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobile: bool, max_h: f32) {
     let pending = flesh.agents.orchestrator_pending_prompts(s.orch)
-    let active_scheds = flesh.agents.orchestrator_list_schedules(s.orch, false)
-    if pending.is_empty() && active_scheds.is_empty() {
+    if pending.is_empty() {
         return
     }
     let body_st = style_body(mut v, th)
@@ -9220,17 +9250,12 @@ fn draw_user_prompts_tray(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobi
     let code_box_st = style_code_box(mut v, th)
 
     // A lone card keeps its buttons pinned and scrolls its body; several cards scroll as one tray
-    let body_h = if pending.len() == 1u64 && active_scheds.is_empty() {
+    let body_h = if pending.len() == 1u64 {
         if max_h - 108.0f32 > 56.0f32 { max_h - 108.0f32 } else { 56.0f32 }
     } else {
         0.0f32
     }
     v.scroll("hitl_tray", ui.Box { w: .Fill, h: .Hug, gap: 8.0, max_h }) { mut v =>
-        if !active_scheds.is_empty() {
-            let full = if v.width() > 1.0f32 { v.width() } else { 1280.0f32 }
-            draw_schedules(s, mut v, th, is_mobile, full - (if is_mobile { 20.0f32 } else { s.sidebar_anim_w + 40.0f32 }), active_scheds)
-        }
-
         for pi in 0..pending.len() {
             let p = pending[pi].clone()
             let pid = p.id.clone()

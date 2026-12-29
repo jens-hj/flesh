@@ -21,6 +21,9 @@ export function boxes({ quads, count, clips }) {
   return out
 }
 
+/** The first control with this text, or whose text matches this pattern. */
+export const control = (frame, name) => frame.controls.find(c => name instanceof RegExp ? name.test(c.name || c.value) : c.name === name || c.value === name)
+
 /** Opens FLESH without a browser: sends it events and data, and returns what it draws. */
 export async function openPage(wasm, width, height) {
   globalThis.window = globalThis.window ?? {}
@@ -43,13 +46,13 @@ export async function openPage(wasm, width, height) {
     },
     /** Presses `left` px to the left of the first control with this text; icons and rows carry no text themselves. */
     press(name, left = 0) {
-      const c = page.draw().controls.find(x => x.name === name || x.value === name)
+      const c = control(page.draw(), name)
       if (!c) throw Error(`No button "${name}"`)
       page.tap(c.rect[0] + c.rect[2] / 2 - left, c.rect[1] + c.rect[3] / 2)
     },
     /** Rests the pointer on a control: some buttons only have a box then. */
     hover(name) {
-      const c = page.draw().controls.find(x => x.name === name || x.value === name)
+      const c = control(page.draw(), name)
       if (!c) throw Error(`No button "${name}"`)
       ui.step(now += 16, EV.move, 0, Math.round((c.rect[0] + c.rect[2] / 2) * 16), Math.round((c.rect[1] + c.rect[3] / 2) * 16))
     },

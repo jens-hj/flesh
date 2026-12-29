@@ -94,6 +94,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   - Left rail shows **Projects** + an icon-only bottom dock (**Feedback**, **Usage**, **Environments**, **Settings**, no text labels). Subagents appear only as an expandable tree under the thread that started them (`draw_agent_tree`: fixed row height and no gaps, so the lines join up); do **not** add a separate agent list. Archived agents and threads stay hidden until **Show archived**; what an archived agent started moves up to its nearest listed parent (`sidebar_agents`).
   - Agent & Model selectors live in the composer toolbar beneath the input.
   - Keep a **single** primary submit button (`Send` / `Steer`, no separate `Adapt UI` button; agents adapt UI proactively or when asked).
+  - Scheduled messages are for the agent, not the user: they stay folded behind a quiet clock beside the goal button (`draw_schedule_button`), which is there only while something is scheduled. Nothing opens the list but a press.
   - Left of input: **Paperclip** (`Attach files`); right of input: **Pen** (`Edit Workspace`).
 - **Automatic feedback work (`apps/daemon/triage.blood`, off by default, one machine):** New GitHub issues written with the Feedback button get a thread that reads the code and writes a plan, then a `Fix #N` thread that opens a draft pull request. Keep these limits:
   - Anyone can write an issue, so the planning agent only reads the checkout: no shell, no FLESH tools, no token (`feedback_read_only`). The fixing agent gets the plan, never the text of the issue.

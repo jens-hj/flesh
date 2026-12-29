@@ -53,9 +53,12 @@ snapshot.templates = [{ id: 'tpl-1', name: 'Live', note: '', created_unix: 0, a2
 ].map(line => JSON.stringify(line)).join('\n') }]
 // The gear carries no text
 const openTemplate = name => (p, w, h) => { p.tap(...(w < 780 ? [w - 25, 24] : [230, h - 30])); p.press('Templates'); p.press(`Try the template ${name}`) }
+const schedules = /scheduled, next|^Scheduled: /
 const screens = [
   ['workspace, 1300 px', 1300, 860, () => {}],
-  ['open schedule, 1300 px', 1300, 860, p => p.press('Cancel', 300)],
+  ['open schedule, 1300 px', 1300, 860, p => { p.press(schedules); p.press('Cancel', 300) }],
+  ['scheduled messages, 1300 px', 1300, 860, p => p.press(schedules)],
+  ['scheduled messages, phone', 400, 820, p => p.press(schedules)],
   ['editing a queued message, 1300 px', 1300, 860, p => p.press('Edit queued message')],
   ['open template, 1300 px', 1300, 860, openTemplate('Adaptive')],
   ['live cards, 1300 px', 1300, 1400, openTemplate('Live')],
