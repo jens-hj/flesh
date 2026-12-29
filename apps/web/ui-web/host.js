@@ -6,6 +6,7 @@ import { createMarkdownPromptOverlay, isPromptControl, isPromptLabel } from './m
 import { createTextSelectionOverlay } from './selection.js'
 import { createBloodFluid } from './blood_fluid.js'
 import { createRadialOverlay } from './radial_overlay.js'
+import { createTooltip } from './tooltip.js'
 import { createModifierTracker } from './modifiers.js'
 import { createEmbedHost, isEmbedTarget } from './embeds.js'
 import { createFleetView } from './fleet.js'
@@ -949,6 +950,7 @@ export async function start(opts = {}) {
 
   let bloodFluid = null
   let radialOverlay = null
+  let tooltip = null
   let embedHost = null
   let fleetView = null
   let feedbackView = null
@@ -1215,6 +1217,8 @@ export async function start(opts = {}) {
     bloodFluid = null
     radialOverlay?.destroy()
     radialOverlay = null
+    tooltip?.destroy()
+    tooltip = null
     embedHost?.destroy()
     embedHost = null
     fleetView?.destroy()
@@ -1319,6 +1323,7 @@ export async function start(opts = {}) {
         bloodFluid.setExtraEmitters(bleedList)
       }
       radialOverlay?.sync()
+      tooltip?.sync(uiScale, width, height)
     } catch (err) {
       failRuntime(err, serial === 0)
       return null
@@ -1533,6 +1538,7 @@ export async function start(opts = {}) {
     bloodFluid = createBloodFluid(el('blood-fluid'))
     if (typeof window !== 'undefined') window.__fleshBlood = bloodFluid
     radialOverlay = createRadialOverlay(surface, () => uiScale)
+    tooltip = createTooltip(surface)
     let lastBloodX = NaN
     let lastBloodY = NaN
     listen(window, 'pointermove', e => {

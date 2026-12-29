@@ -130,6 +130,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
 
 - **One line of text:** A `v.text_box(.Fill, .Hug)` paints one line but takes the height of the wrapped text. Use `flesh_cut_line` for one line and `flesh_wrapped_text` for several.
 - **Composer placeholder:** The page finds the composer by its placeholder. A new one must match `isPromptLabel` in `md_editor.js`, or the input box disappears.
+- **Tooltips:** The page draws them (`ui-web/tooltip.js`), because real text fields lie above everything Blood paints. Buttons still send `TooltipShow`. After a web build, `node scripts/test-tooltips.mjs [surface.wasm]` checks it.
 - **Open pages after an update:** `ui-web/fresh.js` reloads an open page once after the daemon restarts with new files, but only when nothing is typed or half finished. State that a reload would lose belongs in `resume_point`.
 - **Text clipping:** `v.text(...)` hugs `OutlineText` width. Inside cards, columns, metrics, and rails, prefer `v.text_box(key, text, .Fill, .Hug, style)`. `apps/web/ui-web/render.js` also fits browser font metrics to `r.w`.
 - **Inline Markdown widths:** The toolkit cannot measure browser fonts, so the page sends its real glyph widths (`textAdvances` in `render.js`, `md_text_width` in `markdown.blood`). Keep both character lists the same.

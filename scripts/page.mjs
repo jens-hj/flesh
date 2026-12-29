@@ -65,6 +65,7 @@ export async function openPage(wasm, width, height) {
     },
     /** One event in window points, and the frame it leads to. */
     event: (kind, mods, ...at) => ui.step(now += 16, kind, mods, ...at.map(v => Math.round(v * 16))),
+    exports: e,
     /** Reads what an export writes into a buffer. */
     read(name) {
       const cap = 65536, ptr = e.blood_alloc(cap, 16) >>> 0, n = e[name](handle, ptr, cap) >>> 0

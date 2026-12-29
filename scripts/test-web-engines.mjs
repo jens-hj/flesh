@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 
 const DIR = new URL('../apps/web/ui-web/', import.meta.url)
 const RENDERERS = ['diff', 'file', 'html', 'chart', 'table', 'image', 'terminal']
-const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', 'fresh.js', ...RENDERERS.map(x => `embeds/${x}.js`)]
+const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', 'fresh.js', 'tooltip.js', ...RENDERERS.map(x => `embeds/${x}.js`)]
 const CSS = ['embeds.css', 'fleet.css', 'feedback.css']
 const read = file => readFileSync(new URL(file, DIR), 'utf8')
 
@@ -1466,4 +1466,46 @@ test('a menu that opens beside the pointer picks nothing until the pointer moves
     assert.equal(pick([1267, 400]), 'Edit')
     assert.equal(pick([1267, 400], [1257, 400]), 'Edit')
   } finally { globalThis.window = win; frames.length = 0 }
+})
+
+test('a tooltip stays whole inside the window, and beside its button', async () => {
+  const { placeTooltip } = await import(new URL('tooltip.js', DIR))
+  assert.deepEqual(placeTooltip(600, 800, 200, 28, 1300, 860), [500, 764])
+  assert.deepEqual(placeTooltip(30, 800, 200, 28, 1300, 860), [10, 764]) // left edge
+  assert.deepEqual(placeTooltip(1280, 800, 200, 28, 1300, 860), [1090, 764]) // right edge
+  assert.deepEqual(placeTooltip(600, 20, 200, 28, 1300, 860), [500, 54]) // no room above
+  for (const x of [0, 26, 200, 389]) for (const y of [0, 40, 400, 799]) {
+    const [left, top] = placeTooltip(x, y, 370, 60, 390, 800)
+    assert.ok(left >= 10 && left + 370 <= 380 && top >= 8 && top + 60 <= 792, `${x},${y}: ${left},${top}`)
+  }
+})
+
+test('a tooltip is the last thing in the page, above the text fields', async () => {
+  const win = globalThis.window, memory = new WebAssembly.Memory({ initial: 1 })
+  let tip = { text: 'Attach files', x: 300, y: 700 }
+  const read = (_, ptr) => { const b = new TextEncoder().encode(tip ? JSON.stringify(tip) : ''); new Uint8Array(memory.buffer, ptr).set(b); return b.length }
+  globalThis.window = { __fleshWasm: { handle: 1, exports: { memory, blood_alloc: () => 16, blood_free() {}, flesh_get_tooltip: read } } }
+  try {
+    const { createTooltip } = await import(new URL('tooltip.js', DIR))
+    const surface = new Element('div')
+    surface.append(new Element('canvas'), new Element('textarea'))
+    const view = createTooltip(surface), el = surface.children.at(-1)
+    view.sync(1, 1300, 860)
+    assert.equal(el.className, 'flesh-tip')
+    assert.equal(el.textContent, 'Attach files')
+    assert.equal(el.style.display, 'block')
+    tip = null
+    view.sync(1, 1300, 860)
+    assert.equal(el.style.display, 'none')
+    view.destroy()
+    assert.equal(surface.children.length, 2)
+  } finally { globalThis.window = win }
+  const css = readFileSync(new URL('../index.html', DIR), 'utf8'), plate = /\.flesh-tip \{[^}]*\}/.exec(css)[0]
+  assert.ok(Number(/z-index: (\d+)/.exec(plate)[1]) > 0)
+  // Opaque in every theme, with a hard shadow
+  const fills = [...css.matchAll(/--tip-bg: (.*);/g)].map(m => m[1]), shadows = [...css.matchAll(/--tip-shadow: (.*);/g)].map(m => m[1])
+  assert.equal(fills.length, 4)
+  for (const fill of fills) assert.match(fill, /^#[0-9a-f]{6}$/)
+  assert.equal(shadows.length, 4)
+  for (const shadow of shadows) assert.match(shadow, /^0 4px 0 0 rgba/)
 })
