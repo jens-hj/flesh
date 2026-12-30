@@ -33,7 +33,7 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
   const env = { ...defaultEnv(), ...envIn }
   const chats = new Map() // key -> what this page knows about the chat's draft
   const locks = new Map() // line -> release
-  let open = '', local = '', active = '', pauseTimer = 0, copyTimer = 0, marks = [], shownMarks = '[]', loaded = false
+  let open = '', local = '', active = '', pauseTimer = 0, copyTimer = 0, tickTimer = 0, marks = [], shownMarks = '[]', loaded = false, dead = false
   let composing = false, typed = false, lastTouch = -Infinity, left = -Infinity
 
   // ---- Is someone typing in the field? Then nothing from outside may change it.
@@ -79,6 +79,7 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
 
   /** Reads what was typed since the last time, and whether the user pressed "Other draft". */
   function collect() {
+    if (dead) return
     const text = read('flesh_drafts_changed')
     if (!text) return
     const r = JSON.parse(text)
@@ -96,6 +97,7 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
   }
 
   function showMarks() {
+    if (dead) return
     const all = new Set(marks)
     for (const c of chats.values()) {
       if (machineOf(c.key) !== active) continue
@@ -332,7 +334,7 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
       collect()
       flushAll(false)
       if (open) load(chat(open))
-      setInterval(tick, 1000)
+      tickTimer = setInterval(tick, 1000)
     },
     touch,
     /** The chat that is open, for an upload that ends later. */
@@ -348,6 +350,20 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
     },
     /** After the connection was away, and regularly while there are no events. */
     refresh() { collect(); if (open) load(chat(open)) },
+    /** Keeps the current composer text in localStorage before teardown after a WASM trap, without reading WASM. */
+    preserve(text) {
+      dead = true
+      env.clearTimeout(pauseTimer); env.clearTimeout(copyTimer); clearInterval(tickTimer)
+      pauseTimer = copyTimer = tickTimer = 0
+      if (open && typeof text === 'string') {
+        const c = chat(open)
+        if (text !== c.draft.text) edit(c, { ...c.draft, text })
+        else if (c.line && !isEmpty(c.draft)) keep(c.key, c.line, copyOf(c))
+      }
+      for (const release of locks.values()) release()
+      locks.clear()
+      flushAll(true)
+    },
     /** Adds to a message which draft it is, so that the machine clears it. Returns the new body and what to call with the outcome. */
     sending(id, body) {
       const got = JSON.parse(read('flesh_draft_sent', id) || 'null')

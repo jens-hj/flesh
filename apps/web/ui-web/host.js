@@ -1300,6 +1300,7 @@ export async function start(opts = {}) {
     while (cleanups.length) cleanups.pop()()
     if (typeof window !== 'undefined') {
       if (window.__fleshBlood) window.__fleshBlood = null
+      window.__fleshWasm = null
       window.__fleshSetFonts = null
       window.__fleshCheckFx = null
       window.__fleshNav = null
@@ -1330,11 +1331,15 @@ export async function start(opts = {}) {
   }
 
   function failRuntime(err, forceTeardown = false) {
+    const isTrap = !!ui?.dead
+    if (isTrap && typeof window !== 'undefined') {
+      try { window.__fleshDrafts?.preserve?.(mdPrompt?.textarea?.value) } catch {}
+    }
     lastFrame = null
     lastInterleaved = false
-    if (forceTeardown || ui?.dead) teardown()
+    if (forceTeardown || isTrap) teardown()
     else clearAllSchedules()
-    fail(err)
+    fail(err, { isTrap })
   }
 
   function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now()) {
@@ -2503,13 +2508,26 @@ export async function start(opts = {}) {
   }
 }
 
-function fail(err) {
+function fail(err, { isTrap = false } = {}) {
+  console.error('[flesh]', err)
   setText('status', 'Preview unavailable')
   const errEl = el('error')
-  if (errEl) {
-    errEl.hidden = false
+  if (!errEl) return
+  errEl.hidden = false
+  errEl.classList?.toggle?.('is-trap', isTrap)
+  if (!isTrap) {
     errEl.textContent = err?.message ?? String(err)
+    return
   }
+  const msg = document.createElement('span')
+  msg.className = 'flesh-error-msg'
+  msg.textContent = 'Something went wrong on this page. Your draft is kept.'
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.className = 'flesh-error-reload'
+  btn.textContent = 'Reload'
+  btn.addEventListener('click', () => location.reload())
+  errEl.replaceChildren(msg, btn)
 }
 
 if (typeof document !== 'undefined' && document.getElementById('surface')) {
