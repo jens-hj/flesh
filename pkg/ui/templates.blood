@@ -37,10 +37,12 @@ pub struct TemplatesView {
     pub confirm_delete: bool = false
     /// Saved or copied, and not in the list yet: it opens when it arrives
     pub expecting: bool = false
-    /// The line that offers undo right after the workspace was replaced
+    /// The change of `undo_project`'s workspace seen last, whether undo is offered for it, and whether that was pressed
+    pub undo_project: str = ""
     pub undo_known: str = ""
-    pub undo_strip: bool = false
+    pub undo_offered: bool = false
     pub undo_strip_t: f32 = 0.0
+    pub undo_pressed: bool = false
 }
 
 pub enum TemplateMsg {
@@ -78,7 +80,6 @@ fn find_card(s: FleshState, id: str) -> Option<TemplateCard> {
 
 /// Brings the cards up to date. Reading a layout takes time, so only what changed is read again.
 pub fn templates_sync(mut s: FleshState) {
-    templates_watch_undo(mut s)
     if !templates_shown(s) { return }
     components_sync(mut s)
     let prof = templates_project(s)
@@ -138,15 +139,50 @@ fn open_template(mut s: FleshState, id: str) {
     embeds_sync_descriptors(mut s)
 }
 
-/// Shows the undo line whenever the workspace on screen was replaced, also when an agent did it.
-fn templates_watch_undo(mut s: FleshState) {
+/// Offers undo once for each time the workspace on screen is replaced, also when an agent did it. Call it with every
+/// snapshot and nowhere else: right after a switch the page still holds the undo of the last project.
+pub fn templates_watch_undo(mut s: FleshState) {
     let pid = flesh.agents.orchestrator_active_profile(s.orch).id
-    let now = "$pid|${s.orch.undo_what}|${s.orch.undo_done}"
-    if now == s.tpl.undo_known { return }
-    let same_project = s.tpl.undo_known.starts_with("$pid|")
-    s.tpl.undo_known = now
-    if !same_project || s.orch.undo_what.is_empty() { s.tpl.undo_strip = false; s.tpl.undo_strip_t = 0.0f32 }
-    else { s.tpl.undo_strip = true }
+    let now = "${s.orch.undo_rev}|${s.orch.undo_what}|${s.orch.undo_done}"
+    if pid != s.tpl.undo_project {
+        s.tpl.undo_project = pid
+        s.tpl.undo_known = now
+        s.tpl.undo_offered = false
+        s.tpl.undo_strip_t = 0.0f32
+    } else if s.orch.undo_what.is_empty() {
+        // Nothing to undo, or the same project on another machine, which does not say. Coming back is no news.
+        s.tpl.undo_offered = false
+        s.tpl.undo_strip_t = 0.0f32
+    } else if now != s.tpl.undo_known {
+        s.tpl.undo_known = now
+        s.tpl.undo_offered = true
+        s.tpl.undo_pressed = false
+    }
+}
+
+/// What the page says in a toast when the workspace was replaced. `id` is another one for each change.
+@derive(std.Json, Eq)
+pub struct UndoNotice {
+    pub id: str = ""
+    pub title: str = ""
+    pub body: str = ""
+    pub action: str = ""
+}
+
+pub fn undo_notice(s: FleshState) -> Option<UndoNotice> {
+    if s.native_mode || !s.tpl.undo_offered || flesh.agents.orchestrator_active_profile(s.orch).id != s.tpl.undo_project { return .None }
+    let what = s.orch.undo_what.clone()
+    let id = "${s.tpl.undo_project}|${s.tpl.undo_known}"
+    if s.orch.undo_done { return .Some(UndoNotice { id, title: "The earlier workspace is back", action: "Redo" }) }
+    if what == "reset" { return .Some(UndoNotice { id, title: "This workspace was reset", action: "Undo" }) }
+    .Some(UndoNotice { id, title: "This workspace now uses the $what", body: "Your other tabs were left alone", action: "Undo" })
+}
+
+/// True once for each notice, so that a second press does not take back the first.
+pub fn undo_press(mut s: FleshState) -> bool {
+    if s.tpl.undo_pressed || undo_notice(s).is_none() { return false }
+    s.tpl.undo_pressed = true
+    true
 }
 
 /// "template Minimal" as a button: "Undo template Minimal"
@@ -155,8 +191,8 @@ fn undo_label(s: FleshState) -> str { "${if s.orch.undo_done { "Redo" } else { "
 /// Moves what unfolds by `dt` ms. True while something still moves.
 pub fn templates_step(mut s: FleshState, dt: f32) -> bool {
     let (open_t, a) = remote_step_panel(s.tpl.open_t, s.tpl.open, dt, 200.0f32, 150.0f32)
-    let (strip_t, b) = remote_step_panel(s.tpl.undo_strip_t, s.tpl.undo_strip, dt, 170.0f32, 130.0f32)
     s.tpl.open_t = open_t
+    let (strip_t, b) = remote_step_panel(s.tpl.undo_strip_t, s.native_mode && s.tpl.undo_offered, dt, 170.0f32, 130.0f32)
     s.tpl.undo_strip_t = strip_t
     components_step(mut s, dt) || a || b
 }
@@ -241,6 +277,7 @@ pub fn templates_failed(mut s: FleshState, reason: str) {
     s.tpl.expecting = false
     if !s.tpl.asked.is_empty() && s.tpl.ask.value.is_empty() { s.tpl.ask.set(s.tpl.asked.clone()) }
     s.tpl.asked = ""
+    s.tpl.undo_pressed = false
     s.status_banner = reason.clone()
 }
 
@@ -298,11 +335,11 @@ fn template_msg(mut s: FleshState, m: TemplateMsg) -> Option<RemoteRpc> {
             s.status_banner = "Asked the template editor"
             template_rpc(flesh.agents.TemplateReq { action: "ask", id: s.tpl.open_id.clone(), text })
         }
+        TemplateMsg.HideUndo => { s.tpl.undo_offered = false; .None }
         TemplateMsg.Undo => {
             s.status_banner = if s.orch.undo_done { "Redone" } else { "Your earlier workspace is back" }
             template_rpc(flesh.agents.TemplateReq { action: "undo" })
         }
-        TemplateMsg.HideUndo => { s.tpl.undo_strip = false; .None }
     }
 }
 
@@ -328,9 +365,8 @@ fn draw_paragraph(mut v: ui.View<Msg>, th: Theme, key: str, text: str, max_w: f3
     }
 }
 
-/// Says what just replaced the workspace, with a way back.
 fn draw_undo_strip(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobile: bool) {
-    if !s.tpl.undo_strip && s.tpl.undo_strip_t < 0.006f32 { return }
+    if !s.tpl.undo_offered && s.tpl.undo_strip_t < 0.006f32 { return }
     let sep_st = style_hairline(mut v, th)
     let bar_st = v.style(ui.Style { bg: .Some(th.bg_overlay), pad: if is_mobile { ui.Insets.xy(10.0, 7.0) } else { ui.Insets.xy(18.0, 7.0) } })
     let text_st = style_muted(mut v, th)
@@ -338,7 +374,7 @@ fn draw_undo_strip(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobile: boo
     let line = if s.orch.undo_done { "The earlier workspace is back" }
         else if what == "reset" { "This workspace was reset" }
         else { "This workspace now uses the $what${if is_mobile { "" } else { ". Your other tabs were left alone" }}" }
-    flesh_anim_reveal(mut v, "tpl_undo_rev", s.tpl.undo_strip_t, s.tpl.undo_strip, 47.0f32, false) { mut v, _e =>
+    flesh_anim_reveal(mut v, "tpl_undo_rev", s.tpl.undo_strip_t, s.tpl.undo_offered, 47.0f32, false) { mut v, _e =>
         v.row("tpl_undo", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: bar_st }) { mut v =>
             flesh_cut_line(mut v, "t", line, 20.0f32, text_st)
             flesh_button(mut v, th, "undo", if s.orch.undo_done { "Redo" } else { "Undo" }, "secondary", Msg.Template(TemplateMsg.Undo))

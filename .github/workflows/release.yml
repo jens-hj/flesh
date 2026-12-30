@@ -176,10 +176,156 @@ jobs:
           name: flesh-macos-arm64
           path: artifacts/*
 
+  test-linux-packages:
+    name: Linux x86_64 Package Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Clang, LLD, Wayland/XCB/Vulkan/Font/wgpu dev deps
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang lld pkg-config openssl \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig1-dev libdbus-1-dev \
+            libvulkan-dev libgl1-mesa-dev
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          ver="$BLOOD_VERSION"
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp="$(mktemp -d)"
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -)
+          mkdir -p "$HOME/.blood/toolchains/v${ver}" "$HOME/.blood/bin"
+          tar -xzf "$tmp/$archive" -C "$HOME/.blood/toolchains/v${ver}"
+          ln -sfn "$HOME/.blood/toolchains/v${ver}" "$HOME/.blood/default"
+          ln -sfn "$HOME/.blood/default/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch packages
+        timeout-minutes: 5
+        run: blood pkg fetch
+
+      - name: Test Linux packages
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export BLOOD_NO_VERDICT_CACHE=1
+          check_tests() {
+            local expected=$1
+            test "$expected" -gt 0
+            shift
+            echo "Testing $expected cases in $*"
+            free -m
+            local rc=0
+            timeout -k 15s 5m blood test "$@" 2>&1 | tee "$RUNNER_TEMP/test.log" || rc=$?
+            free -m
+            if ((rc)); then return "$rc"; fi
+            grep -qF "picked=$expected executed=$expected passed=$expected failed=0 skipped=0 refused=0" "$RUNNER_TEMP/test.log"
+          }
+          # One compiler invocation for all packages can consume nearly 15 GiB.
+          for package in pkg/telemetry pkg/terminal pkg/gitops pkg/store pkg/a2ui pkg/project pkg/agents pkg/mesh pkg/discover; do
+            count=$(awk '/^[[:space:]]*test "/ {n++} END {print n+0}' "$package"/*.blood)
+            check_tests "$count" "$package"
+          done
+
+  test-linux-daemon:
+    name: Linux x86_64 Daemon Tests (${{ matrix.shard }}/2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Clang, LLD, Wayland/XCB/Vulkan/Font/wgpu dev deps
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang lld pkg-config openssl \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig1-dev libdbus-1-dev \
+            libvulkan-dev libgl1-mesa-dev
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          ver="$BLOOD_VERSION"
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp="$(mktemp -d)"
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -)
+          mkdir -p "$HOME/.blood/toolchains/v${ver}" "$HOME/.blood/bin"
+          tar -xzf "$tmp/$archive" -C "$HOME/.blood/toolchains/v${ver}"
+          ln -sfn "$HOME/.blood/toolchains/v${ver}" "$HOME/.blood/default"
+          ln -sfn "$HOME/.blood/default/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch packages
+        timeout-minutes: 5
+        run: blood pkg fetch
+
+      - name: Test Linux daemon in bounded groups
+        timeout-minutes: 15
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARD_TOTAL: '2'
+        run: |
+          set -euo pipefail
+          export BLOOD_NO_VERDICT_CACHE=1
+          check_tests() {
+            local expected=$1
+            test "$expected" -gt 0
+            shift
+            echo "Testing $expected cases in $*"
+            free -m
+            local rc=0
+            timeout -k 15s 5m blood test "$@" 2>&1 | tee "$RUNNER_TEMP/test.log" || rc=$?
+            free -m
+            if ((rc)); then return "$rc"; fi
+            grep -qF "picked=$expected executed=$expected passed=$expected failed=0 skipped=0 refused=0" "$RUNNER_TEMP/test.log"
+          }
+          mapfile -t names < <(sed -n 's/^test "\(.*\)" {.*/\1/p' apps/daemon/*.blood)
+          count=$(awk '/^[[:space:]]*test "/ {n++} END {print n+0}' apps/daemon/*.blood)
+          test "$count" -gt 0
+          test "${#names[@]}" -eq "$count"
+          ((SHARD >= 1 && SHARD <= SHARD_TOTAL))
+          shard_index=$((SHARD - 1))
+          group_index=0
+          ran_groups=0
+          for ((i=0; i<count; i+=size)); do
+            size=6
+            # The large fixtures in cases 31–36 need smaller batches.
+            if ((i == 30 || i == 33)); then size=3; fi
+            if ((group_index % SHARD_TOTAL == shard_index)); then
+              group=("${names[@]:i:size}")
+              args=()
+              for name in "${group[@]}"; do args+=(-k "$name"); done
+              check_tests "${#group[@]}" apps/daemon "${args[@]}"
+              ran_groups=$((ran_groups + 1))
+            fi
+            group_index=$((group_index + 1))
+          done
+          test "$ran_groups" -gt 0
+
   build-linux-x86_64:
     name: Linux x86_64 (Desktop + Daemon + Web)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
 
@@ -215,50 +361,6 @@ jobs:
         run: |
           blood pkg fetch
           blood check
-
-      - name: Test Linux packages
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          export BLOOD_NO_VERDICT_CACHE=1
-          check_tests() {
-            local expected=$1
-            test "$expected" -gt 0
-            shift
-            echo "Testing $expected cases in $*"
-            free -m
-            local rc=0
-            timeout -k 15s 5m blood test "$@" 2>&1 | tee "$RUNNER_TEMP/test.log" || rc=$?
-            free -m
-            if ((rc)); then return "$rc"; fi
-            grep -qF "picked=$expected executed=$expected passed=$expected failed=0 skipped=0 refused=0" "$RUNNER_TEMP/test.log"
-          }
-          declare -f check_tests > "$RUNNER_TEMP/check-tests.sh"
-          # One compiler invocation for all packages can consume nearly 15 GiB.
-          for package in pkg/telemetry pkg/terminal pkg/gitops pkg/store pkg/a2ui pkg/project pkg/agents pkg/mesh pkg/discover; do
-            count=$(awk '/^[[:space:]]*test "/ {n++} END {print n+0}' "$package"/*.blood)
-            check_tests "$count" "$package"
-          done
-
-      - name: Test Linux daemon in bounded groups
-        timeout-minutes: 25
-        run: |
-          set -euo pipefail
-          export BLOOD_NO_VERDICT_CACHE=1
-          source "$RUNNER_TEMP/check-tests.sh"
-          mapfile -t names < <(sed -n 's/^test "\(.*\)" {.*/\1/p' apps/daemon/*.blood)
-          count=$(awk '/^[[:space:]]*test "/ {n++} END {print n+0}' apps/daemon/*.blood)
-          test "$count" -gt 0
-          test "${#names[@]}" -eq "$count"
-          for ((i=0; i<count; i+=size)); do
-            size=6
-            # The large fixtures in cases 31–36 need smaller batches.
-            if ((i == 30 || i == 33)); then size=3; fi
-            group=("${names[@]:i:size}")
-            args=()
-            for name in "${group[@]}"; do args+=(-k "$name"); done
-            check_tests "${#group[@]}" apps/daemon "${args[@]}"
-          done
 
       - name: Build Linux daemon and verify version
         timeout-minutes: 10
@@ -322,11 +424,77 @@ jobs:
           name: flesh-linux-x86_64
           path: artifacts/*
 
+  test-windows-x86_64:
+    name: Windows x86_64 Tests
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # Blood on Windows expects sources with LF line endings.
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v7
+
+      - name: Set up MSVC, Windows SDK & LLVM
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'No Visual Studio installation with the C++ x64 tools found' }
+          $before = $env:PATH -split ';'
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $env:PATH -split ';' | Where-Object { $_ -and $_ -notin $before } | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          foreach ($name in 'INCLUDE', 'LIB', 'LIBPATH', 'WindowsSdkDir', 'WindowsSDKVersion', 'VCToolsInstallDir') {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($value) { "$name=$value" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append }
+          }
+          $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (Test-Path -LiteralPath $llvm) {
+            $llvm | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$llvm;$env:PATH"
+          }
+          $PSNativeCommandUseErrorActionPreference = $true
+          clang.exe --version
+          lld-link.exe --version
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ver = $env:BLOOD_VERSION
+          $archive = "blood-$ver-windows-x86_64.zip"
+          $base = "https://github.com/anomalyco/blood/releases/download/v$ver"
+          $tmp = Join-Path $env:RUNNER_TEMP 'blood-download'
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          Invoke-WebRequest "$base/$archive" -OutFile "$tmp/$archive"
+          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile "$tmp/SHA256SUMS.txt"
+          $entry = @(Get-Content "$tmp/SHA256SUMS.txt" | Where-Object { $_ -match "^[0-9a-f]{64}  $([regex]::Escape($archive))$" })
+          if ($entry.Count -ne 1) { throw "Checksum entry missing for $archive" }
+          $actual = (Get-FileHash -Algorithm SHA256 "$tmp/$archive").Hash
+          if ($actual -ine $entry[0].Substring(0, 64)) { throw "SHA-256 mismatch for $archive" }
+          $root = Join-Path $env:USERPROFILE ".blood\toolchains\v$ver"
+          Expand-Archive "$tmp/$archive" -DestinationPath $root -Force
+          $blood = Get-ChildItem $root -Recurse -Filter blood.exe | Select-Object -First 1
+          if (-not $blood) { throw "blood.exe not found in $archive" }
+          $blood.DirectoryName | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          & $blood.FullName --version
+
+      - name: Check & Test
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          blood pkg fetch
+          blood check
+          blood test pkg/telemetry pkg/terminal pkg/gitops pkg/store pkg/a2ui pkg/project pkg/agents pkg/mesh pkg/discover apps/daemon
+
   build-windows-x86_64:
     name: Windows x86_64 (Direct3D 12 App + Daemon + Web)
     needs: [build-wasm]
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 20
     defaults:
       run:
         shell: pwsh
@@ -387,15 +555,14 @@ jobs:
           $blood.DirectoryName | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
           & $blood.FullName --version
 
-      - name: Check & Test
+      - name: Fetch packages
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           blood pkg fetch
-          blood check
-          blood test pkg/telemetry pkg/terminal pkg/gitops pkg/store pkg/a2ui pkg/project pkg/agents pkg/mesh pkg/discover apps/daemon
 
       - name: Build flesh-daemon.exe
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
           blood build flesh.daemon.main -o dist-windows/flesh-daemon.exe
 
@@ -422,11 +589,26 @@ jobs:
           path: artifacts/*
 
   publish-release:
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    if: >-
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish == true))
+      && needs.build-wasm.result == 'success'
+      && needs.build-macos-arm64.result == 'success'
+      && needs.build-linux-x86_64.result == 'success'
+      && needs.build-windows-x86_64.result == 'success'
+      && needs.test-linux-packages.result == 'success'
+      && needs.test-linux-daemon.result == 'success'
+      && needs.test-windows-x86_64.result == 'success'
     permissions:
       contents: write
     name: Publish GitHub Release
-    needs: [build-macos-arm64, build-linux-x86_64, build-windows-x86_64]
+    needs:
+      - build-wasm
+      - build-macos-arm64
+      - build-linux-x86_64
+      - build-windows-x86_64
+      - test-linux-packages
+      - test-linux-daemon
+      - test-windows-x86_64
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

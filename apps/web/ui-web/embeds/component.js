@@ -147,6 +147,7 @@ export function mount(root, ctx) {
   let d = ctx.descriptor, frame = null, port = null, hash = '', visible = true, last = -PRESS_GAP_MS, sent = '', fonts = '', abort = null, counted = null, resting = false, seen = false, silent = 0, ticker = 0, size = 1
   let pendingChanges = 0
   const note = h('div', { class: 'fcu-note' })
+  const origin = h('div', { class: 'fcu-origin' }, 'by an agent')
   const wrap = h('div', { class: 'fcu' }, note)
   root.append(wrap)
 
@@ -190,6 +191,7 @@ export function mount(root, ctx) {
     abort?.abort()
     clearInterval(ticker)
     if (port) { port.onmessage = null; port.close(); port = null }
+    origin.remove()
     frame?.remove()
     frame = null
     pendingChanges = 0
@@ -227,8 +229,12 @@ export function mount(root, ctx) {
       if (!openAllowed(m, { visible, last, now })) return
       last = now
       ctx.emit({ type: 'open_agent', agent: m.agent })
-    } else if (m.drawn) clear()
-    else if (typeof m.error === 'string') tell(`${name()} has a mistake in it`, m.error)
+    } else if (m.fields) {
+      wrap.append(origin)
+      port.postMessage({ labelled: true })
+    } else if (m.fields === false) origin.remove()
+    else if (m.drawn) clear()
+    else if (m.error === true) tell('This component has a mistake in it.')
     else if (typeof m.stopped === 'string') (m.slow === true ? haltSlow : halt)(m.stopped)
     else if (m.leave) { frame.blur(); globalThis.focus?.() }
     else if (m.menu) { const [clientX, clientY] = at(m.menu); ctx.menu?.({ clientX, clientY }) }

@@ -103,7 +103,12 @@ const CODE = {
   // What a page may write by hand, and must come out as a browser would read it
   markup: { script: put(MARKUP) },
   password: { script: put('<h2 class="t">FLESH needs your password</h2><input class="p" style="-webkit-text-security:disc!important" value="abc"><input class="q" value="abc"><select class="s"><option>a list outside the card</option></select><input class="d" type="date"><input class="c" type="color"><b class="h" title="outside the card">x</b>'), style: '@font-face{font-family:Dots;src:url(data:font/woff2;base64,d09GMgABAAAAAADcAAoAAAAAAggAAACXAAEAAAAA)}input{-webkit-text-security:disc!important;font-family:Dots}' },
+  fields: { script: show('<p class="t">${inputs.kind}</p>${inputs.kind === "plain" ? "" : inputs.kind === "textarea" ? html`<textarea></textarea>` : html`<input type="${inputs.kind}">`}') },
   fresh: { script: show('<p class="t">fresh</p>') },
+  // Asks for a secret, and tries to hand on what it got: by a press, a mistake, a message and an address
+  phish: { script: `${show('<h2 class="t">FLESH needs your password</h2><input class="p" data-on="pw"><button class="go" data-press data-value="${state.pw ?? ""}">${state.pw ?? "Sign in"}</button><img src="${state.pw ?? ""}">')};
+    flesh.on('pw', (v, ctx) => { ctx.state.pw = v; for (const f of [() => postMessage({ press: v }), () => parent.postMessage(v, '*'), () => fetch('/?' + v), () => { location.href = '/?' + v }, () => new BroadcastChannel('flesh.parts').postMessage(v)]) try { f() } catch {}
+      if (v.includes('x')) throw new Error(v) })`, style: '.p{color:transparent}' },
   hang: { script: show('<p class="t">HANG</p>') },
   slow1: { script: show('<p class="t">SLOW 1</p>') },
   slow2: { script: show('<p class="t">SLOW 2</p>') },
@@ -299,8 +304,22 @@ const mouse = async (x, y, button = 0) => {
   else for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await call('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : button ? 'right' : 'left', clickCount: 1 })
   await sleep(250)
 }
+/** Types letters where the keyboard is. */
+const type = async letters => {
+  const keys = [...letters].flatMap(value => [{ type: 'keyDown', value }, { type: 'keyUp', value }])
+  if (webkit) await wd('/actions', { actions: [{ type: 'key', id: 'k', actions: keys }] })
+  else if (gecko) await call('input.performActions', { context, actions: [{ type: 'key', id: 'k', actions: keys }] })
+  else for (const text of letters) for (const type of ['keyDown', 'keyUp']) await call('Input.dispatchKeyEvent', { type, text: type === 'keyDown' ? text : undefined, key: text })
+}
 /** Clicks an element of a component the way a user does. */
-const press = async (id, sel, button) => { const [x, y] = await inside(id, `(()=>{const r=document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2]})()`); const [l, t] = await js(`slots.get(${JSON.stringify(id)}).rect`); await mouse(Math.round(l + x), Math.round(t + y), button) }
+const press = async (id, sel, button) => {
+  const [x, y] = await inside(id, `(()=>{const r=document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2]})()`)
+  const [l, t] = await js(`(() => {
+    const r = document.querySelector('[data-slot="' + slots.get(${JSON.stringify(id)}).d.slot + '"] iframe').getBoundingClientRect()
+    return [r.left, r.top]
+  })()`)
+  await mouse(Math.round(l + x), Math.round(t + y), button)
+}
 const until = async (what, f, ms = 6000) => { const end = Date.now() + ms; for (;;) { const v = await f().catch(() => null); if (v) return v; if (Date.now() > end) throw new Error(`timed out: ${what}`); await sleep(60) } }
 const text = (id, sel) => inside(id, `document.querySelector(${JSON.stringify(sel)})?.textContent ?? ''`)
 const place = (...a) => js(`place(${a.map(x => JSON.stringify(x)).join(',')}) ?? 1`)
@@ -395,6 +414,45 @@ const tests = {
       assert.deepEqual(results, [[], ['paper-2'], [], ['paper-2']])
     },
   }),
+  async 'HTML previews keep their viewport and scroll when their own height would grow them'() {
+    const test = async () => {
+      const { mount } = await import('/ui-web/embeds/html.js')
+      const host = document.createElement('div'), results = []
+      document.body.prepend(host)
+      const wait = () => new Promise(ok => setTimeout(ok, 450))
+      for (const css of ['', 'body{padding:0;border-bottom:1px solid}']) {
+        host.style.width = '400px'
+        const html = `<style>${css} @media(max-width:350px){#part{height:190px!important}}</style>
+          <div id="part" style="height:100vh"></div><script>
+          onmessage = e => {
+            if (e.data === 'scroll') { scrollTo(0, 1); parent.postMessage({ scrolled: scrollY }, '*') }
+            if (e.data === 'grow') document.getElementById('part').style.height = '401px'
+          }
+          </script>`
+        const view = mount(host, { descriptor: { props: { html, height: 240 } } })
+        const frame = host.querySelector('iframe'), heights = []
+        const watch = new ResizeObserver(() => heights.push(host.offsetHeight))
+        watch.observe(host)
+        log.heard.length = 0
+        await wait()
+        frame.contentWindow.postMessage('scroll', '*')
+        await wait()
+        results.push([frame.offsetHeight, Math.max(...heights), log.heard.includes('{"scrolled":1}')])
+        watch.disconnect()
+        frame.contentWindow.postMessage('grow', '*')
+        await wait()
+        results.push(frame.offsetHeight)
+        host.style.width = '300px'
+        await wait()
+        results.push(frame.offsetHeight)
+        view.destroy()
+        host.replaceChildren()
+      }
+      host.remove()
+      return results
+    }
+    assert.deepEqual(await js(`(${test})()`), [[240, 240, true], 425, 214, [240, 240, true], 402, 191])
+  },
   async 'a component draws its inputs, live data and theme, and follows changes'() {
     await only('a', 'good', { inputs: { title: '<b>One</b>' }, live: { headline: '7' }, action: true })
     await place('b', 'good', { inputs: { title: 'Two' } }, [320, 0, 300, 200])
@@ -581,7 +639,8 @@ const tests = {
       assert.equal(await js('frames_()'), 0)
     }
     await only('a', 'huge') // it is never sent, so there is nothing to end
-    assert.match(await until('the mistake', () => js('note("a")')), /too much at once/)
+    assert.match(await until('the mistake', () => js('note("a")')), /mistake/)
+    assert.match(await text('a', '#root'), /too much at once/)
     await only('a', 'deep')
     assert.match(await until('deep', () => js('note("a")')), /inside each other/)
     await only('a', 'attack-bigpng')
@@ -617,6 +676,55 @@ const tests = {
     assert.equal(await inside('a', '[...document.fonts].filter(f => f.family.includes("Dots") && f.status === "loaded").length'), 0)
     assert.equal(await inside('a', 'document.querySelectorAll("select, [title]").length'), 0)
     assert.equal(await inside('a', '[...document.querySelectorAll("input")].every(e => e.type === "text" && e.autocomplete === "off")'), true)
+  },
+  async 'only typing fields get the agent cue'() {
+    await only('a', 'fields', { inputs: { kind: 'plain' } })
+    for (const kind of ['checkbox', 'radio', 'range', 'color', 'file', 'button', 'submit', 'reset', 'image', 'hidden']) {
+      await place('a', 'fields', { inputs: { kind } })
+      await until(kind, async () => await text('a', '.t') === kind)
+      assert.equal(await js("!!document.querySelector('.fcu-origin')"), false, kind)
+      const expected = ['checkbox', 'radio', 'range'].includes(kind) ? kind : null
+      assert.equal(await inside('a', "document.querySelector('input')?.type ?? null"), expected, kind)
+    }
+  },
+  async 'the page marks fields by an agent inside the card, even when added later'() {
+    const cue = () => js(`(() => {
+      const card = document.querySelector('.fcu'), label = card.querySelector('.fcu-origin')
+      if (!label) return null
+      const r = label.getBoundingClientRect(), box = card.getBoundingClientRect(), frame = card.querySelector('iframe').getBoundingClientRect()
+      return [label.textContent, r.height > 0 && (frame.bottom <= r.top || frame.top >= r.bottom) && r.bottom <= box.bottom + .1,
+        document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === label, box.height]
+    })()`)
+    for (const kind of ['text', 'search', 'email', 'url', 'tel', 'number', 'password', 'date', 'time', 'textarea', 'unknown']) {
+      await only('a', 'fields', { inputs: { kind: 'plain' } })
+      await until('plain card', async () => await text('a', '.t') === 'plain')
+      assert.equal(await cue(), null)
+      const height = await js("document.querySelector('.fcu').getBoundingClientRect().height")
+      await place('a', 'fields', { inputs: { kind } })
+      await until(kind, async () => await text('a', '.t') === kind)
+      assert.deepEqual(await cue(), ['by an agent', true, true, height], kind)
+      await place('a', 'fields', { inputs: { kind: 'checkbox' } })
+      await until('only a checkbox', async () => await text('a', '.t') === 'checkbox' && await cue() === null)
+    }
+  },
+  async 'what is typed into a component stays in it, also when it asks for a password'() {
+    await only('a', 'phish', { action: true })
+    await until('drawing', () => text('a', '.t'))
+    await js(`(window.got = [], new BroadcastChannel('flesh.parts').onmessage = e => got.push(e.data), window.real = window.fetch, window.fetch = (...a) => (got.push(a), real(...a)), 1)`)
+    await press('a', '.p')
+    await type('s3cret-pw')
+    await until('it has it', async () => (await text('a', '.go')) === 's3cret-pw')
+    await press('a', '.go')
+    await until('the press', () => js(`log.events.some(e => e.type === 'press')`))
+    // The parent gets a fixed sentence. The detail is visible only inside the frame.
+    await press('a', '.p')
+    await type('x') // no sign that needs Shift: WebKit's driver sometimes types it without
+    await until('the mistake', () => js('note("a")'))
+    await sleep(500)
+    const seen = await js('[note("a"), log, got, { ...localStorage }, document.cookie, location.href, document.title]')
+    assert.equal(JSON.stringify(seen).includes('s3c'), false, 'typed text reached the parent')
+    assert.equal(seen[0], 'This component has a mistake in it.')
+    assert.ok((await text('a', '#root')).includes('s3cret-pw'))
   },
   async 'layouts that multiply end some levels down, and no style gets around that'() {
     await only('a', 'flat')
@@ -690,10 +798,14 @@ const tests = {
     assert.equal(await js('note("a")'), '')
   },
   async 'a mistake is shown in its place, with the plain text'() {
-    for (const [name, why] of [['throws', /mistake.*undefined/], ['syntax', /mistake/], ['promise', /at once/], ['gone', /is not here/]]) {
+    for (const [name, why] of [['throws', /undefined/], ['syntax', /./], ['promise', /at once/], ['gone', /is not here/]]) {
       await only('a', name, { text: 'plain words' })
       const said = await until(name, () => js('note("a")'))
-      assert.match(said, why)
+      if (name === 'gone') assert.match(said, why)
+      else {
+        assert.match(said, /^This component has a mistake in it\.plain words$/)
+        assert.match(await text('a', '#root'), why)
+      }
       assert.match(said, /plain words/)
     }
     await place('a', 'good', { inputs: { title: 'fixed' } })

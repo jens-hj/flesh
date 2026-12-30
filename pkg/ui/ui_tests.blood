@@ -286,6 +286,85 @@ test "phase 3/4/5 UI: MCP tab, ACP registry, orthogonal modes, PR badge, and pee
     }
 }
 
+test "the page offers undo once for each time the workspace was replaced" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let s = state_demo()
+        let snap = flesh.agents.orchestrator_snapshot(s.orch)
+        snap.undo_what = "reset"
+        snap.undo_rev = 3u64
+        // A page that just opened, and the same news again
+        remote_apply_snapshot_value(mut s, snap)
+        assert undo_notice(s).is_none()
+        remote_apply_snapshot_value(mut s, snap)
+        assert undo_notice(s).is_none() && !undo_press(mut s)
+
+        // Another reset, although nothing else about it differs
+        snap.undo_rev = 4u64
+        remote_apply_snapshot_value(mut s, snap)
+        let .Some(first) = undo_notice(s) else { assert false; return }
+        assert first.title == "This workspace was reset" && first.action == "Undo" && first.body.is_empty()
+        remote_apply_snapshot_value(mut s, snap)
+        assert undo_notice(s) == .Some(first.clone())
+        // The second press of a double click would redo it. After a refusal it can be pressed again.
+        assert undo_press(mut s) && !undo_press(mut s)
+        templates_failed(mut s, "no")
+        assert undo_press(mut s)
+
+        snap.undo_rev = 5u64
+        snap.undo_done = true
+        remote_apply_snapshot_value(mut s, snap)
+        let .Some(back) = undo_notice(s) else { assert false; return }
+        assert back.title == "The earlier workspace is back" && back.action == "Redo" && back.id != first.id && undo_press(mut s)
+
+        snap.undo_rev = 6u64
+        snap.undo_done = false
+        snap.undo_what = "template Minimal"
+        remote_apply_snapshot_value(mut s, snap)
+        let .Some(used) = undo_notice(s) else { assert false; return }
+        assert used.title == "This workspace now uses the template Minimal" && used.body == "Your other tabs were left alone" && used.action == "Undo"
+
+        // The same project on another machine says nothing about undo, and coming back is no news
+        let far = snap.clone()
+        far.undo_what = ""
+        remote_apply_snapshot_value(mut s, far)
+        assert undo_notice(s).is_none() && !undo_press(mut s)
+        remote_apply_snapshot_value(mut s, snap)
+        assert undo_notice(s).is_none()
+    }
+}
+
+test "switching projects neither shows nor keeps the offer to undo" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let s = state_demo()
+        s.orch.projects = [flesh.project.sample_profile("one", "~/one", flesh.project.Kind.Rust), flesh.project.sample_profile("two", "~/two", flesh.project.Kind.Rust)]
+        s.orch.active_idx = 0
+        let one = flesh.agents.orchestrator_snapshot(s.orch)
+        remote_apply_snapshot_value(mut s, one)
+        one.undo_what = "reset"
+        one.undo_rev = 1u64
+        remote_apply_snapshot_value(mut s, one)
+        assert undo_notice(s).is_some()
+
+        // On screen at once, while its own snapshot is still on the way
+        s.orch.active_idx = 1
+        assert undo_notice(s).is_none() && !undo_press(mut s)
+        s.show_settings = true
+        s.settings_tab = TEMPLATES_TAB
+        templates_sync(mut s)
+        let two = one.clone()
+        two.project_id = s.orch.projects[1].id.clone()
+        two.undo_what = "template Mine"
+        two.undo_rev = 9u64
+        remote_apply_snapshot_value(mut s, two)
+        assert undo_notice(s).is_none()
+        remote_apply_snapshot_value(mut s, one)
+        assert undo_notice(s).is_none()
+        one.undo_rev = 2u64
+        remote_apply_snapshot_value(mut s, one)
+        assert undo_notice(s).is_some()
+    }
+}
+
 test "a template preview reaches neither the project nor an agent" {
     provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
         let s = state_demo()
@@ -451,5 +530,26 @@ test "device settings migrate once and never cause cluster drift" {
         device_snapshot(mut s.device,snap)
         device_snapshot(mut phone,snap)
         assert device_scale(s)==90 && !device_light(s) && phone.values.ui_scale_pct==100
+    }
+}
+
+test "only native windows draw the undo strip" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let s = state_demo()
+        templates_watch_undo(mut s)
+        s.orch.undo_what = "reset"
+        s.orch.undo_rev += 1u64
+        templates_watch_undo(mut s)
+        let _ = templates_step(mut s, 300.0f32)
+        assert !says(scene_text(s), "This workspace was reset") && undo_notice(s).is_some()
+        s.native_mode = true
+        let _ = templates_step(mut s, 300.0f32)
+        assert says(scene_text(s), "This workspace was reset")
+        assert undo_notice(s).is_none()
+
+        let _ = templates_submit(mut s, Msg.Template(TemplateMsg.HideUndo))
+        templates_watch_undo(mut s)
+        let _ = templates_step(mut s, 300.0f32)
+        assert !says(scene_text(s), "This workspace was reset")
     }
 }

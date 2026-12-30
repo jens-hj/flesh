@@ -65,7 +65,7 @@ for (const scale of [0.75, 1, 1.5]) {
     // Same conversion as host.resize and the 1/16 point event ABI. The tall
     // viewport brings the controls at the bottom of the scroll area into view.
     const width = Math.round(pixels / scale * 16) / 16
-    const page = await openPage(wasm, width, 4000)
+    const page = await openPage(wasm, width, 6000)
     try {
       openFleet(page, snapshot)
       for (const tab of ['Map','List']) check(switchTab(page,tab),width,`${pixels} @ ${scale} ${tab}`)
@@ -91,7 +91,7 @@ for (const scale of [0.75, 1, 1.5]) {
   for (const pixels of widths) {
     const width = Math.round(pixels / scale * 16) / 16, where = `${pixels} @ ${scale} Live`
     if (width >= 892) continue // a real element from there on
-    const page = await openPage(wasm, width, 4000)
+    const page = await openPage(wasm, width, 6000)
     try {
       openFleet(page, snapshot)
       page.send('flesh_apply_fleet', liveWork())
@@ -109,7 +109,7 @@ for (const scale of [0.75, 1, 1.5]) {
   }
 }
 for (const width of [240, 390, 780, 1100, 1440, 1920]) {
-  const page = await openPage(wasm, width, 4000)
+  const page = await openPage(wasm, width, 6000)
   try {
     openFleet(page, snapshot, updateMachines())
     for (const tab of ['Map','List']) {

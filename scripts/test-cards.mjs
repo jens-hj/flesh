@@ -30,9 +30,13 @@ for (const w of [375, 390, 250, 260]) {
   page.press('Settings')
   page.press('Style')
   const style = page.draw().runs
-  for (const prefix of ['Synthesized tones', 'System alerts', 'Saved on this device']) {
-    check(style.some(r => r.text.startsWith(prefix.split(' ')[0]) && r.text.length < 48), prefix + ' wraps')
+  // On as many lines as they need, with no word lost
+  const lines = style.map(r => r.text).join(' ')
+  for (const text of ['Synthesized tones when an agent finishes, fails, or needs input', 'System alerts while this tab is in the background']) {
+    check(lines.includes(text), text + ' is whole')
+    if (w < 300) check(!style.some(r => r.text === text), text + ' wraps')
   }
+  check(style.some(r => r.text === 'Only for this device'), 'the card says that it is for this device')
   page.close()
 }
 for (const w of [390, 1300]) {

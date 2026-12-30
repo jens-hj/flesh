@@ -23,12 +23,25 @@ export function themeCss(style = getComputedStyle(document.documentElement), lig
 const BASE_CSS = 'html{background:transparent}body{margin:0;padding:12px;background:transparent;color:var(--fg);font:14px/1.5 var(--flesh-font-body)}h1,h2,h3{font-family:var(--flesh-font-display);color:var(--fg-bold)}code,pre{font-family:var(--flesh-font-mono)}a{color:var(--fmd-accent)}'
 
 /** Runs inside the frame: reports height and accepts theme updates from the parent only. */
-const agentScript = nonce => `(()=>{const send=()=>parent.postMessage({type:'flesh:resize',nonce:${JSON.stringify(nonce)},height:Math.ceil(document.documentElement.getBoundingClientRect().height)},'*');addEventListener('message',e=>{if(e.source!==parent||!e.data||e.data.type!=='flesh:theme')return;const t=document.getElementById('flesh-theme');if(t)t.textContent=String(e.data.css)});new ResizeObserver(send).observe(document.documentElement);addEventListener('load',send)})()`
+function preview(nonce) {
+  function measure() {
+    const height = Math.ceil(document.documentElement.getBoundingClientRect().height)
+    parent.postMessage({ type: 'flesh:resize', nonce, height, viewport: innerHeight, width: innerWidth }, '*')
+  }
+  addEventListener('message', e => {
+    if (e.source !== parent || e.data?.type !== 'flesh:theme') return
+    const t = document.getElementById('flesh-theme')
+    if (t) t.textContent = String(e.data.css)
+  })
+  new ResizeObserver(measure).observe(document.documentElement)
+  addEventListener('resize', measure) // also confirms a new viewport when the document stayed the same
+  addEventListener('load', measure)
+}
 
 /** Full `srcdoc`. The CSP comes before every byte of `html`; its doctype is dropped so ours keeps standards mode. */
 export function buildSrcdoc(html, css, nonce) {
   const body = String(html ?? '').replace(/^\uFEFF?\s*(?:<!--[\s\S]*?-->\s*)*<!doctype[^>]*>/i, '')
-  return `<!doctype html><meta http-equiv="Content-Security-Policy" content="${CSP}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style id="flesh-theme">${css}</style><style>${BASE_CSS}</style><script>${agentScript(nonce)}</script>${body}`
+  return `<!doctype html><meta http-equiv="Content-Security-Policy" content="${CSP}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style id="flesh-theme">${css}</style><style>${BASE_CSS}</style><script>(${preview})(${JSON.stringify(nonce)})</script>${body}`
 }
 
 /** Height from a frame message, or 0 when it is not a valid report from our own frame. */
@@ -41,6 +54,7 @@ export function frameHeight(event, frameWindow, nonce) {
 export function mount(root, ctx) {
   let d = ctx.descriptor, frame = null, nonce = '', abort = null, active = false
 
+  let stable = 0, target = 0, rejected = null
   const shield = h('button', { type: 'button', class: 'fh-shield', 'aria-label': 'Activate this preview', onClick: () => setActive(true) },
     h('span', { class: 'fh-hint' }, icon('expand', 12), 'Click to interact'))
   const note = h('div', { class: 'flesh-embed-note' })
@@ -59,6 +73,8 @@ export function mount(root, ctx) {
   function unload() {
     frame?.remove()
     frame = null
+    wrap.style.removeProperty('height')
+    rejected = null
   }
   function render(html) {
     unload()
@@ -66,11 +82,13 @@ export function mount(root, ctx) {
     fail('')
     nonce = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('')
     const fixed = Number(d.props?.height) || 360
+    stable = target = Math.min(MAX_H, Math.max(MIN_H, Math.round(fixed)))
+    wrap.style.setProperty('height', `${stable}px`)
     let loads = 0
     const mine = frame = h('iframe', {
       class: 'fh-frame', title: d.props?.title || 'Preview', sandbox: SANDBOX, referrerpolicy: 'no-referrer', loading: 'lazy',
       srcdoc: buildSrcdoc(html, themeCss(), nonce),
-      style: { height: `${Math.min(MAX_H, Math.max(MIN_H, fixed))}px` },
+      style: { height: `${stable}px` },
       onLoad: () => {
         if (++loads < 2 || frame !== mine) return
         unload()
@@ -100,7 +118,21 @@ export function mount(root, ctx) {
 
   const onMessage = e => {
     const height = frameHeight(e, frame?.contentWindow, nonce)
-    if (height) frame.style.setProperty('height', `${height}px`)
+    if (!height || e.data.viewport !== target) return
+    // Try the reported size inside the old slot first. If the document resizes with
+    // its viewport (e.g. 100vh plus padding), restore the viewport and scroll inside.
+    if (height === target) {
+      stable = target
+      rejected = null
+      wrap.style.setProperty('height', `${stable}px`)
+    } else if (target !== stable) {
+      rejected = { height: target, width: e.data.width }
+      target = stable
+    } else {
+      if (height === rejected?.height && e.data.width === rejected.width) return
+      target = height
+    }
+    frame.style.setProperty('height', `${target}px`)
   }
   // Leaving the preview by any route puts the shield back, so page scrolling is never trapped.
   const release = e => { if (active && !wrap.contains(e.target)) setActive(false) }
