@@ -50,6 +50,7 @@ export function bridge(nonce, L, rulebook) {
   let port = null, worker = null, latest = null, drawn = '', drawing = 0, cost = 0, slow = 0, wanted = null
   let count = 0, since = 0, waiting = 0, ticker = 0, failed = '', shown = false, lines = 0
 
+  let labelled = false
   const say = message => port?.postMessage(message)
   function stop(why, tooSlow = false) {
     if (!worker) return
@@ -75,6 +76,7 @@ export function bridge(nonce, L, rulebook) {
   /** Counts all of it before any of it is built. */
   function weigh(tree) {
     let nodes = 0, chars = 0, path = 0, cells = 0, columns = 0, fields = 0, pixels = 0
+    let editable = false
     const seen = new Set(), letters = new Set()
     const over = (n, most, why) => { if (n > most) throw new Limit(why) }
     // A character that is not in the usual fonts is looked for in all others, which takes a while for each
@@ -96,6 +98,8 @@ export function bridge(nonce, L, rulebook) {
         if (tag === 'td' || tag === 'th') over(cells += spans('colspan') * spans('rowspan'), L.cells, 'Its tables have too many cells')
         if (tag === 'col') over(columns += spans('span'), L.columns, 'Its tables have too many columns')
         if (tag === 'input' || tag === 'textarea') over(++fields, L.fields, `It drew more than ${L.fields} fields`)
+        // Count requests even for controls that the current rules will drop.
+        if (tag === 'select' || (given.contenteditable != null && given.contenteditable.toLowerCase() !== 'false')) editable = true
         if (tag === 'img' && given.src && !seen.has(given.src)) {
           over(seen.add(given.src).size, L.pictures, `It drew more than ${L.pictures} pictures`)
           over(pixels += rules.picture(given.src).pixels, L.pixels, 'Its pictures are too large')
@@ -106,6 +110,7 @@ export function bridge(nonce, L, rulebook) {
     if (!Array.isArray(tree)) throw new Limit(odd)
     walk(tree, 1)
     rules.keep(seen)
+    return fields > 0 || editable
   }
   /** What this node may become there, or null. */
   function kind(n, at) {
@@ -234,7 +239,13 @@ export function bridge(nonce, L, rulebook) {
     if (next !== drawn) {
       try {
         const tree = JSON.parse(next)
-        weigh(tree)
+        // Wait for the page to reserve the label before displaying the first field.
+        const hasFields = weigh(tree)
+        if (hasFields && !labelled) {
+          wanted = next
+          say({ fields: true })
+          return
+        }
         morph(root, tree, { svg: false, table: false })
         spread()
         drawn = next
@@ -303,6 +314,7 @@ export function bridge(nonce, L, rulebook) {
       if (typeof m.theme === 'string') themeTag.textContent = m.theme
       if (m.data) { latest = m.data; worker?.postMessage({ data: m.data }) }
       if (m.start) start(m.start)
+      if (m.labelled && !labelled) { labelled = true; if (!drawing) draw() }
       if (m.fonts) addFonts(m.fonts)
     }
   })

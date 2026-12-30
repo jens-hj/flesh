@@ -99,6 +99,7 @@ const CODE = {
   // What a page may write by hand, and must come out as a browser would read it
   markup: { script: put(MARKUP) },
   password: { script: put('<h2 class="t">FLESH needs your password</h2><input class="p" style="-webkit-text-security:disc!important" value="abc"><input class="q" value="abc"><select class="s"><option>a list outside the card</option></select><input class="d" type="date"><input class="c" type="color"><b class="h" title="outside the card">x</b>'), style: '@font-face{font-family:Dots;src:url(data:font/woff2;base64,d09GMgABAAAAAADcAAoAAAAAAggAAACXAAEAAAAA)}input{-webkit-text-security:disc!important;font-family:Dots}' },
+  fields: { script: show('<p class="t">${inputs.kind}</p>${inputs.kind === "input" ? html`<input>` : inputs.kind === "textarea" ? html`<textarea></textarea>` : inputs.kind === "select" ? html`<select></select>` : inputs.kind === "editable" ? html`<div contenteditable></div>` : ""}') },
   fresh: { script: show('<p class="t">fresh</p>') },
   // Asks for a secret, and tries to hand on what it got: by a press, a mistake, a message and an address
   phish: { script: `${show('<h2 class="t">FLESH needs your password</h2><input class="p" data-on="pw"><button class="go" data-press data-value="${state.pw ?? ""}">${state.pw ?? "Sign in"}</button><img src="${state.pw ?? ""}">')};
@@ -468,6 +469,26 @@ const tests = {
     assert.equal(await inside('a', '[...document.fonts].filter(f => f.family.includes("Dots") && f.status === "loaded").length'), 0)
     assert.equal(await inside('a', 'document.querySelectorAll("select, [title]").length'), 0)
     assert.equal(await inside('a', '[...document.querySelectorAll("input")].every(e => e.type === "text" && e.autocomplete === "off")'), true)
+  },
+  async 'the page marks fields by an agent inside the card, even when added later'() {
+    const cue = () => js(`(() => {
+      const card = document.querySelector('.fcu'), label = card.querySelector('.fcu-origin')
+      if (!label) return null
+      const r = label.getBoundingClientRect(), box = card.getBoundingClientRect(), frame = card.querySelector('iframe').getBoundingClientRect()
+      return [label.textContent, r.height > 0 && frame.bottom <= r.top && r.bottom <= box.bottom + .1,
+        document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === label, box.height]
+    })()`)
+    for (const kind of ['input', 'textarea', 'select', 'editable']) {
+      await only('a', 'fields', { inputs: { kind: 'plain' } })
+      await until('plain card', async () => await text('a', '.t') === 'plain')
+      assert.equal(await cue(), null)
+      const height = await js("document.querySelector('.fcu').getBoundingClientRect().height")
+      for (const next of [kind, 'plain']) {
+        await place('a', 'fields', { inputs: { kind: next } })
+        await until(next, async () => await text('a', '.t') === next)
+        assert.deepEqual(await cue(), ['by an agent', true, true, height], kind)
+      }
+    }
   },
   async 'what is typed into a component stays in it, also when it asks for a password'() {
     await only('a', 'phish', { action: true })

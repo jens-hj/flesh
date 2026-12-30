@@ -222,8 +222,8 @@ for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`agents that work 
 for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`a message on its way, ${w} px`, w, h, p => {
   p.send('flesh_apply_snapshot', { ...busy, queue: [{ ...snapshot.queue[0], mode: 'steer', project_id: snapshot.project_id }, ...snapshot.queue.slice(1)] }); p.send('flesh_radial_commit', 'glob_raw')
 }])
-for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`the settings for looks, ${w} px`, w, h, p => { p.press('Settings'); p.press(w < 780 ? 'Style' : 'Appearance & Layout') }])
-// A custom component stands in its column like any other card, and only its menu says who made it
+for (const [w, h] of [[1300, 860], [400, 820], [267, 1800]]) screens.push([`the settings for looks, ${w} px`, w, h, p => { p.press('Settings'); p.press(w < 780 ? 'Style' : 'Appearance & Layout') }])
+// An ordinary custom component has no attribution row. Field cues belong to the web host.
 const beside = p => {
   const cards = [live[2], { id: 'custom', component: 'Custom', props: { name: 'burndown' } }, live[3], live[4]]
   const a2ui_jsonl = snapshot.a2ui_jsonl.split('\n').map(line => {
