@@ -1935,6 +1935,40 @@ test('embeds get the interface size, and report their height again when it chang
   } finally { globalThis.ResizeObserver = old }
 })
 
+test('a card fits its measured content and keeps its size when scrolled between pixels', async () => {
+  const slot = 0x10010, old = globalThis.devicePixelRatio, natural = 201.75
+  try {
+    for (const dpr of [1, 1.25, 1.5, 2]) for (const s of [...SIZES, 1.25]) {
+      globalThis.devicePixelRatio = dpr
+      const { host, log } = hostRig({ table: async () => ({ mount(root, ctx) {
+        ctx.measured(natural - 1)
+        ctx.measured(natural)
+        ctx.measured(natural - 1)
+        return {}
+      } }) })
+      const descriptors = [desc(slot, 'table')]
+      const rect = [281, 143, 301.25, 200]
+      const sync = () => host.sync({ surfaces: [surface(slot, rect)] }, s, { descriptors })
+      sync()
+      await settle()
+      assert.equal(log.measured.length, 2, 'accept small increases without bouncing back')
+      rect[3] = log.measured.at(-1)[1] / 16
+      sync()
+      const { w, h } = em.surfaceStyle(surface(slot, rect), s, dpr)
+      assert.ok(h >= natural && h < natural + 1 / dpr + 0.01)
+      assert.ok(w <= rect[2] * s && w > rect[2] * s - 1 / dpr)
+      log.resized.length = 0
+      for (let i = 0; i < 32; i++) {
+        rect[0] += 1 / 16
+        rect[1] -= 1 / 16
+        sync()
+      }
+      assert.deepEqual(log.resized, [], `scrolling resized a card at scale ${s} and pixel ratio ${dpr}`)
+      host.destroy()
+    }
+  } finally { globalThis.devicePixelRatio = old }
+})
+
 test('a chart draws in window points, and its picture grows', () => {
   for (const s of SIZES) {
     const { root } = mountIn(R.chart, { type: 'line', height: 200, series: [{ name: 'a', values: [1, 2, 3] }] }, { width: 600 * s, uiScale: s })

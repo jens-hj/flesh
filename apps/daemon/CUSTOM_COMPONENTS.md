@@ -70,8 +70,8 @@ newer one, nor other code under the same version. The machine that sent it shows
 ## Protocol
 
     page  ->  frame   one message on load, checked by source and a random number, hands over a MessagePort
-    page  ->  frame   {start: {runtime, script, style}} | {theme, data: {inputs, live, theme}} | {fonts}
-    frame ->  page    {press: true} | {alive} | {drawn} | {error} | {stopped} | {leave} | {wheel} | {pan} | {menu}
+    page  ->  frame   {start: {runtime, script, style}} | {theme, data: {inputs, live, theme}} | {fonts} | {labelled: true}
+    frame ->  page    {press: true} | {alive} | {drawn} | {fields: boolean} | {error: true} | {stopped} | {leave} | {wheel} | {pan} | {menu}
     frame ->  worker  {data} | {event: {name, value}} | {ping}
     worker -> frame   {tree} | {error} | {pong}
 
@@ -80,6 +80,11 @@ nothing else. FLESH's code in the worker turns the HTML into a plain tree, so th
 The frame counts what is in the tree, and only then builds it. It cannot fetch, so the page also sends it the bytes of the
 fonts it uses itself. `leave`, `wheel`, `pan` and `menu` give keys, scrolling and the right-click menu back to the page; the
 page keeps the places they report inside the frame's own area.
+
+The first drawing with a typing field waits for the page to acknowledge `fields` with `labelled`.
+Checkboxes, radio buttons and sliders need no cue. Blocked controls such as file and colour pickers are omitted
+so they cannot fall back to text boxes. An unknown input type gets the cue.
+A worker error may contain typed text. The frame displays its message as text and sends only `{error: true}` to the page.
 
 When a component changes, the daemon sends the event `components` and every open page asks for the library again, also while
 an agent's turn runs and whichever thread is on screen.
@@ -102,7 +107,7 @@ The code is untrusted: the agent that wrote it may have followed instructions fr
 | A small drawing that costs the browser a lot | Only what is on a list, and limits before anything is painted, see "Work for the browser" |
 | Freezing or ending FLESH all the same | It waits for a start afterwards, see "After an end without a goodbye" |
 | Names and ids that stand in for what the frame calls | The frame takes all it calls before the first drawing. No forms |
-| Asking for a password | No password field, no style that hides letters, no fonts of its own. The card says "made by an agent" under it |
+| Asking for a password | Before showing a text field, the frame waits for FLESH to put “by an agent” outside it. A press carries no field value. The frame reports a mistake with a flag and keeps the details inside. FLESH requests autocomplete off and disallows password fields. |
 | Drawing outside its card | No `select`, date or colour fields and no `title`: the browser shows those in windows of their own |
 | Names and paths | One name check before any path is made; files are read without following links and with a size limit |
 | Paired machine | Signed request, full access needed, same checks as for an agent; it can only write `all/`, see "Who may do what" |
@@ -220,8 +225,9 @@ second argument picks tests by name. `FLESH_MEASURE=all` prints the numbers of t
 ## Known limits
 
 - A component decides what a click on it means, so it can draw a misleading label on its button.
-- It can draw something that looks like a password field over an ordinary one. What is typed stays in the component, which
-  has no way to send it anywhere. That is why the card says who made it.
+- A component can imitate a password prompt, read what you type and display it again. Never enter secrets.
+  Browsers or password managers may ignore autocomplete settings. The page removes the cue only after the frame
+  has removed its last typing field. For other cards, check the right-click menu or the list in settings.
 - In WebKitGTK the policy alone does not close Cache storage in a worker. FLESH's code takes it away before the component
   starts; there is no second lock. The frame has an origin of its own that no other page shares, so what would be kept there reaches nobody.
 - **A worker that fills the memory quickly ends the page the first time** (measured: 3 GB within a few seconds, in Firefox and

@@ -48,8 +48,9 @@ export function bridge(nonce, L, rulebook) {
   const top = parent, HTML = root.namespaceURI, SVG = 'http://www.w3.org/2000/svg'
   const rules = rulebook(L)
   let port = null, worker = null, latest = null, drawn = '', drawing = 0, cost = 0, slow = 0, wanted = null
-  let count = 0, since = 0, waiting = 0, ticker = 0, failed = '', shown = false, lines = 0
+  let count = 0, since = 0, waiting = 0, ticker = 0, failed = false, shown = false, lines = 0
 
+  let labelled = false
   const say = message => port?.postMessage(message)
   function stop(why, tooSlow = false) {
     if (!worker) return
@@ -65,16 +66,23 @@ export function bridge(nonce, L, rulebook) {
     stop('Drawing it takes too long', true)
   }
   function fail(why) {
-    why = String(why).slice(0, 400)
-    if (failed !== why) say({ error: failed = why })
+    // A worker can put field values in its exception. Only the fact of failure leaves the frame.
+    wanted = null
+    drawn = ''
+    root.textContent = String(why).slice(0, 400) || 'The component did not finish.'
+    if (!failed) say({ error: true })
+    failed = true
   }
 
   // ---- Drawing. A tree is a list of texts and of [tag, attributes, ...children]
   class Limit extends Error {}
   const kids = node => node.slice(2), odd = 'It answered with something else than a drawing'
+  // Dropping just the type would turn a blocked control into an unlabelled text box.
+  const omitInput = /^(color|file|button|image|submit|reset|hidden)$/
   /** Counts all of it before any of it is built. */
   function weigh(tree) {
     let nodes = 0, chars = 0, path = 0, cells = 0, columns = 0, fields = 0, pixels = 0
+    let editable = false
     const seen = new Set(), letters = new Set()
     const over = (n, most, why) => { if (n > most) throw new Limit(why) }
     // A character that is not in the usual fonts is looked for in all others, which takes a while for each
@@ -95,7 +103,13 @@ export function bridge(nonce, L, rulebook) {
         over(path += long('d') + long('points'), L.path, 'Its shapes have too many points')
         if (tag === 'td' || tag === 'th') over(cells += spans('colspan') * spans('rowspan'), L.cells, 'Its tables have too many cells')
         if (tag === 'col') over(columns += spans('span'), L.columns, 'Its tables have too many columns')
-        if (tag === 'input' || tag === 'textarea') over(++fields, L.fields, `It drew more than ${L.fields} fields`)
+        if (tag === 'input' || tag === 'textarea') {
+          over(++fields, L.fields, `It drew more than ${L.fields} fields`)
+          // Use the same normalized attributes for the cue and for the actual element.
+          const type = tag === 'input' ? (given.type ?? '').toLowerCase() : ''
+          if (tag === 'input') n[1] = { ...given, type }
+          if (!omitInput.test(type) && !/^(checkbox|radio|range)$/.test(type) && given.disabled == null && given.readonly == null) editable = true
+        }
         if (tag === 'img' && given.src && !seen.has(given.src)) {
           over(seen.add(given.src).size, L.pictures, `It drew more than ${L.pictures} pictures`)
           over(pixels += rules.picture(given.src).pixels, L.pixels, 'Its pictures are too large')
@@ -106,11 +120,13 @@ export function bridge(nonce, L, rulebook) {
     if (!Array.isArray(tree)) throw new Limit(odd)
     walk(tree, 1)
     rules.keep(seen)
+    return editable
   }
   /** What this node may become there, or null. */
   function kind(n, at) {
     if (typeof n === 'string') return { text: n }
     const tag = rules.element(n[0], at)
+    if (tag === 'input' && omitInput.test(n[1].type)) return null
     return tag ? { tag, ns: at.svg || tag === 'svg' ? SVG : HTML } : null
   }
   function attributes({ tag, ns }, given) {
@@ -219,10 +235,15 @@ export function bridge(nonce, L, rulebook) {
   const measure = () => {
     if (!worker) return
     const at = performance.now()
-    try { spread() } catch (e) { stop(e.message); return }
+    try { spread() } catch (e) { stop(e instanceof Limit ? e.message : 'FLESH could not draw what it answered'); return }
     if (performance.now() - at > L.stuckMs) stopSlow()
   }
-  addEventListener('resize', measure)
+  addEventListener('resize', () => {
+    measure()
+    // Opening the keyboard may have shortened the visible frame below the caret.
+    const el = active()
+    if (el && field(el)) el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  })
   let soon = 0
   for (const name of ['animationstart', 'transitionrun']) root.addEventListener(name, () => { soon ||= setTimeout(() => { soon = 0; measure() }, 0) })
 
@@ -234,9 +255,17 @@ export function bridge(nonce, L, rulebook) {
     if (next !== drawn) {
       try {
         const tree = JSON.parse(next)
-        weigh(tree)
+        // Wait for the page to reserve the label before displaying the first field.
+        const hasFields = weigh(tree)
+        if (hasFields && !labelled) {
+          wanted = next
+          say({ fields: true })
+          return
+        }
         morph(root, tree, { svg: false, table: false })
         spread()
+        // Drop the cue only after the last typing control has left the DOM.
+        if (!hasFields && labelled) { labelled = false; say({ fields: false }) }
         drawn = next
       } catch (e) { root.textContent = ''; stop(e instanceof Limit ? e.message : 'FLESH could not draw what it answered'); return }
     }
@@ -245,7 +274,7 @@ export function bridge(nonce, L, rulebook) {
     requestAnimationFrame(from => requestAnimationFrame(to => { cost += Math.max(0, to - from - 34) }))
     slow = cost > L.slowMs ? slow + 1 : 0
     if (slow >= L.slowTimes || cost > L.stuckMs) { stopSlow(); return }
-    if (failed || !shown) { failed = ''; shown = true; say({ drawn: true }) }
+    if (failed || !shown) { failed = false; shown = true; say({ drawn: true }) }
   }
 
   // ---- The worker
@@ -303,6 +332,7 @@ export function bridge(nonce, L, rulebook) {
       if (typeof m.theme === 'string') themeTag.textContent = m.theme
       if (m.data) { latest = m.data; worker?.postMessage({ data: m.data }) }
       if (m.start) start(m.start)
+      if (m.labelled && !labelled) { labelled = true; if (!drawing) draw() }
       if (m.fonts) addFonts(m.fonts)
     }
   })
