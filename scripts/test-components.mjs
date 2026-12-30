@@ -41,6 +41,7 @@ const png = (w, h) => {
   return `data:image/png;base64,${Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', head), chunk('IDAT', deflateSync(Buffer.alloc((Math.ceil(w / 8) + 1) * h), { level: 9 })), chunk('IEND', Buffer.alloc(0))]).toString('base64')}`
 }
 const CODE = {
+  flower: { script: show('<button class="go ${inputs.slow ? "slow" : ""}" style="width:160px;height:60px" data-press>${inputs.title}</button>') },
   change: { script: show('${inputs.kind === "press" ? html`<button class="swap" style="width:160px;height:60px" data-press>press</button>` : html`<button class="swap" style="width:160px;height:60px" data-agent="${inputs.kind}">${inputs.kind}</button>`}') },
   labelled: { script: show('<label><input type="checkbox" data-on="tick"><span class="words">Print copies</span></label><p class="value">${state.checked ? "yes" : "no"}</p>', 'flesh.on("tick", (v, c) => { c.state.checked = v })') },
   good: { script: show('<h2 class="t">${inputs.title}</h2><p class="l">${live ? live.headline : "none"}</p><i class="m">${theme.mode}/${theme.style}</i><b class="s">${state.q ?? ""}</b><button class="go" data-press>Go</button><button class="on" data-on="pick" data-value="one">Pick</button>', 'flesh.on("pick", (v, c) => { c.state.q = v })') },
@@ -154,6 +155,11 @@ const types = { js: 'text/javascript', css: 'text/css' }, asked = []
 // thought of yet. `slow`: one takes a while and then ends by itself. `calm`: a page counts as settled after a second
 let mode = ''
 const CHANGES = {
+  // Observe the actual button at pointer down, even when its frame is discarded.
+  flowers: [
+    ['function hold(e) {', 'addEventListener("pointerdown", e => parent.postMessage({ flower: e.target.textContent }, "*")); function hold(e) {'],
+    ['setTimeout(draw, shown ?', 'setTimeout(draw, m.tree.includes("go slow") ? 450 : shown ?'],
+  ],
   bare: [[/for \(const name of \['fetch'[^\]]*\]/, 'for (const name of []'], ['if (KEEP.has(name)) continue', 'continue'], ['delete URL.createObjectURL', '']],
   tight: [['slowMs: 400', 'slowMs: 0']],
   hang: [['weigh(tree)\n', "weigh(tree)\n        if (next.includes('HANG')) for (;;);\n"]],
@@ -335,6 +341,34 @@ const button = async (half, x, y) => {
 const only = async (...a) => { for (const id of await js('[...slots.keys()]')) await js(`drop(${JSON.stringify(id)}) ?? 1`); await sleep(160); await js('(log.events.length=log.heard.length=0)'); return place(...a) }
 
 const tests = {
+  async 'a bound target may only run if it was shown at pointer down'() {
+    await open('flowers')
+    const misses = []
+    // Keep the old binding identifier in the fixture to exercise the previous reuse path.
+    for (const slow of [false, true]) for (const delay of ['held', 0, 15, 50, 100, 150, 300]) {
+      const data = actionKey => ({ action: true, actionKey, bindingKey: 'print /flower', inputs: { title: actionKey, slow } })
+      await only('a', 'flower', data('daisy'))
+      await until('daisy', async () => await text('a', '.go') === 'daisy')
+      if (delay === 'held') await button('down', 60, 30)
+      await place('a', 'flower', data('rose'))
+      if (delay === 'held') await button('up', 60, 30)
+      else {
+        if (delay) await sleep(delay)
+        await mouse(60, 30)
+      }
+      await until('rose', async () => await text('a', '.go') === 'rose')
+      // All releases are after the binding changed. The host would run rose.
+      const down = await js('log.heard.filter(s => s.startsWith(\'{"flower":\')).map(s => JSON.parse(s).flower)')
+      const presses = await js('log.events.filter(e => e.type === "press").length')
+      if (delay === 'held') assert.deepEqual(down, ['daisy'])
+      if (presses && (presses !== 1 || down.length !== 1 || down[0] !== 'rose')) misses.push({ delay, slow, down, presses })
+    }
+    await sleep(450)
+    await js('(log.events.length = 0)')
+    await press('a', '.go')
+    assert.equal(await js('log.events.filter(e => e.type === "press").length'), 1)
+    assert.deepEqual(misses, [])
+  },
   async 'clicking the words of a label toggles its checkbox'() {
     await only('a', 'labelled')
     await until('label', () => text('a', '.words'))
