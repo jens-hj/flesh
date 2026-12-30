@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { openPage } from './page.mjs'
+import { openPage, MESH } from './page.mjs'
 import { openRig } from './drafts-rig.mjs'
 
 const [surface, binary, legacy] = process.argv.slice(2)
@@ -51,13 +51,67 @@ for (const w of [1250, 390, 260]) {
     for (const word of words) if (!text.includes(compact(word))) notices.push([w, view, word])
   }
   try {
-    snap({ settings_failed_peers: ['laptop'] })
-    snap({}) // a later successful response must not erase the missed change
-    check('workspace', ['laptop', 'access level'])
-    page.send('flesh_apply_settings_push', { ok: true, failed_peers: ['tablet'], synced_peers: 1 })
-    page.send('flesh_apply_sync_field', { ok: true, field: 'permission_mode', failed_peers: ['studio'] })
-    page.send('flesh_apply_settings_push', { ok: true, target_machine_id: 'desk', synced_peers: 1 })
-    check('combined', ['laptop', 'tablet', 'studio'])
+    snap({})
+    const peers = ['laptop', 'tablet', 'studio'].map(hostname => ({
+      ...MESH.local, machine_id: hostname + '-id', hostname, transport: 'Direct Peer', status: 'standby'
+    }))
+    assert.equal(page.send('flesh_apply_mesh_snapshot', { ...MESH, peers }), 1)
+    const absent = (view, word) => {
+      if (compact(page.draw().runs.map(r => r.text).join('')).includes(compact(word))) notices.push([w, view, 'unexpected ' + word])
+    }
+    const save = (patch, failed, target = '') => {
+      const endpoint = target ? '/api/mesh/settings/push' : '/api/settings'
+      const body_json = JSON.stringify(target ? {
+        target_machine_id: target, settings_json: patch ? JSON.stringify(patch) : '',
+        from_cluster: !patch, reset_to_cluster: !patch && target !== 'all'
+      } : patch)
+      const reply = target ? { ok: !failed.length, target_machine_id: target, failed_peers: failed } : { settings_failed_peers: failed }
+      assert.equal(page.send('flesh_settings_saved', { endpoint, body_json, ...reply }), 1)
+      if (target) page.send('flesh_apply_settings_push', reply)
+      else snap(reply)
+    }
+    const sync = (field, failed_peers) => page.send('flesh_apply_sync_field', { ok: true, field, failed_peers })
+    save({ blood_seep_speed_pct: 25 }, ['laptop'])
+    save({ no_gore: true }, ['tablet'], 'tablet-id')
+    sync('body_font', ['studio'])
+    absent('appearance', 'laptop')
+    absent('appearance', 'tablet')
+    absent('appearance', 'studio')
+    save({ runtime_mode: 'supervised' }, ['laptop'])
+    check('local failure', ['laptop did not take the change'])
+    assert.equal(page.send('flesh_apply_mesh_snapshot', { ...MESH, peers, active_machine_id: 'studio-id' }), 1)
+    save({ runtime_mode: 'supervised' }, [])
+    check('proxied save', ['laptop did not take the change'])
+    sync('permission_mode', ['tablet'])
+    save({ agent_memory_gb: 12 }, ['studio'], 'studio-id')
+    save({ interaction_mode: 'plan' }, ['desk'])
+    save({ permission_mode: 'plan' }, ['phone'])
+    save(null, ['cabin'], 'cabin-id')
+    save(null, ['office'], 'all')
+    const missed = ['laptop', 'tablet', 'studio', 'desk', 'phone', 'cabin', 'office']
+    check('all protected routes', missed)
+    snap({})
+    save({ no_gore: false }, [])
+    save({ interaction_mode: 'default', runtime_mode: 'auto', agent_memory_gb: 8 }, [])
+    sync('permission_mode', [])
+    save({ agent_memory_gb: 8 }, [], 'studio-id')
+    save(null, [], 'cabin-id')
+    save(null, [], 'all')
+    check('later successes', [...missed, 'did not take the change', 'until reload'])
+    sync('permission_mode', ['laptop', 'laptop'])
+    assert.equal(compact(page.draw().runs.map(r => r.text).join('')).split('laptop').length, 2)
+    sync('agent_memory_gb', [' '.repeat(40) + 'voyager', '\u00a0\u00ad\u034f\u2800', 'a' + '\u0301'.repeat(38)])
+    check('trim before counting', ['voyager', 'A machine'])
+    absent('stacked accents', '\u0301'.repeat(3))
+    sync('agent_memory_gb', ['x'.repeat(38) + '🇩🇰', 'y'.repeat(38) + '👍🏽', '👨‍👩‍👧‍👦'])
+    absent('partial flag', '🇩')
+    absent('partial tone', '👍')
+    check('joined emoji', ['👨‍👩‍👧‍👦'])
+    const hostile = 'lab\r\n\t\x7f\x85\u061c\u200e\u2028\u2029\u202e\u2066\u2069' + '\n'.repeat(60) + '界'.repeat(3000)
+    sync('agent_memory_gb', [hostile, '\n\u202e\t '])
+    check('clean name', ['lab界', 'A machine', 'did not take the change'])
+    const drawn = page.draw().runs.map(r => r.text).join('')
+    if (/[\x7f\x85\u061c\u200e\u2028\u2029\u202e\u2066\u2069]/u.test(drawn) || drawn.split('界').length > 41) notices.push([w, 'unsafe name'])
     snap({ settings_blocked: true, settings_bad_files: [bad] })
     for (const view of ['workspace', 'glob_settings', 'glob_usage']) {
       if (view !== 'workspace') page.send('flesh_radial_commit', view)
@@ -66,6 +120,7 @@ for (const w of [1250, 390, 260]) {
   } finally { page.close() }
 }
 assert.deepEqual(notices, [])
+console.log('ok  protected settings only, warnings survive switches and retries, safe names at 1250, 390 and 260 px')
 console.log('ok  settings warnings in workspace, Settings and Usage at 1250, 390 and 260 px')
 
 if (binary) {

@@ -1,11 +1,70 @@
 namespace flesh.ui
 
-// A later success may concern a different field. It cannot confirm delivery
-// of the missed change. Remember each name once for this window.
-pub fn remember_missed_settings(mut s: FleshState, failed: Vec<str>) {
-    for name in failed {
-        if !s.settings_missed.contains(name) { s.settings_missed.push(name.clone()) }
+// Hostnames come from the peer. Keep each label on one line and bound the
+// work done by measured_lines even on the narrowest phone.
+fn settings_machine_label(raw: str) -> str {
+    let text = ""
+    let space = false
+    let marks = 0u64
+    let count = 0u64
+    for cp in raw.chars() {
+        if cp<32 || (cp>=127 && cp<=159) || cp==0xAD || cp==0x034F || cp==0x061C || cp==0x180E
+            || cp==0x115F || cp==0x1160 || cp==0x2800 || cp==0x3164 || cp==0xFFA0 || cp==0xFEFF
+            || (cp>=0x200B && cp<=0x200F && cp!=0x200D) || (cp>=0x2028 && cp<=0x202E)
+            || (cp>=0x2060 && cp<=0x206F) { continue }
+        if std.text.is_whitespace(cp) { space = !text.is_empty(); continue }
+        if std.text.char_width(cp)==0 {
+            if text.is_empty() || space || marks==2 { continue }
+            marks += 1
+        } else { marks = 0 }
+        if space { std.text.push_scalar(mut text,32u32); count += 1; space = false }
+        std.text.push_char(mut text,cp)
+        count += 1
+        if count>39 {
+            // Drop the whole last grapheme, including any base before the cut.
+            let cut = std.text.prev_grapheme(text,text.len())
+            let prefix = text[0..cut].trim()
+            return if prefix.is_empty() { "A machine" } else { "$prefix…" }
+        }
     }
+    if text.is_empty() { "A machine" } else { text }
+}
+
+// A later reply (including a proxied save) cannot confirm that a peer
+// received this change. Keep one warning per name until reload.
+fn remember_missed_settings(mut s: FleshState, failed: Vec<str>) {
+    for name in failed {
+        let label = settings_machine_label(name)
+        if !s.settings_missed.contains(label) { s.settings_missed.push(move label) }
+    }
+}
+
+fn protected_setting(key: str) -> bool {
+    key=="permission_mode" || key=="runtime_mode" || key=="interaction_mode" || key=="agent_memory_gb"
+}
+
+// Both hosts pair the failure list with the request that produced it.
+@derive(std.Json)
+pub struct SettingsDelivery {
+    pub endpoint: str = ""
+    pub body_json: str = ""
+    pub settings_failed_peers: Vec<str> = []
+    pub failed_peers: Vec<str> = []
+}
+
+pub fn settings_saved(mut s: FleshState, receipt: SettingsDelivery) {
+    let push = receipt.endpoint=="/api/mesh/settings/push"
+    let failed = if push { receipt.failed_peers } else { receipt.settings_failed_peers }
+    if failed.is_empty() { return }
+    let body = receipt.body_json.clone()
+    if push {
+        let req = std.json.decode<flesh.mesh.SettingsPushReq>(body) ?? return
+        if req.from_cluster { remember_missed_settings(mut s,failed); return }
+        body = req.settings_json
+    }
+    let val = flesh.a2ui.parse_json_val(body) ?? return
+    let .Obj(fields) = val else { return }
+    if (fields.any { f => protected_setting(f.key) }) { remember_missed_settings(mut s,failed) }
 }
 
 fn settings_notice(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
@@ -19,8 +78,7 @@ fn settings_notice(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
     }
     if !s.settings_missed.is_empty() {
         let names = std.text.join(s.settings_missed,", ")
-        let verb = if s.settings_missed.len()==1 { "was" } else { "were" }
-        let text = "$names $verb not reached for a settings change. Check the access level there."
+        let text = "$names did not take the change. Check there. This notice stays until reload."
         measured_text(mut v,th,"settings_missed",text,room,FACE_BODY_REG,12.0f32,th.fg_primary)
     }
 }
