@@ -43,7 +43,7 @@ function watch(page, what, texts, h) {
     look(f, when) {
       seen++
       const label = `${what}, ${when}, frame ${seen}`
-      say(!f.runs.some(r => /^QUEUED/.test(r.text) && !/QUEUED FOLLOW-UPS \(1\)/.test(r.text)), `${label}: the queue counts it`)
+      say(!f.runs.some(r => /^\d+ queued\b/.test(r.text) && r.text !== '1 queued'), `${label}: the queue counts it`)
       say(!f.runs.some(r => r.text === 'STEER'), `${label}: a queue row says STEER`)
       const at = texts.map(t => {
         const rows = rowsWith(f, t)
@@ -167,7 +167,7 @@ for (const [w, h] of sizes) for (const [order, steps] of Object.entries(orders))
   const done = [...logs, work, 'I had begun to write', '[Claude Code] Interrupted (steered)', turn(TEXT), turn(OTHER)]
   go(delta(withLogs(done, {})), 'the new log')
   go(part(withLogs(done, { ...none, turn_id: 4, queue: [later] })), 'the new queue')
-  say(page.draw().runs.some(r => r.text === 'QUEUED FOLLOW-UPS (1)'), 'two quick ones: the message behind them left the queue')
+  say(page.draw().runs.some(r => r.text === '1 queued'), 'two quick ones: the message behind them left the queue')
   page.close()
 }
 
@@ -176,20 +176,20 @@ for (const [w, h] of sizes) for (const [order, steps] of Object.entries(orders))
   const held = withLogs(queued, { ...live, queue: [item(7, TEXT, 'queue')] })
   page.send('flesh_apply_snapshot', { ...held, ...settings }); raw(page); page.draw()
   let f = page.draw()
-  say(f.runs.some(r => r.text === 'QUEUED FOLLOW-UPS (1)') && rowsWith(f, TEXT).length === 1, 'a queued message is not in the queue, or also in the chat')
+  say(f.runs.some(r => r.text === '1 queued') && rowsWith(f, TEXT).length === 1, 'a queued message is not in the queue, or also in the chat')
   page.send('flesh_apply_snapshot', { ...held, queue: [item(7, TEXT, 'steer')], queue_paused: true, is_running: false, ...settings }); page.draw(); f = page.draw()
-  say(f.runs.some(r => r.text === 'QUEUED (1) · PAUSED') && rowsWith(f, TEXT).length === 1, 'a paused message is not in the queue, or also in the chat')
+  say(f.runs.some(r => r.text === '1 queued · paused') && rowsWith(f, TEXT).length === 1, 'a paused message is not in the queue, or also in the chat')
   // "Steer now" moves it into the chat at once
   page.send('flesh_apply_snapshot', { ...held, ...settings }); page.press('Steer now')
   f = page.frame()
   const story1 = f => f.runs.some(r => r.text.includes('The first answer'))
-  say(!f.runs.some(r => /^QUEUED/.test(r.text)) && rowsWith(f, TEXT).length === 1, `"Steer now" leaves the message in the queue`)
+  say(!f.runs.some(r => /^\d+ queued\b/.test(r.text)) && rowsWith(f, TEXT).length === 1, `"Steer now" leaves the message in the queue`)
   say(story1(f), '"Steer now" empties the chat')
   // Two that were picked become one message
   page.send('flesh_apply_snapshot', { ...held, queue: [item(7, TEXT, 'queue'), item(8, OTHER, 'queue'), item(9, 'and later this', 'queue')], ...settings }); page.draw()
   page.press(/^Select queued message/, 0); page.press(/^Select queued message/, 0); page.press(/^Steer selected|^Steer now with/)
   f = page.frame()
-  say(story1(f) && rowsWith(f, TEXT).length === 1 && rowsWith(f, OTHER).length === 1 && f.runs.some(r => r.text === 'QUEUED FOLLOW-UPS (1)'), 'two picked messages do not move into the chat at once')
+  say(story1(f) && rowsWith(f, TEXT).length === 1 && rowsWith(f, OTHER).length === 1 && f.runs.some(r => r.text === '1 queued'), 'two picked messages do not move into the chat at once')
   page.close()
 }
 

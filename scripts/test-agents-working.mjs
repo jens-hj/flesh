@@ -257,7 +257,7 @@ for (const [w, h] of [[1300, 860], [400, 820]]) {
   page.send('flesh_apply_threads', { threads: [thread('main/alpha', { queue_state: 'paused' })] })
   page.send('flesh_radial_commit', 'glob_raw'); page.exports.flesh_get_prompt_rev(page.handle)
   page.send('flesh_draft_arrived', { key: '|main/alpha', draft: { text: 'half a thought', attachments: [DOT], citations: [] } })
-  say(page.draw().runs.some(r => r.text === 'QUEUED (1) · PAUSED') && page.read('flesh_get_prompt') === 'half a thought', `${what}: the open chat lost one of them`)
+  say(page.draw().runs.some(r => r.text === '1 queued · paused') && page.read('flesh_get_prompt') === 'half a thought', `${what}: the open chat lost one of them`)
   if (w < 780) page.press('Open menu')
   say(names(page).includes('alpha, Main, Queue paused, chat open'), `${what}: the open chat is ${names(page).filter(x => /^alpha,/.test(x))}`)
   page.press('Expand subagents'); page.press('@a, Idle')
@@ -266,7 +266,7 @@ for (const [w, h] of [[1300, 860], [400, 820]]) {
   say(names(page).includes('alpha, Main, Queue paused, unsent text'), `${what}: from elsewhere it is ${names(page).filter(x => /^alpha,/.test(x))}`)
   page.press('alpha, Main, Queue paused, unsent text')
   page.exports.flesh_get_prompt_rev(page.handle)
-  say(page.draw().runs.some(r => r.text === 'QUEUED (1) · PAUSED') && page.read('flesh_get_prompt') === 'half a thought', `${what}: after coming back one of them is gone`)
+  say(page.draw().runs.some(r => r.text === '1 queued · paused') && page.read('flesh_get_prompt') === 'half a thought', `${what}: after coming back one of them is gone`)
   page.close()
 }
 
