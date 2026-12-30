@@ -238,7 +238,12 @@ export function bridge(nonce, L, rulebook) {
     try { spread() } catch (e) { stop(e instanceof Limit ? e.message : 'FLESH could not draw what it answered'); return }
     if (performance.now() - at > L.stuckMs) stopSlow()
   }
-  addEventListener('resize', measure)
+  addEventListener('resize', () => {
+    measure()
+    // Opening the keyboard may have shortened the visible frame below the caret.
+    const el = active()
+    if (el && field(el)) el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  })
   let soon = 0
   for (const name of ['animationstart', 'transitionrun']) root.addEventListener(name, () => { soon ||= setTimeout(() => { soon = 0; measure() }, 0) })
 

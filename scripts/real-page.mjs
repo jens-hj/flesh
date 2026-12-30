@@ -32,6 +32,12 @@ export async function openRealPage({ browser, wasm: from, setUp, data, routes = 
   const run = (cmd, args, env) => spawn(cmd, args, { stdio: process.env.FLESH_BROWSER_LOG ? 'inherit' : 'ignore', env: { ...process.env, FLESH_RUN_TOKEN: '', HOME: home, FLESH_TEST_DIR: home, ...env } })
   const port = 20000 + Math.floor(Math.random() * 20000)
 
+  // A real click and keystrokes can reach the locked frame even though page scripts cannot.
+  const actions = (x, y, text) => [
+    { type: 'pointer', id: 'm', actions: [{ type: 'pointerMove', x, y, duration: 0 }, { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 }] },
+    { type: 'key', id: 'k', actions: [...text].flatMap(value => [{ type: 'keyDown', value }, { type: 'keyUp', value }]) },
+  ]
+
   async function openWebKit() {
     const nix = pattern => globSync(`/nix/store/${pattern}`).at(-1)
     const kit = process.env.FLESH_WEBKITGTK || nix('*-webkitgtk-*+abi=6.0/libexec/webkitgtk-6.0/MiniBrowser')?.replace(/\/libexec\/.*/, '')
@@ -68,6 +74,7 @@ export async function openRealPage({ browser, wasm: from, setUp, data, routes = 
         if (r.e) throw Error(r.e)
         return r.v
       },
+      async typeAt(...args) { for (const a of actions(...args)) await wd('/actions', { actions: [a] }) },
       shot: () => wd('/screenshot'), resize,
     }
   }
@@ -97,6 +104,15 @@ export async function openRealPage({ browser, wasm: from, setUp, data, routes = 
       await call('Page.navigate', { url })
       return { resize,
         js: async code => { const r = await call('Runtime.evaluate', { expression: wrap(code), awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description); return JSON.parse(r.result.value) },
+        async typeAt(x, y, text) {
+          await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y })
+          await sleep(100)
+          for (const type of ['mousePressed', 'mouseReleased']) await call('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 })
+          await sleep(200)
+          for (const letter of text) for (const type of ['keyDown', 'keyUp']) {
+            await call('Input.dispatchKeyEvent', { type, key: letter, text: type === 'keyDown' ? letter : '' })
+          }
+        },
         shot: async () => (await call('Page.captureScreenshot', { format: 'png' })).data,
       }
     }
@@ -109,6 +125,7 @@ export async function openRealPage({ browser, wasm: from, setUp, data, routes = 
     await call('browsingContext.navigate', { context, url, wait: 'complete' })
     return {
       resize, js: async code => { const r = await call('script.evaluate', { expression: wrap(code), target: { context }, awaitPromise: true }); if (r.exceptionDetails) throw Error(r.exceptionDetails.text); return JSON.parse(r.result.value) },
+      async typeAt(...args) { for (const a of actions(...args)) await call('input.performActions', { context, actions: [a] }) },
       shot: async () => (await call('browsingContext.captureScreenshot', { context })).data,
     }
   }

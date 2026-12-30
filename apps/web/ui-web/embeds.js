@@ -10,6 +10,7 @@
 // (stays mounted off-screen for as long as its descriptor exists).
 
 export const EMBED_SLOT_MIN = 0x10000 // lower slots are layout probes (chat scroll 9001-9003, footer 9004-9006, live card 9007, activity bar 9008)
+const FOOTER_TOP_SLOT = 9004 // pkg/ui/app.blood, just above the floating composer and trays
 const EMBED_SLOT_A2UI_BASE = 0x10010 // framed cards, after the dedicated diff, file and terminal panes
 export const FLEET_SLOT = 0xF0001 // owned by fleet.js
 export const FEEDBACK_SLOT = 0xF0002 // owned by feedback.js
@@ -44,7 +45,7 @@ const px = v => `${Math.round(v * 100) / 100}px`
  * Pure geometry for one surface: window points -> the CSS strings the element needs.
  * Position and size snap to device pixels so embedded text stays crisp.
  */
-export function surfaceStyle(surface, uiScale = 1, dpr = 1) {
+export function surfaceStyle(surface, uiScale = 1, dpr = 1, footerTop) {
   const snap = v => Math.round(v * uiScale * dpr) / dpr
   const [x, y, w, h] = surface.rect
   const left = snap(x), top = snap(y)
@@ -64,7 +65,7 @@ export function surfaceStyle(surface, uiScale = 1, dpr = 1) {
     ].map(v => Math.max(0, v))
     if (inset.some(v => v > 0.01)) clip = `inset(${inset.map(px).join(' ')})`
   }
-  return {
+  const style = {
     transform: `translate3d(${px(left)}, ${px(top)}, 0)`,
     width: px(width),
     height: px(height),
@@ -73,6 +74,16 @@ export function surfaceStyle(surface, uiScale = 1, dpr = 1) {
     w: width,
     h: height,
   }
+  // The card keeps its full slot. Fit a labelled frame into the part between
+  // the scrolling pane's clip and the footer, including after a keyboard resize.
+  if (footerTop !== undefined) {
+    const start = Math.ceil(Math.max(0, (ch ? cy * uiScale : 0) - top))
+    const end = Math.floor(Math.min(height, footerTop - top, ch ? (cy + ch) * uiScale - top : height))
+    style['--fcu-top'] = px(start)
+    style['--fcu-bottom'] = px(Math.max(0, height - end))
+    style['--fcu-display'] = end - start < 24 * uiScale ? 'none' : 'flex'
+  }
+  return style
 }
 
 /** Writes only the properties that differ from `cache`. Never reads layout. */
@@ -257,6 +268,8 @@ export function createEmbedHost({
     modal = !!frame.modal
     const dpr = globalThis.devicePixelRatio || 1
     const known = index(descriptors)
+    const footer = frame.surfaces?.find(s => s.slotId === FOOTER_TOP_SLOT)
+    const footerTop = footer ? footer.rect[1] * uiScale : Infinity
     const seen = new Set()
     for (const surface of frame.surfaces ?? []) {
       const slot = surface.slotId
@@ -269,7 +282,7 @@ export function createEmbedHost({
       const fresh = !rec
       if (fresh) rec = create(d)
       show(rec)
-      const sized = applySurfaceStyle(rec.el, rec.cache, surfaceStyle(surface, uiScale, dpr))
+      const sized = applySurfaceStyle(rec.el, rec.cache, surfaceStyle(surface, uiScale, dpr, rec.kind === 'component' ? footerTop : undefined))
       const inert = editMode || (modal && !surface.overlay)
       if (inert !== rec.inert) {
         rec.inert = inert
