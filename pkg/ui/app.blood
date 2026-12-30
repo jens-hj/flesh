@@ -5066,6 +5066,7 @@ pub fn draw(s: FleshState, mut v: ui.View<Msg>) {
                                                     v.row("hdr", ui.Box { w: .Fill, h: .Fixed(if is_mobile { 44.0f32 } else { 26.0f32 }), align: .Center, gap: 6.0 }) { mut v =>
                                                         queue_header(s, mut v, th, "$count queued", count, true)
                                                     }
+                                                    queue_actions_below(s, mut v, th, true)
                                                     flesh_note(mut v, th, "order", "Select in merge order or drag ⋮⋮ to reorder.", 56.0f32)
                                                     let sqclip_st = v.style(ui.Style { clip_children: true })
                                                     for sqi in 0..ag.message_queue.len() - sq_first {
@@ -6104,6 +6105,21 @@ fn queue_selection_sync(mut s: FleshState) {
     }
 }
 
+// Keep the full label and checkbox above the actions when even the compact
+// controls cannot share a line. The agent card has wider side insets.
+fn queue_wrap(w: f32, agent: bool) -> bool {
+    w < (if agent { 300.0f32 } else { 260.0f32 })
+}
+
+fn queue_actions_below(s: FleshState, mut v: ui.View<Msg>, th: Theme, agent: bool) {
+    if !queue_wrap(v.width(), agent) { return }
+    let selected = if agent { s.selected_sub_queue_ids.len() } else { s.selected_queue_ids.len() }
+    if selected == 0 && (agent || !s.orch.queue_paused) { return }
+    v.row("queue_actions", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, justify: .Center, gap: 4.0 }) { mut v =>
+        queue_actions(s, mut v, th, agent, selected, 32.0f32)
+    }
+}
+
 fn queue_header(s: FleshState, mut v: ui.View<Msg>, th: Theme, title: str, count: u64, agent: bool) {
     let phone = is_phone(mut v)
     let selected = if agent { s.selected_sub_queue_ids.len() } else { s.selected_queue_ids.len() }
@@ -6123,14 +6139,16 @@ fn queue_header(s: FleshState, mut v: ui.View<Msg>, th: Theme, title: str, count
     // On phones the label shares the tap target. Its inset matches the row's 4 + 28 + 4.
     let title_st = style_muted(mut v, th)
     let narrow = phone_narrow(mut v)
-    let phone_label = phone && (!some || v.width() >= 260.0f32)
+    let phone_label = phone
     // Pointer capture belongs to the exact queue and selection the press started on.
     let owner = if agent { s.active_subagent_id.clone() } else { active_thread_id(s) }
     let picks = if agent { std.json.encode(s.selected_sub_queue_ids) } else { std.json.encode(s.selected_queue_ids) }
     let pick_key = "pick_all:$owner:${std.json.encode(waiting_ids(s,agent))}:$picks"
     let heading = v.open_row("heading", ui.Box { w: .Fill, h: .Fixed(size), align: .Center })
     v.row(pick_key, ui.Box { w: if phone_label { .Fill } else { .Fixed(size) }, h: .Fixed(size), align: .Center, gap: if phone_label { 9.0f32 } else { 0.0f32 }, style: hit }) { mut v =>
-        v.on_click(Msg.QueueToggleAll(agent))
+        if s.merging_ids.is_empty() || agent != !s.merging_agent.is_empty() {
+            v.on_click(Msg.QueueToggleAll(agent))
+        }
         v.describe(if all { ui.CHECKED } else if some { ui.SELECTED } else { 0u8 }, "Select all queued messages")
         v.row("box", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: square }) { mut v =>
             if some { flesh_inline_icon(mut v, "mark", if all { "check" } else { "minus" }, th.fg_on_primary) }
@@ -6146,7 +6164,13 @@ fn queue_header(s: FleshState, mut v: ui.View<Msg>, th: Theme, title: str, count
     })
     if !phone { flesh_cut_line(mut v, "title", title, 20.0f32, title_st) }
     v.end(move heading)
-    if !some {
+    if !queue_wrap(v.width(), agent) { queue_actions(s, mut v, th, agent, selected, size) }
+}
+
+fn queue_actions(s: FleshState, mut v: ui.View<Msg>, th: Theme, agent: bool, selected: u64, size: f32) {
+    let phone = is_phone(mut v)
+    let narrow = v.width() < 350.0f32
+    if selected == 0 {
         if !agent && s.orch.queue_paused {
             flesh_button_tall(mut v, th, "q_resume", if phone { "Resume" } else { "Resume Queue" }, "primary", size, Msg.QueueResume)
         }
@@ -7841,6 +7865,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             s.status_banner = "Removed queued message #$id"
         }
         Msg.QueueToggleAll(agent) => {
+            if !s.merging_ids.is_empty() && agent == !s.merging_agent.is_empty() { return }
             let ids = waiting_ids(s, agent)
             if agent {
                 s.selected_sub_queue_ids = if s.selected_sub_queue_ids.len() == ids.len() { [] } else { move ids }
@@ -9385,7 +9410,7 @@ fn folding_card(s: FleshState, mut v: ui.View<Msg>, th: Theme, id: str, title: s
     let below = phone && !badge.is_empty()
     let queue = is_queue && !closed
     let head_h = if phone && queue { 44.0f32 } else if phone { 32.0f32 } else { 26.0f32 }
-    let tight = queue && phone_narrow(mut v)
+    let tight = queue && v.width() < 350.0f32
     let inset = if closed && is_queue { 4.0f32 } else { 0.0f32 }
     v.row("fold_$id", ui.Box { w: .Fill, h: .Fixed(head_h), pad: ui.Insets { left: inset }, align: .Center, gap: if tight { 1.0f32 } else { 6.0f32 } }) { mut v =>
         if closed {
@@ -9401,6 +9426,7 @@ fn folding_card(s: FleshState, mut v: ui.View<Msg>, th: Theme, id: str, title: s
         if closed { flesh_inline_icon(mut v, "open", "chevron_right", th.fg_primary) }
         else { flesh_icon_button(mut v, th, "fold", "chevron_down", label, false, "ghost", if phone && !tight { 32.0f32 } else { 24.0f32 }, Msg.ToggleCard(id.clone())) }
     }
+    if queue { queue_actions_below(s, mut v, th, false) }
     if t > 0.006f32 || !closed {
         flesh_anim_reveal(mut v, "body_$id", t, !closed, height, false) { mut v, _a => body(mut v) }
     }
@@ -9673,7 +9699,9 @@ priv fn draw_queue_card(s: FleshState, mut v: ui.View<Msg>, th: Theme, queue_h: 
     let count = flesh.agents.main_waiting(s.orch)
     let q_title = if s.orch.queue_paused { "$count queued · paused" } else { "$count queued" }
     folding_card(s, mut v, th, "queue:${active_thread_id(s)}", q_title, "", "", queue_h + 38.0f32) { mut v =>
-        draw_queue_body(s, mut v, th, queue_h, pill_w)
+        let split = queue_wrap(v.width(), false) && (s.orch.queue_paused || !s.selected_queue_ids.is_empty())
+        let rows_h = if split && queue_h >= PHONE_QUEUE_ROW + 38.0f32 { queue_h - 38.0f32 } else { queue_h }
+        draw_queue_body(s, mut v, th, rows_h, pill_w)
     }
 }
 

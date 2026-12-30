@@ -171,7 +171,7 @@ try {
     await load([])
     assert(!(await buttons()).some(b => b.name === 'Select all queued messages'))
     await load([8, 3, 5])
-    const widths = view === 'main' ? [1440, 390] : [390]
+    const widths = view === 'main' ? [1440, 390, 260] : [390]
     for (const width of widths) for (const pct of [100, 150]) for (const light of (view === 'main' ? [false, true] : [false])) {
       await viewport(width)
       await js(`look(${pct},${light})`)
@@ -191,7 +191,7 @@ try {
         }
       }
       const box = await check('false')
-      if (width === 390) assert(box.width >= 44 && box.height >= 44)
+      if (width < 780) assert(box.width >= 44 && box.height >= 44)
       await click(box)
       const all = await check('true')
       assert.equal(box.y, all.y)
