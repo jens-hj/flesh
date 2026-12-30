@@ -32,7 +32,7 @@ export const ICONS = Object.freeze({
   diff: 'M7 2.4V7.6M4.4 5H9.6M4.4 10.8H9.6',
   view_split: 'M2.2 2.6H11.8V11.4H2.2V2.6M7 2.6V11.4',
   view_stacked: 'M2.2 2.6H11.8V11.4H2.2V2.6M2.2 7H11.8',
-  whitespace: 'M2.6 6.2V9.4H11.4V6.2',
+  whitespace: 'M2.6 5.4V8.6H11.4V5.4',
   table: 'M2.2 2.6H11.8V11.4H2.2V2.6M2.2 5.6H11.8M6 5.6V11.4',
 })
 
