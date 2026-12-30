@@ -21,6 +21,19 @@ const REQUEST_TIMEOUT_MS = 20_000
 const REFRESH_ATTEMPTS = 6
 const BUFFER_MAX = 4096
 
+// Old peers can return 200 without merging. Only the requesting window's
+// reply can prove a refusal. A successful merge may reuse one original ID.
+export function mergeOutcome({ ids, target }, text) {
+  let snap
+  try { snap = JSON.parse(text) } catch { return 'unknown' }
+  const rows = target
+    ? Array.isArray(snap?.subagents) && snap.subagents.find(a => a?.id === target)?.message_queue
+    : snap?.queue
+  if (!Array.isArray(rows) || !rows.every(row => Number.isSafeInteger(row?.id))) return 'unknown'
+  const remaining = new Set(rows.map(row => row.id))
+  return ids.every(id => remaining.has(id)) ? 'refused' : 'merged'
+}
+
 /** Feed decoded text with `push`; complete frames go to `onFrame({ id, event, data })`. */
 export function createSseParser(onFrame, onComment) {
   let buf = '', data = [], event = '', id = '', first = true

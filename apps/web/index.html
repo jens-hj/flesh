@@ -740,7 +740,7 @@
   <pre id="error" hidden></pre>
 
   <script type="module">
-    import { createEventStream, createRefresher, createTurnWatch } from './ui-web/events.js';
+    import { createEventStream, createRefresher, createTurnWatch, mergeOutcome } from './ui-web/events.js';
     import { createAttention, createAlertTracker } from './ui-web/attention.js';
     import { daemonClock } from './ui-web/step_time.js';
     import { createPageRefresh } from './ui-web/fresh.js';
@@ -2014,6 +2014,7 @@
       let providerEdit = false;
       let mcpEdit = false;
       let rpcEndpoint = '';
+      let merge = null;
       let sentDraft = null;
       let sentBody = null;
       // Tells the page what became of a message it shows already
@@ -2025,6 +2026,7 @@
       try {
         const rpc = JSON.parse(msg);
         rpcEndpoint = rpc.endpoint || '';
+        if (/^\/api\/agents?\/queue\/merge(?:\?|$)/.test(rpcEndpoint)) merge = JSON.parse(rpc.body_json);
         if (/^\/api\/(agent\/prompt|agents\/message)(\?|$)/.test(rpcEndpoint)) sentBody = rpc.body_json;
         if (rpc.sent) {
           sentDraft = drafts.sending(rpc.sent, rpc.body_json);
@@ -2166,6 +2168,17 @@
           rpcDone();
           const isMessage = sentBody !== null;
           sentAnswered('');
+          if (merge) {
+            const outcome = mergeOutcome(merge, text);
+            if (outcome !== 'merged') {
+              const refused = outcome === 'refused';
+              const released = pushJsonToWasm('flesh_merge_failed', JSON.stringify({ ...merge, refused }));
+              if (released && refused) showToast({ id: 'merge-' + Date.now(), level: 'error', title: 'These messages cannot be merged.' });
+              // Extra chats normally return only thread metadata. Keep their usual refresh.
+              queueMayBeStale = !refused;
+              return;
+            }
+          }
           if (mcpEdit) {
             pushJsonToWasm('flesh_mcp_done', JSON.stringify(''));
             runGetRpc('/api/mcp/servers', 'flesh_apply_mcp_config');
@@ -2304,7 +2317,7 @@
         rpcDone();
         // A failed save or held settings snapshot leaves the UI out of sync; recover in both polling and SSE modes
         if (!saved) {
-          if (/^\/api\/agents?\/queue\/merge(?:\?|$)/.test(rpcEndpoint)) pushJsonToWasm('flesh_merge_failed', 'failed')
+          if (merge) pushJsonToWasm('flesh_merge_failed', JSON.stringify(merge));
           lastWorkspaceSnapText = '';
           if (!sseFallback && !remotePeerActive && sseStream) sseStream.reload('rpc-error');
         } else if (settingsHeldInSse && !sseFallback && !remotePeerActive && sseStream) {

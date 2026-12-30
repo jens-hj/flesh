@@ -18,6 +18,28 @@ try {
   assert.equal((await ids()).length, 2)
   const a = await rig.device(m), b = await rig.device(m)
   assert(await until(() => a.find('Select queued message')))
+  // A 0.3.2 peer answers a refused merge with 200 and the original snapshot.
+  await a.js(`(async () => {
+    const fetch = window.fetch, snap = await (await window.__fleshApiFetch('/api/workspace')).json()
+    window.mergeCount = 0
+    window.fetch = (url, opts) => {
+      if (!String(url).includes('/queue/merge')) return fetch(url, opts)
+      window.mergeCount++
+      return Promise.resolve(Response.json(snap))
+    }
+    window.restoreFetch = () => { window.fetch = fetch }
+  })()`)
+  await a.press('Select all queued messages')
+  await a.press('Merge .2.')
+  const refused = `document.getElementById('flesh-toasts').textContent.includes('These messages cannot be merged.')`
+  assert(await until(() => a.find('Remove queued message'), 3000), 'old daemon left the rows locked')
+  assert(await a.find('Merge .2.'), 'lost the selection')
+  assert(await a.js(refused))
+  assert(!await b.js(refused))
+  assert.equal(await a.js('window.mergeCount'), 1)
+  await a.js('window.restoreFetch()')
+  await a.press('Clear$')
+  console.log('ok: legacy 200 refusal releases the rows and keeps the selection in the requesting window')
   // A lost response must release the rows through the page's own request timeout.
   await a.js(`(() => {
     const fetch = window.fetch, later = window.setTimeout
