@@ -147,3 +147,32 @@ test "shell review: deliberate main and parent tool calls require full access" {
         }
     }
 }
+
+test "shell review: remote controls require the command mark and unarchive once" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("shell-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        std.sync.Shared.with_mutex(state,{ mut o => o.settings.permission_mode = "full-access" })
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let task = TaskWire { task_id: TASK,task: "pwd",remote_project_id: "demo",harness: "shell",permission_mode: "full-access",shell_command: true }
+            assert send("remote_submit",std.json.encode(task),epoch,2,state)?==200
+            std.sync.Shared.with_mutex(state,{ mut o => let _ = flesh.agents.orchestrator_archive_agent(mut o,"ag-1") })
+            let msg = TaskWire { task_id: TASK,action: "message",message: "old note",control_id: "old" }
+            assert send("remote_control",std.json.encode(msg),epoch,3,state)?==409
+            assert agent_of(state).logs.any { l => l.contains("Shell skipped") && l.contains("old note") }
+            assert agent_of(state).status=="archived"
+            msg.message = " echo test\n"
+            msg.shell_command = true
+            msg.control_id = "new"
+            assert send("remote_control",std.json.encode(msg),epoch,4,state)?==200
+            assert send("remote_control",std.json.encode(msg),epoch,5,state)?==200
+            let q = agent_of(state).message_queue
+            assert q.len()==1 && q[0].body==msg.message && q[0].shell_command
+        }
+    }
+}

@@ -242,7 +242,7 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         let ok = std.sync.Shared.with_mutex(state,{ mut o =>
             if w.action=="cancel" { return flesh.agents.orchestrator_cancel_subagent(mut o,row.agent).is_ok() }
             if w.action=="message" && (!w.message.is_empty() || !files.is_empty() || !w.citations.is_empty()) {
-                return flesh.agents.orchestrator_message_agent(mut o,flesh.agents.MessageAgentReq { target: row.agent.clone(),message: w.message.clone(),mode: "queue",attachments: files.clone(),citations: w.citations.clone() }).is_ok()
+                return flesh.agents.orchestrator_message_agent(mut o,flesh.agents.MessageAgentReq { target: row.agent.clone(),message: w.message.clone(),mode: "queue",attachments: files.clone(),citations: w.citations.clone() },"",if w.shell_command { "full-access" } else { "" }).is_ok()
             }
             if w.action=="answer" && (w.decision=="approve_once" || w.decision=="deny") {
                 let allowed = false
@@ -254,13 +254,18 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
             }
             false
         })
-        if !ok { return db_error(409,"control refused") }
+        if !ok { return db_error(409,if w.action=="message" && w.shell_command { flesh.agents.SHELL_RIGHTS } else { "control refused" }) }
         if !w.control_id.is_empty() { let _ = sql"INSERT INTO kv(key,value) VALUES($receipt,'ok')".exec()? }
         // A message recorded only in the chat starts no new remote turn.
         if w.action=="message" && std.sync.Shared.with_mutex(state,{ o =>
             let .Some(i) = flesh.agents.find_agent_idx(o.subagents,row.agent) else { return false }
-            flesh.agents.shell_blocks(o,o.subagents[i].harness)
-        }) { return sync_state(DbCommand { op: "sync" },state,now)? }
+            flesh.agents.shell_blocks(o,o.subagents[i].harness,w.shell_command)
+        }) {
+            let out = sync_state(DbCommand { op: "sync" },state,now)?
+            out.status = 409
+            out.json = db_error(409,"Shell skipped this message. Update FLESH on the sending machine and send the command again.").json
+            return out
+        }
         // Even a follow-up that finishes between polls starts a distinct turn.
         if w.action=="message" && final_report(row.state) {
             let queued = TaskWire { task_id: id.clone(),status: "queued",seq: row.seq+1 }
@@ -344,6 +349,13 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
         let w = std.json.decode<TaskWire>(raw) ?? return db_error(400,"invalid task")
         if !w.task_id.is_empty() && !w.action.is_empty() {
             if caller.run_id!=0 { return db_error(403,"use agent messaging tools") }
+            if w.action=="message" {
+                let node = std.sync.Shared.with_mutex(state,{ o =>
+                    for n in o.subagents { if n.remote_id==w.task_id && n.environment_id==target { return Option.Some(n.id.clone()) } }
+                    Option.None
+                }) ?? return db_error(404,"Unknown remote agent")
+                return message_remote_agent(state,mesh,flesh.agents.MessageAgentReq { target: node,message: w.message,citations: w.citations },caller.project_id) ?? db_error(404,"Unknown remote agent")
+            }
             return Store.call(DbCommand { op: "remote_send",scope_id: caller.project_id.clone(),payload: std.json.encode(w) })
         }
         w = TaskWire { task_id: flesh.mesh.Crypto.random_hex(16),task: w.task.clone(),name: w.name.clone(),harness: w.harness.clone(),
