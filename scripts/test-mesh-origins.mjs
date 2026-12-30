@@ -1,5 +1,6 @@
 // A worker agent creates work outside its tree using the actual scoped MCP session.
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { resolve, join } from 'node:path'
 import { openRig, until, sleep } from './drafts-rig.mjs'
@@ -20,17 +21,28 @@ require('readline').createInterface({input:process.stdin}).on('line',async line=
   if (m.type!=='user') return
   out({...m,isReplay:true})
   const text = JSON.stringify(m.message)
+  if (text.includes('resume-orchard')) return
   if (text.includes('start-orchard')) {
     await call('flesh_schedule_task',{title:'remote fruit',prompt:'fire-orchard',interval_seconds:10})
     await call('flesh_message_agent',{target:'@local',message:'wait-orchard',mode:'queue'})
     await call('flesh_message_agent',{target:'@workspace',message:'run-orchard',mode:'queue'})
     await call('flesh_message_agent',{target:'@workspace',message:'queue-orchard',mode:'queue'})
   }
+  if (text.includes('run-orchard') && !text.includes('queue-orchard')) {
+    await call('flesh_spawn_agent',{name:'branch',task:'grow-branch'})
+  }
+  if (text.includes('grow-branch')) {
+    await call('flesh_schedule_task',{title:'branch fruit',prompt:'fire-orchard',interval_seconds:10})
+    await call('flesh_spawn_agent',{name:'bud',task:'grow-bud'})
+  }
+  if (text.includes('grow-bud')) {
+    await call('flesh_schedule_task',{title:'bud fruit',prompt:'fire-orchard',interval_seconds:10})
+  }
   if (text.includes('fire-orchard')) require('node:fs').writeFileSync(process.env.HOME+'/fired','yes')
 })
 `
 const port = 27000 + process.pid % 9000
-for (const [cut,mode] of [['lower','full-access'],['unlink','accept-edits'],['revoke','full-access']]) {
+for (const restart of [false,true]) for (const [cut,mode] of [['lower','full-access'],['unlink','accept-edits'],['revoke','full-access']]) {
   const {machine,stop} = await openRig({daemon:resolve(process.argv[2]),web:resolve('apps/web'),agent,browser:false})
   try {
     const a = await machine('here',port,'garden'), b = await machine('there',port+1,'grove')
@@ -56,23 +68,44 @@ for (const [cut,mode] of [['lower','full-access'],['unlink','accept-edits'],['re
       return s.is_running && s.active_prompt.includes('run-orchard') && s.queue.some(q=>q.prompt.includes('queue-orchard')) &&
         local(s).message_queue.length && s.schedules.some(t=>t.title==='remote fruit' && t.status==='active')
     }),'remote agent started workspace turn, queues and schedule')
+    const active = (snap,title) => snap.schedules.some(t=>t.title===title && t.status==='active')
+    const spawned = ['branch','bud']
+    const ready = s => spawned.every(name => active(s,name+' fruit'))
+    assert.ok(await until(async()=>ready(await state())),'main chat spawn and child scheduled work')
+    if (restart) {
+      const gone = once(b.proc,'exit')
+      b.proc.kill('SIGKILL')
+      await gone
+      await b.start()
+      assert.ok(ready(await state()),'schedules restored before withdrawal')
+      // Start fresh turns on the restored agents so the cut must stop live work.
+      for (const name of spawned) await b.api('/api/agents/message',{target:'@'+name,message:'resume-orchard',mode:'queue'})
+      assert.ok(await until(async()=> {
+        const s = await state()
+        return spawned.every(name => s.subagents.some(n=>n.handle===name && n.status==='running'))
+      }),'spawned agents running after restart')
+    }
     if (cut==='lower') await b.api('/api/mesh/link',{from_id,to_id,access:'Read-only'})
     else if (cut==='unlink') await b.api('/api/mesh/unlink',{from_id,to_id})
     else await b.api('/api/mesh/revoke',{machine_id:from_id})
     await sleep(1800)
     const s = await state()
-    const active = (snap,title) => snap.schedules.some(t=>t.title===title && t.status==='active')
+    const stopped = snap => spawned.every(name => snap.subagents.some(n=>n.handle===name &&
+      n.status==='failed' && !n.message_queue.length) &&
+      snap.schedules.some(t=>t.title===name+' fruit' && t.status==='cancelled' && !t.run_count))
+    assert.ok(stopped(s),'the agent spawned through the main chat, its child and their schedules stopped')
     const left = [active(s,'remote fruit'),s.is_running,s.queue.some(q=>q.prompt.includes('queue-orchard')),!!local(s).message_queue.length]
-    assert.ok(active(s,'local fruit') && local(s).status==='running','owner work survives')
+    assert.ok(active(s,'local fruit') && (restart || local(s).status==='running'),'owner work survives')
     assert.ok(s.a2ui_jsonl.includes('originating machine lost Full access. Cancelled work'),'owner sees cancellation reason')
     await b.stop()
     await b.start()
     await sleep(11000)
     const after = await state()
+    assert.ok(stopped(after),'spawned work stayed stopped after restart')
     assert.ok(active(after,'local fruit'),'owner schedule restored')
     assert.ok(!existsSync(join(b.home,'fired')),'cancelled schedule did not execute')
     left.push(active(after,'remote fruit'),after.queue.some(q=>q.prompt.includes('queue-orchard')))
     assert.deepEqual(left,[false,false,false,false,false,false],cut+' left remote work behind')
-    console.log('ok: '+cut+' removed remote work, owner work survived and cancellation persisted')
+    console.log('ok: '+cut+(restart?' after restart':'')+' removed remote work, owner work survived and cancellation persisted')
   } finally { await stop() }
 }
