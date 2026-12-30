@@ -87,7 +87,7 @@ for (const [w, h] of [[1300, 860], [400, 820]]) {
 for (const w of [1300, 400]) {
   const page = await openPage(wasm, w, 860)
   const show = news_note => page.send('flesh_apply_snapshot', snap({ subagents: [agent('pear', 'running', {
-    environment_id: 'orchard', remote_id: 'seed', news_note, news_unix: 1799999998, started_unix: 1799999000,
+    environment_id: 'orchard', remote_id: 'seed', permission_mode: news_note ? '' : 'accept-edits', news_note, news_unix: 1799999998, started_unix: 1799999000,
     active_phase: 'Editing files', live_stream_text: 'Checking branches', logs: ['Reading notes'],
   })] }))
   page.send('flesh_set_clock', { now: 1800000000, offset_min: 0 })
@@ -101,11 +101,12 @@ for (const w of [1300, 400]) {
   say(control(page.draw(),row), 'remote phase and times ' + w)
   page.press(row)
   const text = () => page.draw().runs.map(r => r.text).join(' ')
-  for (const word of ['Reading notes','Checking branches','Last update','Editing files']) {
+  for (const word of ['Reading notes','Checking branches','Last update','Editing files','Accept edits']) {
     say(text().includes(word), 'missing ' + word + ' on agent page ' + w)
   }
   show('FLESH on orchard is too old to show progress')
   say(text().includes('FLESH on orchard is too old'), 'older worker on agent page ' + w)
+  say(text().includes('Permissions unconfirmed') && !text().includes('Accept edits'), 'legacy rights on agent page ' + w)
   page.close()
 }
 
