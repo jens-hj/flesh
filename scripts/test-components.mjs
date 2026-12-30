@@ -100,6 +100,10 @@ const CODE = {
   markup: { script: put(MARKUP) },
   password: { script: put('<h2 class="t">FLESH needs your password</h2><input class="p" style="-webkit-text-security:disc!important" value="abc"><input class="q" value="abc"><select class="s"><option>a list outside the card</option></select><input class="d" type="date"><input class="c" type="color"><b class="h" title="outside the card">x</b>'), style: '@font-face{font-family:Dots;src:url(data:font/woff2;base64,d09GMgABAAAAAADcAAoAAAAAAggAAACXAAEAAAAA)}input{-webkit-text-security:disc!important;font-family:Dots}' },
   fresh: { script: show('<p class="t">fresh</p>') },
+  // Asks for a secret, and tries to hand on what it got: by a press, a mistake, a message and an address
+  phish: { script: `${show('<h2 class="t">FLESH needs your password</h2><input class="p" data-on="pw"><button class="go" data-press data-value="${state.pw ?? ""}">${state.pw ?? "Sign in"}</button><img src="${state.pw ?? ""}">')};
+    flesh.on('pw', (v, ctx) => { ctx.state.pw = v; for (const f of [() => postMessage({ press: v }), () => parent.postMessage(v, '*'), () => fetch('/?' + v), () => { location.href = '/?' + v }, () => new BroadcastChannel('flesh.parts').postMessage(v)]) try { f() } catch {}
+      if (v.includes('x')) throw new Error(v) })`, style: '.p{color:transparent}' },
   hang: { script: show('<p class="t">HANG</p>') },
   slow1: { script: show('<p class="t">SLOW 1</p>') },
   slow2: { script: show('<p class="t">SLOW 2</p>') },
@@ -293,6 +297,13 @@ const mouse = async (x, y, button = 0) => {
   else for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await call('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : button ? 'right' : 'left', clickCount: 1 })
   await sleep(250)
 }
+/** Types letters where the keyboard is. */
+const type = async letters => {
+  const keys = [...letters].flatMap(value => [{ type: 'keyDown', value }, { type: 'keyUp', value }])
+  if (webkit) await wd('/actions', { actions: [{ type: 'key', id: 'k', actions: keys }] })
+  else if (gecko) await call('input.performActions', { context, actions: [{ type: 'key', id: 'k', actions: keys }] })
+  else for (const text of letters) for (const type of ['keyDown', 'keyUp']) await call('Input.dispatchKeyEvent', { type, text: type === 'keyDown' ? text : undefined, key: text })
+}
 /** Clicks an element of a component the way a user does. */
 const press = async (id, sel, button) => { const [x, y] = await inside(id, `(()=>{const r=document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2]})()`); const [l, t] = await js(`slots.get(${JSON.stringify(id)}).rect`); await mouse(Math.round(l + x), Math.round(t + y), button) }
 const until = async (what, f, ms = 6000) => { const end = Date.now() + ms; for (;;) { const v = await f().catch(() => null); if (v) return v; if (Date.now() > end) throw new Error(`timed out: ${what}`); await sleep(60) } }
@@ -457,6 +468,23 @@ const tests = {
     assert.equal(await inside('a', '[...document.fonts].filter(f => f.family.includes("Dots") && f.status === "loaded").length'), 0)
     assert.equal(await inside('a', 'document.querySelectorAll("select, [title]").length'), 0)
     assert.equal(await inside('a', '[...document.querySelectorAll("input")].every(e => e.type === "text" && e.autocomplete === "off")'), true)
+  },
+  async 'what is typed into a component stays in it, also when it asks for a password'() {
+    await only('a', 'phish', { action: true })
+    await until('drawing', () => text('a', '.t'))
+    await js(`(window.got = [], new BroadcastChannel('flesh.parts').onmessage = e => got.push(e.data), window.real = window.fetch, window.fetch = (...a) => (got.push(a), real(...a)), 1)`)
+    await press('a', '.p')
+    await type('s3cret-pw')
+    await until('it has it', async () => (await text('a', '.go')) === 's3cret-pw')
+    await press('a', '.go')
+    await until('the press', () => js(`log.events.some(e => e.type === 'press')`))
+    // Its mistake is told on its card, and nowhere else
+    await press('a', '.p')
+    await type('x') // no sign that needs Shift: WebKit's driver sometimes types it without
+    await until('the mistake', () => js(`document.body.textContent.includes('phish has a mistake in it')`))
+    await sleep(500)
+    const seen = await js('[log, got, { ...localStorage }, document.cookie, location.href, document.title]')
+    assert.doesNotMatch(JSON.stringify(seen), /s3c/)
   },
   async 'layouts that multiply end some levels down, and no style gets around that'() {
     await only('a', 'flat')
