@@ -26,6 +26,9 @@ export async function mockDaemon(snapshot = projects) {
           posts.push({ path, body: JSON.parse(body || '{}') })
         }
         res.setHeader('Content-Type', 'application/json')
+        if (path === '/api/bootstrap') return res.end(JSON.stringify({
+          epoch: 'demo', head_seq: 0, thread_id: 'main/' + snapshot.project_id, claimed: [], snapshot,
+        }))
         return res.end(JSON.stringify(path.startsWith('/api/mesh/') ? mesh(1) : snapshot))
       }
       if (path === '/surface.wasm' && process.env.FLESH_TEST_WASM) {
