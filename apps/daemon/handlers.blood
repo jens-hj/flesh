@@ -1,5 +1,31 @@
 namespace flesh.daemon
 
+// Keep the accepted reply separate from the error message (which older pages log).
+@derive(std.Json)
+struct PromptConflict {
+    message: str = "This request was already answered or withdrawn."
+    result: str = ""
+}
+
+fn prompt_conflict(snap: flesh.agents.WorkspaceSnapshot, id: str, peer: bool) -> http.Response {
+    let reply = PromptConflict {}
+    for p in snap.user_prompts {
+        if p.id != id { continue }
+        reply.result = if p.decision.is_empty() { p.status.clone() } else { p.decision.clone() }
+        if !peer && p.status == "answered" && (p.kind == "question" || p.kind == "async_question") {
+            let lines: Vec<str> = []
+            for a in p.answers {
+                let parts = a.selected.clone()
+                if !a.other_text.is_empty() { parts.push(a.other_text.clone()) }
+                lines.push(std.text.join(parts, ", "))
+            }
+            if !lines.is_empty() { reply.result = std.text.join(lines, " · ") }
+        }
+        break
+    }
+    protected_response(http.Response.json<PromptConflict>(409u16, reply))
+}
+
 const ROUTE_REGISTRY: u32 = 162
 const ROUTE_REGISTRY_INSTALL: u32 = 163
 const ROUTE_REGISTRY_UNINSTALL: u32 = 164
@@ -540,7 +566,7 @@ fn legacy(
             }
             let now_u = flesh.mesh.Crypto.now_unix_sec()
             let res_and_snap = std.sync.Shared.with_mutex(state, { mut o =>
-                let (r, wake) = flesh.agents.orchestrator_resolve_secret_with_time(mut o, body, now_u)
+                let (r, wake) = flesh.agents.orchestrator_resolve_secret_with_time(mut o, body.clone(), now_u)
                 (move r, wake, flesh.agents.orchestrator_snapshot(o))
             })
             let (r, wake, snap) = move res_and_snap
@@ -551,7 +577,9 @@ fn legacy(
                     }
                     json_ok(snap)
                 }
-                .Err(msg) => protected_response(http.Response.error_json(400u16, "secret_failed", msg))
+                .Err(msg) => if msg == "This request is no longer pending." {
+                    prompt_conflict(snap, body.prompt_id, is_peer)
+                } else { protected_response(http.Response.error_json(400u16, "secret_failed", msg)) }
             }
         }
         if rid == ROUTE_PROMPT_ANSWER {
@@ -564,7 +592,7 @@ fn legacy(
             })
             let (ok, wake, snap) = move res
             if !ok {
-                return protected_response(http.Response.error_json(404u16, "prompt_not_found", "prompt not found"))
+                return prompt_conflict(snap, body.prompt_id, is_peer)
             }
             if wake {
                 let _ = wakeup.try_send(1u64)
@@ -581,7 +609,7 @@ fn legacy(
                 if parts.len()!=3 || !std.sync.Shared.with_mutex(state,{ o =>
                     for p in o.user_prompts { if p.id==body.prompt_id && p.source=="remote" && p.status=="pending" { return true } }
                     false
-                }) { return db_response(db_error(404,"unknown remote approval")) }
+                }) { return db_response(db_error(409,"This approval is no longer pending.")) }
                 let wire = TaskWire { action: "answer",task_id: parts[1].clone(),prompt_id: parts[2].clone(),decision: body.decision.clone() }
                 let response = Store.call(DbCommand { op: "remote_send",payload: std.json.encode(wire) })
                 if response.status!=200 { return db_response(response) }
@@ -600,7 +628,7 @@ fn legacy(
             if changed<0 { return db_response(db_error(500,"Could not save server configuration")) }
             if changed>0 { flesh.agents.AgentRunner.evict_sessions("",false) }
             if !ok {
-                return protected_response(http.Response.error_json(404u16, "prompt_not_found", "approval prompt not found"))
+                return prompt_conflict(snap, body.prompt_id, is_peer)
             }
             if wake {
                 let _ = wakeup.try_send(1u64)
