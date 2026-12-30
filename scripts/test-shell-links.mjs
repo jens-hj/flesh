@@ -19,8 +19,8 @@ try {
   const away = (await b.api('/api/mesh/status')).local.machine_id
   const edge = {from_id:here,to_id:away}
   for (const m of [a,b]) {
-    const settings = (await m.api('/api/workspace')).settings
-    await ok(m,'/api/settings',{...settings,permission_mode:'full-access',interaction_mode:'default',runtime_mode:'full-access'})
+    await ok(m,'/api/settings',{permission_mode:'full-access',interaction_mode:'default',runtime_mode:'full-access'})
+    assert.equal((await m.api('/api/workspace')).settings.permission_mode,'full-access')
   }
   const link = (m,access) => ok(m,'/api/mesh/link',{...edge,access})
   const setFull = async () => {
@@ -56,12 +56,20 @@ try {
     else await ok(b,'/api/mesh/'+change,change==='unlink' ? edge : {machine_id:here})
     writeFileSync(release,'go')
     // A may still think it has full access. Exercise normal delivery in that direction.
-    await say(a,target,lines(change+'-late'))
-    await sleep(2500)
+    const late = lines(change+'-late')
+    const result = await say(a,target,late)
+    if (result.status_code===200) {
+      // If the sender accepted the request, wait for the worker's actual refusal.
+      const returned = await until(async()=> markers().includes(change) ||
+        (await a.api('/api/drafts?thread='+target)).shown?.draft.text===late)
+      if (!returned) failures.push(change+' missing refusal')
+    } else if (![403,409].includes(result.status_code)) failures.push(change+' unexpected refusal')
+
     if (change==='lower') {
       await link(a,'Read-only')
       const denied = await say(a,target,lines('sender'))
       if (denied.status_code!==403 || !/full access/i.test(JSON.stringify(denied))) failures.push('sender refusal')
+      await link(a,'Full access')
     }
     await b.stop()
     await b.start()
