@@ -18,6 +18,7 @@ export async function activitySetup(fixture, send, e, h) {
     const bytes = new TextEncoder().encode('chat_ws'), p = e.blood_alloc(bytes.length, 16)
     new Uint8Array(e.memory.buffer, p, bytes.length).set(bytes)
     e.flesh_radial_commit(h, p, bytes.length)
+    window.__fleshRedraw()
     e.blood_free(p, bytes.length)
   }
   window.hold = pointerType => {
@@ -49,29 +50,56 @@ export async function activitySetup(fixture, send, e, h) {
     const r = stop.getBoundingClientRect()
     const x = Math.round(innerWidth * .65), y = Math.round(r.y + r.height / 2)
     const hit = y => document.elementFromPoint(x, y)
+    const composer = boxes.find(b => b.ariaLabel === 'Attach files' || b.getAttribute('aria-description') === 'Attach files')
+    const row = boxes.find(b => /^Select queued message/.test(b.ariaLabel || b.getAttribute('aria-description')))
+    const targets = [stop, row, composer].filter(Boolean).map(b => b.getBoundingClientRect())
     return { x, y, covered: hit(y)?.tagName, cursor: getComputedStyle(hit(y)).cursor,
       visible: hit(innerHeight * .35)?.tagName,
-      through: Array.from({ length: Math.floor(innerHeight - y - 28) }, (_, i) => hit(y+i)?.tagName).includes('IFRAME') }
+      through: targets.some(r => hit(r.y + r.height / 2)?.tagName === 'IFRAME') }
   }
 }
 
-export async function activityCases(js, sleep, browser) {
+export async function activityCases(js, sleep, call) {
   const errors = []
+  for (let i = 0; !await js("!!document.querySelector('iframe.fcu-frame')"); i++) {
+    if (i > 100) throw Error('Component did not load')
+    await sleep(100)
+  }
+  const waitBar = async () => {
+    for (let i = 0; i < 40; i++) {
+      const b = await js('(__fleshRedraw(), bar())')
+      if (b) return b
+      await sleep(100)
+    }
+    throw Error('Activity bar missing, raw=' + await js('raw()'))
+  }
   for (const pct of [100, 150]) for (const n of [0, 1, 3]) {
     await js(`loadBar(${pct},${n})`)
     await sleep(600)
-    const b = await js('bar()')
+    const b = await waitBar()
     if (!b || b.visible !== 'IFRAME' || b.through || b.cursor !== 'pointer') errors.push({ pct, n, b })
   }
   for (const frame of [false, true]) for (const device of ['mouse', 'touch']) {
     await js(`workspace(${frame}), loadBar(150, 1)`)
     await sleep(600)
-    await js(`hold('${device}')`)
+    const { x, y } = await waitBar()
+    if (await js('raw()')) throw Error('Workspace did not open')
+    const pointer = async down => {
+      if (!call) return js(down ? `hold('${device}')` : 'release()')
+      if (device === 'mouse') return call('Input.dispatchMouseEvent', {
+        type: down ? 'mousePressed' : 'mouseReleased', x, y, button: 'left', clickCount: 1,
+      })
+      if (down) await call('Emulation.setTouchEmulationEnabled', { enabled: true })
+      await call('Input.dispatchTouchEvent', { type: down ? 'touchStart' : 'touchEnd', touchPoints: down ? [{ x, y }] : [] })
+    }
+    if (call) await call('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY: 10 })
+    await pointer(true)
     await js("loadBar(150, 3, 'Running command')")
     await sleep(350)
-    await js('release()')
+    await pointer(false)
     await sleep(250)
     if (!await js('raw()')) errors.push({ frame, device, lost: true })
   }
+  if (await js('leaks')) errors.push('Component received input')
   if (errors.length) throw Error(JSON.stringify(errors))
 }
