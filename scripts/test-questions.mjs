@@ -13,7 +13,7 @@ const questions = [
 const card = { kind: 'async_question', id: 'ask', thread_id: 'main/alpha', project_id: 'alpha', title: 'Build limits', blocking: false, questions }
 
 for (const w of [393, 1250]) {
-  const page = await openPage(wasm, w, 1050)
+  const page = await openPage(wasm, w, w < 780 ? 1050 : 1320)
   const show = p => page.send('flesh_apply_snapshot', { ...fixture, queue: [], schedules: [], is_running: false, user_prompts: [p] })
   const find = name => control(page.draw(), name)
   const disabled = () => !!(find('Submit').flags & A11Y_FLAG.disabled)
@@ -37,6 +37,10 @@ for (const w of [393, 1250]) {
   type(2, 'Only agent memory')
   assert.ok(find(/^Only agent memory, chosen/) && find(/^48 GB, chosen/))
   assert.deepEqual([...find('Submit').rect], at)
+  if (w === 393) {
+    const small = page.event(EV.resize, 0, w, 505)
+    assert.ok(control(small, 'Answer 2')?.rect[3] >= 43, 'keep the focused answer above the keyboard')
+  }
   assert.ok(!disabled())
   page.press('Submit')
   assert.deepEqual(sent(), [
@@ -55,6 +59,26 @@ for (const w of [393, 1250]) {
   assert.deepEqual(sent().map(a => a.selected), [['24 GB'], ['All of them']])
   show({ ...card, status: 'answered' })
   assert.ok(!find('Submit'))
+
+  show({ ...card, id: 'reverse' })
+  page.press('Only agent memory')
+  assert.ok(disabled() && find('Question 1 is open'))
+  page.press(/^24 GB/)
+  page.press(/^48 GB/)
+  page.press('Submit')
+  assert.deepEqual(sent().map(a => a.selected), [['48 GB'], ['Only agent memory']])
+
+  // The same option label may be offered twice.
+  show({ ...card, id: 'repeat', questions: [questions[1], { ...questions[1], id: 'followup' }] })
+  type(1, 'Only agent memory')
+  assert.ok(disabled() && find('Question 2 is open'))
+  assert.equal(page.draw().controls.filter(c => /^Only agent memory, chosen/.test(c.name || c.value)).length, 1)
+  type(2, 'Local only')
+  page.press('Submit')
+  assert.deepEqual(sent(), [
+    { question_id: 'settings', selected: ['Only agent memory'], other_text: '' },
+    { question_id: 'followup', selected: [], other_text: 'Local only' },
+  ])
 
   show({ ...card, id: 'plan', kind: 'question', blocking: true, questions: [
     { id: 'reason', question: 'Why?' }, { ...questions[1], multi_select: true },
@@ -81,6 +105,18 @@ for (const w of [393, 1250]) {
   page.press('Question 2 is open')
   page.press('Only agent memory')
   assert.ok(!disabled())
+  show({ ...card, id: 'one', questions: [{ ...questions[1], allow_other: false }] })
+  assert.ok(!find('Answer 1'))
+  page.press('Only agent memory')
+  page.press('Submit')
+  assert.deepEqual(sent()[0].selected, ['Only agent memory'])
+
+  for (const [kind, button, endpoint] of [['secret', 'Decline', 'secret'], ['approval', 'Deny', 'approve']]) {
+    show({ ...card, kind, id: kind, questions: [], blocking: true })
+    assert.ok(!find('Submit') && !find('Answer 1'))
+    page.press(button)
+    assert.equal(JSON.parse(page.read('flesh_pop_outbound')).endpoint, '/api/prompts/' + endpoint)
+  }
   page.close()
 }
 console.log('ok: question choices, typed answers, open questions, retry and scrolling on phone and desktop')

@@ -74,6 +74,8 @@ const questionnaire = p => {
 }
 const screens = [
   ['questions, phone', 393, 852, questionnaire],
+  ['questions, phone at 150 %', 262, 568, questionnaire],
+  ['questions, desktop at 150 %', 833, 568, questionnaire],
   ['questions, desktop', 1250, 852, questionnaire],
   ['Fleet updates', 1600, 2500, p => { openFleet(p, snapshot, updateMachines()); switchTab(p, 'Map') }],
   ['Fleet updates, phone', 390, 3200, p => { openFleet(p, snapshot, updateMachines()); switchTab(p, 'List') }],
