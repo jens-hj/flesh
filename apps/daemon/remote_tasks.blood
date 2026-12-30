@@ -25,7 +25,11 @@ struct TaskWire {
     harness: str = ""
     model: str = ""
     effort: str = ""
+    // A submit from an older peer never inherits this machine's permissions.
     permission_mode: str = "plan"
+    // Older events always carried the default "plan", even for writable agents.
+    @std.Json(omit_empty)
+    effective_permission_mode: str = ""
     action: str = ""
     message: str = ""
     prompt_id: str = ""
@@ -53,6 +57,7 @@ fn task_snapshot(o: flesh.agents.Orchestrator,row: RemoteTask) -> Option<TaskWir
     let i = flesh.agents.find_agent_idx(o.subagents,row.agent) ?? return .None
     let n = o.subagents[i]
     let w = TaskWire { task_id: row.id.clone(),status: n.status.clone(),summary: flesh.agents.truncate_str_safe(n.result_summary,16384),details: flesh.agents.truncate_str_safe(n.result_details,131072) }
+    w.effective_permission_mode = n.permission_mode.clone()
     if n.status!="running" && !n.message_queue.is_empty() { w.status = "queued" }
     w.below = flesh.agents.work_below_agent(o.subagents,o.user_prompts,n.id)
     for p in o.user_prompts {
@@ -124,6 +129,7 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
             files = match store_task_files(w.files,state) { .Ok(list) => list
                 .Err(reason) => return db_error(400,reason) }
         }
+        if !proxy && w.permission_mode.trim().is_empty() { w.permission_mode = "plan" }
         let result = std.sync.Shared.with_mutex(state,{ mut o =>
             if !(o.projects.any { prof => prof.id==project && prof.path==p.path }) { return "" }
             let spawn = flesh.agents.SpawnAgentReq { attachments: files.clone(),task: w.task.clone(),project: project.clone(),name: w.name.clone(),
@@ -131,6 +137,8 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
                 permission_mode: w.permission_mode.clone(),parent_id: if proxy { c.run.clone() } else { "" } }
             let .Ok(node) = flesh.agents.orchestrator_spawn_for_provider(mut o,spawn,"",c.thread) else { return "" }
             if proxy {
+                // Spawn also applies the local parent and project ceilings.
+                w.permission_mode = node.permission_mode.clone()
                 let i = o.subagents.len()-1
                 o.subagents[i].environment_id = peer.clone()
                 o.subagents[i].remote_id = id.clone()
@@ -198,6 +206,13 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
             if flesh.agents.find_agent_idx(o.subagents,row.agent) is .Some(i) {
                 if w.status!="running" { o.subagents[i].started_unix = 0 } else if o.subagents[i].started_unix==0 { o.subagents[i].started_unix = (now/1000).to_u64() }
                 o.subagents[i].below = w.below
+                if !w.effective_permission_mode.is_empty() {
+                    let mode = flesh.agents.clamp_permission_mode(w.effective_permission_mode,o.subagents[i].permission_mode)
+                    if mode!=o.subagents[i].permission_mode {
+                        o.subagents[i].permission_mode = mode
+                        flesh.agents.save_agents_disk(o.home_dir,o.subagents)
+                    }
+                }
                 if w.status=="archived" && (!repeated || c.event=="branch") {
                     let _ = flesh.agents.orchestrator_return_result(mut o,flesh.agents.ReturnResultReq {
                         agent_id: row.agent.clone(),summary: w.summary.clone(),details: w.details.clone() })
@@ -280,6 +295,13 @@ fn unknown_project(host: str,wanted: str,projects: Vec<PeerProject>) -> Option<s
     .Some("$host has no project \"$wanted\". Set remote_project_id to one of: ${std.text.join(names,", ")}")
 }
 
+// Only a local spawn request can inherit. On the wire the mode is explicit.
+fn outgoing_permission(args: flesh.a2ui.JsonVal,caller: flesh.agents.RunScope) -> str {
+    let requested = arg(args,"permission_mode")
+    if caller.run_id==0 { return requested }
+    flesh.agents.clamp_permission_mode(requested,caller.effective_permission_mode)
+}
+
 fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
     wakeup: std.sync.Sink<u64>,env: Vec<(str,str)>,web: str,rid: u32,peer: str,args: flesh.a2ui.JsonVal,
     caller: flesh.agents.RunScope = flesh.agents.RunScope {}) -> DbReply
@@ -328,7 +350,7 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
             return Store.call(DbCommand { op: "remote_send",scope_id: caller.project_id.clone(),payload: std.json.encode(w) })
         }
         w = TaskWire { task_id: flesh.mesh.Crypto.random_hex(16),task: w.task.clone(),name: w.name.clone(),harness: w.harness.clone(),
-            model: w.model.clone(),effort: w.effort.clone(),permission_mode: w.permission_mode.clone(),project_id: w.project_id.clone(),
+            model: w.model.clone(),effort: w.effort.clone(),permission_mode: outgoing_permission(args,caller),project_id: w.project_id.clone(),
             remote_project_id: w.remote_project_id.clone() }
         let wanted = match flesh.agents.attachments_named("$home/.cache/flesh/attachments",str_list(args,"attachments")) { .Ok(list) => list
             .Err(reason) => return db_error(400,reason) }
@@ -336,7 +358,6 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
             .Err(reply) => return reply }
         if caller.run_id!=0 {
             w.project_id = caller.project_id.clone()
-            w.permission_mode = flesh.agents.clamp_permission_mode(w.permission_mode,caller.effective_permission_mode)
         }
         if w.project_id.is_empty() { w.project_id = std.sync.Shared.with_mutex(state,{ o => flesh.agents.orchestrator_active_profile(o).id }) }
         if w.remote_project_id.is_empty() {
