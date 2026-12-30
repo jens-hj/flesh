@@ -569,12 +569,14 @@ pub fn workspace_chat(o: Orchestrator, caller: RunScope) -> Option<str> {
     if id.is_empty() || is_workspace_target(id) { .Some(thread) } else { .None }
 }
 
-fn schedule_shell(o: Orchestrator, target: str, provider: str, project: str) -> bool {
+fn schedule_shell(o: Orchestrator, task: ScheduledTask) -> bool {
+    let target = task.target_agent
     if !target.is_empty() && !is_workspace_target(target) {
         let i = find_agent_idx(o.subagents,target) ?? return false
         return shell_blocks(o,o.subagents[i].harness)
     }
-    shell_blocks(o,provider) || (project==orchestrator_active_profile(o).id && shell_blocks(o,""))
+    let main = task.thread_id.is_empty() || task.thread_id.starts_with("main/")
+    shell_blocks(o,task.provider_id) || (main && task.project_id==orchestrator_active_profile(o).id && shell_blocks(o,""))
 }
 
 pub fn orchestrator_create_schedule(
@@ -661,7 +663,7 @@ pub fn orchestrator_create_schedule(
         status: "active"
         created_by
     }
-    if schedule_shell(o,task.target_agent,task.provider_id,task.project_id) {
+    if schedule_shell(o,task) {
         return .Err("Schedules cannot run on Shell. Choose a chat provider.")
     }
     o.schedules.push(task.clone())
@@ -770,18 +772,11 @@ pub fn orchestrator_tick_schedules(mut o: Orchestrator, now_unix: u64) -> u64 ne
         }
         let next_count = sc.run_count + 1u64
         let body = "[Scheduled task '${sc.title}' (${sc.id}, run #${next_count})]: ${sc.prompt}"
-        let skipped = schedule_shell(o,sc.target_agent,sc.provider_id,sc.project_id)
-        if skipped {
-            o.schedules[idx].status = "cancelled"
-            o.schedules[idx].next_run_unix = 0
-            let note = "[FLESH] Shell skipped this message.\n$body"
-            if !is_workspace_target(sc.target_agent) && find_agent_idx(o.subagents,sc.target_agent) is .Some(i) {
-                o.subagents[i].logs.push(note)
-                record_save(mut o.logs,"agents",try_save_agents_disk(o.home_dir,o.subagents))
-            } else {
-                keep_shell_note(mut o,QueuedMessage { id: 0,agent: "shell",project_id: sc.project_id.clone(),prompt: body })
-            }
-        } else if to_agent {
+        if schedule_shell(o,sc) {
+            cancel_undeliverable(mut o,idx,"Skipped on Shell. Choose a chat provider.",now_unix)
+            continue
+        }
+        if to_agent {
             if orchestrator_message_agent(mut o, MessageAgentReq {
                 target: sc.target_agent.clone()
                 message: body
@@ -795,35 +790,33 @@ pub fn orchestrator_tick_schedules(mut o: Orchestrator, now_unix: u64) -> u64 ne
         } else {
             enqueue_followup(mut o, sc.project_id, sc.provider_id, sc.permission_ceiling, body,false,sc.thread_id,sc.from_id)
         }
-        if !skipped {
-            o.schedules[idx].run_count = next_count
-            o.schedules[idx].last_run_unix = now_unix
+        o.schedules[idx].run_count = next_count
+        o.schedules[idx].last_run_unix = now_unix
 
-            if sc.kind == "once" || (sc.max_runs > 0u64 && next_count >= sc.max_runs) {
-                o.schedules[idx].status = "completed"
-                o.schedules[idx].next_run_unix = 0u64
-            } else if sc.kind == "interval" && sc.interval_sec > 0u64 {
-                o.schedules[idx].next_run_unix = now_unix + sc.interval_sec
-            } else if sc.kind == "cron" && !sc.cron_expr.is_empty() {
-                let nxt = cron_next_unix(sc.cron_expr, now_unix)
-                if nxt > 0u64 {
-                    o.schedules[idx].next_run_unix = nxt
-                } else {
-                    o.schedules[idx].status = "completed"
-                    o.schedules[idx].next_run_unix = 0u64
-                }
+        if sc.kind == "once" || (sc.max_runs > 0u64 && next_count >= sc.max_runs) {
+            o.schedules[idx].status = "completed"
+            o.schedules[idx].next_run_unix = 0u64
+        } else if sc.kind == "interval" && sc.interval_sec > 0u64 {
+            o.schedules[idx].next_run_unix = now_unix + sc.interval_sec
+        } else if sc.kind == "cron" && !sc.cron_expr.is_empty() {
+            let nxt = cron_next_unix(sc.cron_expr, now_unix)
+            if nxt > 0u64 {
+                o.schedules[idx].next_run_unix = nxt
             } else {
                 o.schedules[idx].status = "completed"
                 o.schedules[idx].next_run_unix = 0u64
             }
-
+        } else {
+            o.schedules[idx].status = "completed"
+            o.schedules[idx].next_run_unix = 0u64
         }
+        let on_screen = (sc.thread_id.is_empty() || sc.thread_id.starts_with("main/")) && sc.project_id==orchestrator_active_profile(o).id
         let _ = orchestrator_notify_user(mut o, NotifyUserReq {
             title: "Scheduled: ${sc.title}"
-            body: if skipped { "Skipped run #${next_count} on Shell. Schedule stopped. Choose a chat provider." } else { "Dispatched run #${next_count} to ${sc.target_agent}" }
-            level: if skipped { "warning" } else { "info" }
+            body: "Dispatched run #${next_count} to ${sc.target_agent}"
+            level: "info"
             agent_id: "scheduler"
-        }, now_unix)
+        }, now_unix,if on_screen { .None } else { .Some(sc.project_id.clone()) })
         fired += 1u64
     }
 
