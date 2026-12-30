@@ -2008,3 +2008,84 @@ test('fleet: idle placeholders from older peers never create a provider or infla
   assert.ok(g.rows.has('w|a|busy') && g.rows.has('w|a|idle'))
   assert.equal(g.machines[0].total, 2)
 })
+
+test('embeds: modal option makes custom embeds inert and blocks frame menu while open', async () => {
+  let menuCtx = null
+  const menus = []
+  const container = new Element('div')
+  const host = em.createEmbedHost({
+    container,
+    onFrameMenu: at => menus.push(at),
+    renderers: { component: async () => ({ fill: true, mount: (root, ctx) => { menuCtx = ctx; return {} } }) },
+  })
+  const d = [desc(S1, 'component', { name: 'progress' })]
+  const f = { modal: false, surfaces: [surface(S1, [100, 100, 400, 470])] }
+  host.sync(f, 1, { descriptors: d })
+  await settle()
+  const el = container.children[0]
+  assert.equal(el.hasAttribute('inert'), false)
+  menuCtx.menu({ clientX: 200, clientY: 200 })
+  assert.equal(menus.length, 1)
+
+  // Opening the radial menu passes modal: true even when frame.modal is false
+  host.sync(f, 1, { modal: true, descriptors: d })
+  assert.equal(el.hasAttribute('inert'), true)
+  assert.equal(el.style.getPropertyValue('pointer-events'), 'none')
+  menuCtx.menu({ clientX: 150, clientY: 200 })
+  assert.equal(menus.length, 1, 'frame menu must not re-fire while embed is inert')
+
+  // Closing the radial menu restores interactivity
+  host.sync(f, 1, { modal: false, descriptors: d })
+  assert.equal(el.hasAttribute('inert'), false)
+  assert.equal(el.style.getPropertyValue('pointer-events'), 'auto')
+  host.destroy()
+})
+
+test('drafts: preserve saves unsaved composer text and releases locks without touching WASM', async () => {
+  const { createDrafts } = await import(new URL('drafts.js', DIR))
+  const store = new Map(), released = [], saved = []
+  const env = {
+    now: () => 1000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    id: () => 'line-1',
+    store: {
+      get length() { return store.size },
+      key: i => [...store.keys()][i] ?? null,
+      getItem: k => store.get(k) ?? null,
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: k => store.delete(k),
+    },
+    locks: {
+      request: (name, _opts, fn) => {
+        const p = fn({})
+        if (p && typeof p.then === 'function') p.then(() => released.push(name))
+        return Promise.resolve()
+      },
+    },
+  }
+  let wasmDead = false
+  const drafts = createDrafts({
+    env,
+    apiFetch: async (path, opts) => {
+      if (path === '/api/drafts/save') { saved.push(JSON.parse(opts.body)); return { ok: false, status: 503 } }
+      return { ok: true, status: 200, json: async () => ({ rev: 0, shown: { line: '', n: 0, at: 0, draft: { text: '', attachments: [], citations: [] } }, others: [], missing: [], marks: [] }) }
+    },
+    read: () => {
+      if (wasmDead) throw Error('WASM is dead')
+      return JSON.stringify({ local: 'm1', active: '', open: '|main/alpha', changed: [], swap: false })
+    },
+    push() { if (wasmDead) throw Error('WASM is dead') },
+    settled: () => 0,
+    field: () => null,
+  })
+  await drafts.start()
+  wasmDead = true
+  drafts.preserve('Unsaved note before trap')
+  await settle()
+  const keys = [...store.keys()].filter(k => k.startsWith('flesh.draft:|main/alpha:'))
+  assert.equal(keys.length, 1)
+  assert.equal(JSON.parse(store.get(keys[0])).draft.text, 'Unsaved note before trap')
+  assert.equal(released.length, 1, 'web lock must be released so reload restores immediately')
+  assert.equal(saved.at(-1)?.draft?.text, 'Unsaved note before trap')
+})
