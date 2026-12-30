@@ -47,11 +47,12 @@ const routes = { '/api/components/code': { hash: 'h', script: 'flesh.render(() =
 const page = await openRealPage({ browser: process.argv[2], wasm: process.argv[3], setUp, data: snapshot, routes })
 const { js } = page
 try {
-  await sleep(900)
+  for (let i = 0; i < 100 && !await js('!!card()?.getBoundingClientRect().width'); i++) await sleep(100)
+  await sleep(300)
   const [x, y] = await js('(()=>{const r=card().getBoundingClientRect();return [Math.round(r.x+r.width/2),Math.round(r.y+r.height/2)]})()')
   async function open() {
     await page.typeAt(x, y, '', 2)
-    await sleep(220)
+    for (let i = 0; i < 50 && !await js('state()[0]'); i++) await sleep(60)
     assert.deepEqual(await js('state()'), [true, true])
     assert.equal(await js('document.activeElement === card()'), false, 'Escape must reach the page')
   }
@@ -62,8 +63,17 @@ try {
   await closed('Escape')
   await open()
   await js('closeMenu()')
-  await sleep(130)
+  await js('new Promise(done => requestAnimationFrame(() => done(true)))')
   await closed('redraw')
+  await open()
+  await js(`(() => {
+    Object.defineProperty(document, 'hidden', { value: true, configurable: true })
+    document.dispatchEvent(new Event('visibilitychange'))
+    delete document.hidden
+    document.dispatchEvent(new Event('visibilitychange'))
+  })()`)
+  await js('new Promise(done => requestAnimationFrame(() => done(true)))')
+  await closed('returning to the tab')
   await open()
   await pointer('pointerdown', -65)
   assert.deepEqual(await js('state()'), [true, true], 'keep the frame covered through contextmenu')
