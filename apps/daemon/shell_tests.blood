@@ -49,3 +49,25 @@ test "shell review: resolve a blank thread before marking a command or interrupt
         }
     }
 }
+
+test "shell review: main reports survive restore without saving private answers" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("shell-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            std.sync.Shared.with_mutex(state,{ mut o =>
+                o.active_agent = .Shell
+                let _ = flesh.agents.orchestrator_message_agent(mut o,flesh.agents.MessageAgentReq { target: "workspace",message: "private",private_delivery: true })
+                let _ = flesh.agents.orchestrator_message_agent(mut o,flesh.agents.MessageAgentReq { target: "workspace",message: "report" })
+            })
+            assert db_apply(DbCommand { op: "sync" },epoch,1,state)?.delivered==1
+            assert sql.scalar<i64>("SELECT count(*) FROM messages WHERE thread_id='main/demo'",[])?==1
+            let _ = restore_state(state)?
+            assert std.sync.Shared.with_mutex(state,{ o => o.chat_history.len()==1 && o.chat_history[0].text.contains("report") })
+        }
+    }
+}
