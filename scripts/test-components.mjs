@@ -265,26 +265,33 @@ const js = async code => {
   if (bad) throw new Error(`${code}: ${bad.text ?? ''} ${bad.exception?.description ?? ''}`)
   return r.result.value === undefined ? undefined : JSON.parse(r.result.value)
 }
-/** Runs code inside a component's frame, which the page itself cannot do. */
+/** What `inside` gives back when the right frame answered null or undefined, so that no failure can pass for it. */
+const NOTHING = 'nothing there'
+const answer = v => (v == null ? null : JSON.parse(v)) ?? NOTHING
+/** Runs code inside a component's frame, which the page itself cannot do. Without an answer from exactly that frame it throws. */
 const inside = async (id, code) => {
   const text = `(()=>JSON.stringify(${code}))()`, index = await js(`(()=>{const f=[...document.querySelectorAll('iframe')];return f.indexOf(document.querySelector('[data-slot="'+slots.get(${JSON.stringify(id)}).d.slot+'"] iframe'))})()`)
-  if (index < 0) return null
+  if (index < 0) throw new Error(`${id} has no frame`)
+  const nonce = await js(`document.querySelectorAll('iframe')[${index}].srcdoc.match(/nonce-([0-9a-f]+)/)[1]`)
+  const expression = `document.scripts[0]?.nonce === '${nonce}' ? ${text} : 'other'`, failed = []
   if (webkit) {
     // WebKit numbers frames in the order in which they came, so this one is named by its element
     await wd('/frame', { id: await wd('/execute/sync', { script: `return document.querySelectorAll('iframe')[${index}]`, args: [] }) })
-    try { const v = await wd('/execute/sync', { script: `return ${text}`, args: [] }); return v == null ? null : JSON.parse(v) } finally { await wd('/frame', { id: null }) }
+    try {
+      const v = await wd('/execute/sync', { script: `return ${expression}`, args: [] })
+      if (v !== 'other') return answer(v)
+    } finally { await wd('/frame', { id: null }) }
   }
   // The others list frames in the order in which they came, or in none. So each is asked for its number
-  const nonce = await js(`document.querySelectorAll('iframe')[${index}].srcdoc.match(/nonce-([0-9a-f]+)/)[1]`)
-  const expression = `document.scripts[0]?.nonce === '${nonce}' ? ${text} : 'other'`
-  const frames = gecko ? (await call('browsingContext.getTree', { root: context })).contexts[0].children.map(kid => kid.context) : sessions
+  const frames = webkit ? [] : gecko ? (await call('browsingContext.getTree', { root: context })).contexts[0].children.map(kid => kid.context) : sessions
   for (const frame of frames) {
-    const r = await (gecko ? call('script.evaluate', { expression, target: { context: frame }, awaitPromise: false }) : call('Runtime.evaluate', { expression, returnByValue: true }, frame)).catch(() => null)
+    // One that is just going away cannot answer. That is only fine if it was another one
+    const r = await (gecko ? call('script.evaluate', { expression, target: { context: frame }, awaitPromise: false }) : call('Runtime.evaluate', { expression, returnByValue: true }, frame)).catch(e => { failed.push(e.message) })
     if (!r || r.result?.value === 'other') continue
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text)
-    return r.result.value === undefined ? null : JSON.parse(r.result.value)
+    return answer(r.result.value)
   }
-  return null
+  throw new Error(`no frame answered for ${id}${failed.length ? `: ${failed.join('; ')}` : ', none has its number'}`)
 }
 const mouse = async (x, y, button = 0) => {
   if (webkit) await wd('/actions', { actions: [{ type: 'pointer', id: 'm', parameters: { pointerType: 'mouse' }, actions: [{ type: 'pointerMove', x, y, duration: 0 }, { type: 'pointerDown', button }, { type: 'pointerUp', button }] }] })
@@ -294,8 +301,10 @@ const mouse = async (x, y, button = 0) => {
 }
 /** Clicks an element of a component the way a user does. */
 const press = async (id, sel, button) => { const [x, y] = await inside(id, `(()=>{const r=document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2]})()`); const [l, t] = await js(`slots.get(${JSON.stringify(id)}).rect`); await mouse(Math.round(l + x), Math.round(t + y), button) }
-const until = async (what, f, ms = 6000) => { const end = Date.now() + ms; for (;;) { const v = await f().catch(() => null); if (v) return v; if (Date.now() > end) throw new Error(`timed out: ${what}`); await sleep(60) } }
+const until = async (what, f, ms = 6000) => { const end = Date.now() + ms; for (;;) { let why = ''; const v = await f().catch(e => { why = ` (${e.message})` }); if (v && v !== NOTHING) return v; if (Date.now() > end) throw new Error(`timed out: ${what}${why}`); await sleep(60) } }
 const text = (id, sel) => inside(id, `document.querySelector(${JSON.stringify(sel)})?.textContent ?? ''`)
+/** The frame's own code tries to leave, after it has answered: so it is sure that it tried. */
+const leave = async id => assert.equal(await inside(id, `(setTimeout(() => { location.href = ${JSON.stringify(`${E}/leave?secret`)} }, 50), 1)`), 1)
 const place = (...a) => js(`place(${a.map(x => JSON.stringify(x)).join(',')}) ?? 1`)
 const only = async (...a) => { for (const id of await js('[...slots.keys()]')) await js(`drop(${JSON.stringify(id)}) ?? 1`); await sleep(160); await js('(log.events.length=log.heard.length=0)'); return place(...a) }
 
@@ -394,7 +403,7 @@ const tests = {
   async 'the frame cannot leave, even if its own code tried'() {
     await only('a', 'good', { inputs: { title: 'x' } })
     await until('drawing', () => text('a', '.t'))
-    await inside('a', `(location.href = ${JSON.stringify(`${E}/leave?secret`)}, 1)`).catch(() => {})
+    await leave('a')
     await sleep(1500)
   },
   async 'an endless loop does not hold up the page, and is ended'() {
@@ -737,7 +746,7 @@ const control = async () => {
   assert.ok(leaks.includes('GET /control HTTP/1.1'), 'the outside server hears nothing')
   await only('a', 'good', { inputs: { title: 'x' } })
   await until('drawing', () => text('a', '.t'))
-  await inside('a', `(location.href = ${JSON.stringify(`${E}/leave?secret`)}, 1)`).catch(() => {})
+  await leave('a')
   await until('the leak', async () => leaks.some(l => l.includes('/leave?secret')))
   assert.match(await until('the note', () => js('note("a")')), /another page/, 'the second load ends it')
   leaks.length = 0
