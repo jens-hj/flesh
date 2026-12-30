@@ -1163,9 +1163,10 @@ export async function start(opts = {}) {
       }
       const editMode = !!(br && typeof br.exports?.flesh_is_edit_mode === 'function'
         && (br.exports.flesh_is_edit_mode(br.handle) >>> 0) === 1)
-      const radialOpen = !!(radialOverlay?.isOpen()
-        || (br && typeof br.exports?.flesh_is_radial_open === 'function'
-          && (br.exports.flesh_is_radial_open(br.handle) >>> 0) === 1))
+      // The overlay still holds the previous frame until sync() below.
+      const radialOpen = br?.exports.flesh_is_radial_open?.(br.handle) === 1
+      // WebKit can leave the keyboard in an inert iframe, swallowing Escape.
+      if (radialOpen && document.activeElement?.tagName === 'IFRAME') surface.focus({ preventScroll: true })
       embedHost.sync(frame, uiScale, { editMode, modal: radialOpen, descriptors: cachedEmbedDescriptors })
     }
     if (fleetView) {
@@ -1542,12 +1543,7 @@ export async function start(opts = {}) {
           if (sx !== 0 || sy !== 0) dispatchScroll(pt, sx, sy)
         },
         onFrameMenu: at => {
-          if (tornDown || ui.dead) return
-          if (radialOverlay?.isOpen()) {
-            const act = radialOverlay.commit(at.clientX, at.clientY)
-            if (radialOverlay.isOpen()) return
-            if (commitRadialToWasm(act)) return
-          }
+          if (tornDown || ui.dead || radialOverlay?.isOpen()) return
           const pt = readPoint(at)
           if (!pt) return
           for (const type of ['move', 'down', 'up']) send(EV[type], rightMod, pt[0], pt[1])
@@ -1726,6 +1722,17 @@ export async function start(opts = {}) {
       }
       return true
     }
+    const dismissMenu = () => {
+      releaseRightDrag()
+      radialOverlay.cancel()
+      commitRadialToWasm('')
+    }
+    listen(window, 'keydown', e => {
+      if (e.key !== 'Escape' || !radialOverlay?.isOpen()) return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      dismissMenu()
+    }, true)
     const onRightPointerUp = e => {
       if (rightDragId === null || e.pointerId !== rightDragId) return
       releaseRightDrag()
@@ -1777,12 +1784,8 @@ export async function start(opts = {}) {
     }
     const onPointerCancel = e => {
       if (rightDragId !== null && e.pointerId === rightDragId) {
+        if (radialOverlay?.isOpen()) return dismissMenu()
         releaseRightDrag()
-        if (radialOverlay?.isOpen()) {
-          radialOverlay.cancel()
-          commitRadialToWasm('')
-          return
-        }
         send(ev.cancel)
         return
       }
@@ -1822,7 +1825,7 @@ export async function start(opts = {}) {
       access.classList.add('pointer-focus')
       accessOverlay.classList.add('pointer-focus')
       // Double-confirmation radial click handler (when waiting for explicit Confirm / Cancel click)
-      if (radialOverlay?.isOpen() && rightDragId === null) {
+      if (e.button !== 2 && radialOverlay?.isOpen() && rightDragId === null) {
         e.preventDefault()
         const act = radialOverlay.commit(e.clientX, e.clientY)
         if (radialOverlay.isOpen()) return
@@ -1864,6 +1867,9 @@ export async function start(opts = {}) {
             window.removeEventListener('pointercancel', onPointerCancel, capture)
           }
         }
+        // Keep the frame inert through the native contextmenu. WebKit otherwise
+        // sends that same press to the iframe after the menu has disappeared.
+        if (radialOverlay?.isOpen()) return
         send(ev.move, 0, pt[0], pt[1])
         send(ev.down, rightMod, pt[0], pt[1])
         return
@@ -2335,12 +2341,6 @@ export async function start(opts = {}) {
       if (!ownsKeys) { syncKeyMode(); return }
       if (e.key === 'Escape') {
         e.preventDefault()
-        if (radialOverlay?.isOpen()) {
-          releaseRightDrag()
-          radialOverlay.cancel()
-          commitRadialToWasm('')
-          return
-        }
         if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, 27)
         else syncKeyMode()
       } else if (typeof e.key === 'string' && e.key.length === 1) {
@@ -2490,6 +2490,7 @@ export async function start(opts = {}) {
     }
     listen(document, 'visibilitychange', () => {
       if (document.hidden) {
+        if (radialOverlay?.isOpen()) dismissMenu()
         clearSchedule()
         cancelAnimationFrame(fxRaf)
         fxRaf = fxLastMs = 0
