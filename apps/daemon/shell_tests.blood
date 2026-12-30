@@ -1,0 +1,29 @@
+namespace flesh.daemon
+
+test "shell safety: a remote result reaches its extra thread without a run, including after upgrade" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("shell-result")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        std.sync.Shared.with_mutex(state,{ mut o => o.active_agent = .Shell })
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let _ = flesh.store.Thread.insert(flesh.store.Thread { id: "extra",project_id: "demo",title: "Other",harness: "shell",created_at: 1,last_activity_at: 1 })?
+            let task = TaskWire { task_id: TASK,task: "review",project_id: "demo",remote_project_id: "demo",harness: "claude" }
+            assert db_apply(DbCommand { op: "remote_new",scope_id: "peer",thread: "extra",payload: std.json.encode(task) },epoch,2,state)?.status==200
+            let result = TaskWire { task_id: TASK,status: "archived",seq: 1,summary: "remote summary",details: "remote details" }
+            assert send("remote_event",std.json.encode(result),epoch,3,state)?==200
+            assert flesh.store.queue("extra")?.is_empty()
+            assert thread_log("extra",state)?.any { l => l.contains("remote summary") && l.contains("remote details") }
+            let old = r#"{"id":7,"agent":"Shell Task","prompt":"older report"}"#
+            let _ = flesh.store.QueueItem.insert(flesh.store.QueueItem { id: "old",thread_id: "extra",position: 1,message_json: old,created_at: 4 })?
+            let _ = sql.exec("UPDATE threads SET status='queued' WHERE id='extra'",[])?
+            assert db_apply(DbCommand { op: "claim" },epoch,5,state)?.work.is_none()
+            assert thread_log("extra",state)?.any { l => l.contains("older report") }
+            assert sql.scalar<i64>("SELECT count(*) FROM runs",[])?==0
+        }
+    }
+}

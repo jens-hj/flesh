@@ -785,15 +785,15 @@ pub fn run_one_main_job(
     cancel_gen: std.sync.Shared<std.sync.Atomic<u64>>,
     env: Vec<(str,str)> = [],
 ) -> bool needs { std.sys.Process, std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto, Store } {
-    let picked: Option<(flesh.agents.PreparedJob, u64)> = std.sync.Shared.with_mutex(state, { mut o =>
-        if !o.installer.is_empty() { return .None }
+    let (picked,my_gen,drained) = std.sync.Shared.with_mutex(state, { mut o =>
         let gen_now = std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) })
-        match flesh.agents.orchestrator_begin_next_job(mut o) {
-            .Some(prep) => Option.Some((move prep, gen_now))
-            .None => Option.None
-        }
+        let before = o.message_queue.len()
+        let next = if o.installer.is_empty() { flesh.agents.orchestrator_begin_next_job(mut o) } else { .None }
+        (move next,gen_now,before!=o.message_queue.len())
     })
-    if picked is .Some((prep, my_gen)) {
+    // With no run to persist, save the messages that went straight to the log.
+    if drained && picked.is_none() { let _ = Store.call(DbCommand { op: "sync",event: "thread_update" }) }
+    if picked is .Some(prep) {
         // Execute the CLI/agent completely outside the orchestrator mutex while
         // streaming structured NDJSON tool/thinking/text events live into state!
         prep.req.thread_id = "main/${prep.req.project_id}"
@@ -820,11 +820,13 @@ pub fn run_one_main_job(
 pub fn run_one_subagent_job(
     state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
 ) -> bool needs { std.sys.Fs, flesh.agents.AgentRunner, flesh.mesh.Crypto, Store } {
-    let sub_picked: Option<(str, flesh.agents.AgentRequest, u64)> = std.sync.Shared.with_mutex(state, { mut o =>
-        if !o.installer.is_empty() { return .None }
+    let (sub_picked,changed) = std.sync.Shared.with_mutex(state, { mut o =>
+        let before = o.store.revision
         let url = o.daemon_url.clone()
-        flesh.agents.orchestrator_begin_next_subagent_job(mut o, url)
+        let next = if o.installer.is_empty() { flesh.agents.orchestrator_begin_next_subagent_job(mut o,url) } else { .None }
+        (move next,before!=o.store.revision)
     })
+    if changed && sub_picked.is_none() { let _ = Store.call(DbCommand { op: "sync",event: "thread_update" }) }
     let .Some((sub_id, sub_req, sub_gen)) = move sub_picked else { return false }
     sub_req.thread_id = sub_id.clone()
     let empty: Vec<flesh.agents.CitationRef> = []
