@@ -15,7 +15,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
   out({ ...m, isReplay: true })
   out({ type: 'assistant', message: { id: 'm', role: 'assistant', content: [
     { type: 'text', text: 'Checking the orchard' },
-    { type: 'tool_use', id: 'step', name: 'Bash', input: { command: 'ls orchard' } },
+    { type: 'tool_use', id: 'step', name: 'Bash', input: { command: 'ls orchard-private', description: 'Inspect trees' } },
   ] } })
 })
 `
@@ -47,6 +47,7 @@ const proxy = createServer(async (req, res) => {
     }
     if (progress && r.statusCode === 200) {
       const item = JSON.parse(body)
+      assert.ok(!body.toString().includes('orchard-private'), 'command stayed local')
       frames.push({ size: body.length, steps: item.steps?.length || 0 })
     }
     res.writeHead(r.statusCode, { 'Content-Type': 'application/json', 'Content-Length': body.length })
@@ -78,7 +79,7 @@ try {
     const data = JSON.parse(r.result.content[0].text)
     return Array.isArray(data) ? data.find(n => n.id===started.agent_id) : data
   }
-  const live = n => !!(n?.active_phase && n.live_activities.some(i => i.kind==='command') &&
+  const live = n => !!(n?.active_phase && n.live_activities.some(i => i.kind==='command' && i.title.includes('Inspect trees') && !i.detail) &&
     n.live_stream_text.includes('orchard') && n.logs.length && n.started_unix && n.news_unix && !n.news_note)
   assert.ok(await until(async () => live(await snapshot())), 'live bootstrap')
   for (const name of ['flesh_read_agent','flesh_list_agents']) assert.ok(live(await tool(name)),name)

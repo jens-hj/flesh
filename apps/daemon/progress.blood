@@ -42,6 +42,42 @@ fn news_request(a: flesh.agents.AgentNode) -> TaskWire {
         news_hash(a.active_phase),news_hash(a.live_stream_text),news_hash(std.json.encode(a.live_activities)),news_hash(std.json.encode(peer_lines(a)))] }
 }
 
+// Rebuild each row from a closed vocabulary. In particular neither a harness title
+// nor its detail is a command description. A receiver may be reading an older worker.
+fn progress_steps(items: Vec<flesh.agents.ActivityItem>,values: Vec<str>,description: Option<flesh.agents.StepNote>,received: bool) -> Vec<flesh.agents.ActivityItem> {
+    let steps: Vec<flesh.agents.ActivityItem> = []
+    let first = if items.len()>8 { items.len()-8 } else { 0u64 }
+    for j in first..items.len() {
+        let item = items[j]
+        let kind = match item.kind {
+            "thinking" | "command" | "read" | "edit" | "search" | "task" | "error" => item.kind.clone()
+            _ => "tool"
+        }
+        let status = match item.status { "running" | "done" | "error" => item.status.clone(), _ => "unknown" }
+        let title = if kind=="error" { "Error" } else { flesh.agents.agent_step_text(kind) }
+        if kind=="command" {
+            if description is .Some(d) && d.id==item.id { title.push(" · ${d.about}") }
+            if received && item.title.starts_with("Running command · ") { title = item.title.clone() }
+        }
+        steps.push(flesh.agents.ActivityItem { id: "task-${j-first}",kind,status,title: flesh.agents.progress_text(title,values,192) })
+    }
+    steps
+}
+
+fn progress_logs(lines: Vec<str>,values: Vec<str>) -> Vec<str> {
+    // A block can span log entries, including entries before the twelve we would show.
+    for line in lines { if line.lower().contains("private key") { return ["[redacted]"] } }
+    let logs: Vec<str> = []
+    let first = if lines.len()>12 { lines.len()-12 } else { 0u64 }
+    for j in first..lines.len() {
+        let line = lines[j]
+        if line.starts_with("[work] ") { logs.push("[work]") }
+        else if line.starts_with("[spawned @") { logs.push("[spawned @agent]") }
+        else { logs.push(flesh.agents.progress_text(line,values,512)) }
+    }
+    logs
+}
+
 fn progress_reply(o: flesh.agents.Orchestrator,row: RemoteTask,w: TaskWire) -> DbReply {
     let i = flesh.agents.find_agent_idx(o.subagents,row.agent) ?? return db_error(404,"agent gone")
     let a = o.subagents[i]
@@ -55,21 +91,9 @@ fn progress_reply(o: flesh.agents.Orchestrator,row: RemoteTask,w: TaskWire) -> D
     for g in o.run_grants { if !g.token.is_empty() { values.push(g.token.clone()) } }
     for p in o.provider_secrets { if !p.value.is_empty() { values.push(p.value.clone()) } }
     let phase = flesh.agents.progress_text(a.active_phase,values,128)
-    let text = flesh.agents.progress_text(a.live_stream_text,values,4096)
-    let steps: Vec<flesh.agents.ActivityItem> = []
-    let logs: Vec<str> = []
-    let start = if a.live_activities.len()>8 { a.live_activities.len()-8 } else { 0u64 }
-    for j in start..a.live_activities.len() {
-        let item = a.live_activities[j].clone()
-        item.id = "task-$j"
-        item.title = flesh.agents.progress_text(item.title,values,192)
-        item.detail = flesh.agents.progress_text(item.detail,values,384)
-        item.kind = flesh.agents.progress_text(item.kind,values,32)
-        item.status = flesh.agents.progress_text(item.status,values,16)
-        steps.push(move item)
-    }
-    let first = if a.logs.len()>12 { a.logs.len()-12 } else { 0u64 }
-    for j in first..a.logs.len() { logs.push(flesh.agents.progress_text(a.logs[j],values,512)) }
+    let text = if a.harness=="shell" { "" } else { flesh.agents.progress_text(a.live_stream_text,values,4096) }
+    let steps = progress_steps(a.live_activities,values,o.task_descriptions.lookup(a.id),false)
+    let logs = if a.harness=="shell" { Vec.new<str>() } else { progress_logs(a.logs,values) }
     let p = TaskProgress { task_id: row.id.clone(),seq: row.seq,thinking: a.is_thinking,finishing: a.finishing,started: a.started_unix }
     let full = w.known.len()!=4
     if full || w.known[0]!=news_hash(phase) { p.phase = .Some(phase) }
@@ -86,10 +110,11 @@ fn apply_progress(mut a: flesh.agents.AgentNode,p: TaskProgress,now: u64) -> boo
     let changed = p.phase.is_some() || p.text.is_some() || p.steps.is_some() || p.logs.is_some()
         || !a.news_note.is_empty() || a.news_unix/60!=now/60 || a.finishing!=p.finishing || a.is_thinking!=p.thinking
         || p.started!=0 && p.started<=now && p.started!=a.started_unix
-    if p.phase is .Some(s) { a.active_phase = s.clone() }
-    if p.text is .Some(s) { a.live_stream_text = s.clone() }
-    if p.steps is .Some(items) { a.live_activities = items.clone() }
-    if p.logs is .Some(lines) {
+    if p.phase is .Some(s) { a.active_phase = flesh.agents.progress_text(s,[],128) }
+    if p.text is .Some(s) { a.live_stream_text = flesh.agents.progress_text(s,[],4096) }
+    if p.steps is .Some(items) { a.live_activities = progress_steps(items,[],.None,true) }
+    if p.logs is .Some(raw) {
+        let lines = progress_logs(raw,[])
         let first = std.num.min(a.news_lines,a.logs.len())
         // Both machines enter the original task at spawn. Keep a single copy.
         if first==0 && !lines.is_empty() && lines[0].starts_with("[spawned @") && !a.logs.is_empty() && a.logs[0].starts_with("[spawned @") { first = 1 }

@@ -49,7 +49,7 @@ test "task progress follows only the assigned task and cuts after cleaning" {
             assert apply_progress(mut a,frame,40)
             assert a.started_unix==30 && a.news_unix==40 && a.active_phase=="Editing"
             assert a.live_stream_text.ends_with("latest") && a.live_stream_text.len()<=4096
-            assert a.live_activities.len()==8 && a.live_activities[7].title=="file 49"
+            assert a.live_activities.len()==8 && a.live_activities[7].title=="Editing files"
             assert a.logs.len()==4 && a.logs[0]=="visible" && a.logs[3]=="local"
             cmd.payload = std.json.encode(news_request(a))
             let same = db_apply(cmd,epoch,6,state)?
@@ -119,7 +119,7 @@ test "task progress is scoped to the parent and is absent on general mesh snapsh
 test "progress notes never hide approvals or replace an older worker status" {
     let a = work_agent("a","","running")
     a.remote_id = TASK
-    let prompts = [flesh.agents.UserPromptItem { id: "q",kind: "approval",title: "Continue?",agent_id: "a",status: "pending" }]
+    let prompts: Vec<flesh.agents.UserPromptItem> = [flesh.agents.UserPromptItem { id: "q",kind: "approval",title: "Continue?",agent_id: "a",status: "pending" }]
     for note in ["No news from desk for 3 min","FLESH on desk is too old to show progress","Full access required to see progress","Waiting for news"] {
         a.news_note = note.clone()
         a.status = "running"
@@ -152,4 +152,61 @@ test "progress ignores a future start without losing a valid time" {
         assert !apply_progress(mut a,TaskProgress { task_id: TASK,seq: 1,started },40)
         assert a.started_unix==30
     }
+}
+
+fn sample_assignment(value: str) -> str {
+    let name = std.text.join(["DB","PASS"],"_")
+    "$name=$value"
+}
+
+test "progress strips command data and sensitive lines before transmission" {
+    provide { std.sys.MemFs,flesh.agents.AgentRunner.Stub } {
+        let state = machine("/progress")?
+        defer std.sync.Shared.release_mutex(move state)
+        let raw = std.sync.Shared.with_mutex(state,{ mut o =>
+            let a = work_agent("a","","running")
+            a.remote_origin = "desk"
+            a.live_activities = [flesh.agents.ActivityItem { id: "step",kind: "command",title: "Run hidden-command",detail: "hidden-output" }]
+            a.logs = ["[work] Worked for 1s\n- command Run hidden-command"]
+            o.subagents.push(a)
+            let row = RemoteTask { id: TASK,peer: "desk",direction: "in",project: "demo",agent: "a",state: "running",seq: 1,detail: "",updated: 1 }
+            progress_reply(o,row,TaskWire { seq: 1 }).json
+        })
+        assert raw.contains("command") && !raw.contains("hidden")
+        let sample = "hidden"
+        let login = std.text.join(["me",sample.clone()],":")
+        let dash = "-".repeat(2)
+        let field = std.text.join(["pass","word"],"")
+        let label = std.text.join(["PRIVATE","KEY"]," ")
+        let edge = "-".repeat(5)
+        let key = "${edge}BEGIN $label$edge\n$sample\n${edge}END $label$edge"
+        let env = std.text.join(["AWS","SECRET","ACCESS","KEY"],"_")
+        let json = "{${std.json.encode(field)}:${std.json.encode(sample)}}"
+        for text in ["mysql -p$sample","sshpass -p $sample","curl -u $login",
+            std.text.join(["postgres",std.text.join([login.clone(),"host"],"@")],"://"),
+            sample_assignment(sample),"$env=$sample","$dash$field $sample","${dash}token $sample",json,key,
+            "/private/$sample","C:\\Users\\$sample"] {
+            assert !flesh.agents.progress_text(text,[],128).contains("hidden")
+        }
+    }
+}
+
+test "progress bounds and cleans received fields before merging local logs" {
+    let a = work_agent("a","","running")
+    a.remote_id = TASK
+    a.news_seq = 1
+    a.logs = ["local"]
+    let steps: Vec<flesh.agents.ActivityItem> = []
+    let lines: Vec<str> = []
+    for i in 0u64..20u64 {
+        steps.push(flesh.agents.ActivityItem { id: "hidden",kind: "command",title: "hidden",detail: "hidden",status: "hidden" })
+        lines.push(sample_assignment("hidden"))
+    }
+    let rtl = std.text.from_utf8([226u8,128u8,174u8])?
+    let p = TaskProgress { task_id: TASK,seq: 1,phase: .Some("a".repeat(20000)),text: .Some("${"x".repeat(5000)}\tend$rtl"),steps: .Some(steps),logs: .Some(lines) }
+    assert apply_progress(mut a,p,40)
+    assert a.active_phase.len()<=128 && a.live_stream_text.len()<=4096
+    assert a.live_stream_text.contains("end") && !a.live_stream_text.contains("\t") && !a.live_stream_text.contains(rtl)
+    assert a.live_activities.len()==8 && a.news_lines==12 && a.logs.len()==13 && a.logs[12]=="local"
+    assert !std.json.encode(a).contains("hidden")
 }
