@@ -274,7 +274,7 @@ pub fn handle_mcp_request(
         return mcp_tool_text_result(id_json,reply.json,reply.status>=400)
     }
     if tool_name=="flesh_message_agent" || tool_name=="flesh_cancel_agent" {
-        let target = arg(args,"target")
+        let target = flesh.agents.agent_target(arg(args,"target"))
         let task = std.sync.Shared.with_mutex(state,{ o =>
             if scoped && (!run_is_current(o,caller) || !allowed_agent_target(o,caller,target)) { return "" }
             let i = flesh.agents.find_agent_idx(o.subagents,target) ?? return ""
@@ -293,7 +293,7 @@ pub fn handle_mcp_request(
     if phase4_tool(tool_name) {
         return phase4_call(state,caller,tool_name,args,id_json)
     }
-    let independent = !caller.thread_id.is_empty() && !caller.thread_id.starts_with("main/") && (caller.agent_id.is_empty() || caller.agent_id=="workspace")
+    let independent = !caller.thread_id.is_empty() && !caller.thread_id.starts_with("main/") && (caller.agent_id.is_empty() || flesh.agents.is_workspace_target(caller.agent_id))
     if tool_name=="flesh_html_preview" || tool_name=="flesh_html_render" || independent && (tool_name=="flesh_ui_inject" || tool_name=="flesh_complete_goal") {
         return visual_tool(state,caller,tool_name,args,id_json)
     }
@@ -351,7 +351,7 @@ pub fn handle_mcp_request(
                 return mcp_tool_text_result(id_json, "Project outside this run", true)
             }
             req.project = caller.project_id.clone()
-            req.parent_id = if caller.agent_id == "workspace" { "" } else { caller.agent_id.clone() }
+            req.parent_id = if flesh.agents.is_workspace_target(caller.agent_id) { "" } else { caller.agent_id.clone() }
             if req.harness.is_empty() { req.harness = caller.provider_id.clone() }
             req.permission_mode = flesh.agents.clamp_permission_mode(req.permission_mode, caller.effective_permission_mode)
             if caller.effective_permission_mode == "plan" && req.isolation == "worktree" {
@@ -421,8 +421,8 @@ fn dispatch_mcp_tool(
         }
         return project_link_tool(mut o, tool_name, args, id_json,!scoped || caller.effective_permission_mode=="full-access")
     }
+    let target = flesh.agents.agent_target(mcp_str_arg(args,"target"))
     if scoped {
-        let target = mcp_str_arg(args, "target")
         if tool_name.ends_with("_agent_queue") && flesh.agents.is_workspace_target(target) {
             for job in o.message_queue {
                 if job.private_delivery || job.project_id != caller.project_id || flesh.agents.permission_rank(job.permission_ceiling) > flesh.agents.permission_rank(caller.effective_permission_mode) {
@@ -440,7 +440,7 @@ fn dispatch_mcp_tool(
                 }
             }
         }
-        if tool_name == "flesh_return_result" && actor == "workspace" {
+        if tool_name == "flesh_return_result" && flesh.agents.is_workspace_target(actor) {
             return mcp_tool_text_result(id_json, "Only a child may return its own result", true)
         }
     }
@@ -448,7 +448,7 @@ fn dispatch_mcp_tool(
         let files = match flesh.agents.attachments_named(o.attachment_dir,str_list(args,"attachments")) { .Ok(list) => list
             .Err(reason) => return mcp_tool_text_result(id_json,reason,true) }
         let req = flesh.agents.MessageAgentReq {
-            target: mcp_str_arg(args, "target")
+            target: target.clone()
             message: mcp_str_arg(args, "message")
             from_id: if scoped { actor.clone() } else { mcp_str_arg(args, "from_id") }
             from_handle: if scoped { "" } else { mcp_str_arg(args, "from_handle") }
@@ -459,7 +459,7 @@ fn dispatch_mcp_tool(
         let res = flesh.agents.orchestrator_message_agent(mut o, req, "", ceiling)
         return match move res {
             .Ok((node, should_interrupt)) => {
-                if node.id == "workspace" {
+                if flesh.agents.is_workspace_target(node.id) {
                     if should_interrupt { bump_cancel_gen(cancel_gen) }
                     let _ = wakeup.try_send(1u64)
                 } else {
@@ -490,7 +490,7 @@ fn dispatch_mcp_tool(
     if tool_name == "flesh_unarchive_agent" {
         let message = mcp_str_arg(args, "message").trim()
         let req = flesh.agents.UnarchiveAgentReq {
-            target: mcp_str_arg(args, "target")
+            target: target.clone()
             message: if scoped { "" } else { message.clone() }
         }
         let node = match flesh.agents.orchestrator_unarchive_agent(mut o, req) {
@@ -501,7 +501,7 @@ fn dispatch_mcp_tool(
             if scoped {
                 node = match flesh.agents.orchestrator_message_agent(mut o, flesh.agents.MessageAgentReq {
                     target: node.id.clone(), message, from_id: actor.clone()
-                }) {
+                }, "", caller.effective_permission_mode) {
                     .Ok((n, _)) => n
                     .Err(err) => return mcp_tool_text_result(id_json, err, true)
                 }
@@ -535,7 +535,6 @@ fn dispatch_mcp_tool(
     }
 
     if tool_name == "flesh_read_agent" {
-        let target = mcp_str_arg(args, "target")
         let found: Option<flesh.agents.AgentNode> = {
             match flesh.agents.find_agent_idx(o.subagents, target) {
                 .Some(idx) => Option.Some(o.subagents[idx].clone())
@@ -549,7 +548,6 @@ fn dispatch_mcp_tool(
     }
 
     if tool_name == "flesh_cancel_agent" {
-        let target = mcp_str_arg(args, "target")
         let res = flesh.agents.orchestrator_cancel_subagent(mut o, target)
         return match move res {
             .Ok(node) => mcp_tool_text_result(id_json, mcp_node_json(move node, scoped), false)
@@ -583,7 +581,6 @@ fn dispatch_mcp_tool(
     }
 
     if tool_name == "flesh_get_agent_queue" {
-        let target = mcp_str_arg(args, "target")
         let res = flesh.agents.orchestrator_get_agent_queue(o, target)
         return match move res {
             .Ok(q) => mcp_tool_text_result(id_json, std.json.encode(q), false)
@@ -592,7 +589,6 @@ fn dispatch_mcp_tool(
     }
 
     if tool_name == "flesh_merge_agent_queue" {
-        let target = mcp_str_arg(args, "target")
         let ids = mcp_u64_arr_arg(args, "ids")
         let sep = mcp_str_arg(args, "separator")
         let res = flesh.agents.orchestrator_merge_agent_queue(mut o, target, ids, sep)
@@ -603,7 +599,6 @@ fn dispatch_mcp_tool(
     }
 
     if tool_name == "flesh_cancel_agent_queue" {
-        let target = mcp_str_arg(args, "target")
         let ids = mcp_u64_arr_arg(args, "ids")
         let res = flesh.agents.orchestrator_cancel_agent_queue(mut o, target, ids)
         return match move res {
@@ -613,7 +608,6 @@ fn dispatch_mcp_tool(
     }
 
     if tool_name == "flesh_force_send_agent_queue" {
-        let target = mcp_str_arg(args, "target")
         let ids = mcp_u64_arr_arg(args, "ids")
         let res = flesh.agents.orchestrator_force_send_agent_queue(mut o, target, ids)
         return match move res {
@@ -630,7 +624,6 @@ fn dispatch_mcp_tool(
     }
 
     if tool_name == "flesh_reorder_agent_queue" {
-        let target = mcp_str_arg(args, "target")
         let ids = mcp_u64_arr_arg(args, "ids")
         let res = flesh.agents.orchestrator_reorder_agent_queue(mut o, target, ids)
         return match move res {
@@ -751,7 +744,7 @@ fn dispatch_mcp_tool(
         let req = flesh.agents.CreateScheduleReq {
             title: mcp_str_arg(args, "title")
             prompt: mcp_str_arg(args, "prompt")
-            target_agent: mcp_str_arg(args, "target_agent")
+            target_agent: flesh.agents.schedule_target(mcp_str_arg(args, "target_agent"))
             delay_seconds: mcp_u64_arg(args, "delay_seconds", 0u64)
             run_at_unix: mcp_u64_arg(args, "run_at_unix", 0u64)
             interval_seconds: mcp_u64_arg(args, "interval_seconds", 0u64)
@@ -1096,7 +1089,7 @@ layer MeshTools.Live(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,sta
             let files = match flesh.agents.attachments_named(dir,str_list(args,"attachments")) { .Ok(list) => list
                 .Err(reason) => return db_error(400,reason) }
             let from = if caller.run_id==0 { arg(args,"from_id") } else { caller.agent_id.clone() }
-            return message_remote_agent(state,mesh,flesh.agents.MessageAgentReq { target: arg(args,"target"),message: arg(args,"message"),
+            return message_remote_agent(state,mesh,flesh.agents.MessageAgentReq { target: flesh.agents.agent_target(arg(args,"target")),message: arg(args,"message"),
                 from_id: if from.is_empty() { "workspace" } else { from },attachments: files },caller.project_id) ?? db_error(404,"agent not found")
         }
         if name=="flesh_environment_read" || name=="flesh_thread_create" {

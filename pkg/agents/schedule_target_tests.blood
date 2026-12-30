@@ -1,0 +1,82 @@
+namespace flesh.agents
+
+test "scheduled main chat names keep the saved ceiling and project across selection and restart" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        for level in ["plan","supervised","full-access"] {
+            for restart in [false,true] {
+                let home = "/home/$level-$restart"
+                let o = orchestrator_new_with_home(["/first","/second"],home)
+                let caller = if level=="full-access" { RunScope {} } else {
+                    RunScope { run_id:1,project_id:"first",agent_id:"workspace",thread_id:"main/first",provider_id:"claude",effective_permission_mode:level.clone() }
+                }
+                let names = ["main","@main","root","@root","workspace","@workspace","MAIN","@MAIN","ROOT","WORKSPACE","@WORKSPACE"," @MaIn ",""]
+                for name in names {
+                    let .Ok(_) = orchestrator_create_schedule(mut o,CreateScheduleReq { prompt:"check",target_agent:name.clone(),delay_seconds:1 },100,caller) else { assert false }
+                }
+                if restart {
+                    // Simulate older files that stored the original spelling.
+                    for i in 0..names.len() { o.schedules[i].target_agent = names[i].clone() }
+                    assert save_schedules_disk(home,o.schedules)
+                    o = orchestrator_new_with_home(["/first","/second"],home)
+                }
+                orchestrator_select_project(mut o,1)
+                assert orchestrator_tick_schedules(mut o,101)==names.len()
+                assert o.message_queue.len()==names.len()
+                for m in o.message_queue {
+                    assert m.permission_ceiling==level
+                    assert m.project_id=="first" && m.mode=="queue"
+                }
+                for task in o.schedules { assert task.target_agent=="workspace" }
+            }
+        }
+    }
+}
+
+test "an extra chat receives its own scheduled followup after restart" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/first","/second"],"/h")
+        let caller = RunScope { run_id:1,project_id:"first",thread_id:"extra",agent_id:"workspace",provider_id:"claude",effective_permission_mode:"supervised" }
+        assert orchestrator_create_schedule(mut o,CreateScheduleReq { prompt:"check",target_agent:"@MAIN",delay_seconds:1 },100,caller).is_ok()
+        o = orchestrator_new_with_home(["/first","/second"],"/h")
+        orchestrator_select_project(mut o,1)
+        assert orchestrator_tick_schedules(mut o,101)==1
+        assert o.message_queue.is_empty() && o.thread_followups.len()==1
+        let (thread,m) = o.thread_followups[0]
+        assert thread=="extra" && m.project_id=="first" && m.permission_ceiling=="supervised"
+    }
+}
+
+test "a saved schedule cannot select the open project or grant access from a missing limit" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/first","/second"],"")
+        orchestrator_select_project(mut o,1)
+        let legacy = std.json.decode<ScheduledTask>(r#"{"id":"sch-1","title":"old","prompt":"check","project_path":"/first","target_agent":"@MAIN","next_run_unix":5}"#)?
+        o.schedules.push(legacy.clone())
+        legacy.id = "sch-2"
+        legacy.permission_ceiling = "unknown"
+        o.schedules.push(legacy.clone())
+        legacy.id = "sch-3"
+        legacy.project_path = "/gone"
+        o.schedules.push(legacy.clone())
+        assert orchestrator_tick_schedules(mut o,5)==2
+        assert o.schedules[2].status=="cancelled"
+        assert o.message_queue.len()==2
+        for m in o.message_queue { assert m.project_id=="first" && m.permission_ceiling=="plan" }
+    }
+}
+
+test "a scheduled agent stays bound to its id and cannot outgrow the saved limit" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/first","/second"],"")
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task:"start",name:"elm",permission_mode:"plan" }) else { assert false }
+        let caller = RunScope { run_id:1,project_id:"first",agent_id:"workspace",effective_permission_mode:"supervised" }
+        let .Ok(s) = orchestrator_create_schedule(mut o,CreateScheduleReq { prompt:"check",target_agent:"@elm",delay_seconds:1 },100,caller) else { assert false }
+        assert s.target_agent==a.id
+        o.settings.permission_mode = "full-access"
+        o.settings.runtime_mode = "full-access"
+        o.subagents[0].permission_mode = "full-access"
+        orchestrator_select_project(mut o,1)
+        assert orchestrator_tick_schedules(mut o,101)==0
+        assert o.schedules[0].status=="cancelled" && o.message_queue.is_empty()
+    }
+}
