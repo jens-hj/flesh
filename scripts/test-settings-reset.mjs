@@ -123,11 +123,7 @@ if (binary) {
     assert.deepEqual(history.filter(c => c.action === 'settings.access').map(c => c.detail),
       ['Plan (supervised) -> full-access', 'full-access -> Plan (full-access)'])
     console.log('ok  invalid edits, concurrent updates, old window writes and access history')
-    if (legacy) {
-      const b = await rig.machine('older', port + 1, 'beta', '', { binary: resolve(legacy) })
-      const before = seeded(await settings(b))
-      await post(b, before)
-      await pageEdit(await workspace(b), true)
+    const pair = async b => {
       const invite = await b.api('/api/mesh/invite', {})
       assert.equal((await a.api('/api/mesh/join', { uri: invite.active_invite_uri })).status_code, 200)
       const from_id = (await a.api('/api/mesh/status')).local.machine_id
@@ -137,6 +133,34 @@ if (binary) {
       }
       await a.api('/api/mesh/check', { machine_id: to_id })
       await b.api('/api/mesh/check', { machine_id: from_id })
+      return to_id
+    }
+    const current = await rig.machine('current', port + 2, 'gamma')
+    const source = await settings(a)
+    const target = await settings(current)
+    await post(current, { permission_mode: 'full-access', agent_memory_gb: 14, body_font: 'inter' })
+    await post(current, { claude_models: [], codex_models: [...target.codex_models, extra] })
+    const other = await pair(current)
+    const push = await a.api('/api/mesh/settings/push', { target_machine_id: other, from_cluster: true, settings_json: '', reset_to_cluster: true })
+    assert.equal(push.ok, true)
+    const applied = await settings(current)
+    for (const k of ['permission_mode','interaction_mode','runtime_mode','agent_memory_gb','body_font','claude_models','codex_models']) {
+      assert.deepEqual(applied[k], source[k], k)
+    }
+    const reached = await post(a, { show_event_logs: false })
+    assert.deepEqual(reached.settings_failed_peers, [])
+    const hostname = (await current.api('/api/mesh/status')).local.hostname
+    await current.stop()
+    const missed = await post(a, { show_event_logs: true })
+    assert.deepEqual(missed.settings_failed_peers, [hostname])
+    assert.deepEqual((await workspace(a)).settings_failed_peers, [])
+    console.log('ok  marked cluster reset and offline warning only on the affected save')
+    if (legacy) {
+      const b = await rig.machine('older', port + 1, 'beta', '', { binary: resolve(legacy) })
+      const before = seeded(await settings(b))
+      await post(b, before)
+      await pageEdit(await workspace(b), true)
+      const to_id = await pair(b)
       const prior = await settings(b)
       await post(a, { blood_fade_reach_pct: 37 })
       assert.deepEqual(await settings(b), { ...prior, blood_fade_reach_pct: 37 })
