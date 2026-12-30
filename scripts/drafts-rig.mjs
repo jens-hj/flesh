@@ -17,7 +17,7 @@ export async function until(f, ms = 15000) {
 }
 
 // Stands in for Claude Code. It writes down each message and answers it; "stay busy" takes until the file `go` exists.
-const AGENT = `#!/usr/bin/env node
+export const AGENT = `#!/usr/bin/env node
 const fs = require('fs'), home = process.env.HOME
 if (process.argv.includes('--version')) { console.log('2.1.0 (Claude Code)'); process.exit() }
 const out = d => console.log(JSON.stringify({ ...d, session_id: 's1' }))
