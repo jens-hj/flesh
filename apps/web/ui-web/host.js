@@ -536,6 +536,11 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
   }
   const onKeyDown = e => {
     if (e.defaultPrevented || e.metaKey || e.altKey || e.ctrlKey || e.isComposing) return
+    if (e.target.role === 'checkbox' && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault()
+      if (!e.repeat) e.target.click()
+      return
+    }
     const wasPointer = !!(getPointerMode && getPointerMode())
     if (isTextTarget(e.target)) {
       if (e.target.isComposing?.()) return
@@ -632,7 +637,11 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
             b.removeAttribute('aria-hidden')
           }
         }
-        if (b.ariaLabel !== c.name) b.ariaLabel = c.name
+        // The queue header is a three-state checkbox. Blood exposes its label as the
+        // container value and uses SELECTED for a partial selection, CHECKED for all.
+        const queueCheck = !input && c.value === 'Select all queued messages'
+        const label = queueCheck ? c.value : c.name
+        if (b.ariaLabel !== label) b.ariaLabel = label
         // The canvas leaves an empty field blank. The composer shows its own hint (md_editor.js)
         const hint = input && !isPromptControl(c) ? c.name : ''
         if (input && b.placeholder !== hint) b.placeholder = hint
@@ -648,7 +657,10 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         b.removeAttribute('aria-posinset')
         b.removeAttribute('aria-setsize')
         const isMixedSwitch = c.role === ROLE.switch && c.value === 'mixed'
-        if (c.role === ROLE.switch) {
+        if (queueCheck) {
+          b.role = 'checkbox'
+          b.ariaChecked = c.flags & A11Y_FLAG.selected ? 'mixed' : String(!!(c.flags & A11Y_FLAG.checked))
+        } else if (c.role === ROLE.switch) {
           const wantRole = isMixedSwitch ? 'checkbox' : 'switch'
           const checked = isMixedSwitch ? 'mixed' : String(!!(c.flags & A11Y_FLAG.checked))
           if (b.role !== wantRole) b.role = wantRole
@@ -657,7 +669,7 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
           b.removeAttribute('role')
           b.removeAttribute('aria-checked')
         }
-        const desc = !input && c.value && c.value !== c.name && !isMixedSwitch ? c.value : ''
+        const desc = !input && c.value && c.value !== label && !isMixedSwitch ? c.value : ''
         if (desc) b.setAttribute('aria-description', desc)
         else b.removeAttribute('aria-description')
         const ref = host.children[idx] ?? null
