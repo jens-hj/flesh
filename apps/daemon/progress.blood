@@ -1,0 +1,197 @@
+namespace flesh.daemon
+
+/// Even a full-access workspace view must not relay another machine's task stream.
+fn client_snapshot(o: flesh.agents.Orchestrator,peer: bool) -> flesh.agents.WorkspaceSnapshot {
+    let snap = flesh.agents.orchestrator_snapshot(o)
+    if peer {
+        for a in mut snap.subagents {
+            if !a.remote_id.is_empty() || !a.remote_origin.is_empty() { flesh.agents.redact_agent(mut a) }
+        }
+    }
+    snap
+}
+
+// This is an optional read on the signed control route. Never queue a frame, or include one
+// in the durable status/receipt returned to old clients. Missing parts mean "unchanged".
+const NEWS_CAP: str = "task_progress1"
+const NEWS_LIMIT: u64 = 65536
+
+@derive(std.Json)
+struct TaskProgress {
+    task_id: str
+    seq: i64
+    @std.Json(omit_empty)
+    phase: Option<str> = .None
+    @std.Json(omit_empty)
+    text: Option<str> = .None
+    @std.Json(omit_empty)
+    steps: Option<Vec<flesh.agents.ActivityItem>> = .None
+    @std.Json(omit_empty)
+    logs: Option<Vec<str>> = .None
+    thinking: bool = false
+    finishing: bool = false
+    started: u64 = 0
+}
+
+fn news_hash(s: str) -> str { std.enc.hex_32(std.hash.blake3(s)) }
+
+fn peer_lines(a: flesh.agents.AgentNode) -> Vec<str> { a.logs.slice(0,std.num.min(a.news_lines,a.logs.len())) }
+
+fn news_request(a: flesh.agents.AgentNode) -> TaskWire {
+    TaskWire { action: "progress",task_id: a.remote_id.clone(),seq: a.news_seq,known: [
+        news_hash(a.active_phase),news_hash(a.live_stream_text),news_hash(std.json.encode(a.live_activities)),news_hash(std.json.encode(peer_lines(a)))] }
+}
+
+fn progress_reply(o: flesh.agents.Orchestrator,row: RemoteTask,w: TaskWire) -> DbReply {
+    let i = flesh.agents.find_agent_idx(o.subagents,row.agent) ?? return db_error(404,"agent gone")
+    let a = o.subagents[i]
+    if row.peer.is_empty() || a.remote_origin!=row.peer || row.project!=a.project_id || a.id!=row.agent || !a.remote_id.is_empty() {
+        return db_error(403,"not the assigned task")
+    }
+    if row.seq!=w.seq || (a.status!="running" && a.status!="waiting" && a.message_queue.is_empty()) {
+        return db_error(409,"await task status")
+    }
+    let values: Vec<str> = []
+    for g in o.run_grants { if !g.token.is_empty() { values.push(g.token.clone()) } }
+    for p in o.provider_secrets { if !p.value.is_empty() { values.push(p.value.clone()) } }
+    let phase = flesh.agents.progress_text(a.active_phase,values,128)
+    let text = flesh.agents.progress_text(a.live_stream_text,values,4096)
+    let steps: Vec<flesh.agents.ActivityItem> = []
+    let logs: Vec<str> = []
+    let start = if a.live_activities.len()>8 { a.live_activities.len()-8 } else { 0u64 }
+    for j in start..a.live_activities.len() {
+        let item = a.live_activities[j].clone()
+        item.id = "task-$j"
+        item.title = flesh.agents.progress_text(item.title,values,192)
+        item.detail = flesh.agents.progress_text(item.detail,values,384)
+        item.kind = flesh.agents.progress_text(item.kind,values,32)
+        item.status = flesh.agents.progress_text(item.status,values,16)
+        steps.push(move item)
+    }
+    let first = if a.logs.len()>12 { a.logs.len()-12 } else { 0u64 }
+    for j in first..a.logs.len() { logs.push(flesh.agents.progress_text(a.logs[j],values,512)) }
+    let p = TaskProgress { task_id: row.id.clone(),seq: row.seq,thinking: a.is_thinking,finishing: a.finishing,started: a.started_unix }
+    let full = w.known.len()!=4
+    if full || w.known[0]!=news_hash(phase) { p.phase = .Some(phase) }
+    if full || w.known[1]!=news_hash(text) { p.text = .Some(text) }
+    if full || w.known[2]!=news_hash(std.json.encode(steps)) { p.steps = .Some(steps) }
+    if full || w.known[3]!=news_hash(std.json.encode(logs)) { p.logs = .Some(logs) }
+    let json = std.json.encode(p)
+    if json.len()>NEWS_LIMIT { return db_error(413,"progress too large") }
+    DbReply { json }
+}
+
+fn apply_progress(mut a: flesh.agents.AgentNode,p: TaskProgress,now: u64) -> bool {
+    if !flesh.agents.follows_task(a) || a.remote_id!=p.task_id || a.news_seq!=p.seq { return false }
+    let changed = p.phase.is_some() || p.text.is_some() || p.steps.is_some() || p.logs.is_some()
+        || !a.news_note.is_empty() || a.news_unix/60!=now/60 || a.finishing!=p.finishing || a.is_thinking!=p.thinking
+        || p.started!=0 && p.started!=a.started_unix
+    if p.phase is .Some(s) { a.active_phase = s.clone() }
+    if p.text is .Some(s) { a.live_stream_text = s.clone() }
+    if p.steps is .Some(items) { a.live_activities = items.clone() }
+    if p.logs is .Some(lines) {
+        let first = std.num.min(a.news_lines,a.logs.len())
+        // Both machines enter the original task at spawn. Keep a single copy.
+        if first==0 && !lines.is_empty() && lines[0].starts_with("[spawned @") && !a.logs.is_empty() && a.logs[0].starts_with("[spawned @") { first = 1 }
+        let keep = a.logs.slice(first,a.logs.len())
+        a.news_lines = lines.len()
+        a.logs = lines.clone()
+        for line in keep { a.logs.push(line.clone()) }
+    }
+    a.finishing = p.finishing
+    a.is_thinking = p.thinking
+    if p.started!=0 { a.started_unix = p.started }
+    a.news_unix = now
+    a.news_note = ""
+    changed
+}
+
+fn quiet_progress(mut a: flesh.agents.AgentNode,now: u64) -> bool {
+    if !flesh.agents.follows_task(a) || a.news_unix==0 { return false }
+    if !a.news_note.is_empty() && a.news_note!="Waiting for news" && !a.news_note.starts_with("No news") { return false }
+    if now>=a.news_unix && now-a.news_unix<15 { return false }
+    let age = if now<a.news_unix+60 { "at least 15s" } else { flesh.agents.news_age(now,a.news_unix) }
+    let note = "No news from ${a.news_host} for $age"
+    if a.news_note==note { return false }
+    a.news_note = note
+    true
+}
+
+fn progress_access(m: flesh.mesh.State,id: str) -> Option<flesh.mesh.StoredPeer> {
+    if !m.local_enabled || flesh.mesh.mesh_access_rank(flesh.mesh.mesh_link_access(m,m.local.machine_id,id))<5 { return .None }
+    let sp = flesh.mesh.mesh_find_stored_peer(m,id) ?? return .None
+    if !transport_ok(sp.peer.endpoint,false) { return .None }
+    .Some(sp)
+}
+
+fn progress_notice(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>) needs { http.SseHub,flesh.mesh.Crypto } {
+    let (epoch,seq) = std.sync.Shared.with_mutex(cursor,{ h => (h.epoch.clone(),h.head) })
+    let data = frame_data(epoch,seq,"agent_progress","","",db_now(),true,"{}")
+    let _ = http.SseHub.publish("local:progress",http.SseFrame { id: "",event: "agent_progress",data })
+}
+
+fn pull_progress(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,id: str)
+    -> bool needs { http.Client,flesh.mesh.Crypto } {
+    let (peer,w) = std.sync.Shared.with_mutex(state,{ o =>
+        let i = flesh.agents.find_agent_idx(o.subagents,id) ?? return ("",TaskWire {})
+        if !flesh.agents.follows_task(o.subagents[i]) || o.subagents[i].news_seq==0 { return ("",TaskWire {}) }
+        (o.subagents[i].environment_id.clone(),news_request(o.subagents[i]))
+    })
+    if peer.is_empty() { return false }
+    let (local,found) = std.sync.Shared.with_mutex(mesh,{ m => (m.local.machine_id.clone(),progress_access(m,peer)) })
+    let note = "Full access required to see progress"
+    let host = peer.clone()
+    let update: Option<TaskProgress> = .None
+    if found is .Some(sp) {
+        host = sp.peer.hostname.clone()
+        note = "FLESH on $host is too old to show progress"
+        if sp.caps.contains(NEWS_CAP) {
+            note = ""
+            let body = "{\"task_id\":${std.json.encode(w.task_id)},\"action\":\"progress\",\"known\":${std.json.encode(w.known)},\"seq\":${w.seq}}"
+            if send_signed_mesh_request(local,sp,"POST",CONTROL_PATH,body,"",2000) is .Some(resp) {
+                if resp.status==403 { note = "Full access required to see progress" }
+                if resp.status==200 {
+                    let raw = resp.text() ?? ""
+                    if raw.len()<=NEWS_LIMIT { update = (try std.json.decode<TaskProgress>(raw)).ok() }
+                }
+            }
+            if std.sync.Shared.with_mutex(mesh,{ m => progress_access(m,peer).is_none() }) { return false }
+        }
+    }
+    let now = flesh.mesh.Crypto.now_unix_sec()
+    std.sync.Shared.with_mutex(state,{ mut o =>
+        let i = flesh.agents.find_agent_idx(o.subagents,id) ?? return false
+        if !flesh.agents.follows_task(o.subagents[i]) || o.subagents[i].remote_id!=w.task_id || o.subagents[i].news_seq!=w.seq { return false }
+        o.subagents[i].news_host = host.clone()
+        if note.is_empty() && update.is_none() && !o.subagents[i].news_note.starts_with("No news") && !o.subagents[i].news_note.is_empty() {
+            note = "Waiting for news"
+        }
+        if !note.is_empty() {
+            if note==o.subagents[i].news_note { return false }
+            flesh.agents.reset_progress(mut o.subagents[i])
+            o.subagents[i].news_note = note.clone()
+            return true
+        }
+        if update is .Some(p) { return apply_progress(mut o.subagents[i],p,now) }
+        false
+    })
+}
+
+/// At most one outstanding request. Slow peers cannot hold up durable task events.
+fn progress_loop(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
+    cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,stop: std.sync.Channel<u64>) needs { http.Client,flesh.mesh.Crypto,http.SseHub } {
+    loop {
+        if stop.recv_timeout(3000000000) is .Err(.Closed) { break }
+        let ids = std.sync.Shared.with_mutex(state,{ o =>
+            let active: Vec<str> = []
+            for a in o.subagents { if flesh.agents.follows_task(a) { active.push(a.id.clone()) } }
+            active
+        })
+        let changed = false
+        for id in ids {
+            if stop.recv_timeout(1000000) is .Err(.Closed) { return }
+            if pull_progress(state,mesh,id) { changed = true }
+        }
+        if changed { progress_notice(cursor) }
+    }
+}

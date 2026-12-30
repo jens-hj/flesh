@@ -453,10 +453,6 @@ pub fn build_command(input: AgentRequest) -> std.sys.Command {
         cmd.args[1] = cmd.args[1].replace(" </dev/null", "$allow --mcp-config \"$$${cmd.args.len() - 2u64}\" </dev/null")
         cmd.args.push(req.mcp_config.clone())
     }
-    if driver==.AgyCli && !req.mcp_config.is_empty() {
-        cmd.args[1] = cmd.args[1].replace(" </dev/null"," --settings \"$$${cmd.args.len()-2}\" </dev/null")
-        cmd.args.push(req.mcp_config.clone())
-    }
     if driver==.CodexCli {
         for override in codex_overrides(req) {
             // Use positional parameters even for a URL containing shell metacharacters.
@@ -571,7 +567,6 @@ pub fn build_windows_command(input: AgentRequest) -> std.sys.Command {
             if has_sess { c.push(" --conversation $sess") }
             if is_full { c.push(" --dangerously-skip-permissions") }
             c.push(cli_effort_flag(req.effort_level))
-            if !req.mcp_config.is_empty() { c.push(" --settings ${ps_native_arg(req.mcp_config)}") }
             if !req.pipe_slash_commands { c.push(" --disable-slash-commands") }
             ps_cli_script(c)
         }
@@ -691,6 +686,13 @@ pub fn sanitize_effort_variants(list: Vec<ModelOption>) -> Vec<ModelOption> {
     out
 }
 
+// agy --settings accepts preferences only. ACP takes MCP servers (including
+// private headers) on the session pipe. Keep print mode for runs without MCP.
+fn uses_acp(req: AgentRequest) -> bool {
+    let driver = request_driver(req)
+    driver==.Acp || (driver==.AgyCli && (mcp_enabled(req) || !req.mcp_servers.is_empty()))
+}
+
 // Only the workspace runner uses an empty target. A removed child must never
 // redirect its remaining output to the parent or to a reused handle.
 fn run_io_turn(
@@ -702,12 +704,12 @@ fn run_io_turn(
     normalize_request(mut req)
     defer release_claim(req)
     if undrivable_result(req) is .Some(res) { return res }
-    if request_driver(req) == ProviderDriver.Acp {
+    if uses_acp(req) {
         run_acp_streaming(req, base_env, io)
     } else {
         let driver = request_driver(req)
         let use_stream = warm_claude(req)
-        if (driver==.ClaudeCli || driver==.AgyCli) && (mcp_enabled(req) || !req.mcp_servers.is_empty()) {
+        if driver==.ClaudeCli && (mcp_enabled(req) || !req.mcp_servers.is_empty()) {
             let path = claude_config(req, base_env)
             if path.is_empty() { return acp_failed_result(req, "Could not create private MCP config") }
             let configured = req.clone()
@@ -927,7 +929,7 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
 
     fn run(req: AgentRequest) -> AgentRunResult {
         if undrivable_result(req) is .Some(res) { return res }
-        if request_driver(req) == ProviderDriver.Acp { return run_acp_detached(req, base_env, { => false }) }
+        if uses_acp(req) { return run_acp_detached(req, base_env, { => false }) }
         let cmd = build_host_command(req)
         let (program,args) = in_agent_slice(agent_slice(base_env),cmd.program,cmd.args)
         cmd.program = program
@@ -1004,7 +1006,7 @@ pub layer AgentRunner.Live(base_env: Vec<(str, str)>): AgentRunner needs { std.s
         }
 
         if undrivable_result(req) is .Some(res) { return res }
-        if request_driver(req) == ProviderDriver.Acp {
+        if uses_acp(req) {
             return run_acp_detached(req, base_env, { => std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) }) != my_gen })
         }
         let raw = build_raw_command(req,agent_slice(base_env))

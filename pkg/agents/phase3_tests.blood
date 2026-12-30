@@ -241,7 +241,7 @@ test "MCP project overrides, provider filters, private files and injection" {
         let servers = effective_mcp_servers(home,"a","codex",env)
         assert servers.len()==2 && servers[0].headers[0].value=="Bearer private-token"
         assert servers[1].env[0].value=="secret-value" && servers[1].env[1].value=="west"
-        let req = AgentRequest { kind: .Codex, cwd: home.clone(), prompt: "go", mcp_servers: servers.clone(), daemon_url: "http://localhost", run_token: "unit-run-private" }
+        let req = AgentRequest { kind: .Codex, cwd: home.clone(), prompt: "go", mcp_servers: servers.clone(), daemon_url: "http://localhost", run_token: "placeholder" }
         let args = std.text.join(build_command(req).args," ")
         assert !args.contains("secret-value") && !args.contains("private-token") && args.contains("env_http_headers") && args.contains("env_vars")
         let .Some(child_env) = acp_child_env([],run_environment(req)) else { assert false }
@@ -257,7 +257,14 @@ test "MCP project overrides, provider filters, private files and injection" {
         assert flesh.a2ui.json_encode_val(acp_session_params(turn,"")).contains("docs")
         req.kind = .Antigravity
         req.mcp_config = "/tmp/config"
-        assert build_command(req).args[1].contains("--settings") && mcp_config_body(req).contains("serverUrl")
+        assert uses_acp(req) && !std.json.encode(build_command(req).args).contains("--settings")
+        assert !std.json.encode(build_windows_command(req).args).contains("--settings")
+        agy_acp_command(mut req)
+        assert req.acp_command=="agy" && req.acp_args==["acp","--stdio"]
+        let agy = acp_turn_new(req)
+        let wire = acp_talk(mut agy,[r#"{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true}}}}"#])
+        assert wire.contains("session/new") && wire.contains("Bearer placeholder")
+        assert wire.contains("docs") && wire.contains("tools") && wire.contains("Bearer private-token")
         assert mcp_save(home,McpUpdate { id: "docs", project_id: "a", action: "toggle", enabled: false })
         assert effective_mcp_servers(home,"a","claude",env).len()==1 && effective_mcp_servers(home,"b","claude",env).len()==1
         assert mcp_save(home,McpUpdate { id: "docs", action: "delete" })
@@ -429,5 +436,34 @@ test "MCP env templates protect mixed literals and plain settings remain public"
         assert servers.len()==1 && servers[0].sensitive_keys==["HEADER"] && servers[0].env[2].value=="prefix-value"
         assert mcp_save(home,McpUpdate { id: "local",action: "delete" })
         assert std.sys.Fs.read_text("$home/.config/flesh/mcp-secrets.json")?.trim()=="[]"
+    }
+}
+
+test "agy negotiates session permissions before the prompt and fails closed on older servers" {
+    let req = AgentRequest { kind: .Antigravity, cwd: "/w", prompt: "go", model: "gemini-4-neon" }
+    assert !uses_acp(req)
+    req.daemon_url = "http://localhost"
+    req.run_token = "unit-run-private"
+    assert uses_acp(req)
+    let old = acp_turn_new(req)
+    let sent = acp_talk(mut old,[r#"{"id":1,"result":{"protocolVersion":1}}"#])
+    assert old.step==.Failed && !sent.contains("session/new") && !sent.contains(req.run_token)
+    for (mode,want) in [("plan","plan"),("supervised","default"),("accept-edits","accept-edits"),("auto","auto"),("full-access","auto")] {
+        req.permission_mode = mode.clone()
+        agy_acp_command(mut req)
+        assert req.acp_args.contains("--dangerously-skip-permissions")==(mode=="full-access")
+        let t = acp_turn_new(req)
+        let model = acp_talk(mut t,[
+            r#"{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true}}}}"#
+            r#"{"id":2,"result":{"sessionId":"s","modes":{"currentModeId":"other","availableModes":[{"id":"plan"},{"id":"auto"},{"id":"default"},{"id":"accept-edits"}]},"configOptions":[{"id":"thought_level","options":[{"value":"high"}]}]}}"#
+        ])
+        assert model.contains("gemini-4-neon") && !model.contains("session/prompt")
+        let change = acp_talk(mut t,[r#"{"id":3,"result":{}}"#])
+        assert change.contains("session/set_mode") && change.contains(std.json.encode(want))
+        let failed = t.clone()
+        assert acp_talk(mut failed,[r#"{"id":4,"error":{"message":"denied"}}"#]).is_empty() && failed.step==.Failed
+        assert acp_talk(mut t,[r#"{"id":4,"result":{}}"#]).contains("thought_level")
+        assert acp_talk(mut t,[r#"{"id":5,"result":{}}"#]).contains("session/prompt")
+        assert acp_auto_approve(t)==(mode=="full-access")
     }
 }
