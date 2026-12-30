@@ -27,3 +27,25 @@ test "shell safety: a remote result reaches its extra thread without a run, incl
         }
     }
 }
+
+test "shell review: resolve a blank thread before marking a command or interrupting" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("shell-thread")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        std.sync.Shared.with_mutex(state,{ mut o => o.active_agent = .Shell })
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let _ = flesh.store.Thread.insert(flesh.store.Thread { id: "extra",project_id: "demo",title: "Other",created_at: 1,last_activity_at: 1 })?
+            let args = flesh.a2ui.parse_json_val(r#"{"thread_id":"extra","prompt":"pwd","typed_by":"owner","agent":""}"#)?
+            let _ = db_apply(DbCommand { route: ROUTE_PROMPT,args },epoch,2,state)?
+            let .Some(work) = db_apply(DbCommand { op: "claim" },epoch,3,state)?.work else { assert false }
+            assert work.job.agent=="shell" && work.job.shell_command
+            let note = flesh.a2ui.parse_json_val(r#"{"thread_id":"extra","prompt":"note","agent":"","mode":"steer"}"#)?
+            assert db_apply(DbCommand { route: ROUTE_PROMPT,args: note },epoch,4,state)?.interrupt.is_empty()
+        }
+    }
+}
