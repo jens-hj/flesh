@@ -46,9 +46,10 @@ export function createToasts({ host, extra = () => null, onClose = () => {} }) {
     const card = document.createElement('div'), t = { card, note: null, timer: 0, over: false, focused: false }
     card.className = 'flesh-toast'
     make('div', 'bar', card)
-    t.body = make('div', 'body', card)
+    t.main = make('div', 'main', card)
+    t.body = make('div', 'body', t.main)
     t.title = make('div', 'title', t.body)
-    const x = t.x = button('close', card)
+    const x = button('close', card)
     x.setAttribute('aria-label', 'Dismiss notification')
     x.textContent = '×'
     x.onclick = () => close(id)
@@ -83,7 +84,7 @@ export function createToasts({ host, extra = () => null, onClose = () => {} }) {
       t.meta.append(tag, ...(more ? [more] : []))
     }
     if (note.action) {
-      if (!t.action) { t.action = button('action'); t.card.insertBefore(t.action, t.x) }
+      t.action ??= button('action', t.main)
       t.action.textContent = note.action.label
       t.action.onclick = () => t.note.action.run()
     } else { t.action?.remove(); t.action = null }
