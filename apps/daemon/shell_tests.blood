@@ -27,3 +27,170 @@ test "shell safety: a remote result reaches its extra thread without a run, incl
         }
     }
 }
+
+test "shell review: resolve a blank thread before marking a command or interrupting" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("shell-thread")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        std.sync.Shared.with_mutex(state,{ mut o => o.active_agent = .Shell })
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let _ = flesh.store.Thread.insert(flesh.store.Thread { id: "extra",project_id: "demo",title: "Other",created_at: 1,last_activity_at: 1 })?
+            let args = flesh.a2ui.parse_json_val(r#"{"thread_id":"extra","prompt":"pwd","typed_by":"owner","agent":""}"#)?
+            let _ = db_apply(DbCommand { route: ROUTE_PROMPT,args },epoch,2,state)?
+            let .Some(work) = db_apply(DbCommand { op: "claim" },epoch,3,state)?.work else { assert false }
+            assert work.job.agent=="shell" && work.job.shell_command
+            let note = flesh.a2ui.parse_json_val(r#"{"thread_id":"extra","prompt":"note","agent":"","mode":"steer"}"#)?
+            assert db_apply(DbCommand { route: ROUTE_PROMPT,args: note },epoch,4,state)?.interrupt.is_empty()
+            std.sync.Shared.with_mutex(state,{ mut o =>
+                o.custom_providers = [flesh.agents.AcpProviderConfig { id: "local",name: "Local",command: "/bin/sh" }]
+            })
+            let blocked = flesh.a2ui.parse_json_val(r#"{"thread_id":"extra","prompt":"note","agent":"local","mode":"steer"}"#)?
+            assert db_apply(DbCommand { route: ROUTE_PROMPT,args: blocked },epoch,5,state)?.interrupt.is_empty()
+        }
+    }
+}
+
+test "shell review: main reports survive restore without saving private answers" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("shell-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            std.sync.Shared.with_mutex(state,{ mut o =>
+                o.active_agent = .Shell
+                let _ = flesh.agents.orchestrator_message_agent(mut o,flesh.agents.MessageAgentReq { target: "workspace",message: "private",private_delivery: true }, "", "plan")
+                let _ = flesh.agents.orchestrator_message_agent(mut o,flesh.agents.MessageAgentReq { target: "workspace",message: "report" }, "", "plan")
+            })
+            assert db_apply(DbCommand { op: "sync" },epoch,1,state)?.delivered==1
+            assert sql.scalar<i64>("SELECT count(*) FROM messages WHERE thread_id='main/demo'",[])?==1
+            let _ = restore_state(state)?
+            assert std.sync.Shared.with_mutex(state,{ o => o.chat_history.len()==1 && o.chat_history[0].text.contains("report") })
+        }
+    }
+}
+
+test "shell review: sender names its provider and implicit Shell on receipt leaves no agent" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("shell-default")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        std.sync.Shared.with_mutex(state,{ mut o => o.active_agent = .Shell })
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let task = TaskWire { task_id: TASK,task: "review",remote_project_id: "demo" }
+            assert send("remote_submit",std.json.encode(task),epoch,2,state)?==400
+            assert std.sync.Shared.with_mutex(state,{ o => o.subagents.is_empty() })
+            let (provider,_,_) = project_defaults(state,"demo","")
+            assert provider=="shell"
+        }
+    }
+}
+
+test "shell review: remote reports follow the owning thread in both directions" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        for harness in ["claude","shell"] {
+            let dir = std.r#test.TempDir.with_prefix("shell-routing")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let state = machine(dir.path())?
+            defer std.sync.Shared.release_mutex(move state)
+            std.sync.Shared.with_mutex(state,{ mut o => o.active_agent = if harness=="shell" { .Claude } else { .Shell } })
+            let db = flesh.store.database_path(dir.path())?
+            provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+                let epoch = flesh.store.initialize()?
+                let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+                let _ = flesh.store.Thread.insert(flesh.store.Thread { id: "extra",project_id: "demo",title: "Other",harness: harness.clone(),created_at: 1,last_activity_at: 1 })?
+                let task = TaskWire { task_id: TASK,task: "review",project_id: "demo",remote_project_id: "demo",harness: "claude" }
+                assert db_apply(DbCommand { op: "remote_new",scope_id: "peer",thread: "extra",payload: std.json.encode(task) },epoch,2,state)?.status==200
+                assert agent_of(state).workspace_provider_id==harness
+                let result = TaskWire { task_id: TASK,status: "archived",seq: 1,summary: "remote report" }
+                assert send("remote_event",std.json.encode(result),epoch,3,state)?==200
+                let q = flesh.store.queue("extra")?
+                if harness=="shell" {
+                    assert q.is_empty() && thread_log("extra",state)?.any { line => line.contains("remote report") }
+                } else {
+                    assert q.len()==1 && q[0].message_json.contains("remote report")
+                    assert std.json.decode<flesh.agents.QueuedMessage>(q[0].message_json)?.agent=="claude"
+                }
+            }
+        }
+    }
+}
+
+test "shell review: deliberate main and parent tool calls require full access" {
+    provide { std.sys.MemFs,flesh.agents.AgentRunner.Stub,flesh.mesh.Crypto.Stub("a","box",1700000000u64) } {
+        let o = flesh.agents.orchestrator_new_with_home(["/demo"],"/home")
+        o.settings.permission_mode = "full-access"
+        let .Ok(parent) = flesh.agents.orchestrator_spawn_agent(mut o,flesh.agents.SpawnAgentReq { task: "check",harness: "claude" }) else { assert false }
+        let .Ok(child) = flesh.agents.orchestrator_spawn_agent(mut o,flesh.agents.SpawnAgentReq { task: "pwd",harness: "shell",parent_id: parent.id.clone() }) else { assert false }
+        let cancel = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(8u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let args = flesh.a2ui.parse_json_val(r#"{"target":"ag-2","message":"echo hello","mode":"queue"}"#)?
+        for sender in ["workspace",parent.id.clone()] {
+            for mode in ["plan","auto","full-access"] {
+                let caller = flesh.agents.RunScope { run_id: 1,agent_id: sender.clone(),project_id: child.project_id.clone(),effective_permission_mode: mode.clone() }
+                let before = o.subagents[1].message_queue.len()
+                let _ = dispatch_mcp_tool(mut o,caller,"flesh_message_agent",args,"1",cancel,sink)
+                if mode=="full-access" {
+                    assert o.subagents[1].message_queue.len()==before+1 && o.subagents[1].message_queue[before].body=="echo hello"
+                } else { assert o.subagents[1].message_queue.len()==before }
+            }
+        }
+    }
+}
+
+test "shell review: remote controls require the command mark and unarchive once" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("shell-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        std.sync.Shared.with_mutex(state,{ mut o => o.settings.permission_mode = "full-access" })
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let task = TaskWire { task_id: TASK,task: "pwd",remote_project_id: "demo",harness: "shell",permission_mode: "full-access",shell_command: true }
+            assert send("remote_submit",std.json.encode(task),epoch,2,state)?==200
+            std.sync.Shared.with_mutex(state,{ mut o => let _ = flesh.agents.orchestrator_archive_agent(mut o,"ag-1") })
+            let msg = TaskWire { task_id: TASK,action: "message",message: "old note",control_id: "old" }
+            assert send("remote_control",std.json.encode(msg),epoch,3,state)?==409
+            assert agent_of(state).logs.any { l => l.contains("Shell skipped") && l.contains("old note") }
+            assert agent_of(state).status=="archived"
+            msg.message = " echo test\n"
+            msg.shell_command = true
+            msg.control_id = "new"
+            assert send("remote_control",std.json.encode(msg),epoch,4,state)?==200
+            assert send("remote_control",std.json.encode(msg),epoch,5,state)?==200
+            let q = agent_of(state).message_queue
+            assert q.len()==1 && q[0].body==msg.message && q[0].shell_command
+
+            // Lose the grant after acceptance. Even a restored queue must recheck it.
+            std.sync.Shared.with_mutex(state,{ mut o => o.task_origins = [] })
+            msg.control_id = "after"
+            assert send("remote_control",std.json.encode(msg),epoch,6,state)?==409
+            assert db_apply(DbCommand { op:"restore" },epoch,7,state)?.status==200
+            std.sync.Shared.with_mutex(state,{ mut o =>
+                assert o.subagents[0].message_queue.len()==1
+                assert flesh.agents.orchestrator_begin_next_subagent_job(mut o,"").is_none()
+                assert o.subagents[0].message_queue.is_empty() && o.subagents[0].pending_prompt.is_empty()
+                o.task_origins = ["peer"]
+                assert flesh.agents.orchestrator_begin_next_subagent_job(mut o,"").is_none()
+            })
+        }
+    }
+}

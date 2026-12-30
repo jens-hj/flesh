@@ -88,20 +88,27 @@ fn pack_task_files(dir: str,sp: flesh.mesh.StoredPeer,files: Vec<flesh.agents.At
 
 /// Sends a message to an agent that runs on another machine. None means that the agent runs here.
 fn message_remote_agent(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
-    q: flesh.agents.MessageAgentReq,project: str = "") -> Option<DbReply> needs { std.sys.Fs,std.sys.Process,Store } {
-    let (task,peer,sender,dir) = std.sync.Shared.with_mutex(state,{ o =>
-        let i = flesh.agents.find_agent_idx(o.subagents,q.target) ?? return ("","","","")
+    q: flesh.agents.MessageAgentReq,project: str = "",ceiling: str = "full-access") -> Option<DbReply> needs { std.sys.Fs,std.sys.Process,Store } {
+    let (task,peer,sender,dir,check) = std.sync.Shared.with_mutex(state,{ o =>
+        let no_command: Result<bool,str> = .Ok(false)
+        let i = flesh.agents.find_agent_idx(o.subagents,q.target) ?? return ("","","","",no_command)
         let from = if q.from_id.is_empty() { "user" } else if flesh.agents.find_agent_idx(o.subagents,q.from_id) is .Some(k) { o.subagents[k].handle.clone() } else { "workspace" }
-        (o.subagents[i].remote_id.clone(),o.subagents[i].environment_id.clone(),from,o.attachment_dir.clone())
+        (o.subagents[i].remote_id.clone(),o.subagents[i].environment_id.clone(),from,o.attachment_dir.clone(),flesh.agents.shell_followup(o,o.subagents[i],q,ceiling))
     })
     if task.is_empty() { return .None }
     if !std.sync.Shared.with_mutex(mesh,{ m => full_outbound(m,peer) }) { return .Some(link_refusal()) }
     let .Some(sp) = std.sync.Shared.with_mutex(mesh,{ m => flesh.mesh.mesh_find_stored_peer(m,peer) }) else { return .Some(db_error(409,"The machine of this agent is no longer paired")) }
+    if q.private_delivery { return .Some(db_error(400,"Private replies cannot be sent as remote tasks.")) }
+    let command = match check { .Ok(ok) => ok
+        .Err(reason) => return .Some(db_error(403,reason)) }
+    if command && !sp.caps.contains("shell_followup1") {
+        return .Some(db_error(409,"Shell follow-up skipped. Update FLESH on the other machine first."))
+    }
     let files = match pack_task_files(dir,sp,q.attachments) { .Ok(list) => list
         .Err(reply) => return .Some(reply) }
-    let w = TaskWire { task_id: task,action: "message",message: q.message.trim(),files,citations: q.citations.clone(),sender }
+    let w = TaskWire { task_id: task,action: "message",shell_command: command,message: if command { q.message.clone() } else { q.message.trim() },files,citations: q.citations.clone(),sender }
     // An older FLESH drops the quotes, so they go as text
-    if !sp.caps.contains(TASK_FILES_CAP) && !w.citations.is_empty() {
+    if !command && !sp.caps.contains(TASK_FILES_CAP) && !w.citations.is_empty() {
         w.message = flesh.agents.message_with_quotes(w.message,w.citations)
         w.citations = []
     }

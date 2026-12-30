@@ -4,17 +4,39 @@ namespace flesh.agents
 // name or a message header: old rows, schedules and cards can all say "user".
 pub fn shell_selected(id: str) -> bool { canonical_provider_id(id) == "shell" }
 
+const ACP_SHELL_ERROR: str = "ACP providers cannot run a shell or use env split-string options."
+
+// Reject the option itself, including grouped short options and long prefixes.
+// The program cannot be determined by splitting the argument on whitespace.
+fn env_split_option(arg: str) -> bool {
+    if arg.starts_with("--") {
+        return arg.starts_with("--s") && "--split-string".starts_with(arg.split("=")[0])
+    }
+    arg.starts_with("-") && arg.contains("S")
+}
+
 fn shell_program(path: str, args: Vec<str>) -> bool {
     if path.trim().is_empty() { return false }
     let parts = path.trim().lower().replace("\\","/").split("/")
     let name = parts[parts.len()-1].clone()
     if name.ends_with(".exe") { name = name[0..name.len()-4].clone() }
+    if name=="env" && (args.any { a => env_split_option(a) }) { return true }
+    if name.ends_with(".bat") || name.ends_with(".cmd") || name.ends_with(".com") { return true }
     match name {
         "sh" | "bash" | "dash" | "ash" | "zsh" | "fish" | "ksh" | "mksh" | "csh" | "tcsh"
+        | "rbash" | "rksh" | "rzsh" | "ksh93" | "elvish" | "xonsh"
         | "cmd" | "powershell" | "pwsh" | "nu" => true
-        "env" | "busybox" | "toybox" => args.any { a => shell_program(a,[]) }
+        "env" | "busybox" | "toybox" => args.any { a => shell_program(a,[]) || shell_words(a) }
         _ => false
     }
+}
+
+// Keep recognizing explicit shell names passed through wrappers.
+// Match program names only. A differently named wrapper is outside this check.
+fn shell_words(arg: str) -> bool {
+    let words = arg.replace("--split-string="," ").replace("-S"," ").replace("'","").replace("\"","")
+        .replace("\t"," ").replace("\n"," ").replace("\\_"," ")
+    words.split(" ").any { word => shell_program(word,[]) }
 }
 
 // A shell registered as an ACP server cannot accept even a deliberate command:
@@ -36,7 +58,27 @@ pub fn shell_note(m: QueuedMessage) -> str {
 fn keep_shell_note(mut o: Orchestrator, m: QueuedMessage) needs { std.sys.Fs } {
     let idx = project_index(o,m.project_id) ?? o.active_idx
     let prev = enter_project(mut o,idx)
-    o.logs.push(shell_note(m))
+    let note = shell_note(m)
+    if !m.private_delivery {
+        let pid = o.projects[idx].id.clone()
+        o.chat_history.push(ChatTurn { project_id: pid.clone(),role: "assistant",text: note.clone() })
+        // Reuse the store actor's committed batch of follow-ups. A main entry is always a note.
+        o.thread_followups.push(("main/$pid",m.clone()))
+    }
+    o.logs.push(note)
     sync_console_logs(mut o,"Message saved in chat")
     leave_project(mut o,move prev)
+}
+
+pub const SHELL_RIGHTS: str = "Sending a Shell command requires full access for the sender, project and target agent."
+
+// Only the owner message route and explicit agent tools supply a ceiling.
+// Internal notifications may carry the same display names as those senders.
+pub fn shell_followup(o: Orchestrator, node: AgentNode, req: MessageAgentReq, ceiling: str) -> Result<bool,str> {
+    if !shell_selected(node.harness) || req.private_delivery || ceiling.is_empty() { return .Ok(false) }
+    if ceiling!="full-access" || effective_mode(o,node.project_id,node.permission_mode)!="full-access" {
+        return .Err(SHELL_RIGHTS)
+    }
+    if req.message.trim().is_empty() { return .Err("Write a Shell command.") }
+    .Ok(true)
 }

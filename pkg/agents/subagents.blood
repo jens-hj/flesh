@@ -508,8 +508,8 @@ pub fn orchestrator_spawn_agent(mut o: Orchestrator, req: SpawnAgentReq) -> Resu
 }
 
 pub fn orchestrator_spawn_for_provider(mut o: Orchestrator, req: SpawnAgentReq, provider: str, thread_id: str = "") -> Result<AgentNode, str> needs { std.sys.Fs } {
-    let task = req.task.trim()
-    if task.is_empty() {
+    let task = if shell_selected(req.harness) { req.task.clone() } else { req.task.trim() }
+    if task.trim().is_empty() {
         return .Err("spawn_agent requires a non-empty task")
     }
 
@@ -550,6 +550,10 @@ pub fn orchestrator_spawn_for_provider(mut o: Orchestrator, req: SpawnAgentReq, 
     let def = match orchestrator_resolve_provider(o, if req.harness.trim().is_empty() { parent_harness } else { req.harness }) {
         .Ok(d) => d
         .Err(e) => return .Err(e)
+    }
+
+    if shell_blocks(o,def.id,shell_selected(req.harness)) {
+        return .Err("Choose a chat provider, or explicitly set harness to shell for a command.")
     }
 
     let prof = resolve_target_project(o, req.project, resolved_parent_id)
@@ -744,7 +748,7 @@ pub fn orchestrator_finish_subagent_worktree(
 /// - `mode = "queue"`: appends FIFO to the target agent's queue without interrupting its current turn.
 /// Automatically unarchives the target if it is currently archived.
 /// Returns `(updated_agent, should_interrupt_running)`.
-pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typed_by: str, caller_ceiling: str) -> Result<(AgentNode, bool), str> needs { std.sys.Fs } {
+pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typed_by: str, caller_ceiling: str, explicit_command: bool = false) -> Result<(AgentNode, bool), str> needs { std.sys.Fs } {
     let body = if req.citations.is_empty() && req.attachments.is_empty() { req.message.trim() } else { text_or_default(req.message.trim(), req.citations) }
     if body.is_empty() {
         return .Err("message_agent requires a non-empty message")
@@ -849,9 +853,14 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
     // Nothing here would ever read its queue
     if !o.subagents[idx].remote_id.is_empty() { return .Err("@${o.subagents[idx].handle} runs on another machine") }
 
-    if shell_blocks(o,o.subagents[idx].harness) {
+    let ceiling = if explicit_command { caller_ceiling.clone() } else { "" }
+    let command = match shell_followup(o,o.subagents[idx],req,ceiling) {
+        .Ok(ok) => ok
+        .Err(reason) => return .Err(reason)
+    }
+    if shell_blocks(o,o.subagents[idx].harness,command) {
         let line = if req.private_delivery { "[Private reply]" } else { "[Message from @$sender_handle]: ${message_with_quotes(body,req.citations)}${attachment_note(req.attachments)}" }
-        o.subagents[idx].logs.push(line)
+        o.subagents[idx].logs.push("[FLESH] Shell skipped this message.\n$line")
         o.store.revision += 1
         record_save(mut o.logs,"agents",try_save_agents_disk(o.home_dir,o.subagents))
         return .Ok((o.subagents[idx].clone(),false))
@@ -868,8 +877,9 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
     let is_running = o.subagents[idx].status == "running"
     let should_interrupt = mode == "steer" && is_running
     let prev_p = if should_interrupt { o.subagents[idx].active_prompt.clone() } else { "" }
-    let formatted = "[Message from @$sender_handle]: $body"
+    let formatted = if command { req.message.clone() } else { "[Message from @$sender_handle]: $body" }
     let msg_item = AgentMessage {
+        shell_command: command
         id: msg_id
         from_id: req.from_id.clone()
         from_handle: sender_handle.clone()
@@ -971,7 +981,8 @@ pub fn orchestrator_edit_agent_queued(mut o: Orchestrator, req: QueueEditReq, wh
         if old.id != req.id { continue }
         if who.is_empty() || old.typed_by != who { return .Err("Only the person who wrote this message can change it") }
         let head = old.body[0u64..old.body.len() - strip_msg_sender_prefix(old.body).len()].clone()
-        let body = "$head$text"
+        if old.shell_command && req.prompt.trim().is_empty() { return .Err("Write a Shell command.") }
+        let body = if old.shell_command { req.prompt.clone() } else { "$head$text" }
         o.subagents[idx].message_queue[qi].body = body.clone()
         o.subagents[idx].message_queue[qi].attachments = req.attachments.clone()
         o.subagents[idx].message_queue[qi].citations = req.citations.clone()
@@ -1207,6 +1218,7 @@ pub fn orchestrator_force_send_agent_queue(
 
     let promoted = o.subagents[idx].message_queue[pos].clone()
     let is_running = o.subagents[idx].status == "running"
+        && !shell_blocks(o,o.subagents[idx].harness,promoted.shell_command && !promoted.private_delivery)
     if o.subagents[idx].status == "paused" { o.subagents[idx].status = "idle" }
     promoted.mode = "steer"
     if is_running {
@@ -1325,8 +1337,11 @@ fn queue_agent_result(mut o: Orchestrator, idx: u64) needs { std.sys.Fs } {
     if !parent_id.is_empty() {
         if find_agent_idx(o.subagents, parent_id) is .Some(pidx) {
             if !agent_authorized(o,pidx) { return }
+            if shell_blocks(o,o.subagents[pidx].harness) {
+                o.subagents[pidx].logs.push("[FLESH] Shell skipped this message.\n$result_payload")
+                return
+            }
             o.subagents[pidx].logs.push(result_payload.clone())
-            if shell_blocks(o,o.subagents[pidx].harness) { return }
             if o.subagents[pidx].status == "archived" {
                 o.subagents[pidx].status = "idle"
                 o.subagents[pidx].logs.push("[auto-unarchived by result from @$child_handle]")
@@ -1392,14 +1407,18 @@ pub fn orchestrator_unarchive_agent(mut o: Orchestrator, req: UnarchiveAgentReq)
     let .Some(idx) = find_agent_idx(o.subagents, req.target) else {
         return .Err("agent not found: ${req.target}")
     }
+    if !req.message.trim().is_empty() && shell_blocks(o,o.subagents[idx].harness) {
+        return match orchestrator_message_agent(mut o,MessageAgentReq { target: req.target.clone(),message: req.message.clone() },"owner","full-access",true) {
+            .Ok((n,_)) => .Ok(n)
+            .Err(reason) => .Err(reason)
+        }
+    }
     if o.subagents[idx].status == "archived" {
         o.subagents[idx].status = "idle"
         o.subagents[idx].logs.push("[unarchived]")
     }
     let follow = req.message.trim()
-    if !follow.is_empty() && shell_blocks(o,o.subagents[idx].harness) {
-        o.subagents[idx].logs.push("[Message from @user]: $follow")
-    } else if !follow.is_empty() {
+    if !follow.is_empty() {
         let mid = o.next_queue_id
         o.next_queue_id += 1u64
         let umsg = AgentMessage {
@@ -1555,9 +1574,8 @@ pub fn orchestrator_begin_next_subagent_job(
                 ag.message_queue = []
                 for m in o.subagents[i].message_queue {
                     if shell_blocks(o,def.id,m.shell_command && !m.private_delivery) {
-                        if !m.private_delivery && !ag.logs.contains(m.body) && message_line_at(ag.logs,m.body).is_none() {
-                            ag.logs.push(agent_message_shown(m))
-                        }
+                        let shown = if m.private_delivery { "[Private reply]" } else { agent_message_shown(m) }
+                        ag.logs.push("[FLESH] Shell skipped this message.\n$shown")
                         for seen in mut ag.inbox { if seen.id==m.id { seen.delivered = true } }
                     } else { ag.message_queue.push(m.clone()) }
                 }

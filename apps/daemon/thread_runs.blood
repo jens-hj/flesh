@@ -7,7 +7,7 @@ struct ThreadJob {
     sessions: Vec<flesh.agents.HarnessSession> = []
 }
 
-fn queue_thread(c: DbCommand, now: i64) -> DbReply needs { sql.Db, std.sys.Random } fails { sql.Error } {
+fn queue_thread(c: DbCommand, now: i64, state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let id = arg(c.args,"thread_id")
     let .Some(t) = flesh.store.Thread.find(id)? else { return db_error(404,"unknown thread") }
     if t.kind!="main" || id.starts_with("main/") { return db_error(400,"use the workspace or agent queue") }
@@ -22,15 +22,15 @@ fn queue_thread(c: DbCommand, now: i64) -> DbReply needs { sql.Db, std.sys.Rando
     let req = std.json.decode<flesh.agents.PromptReq>(flesh.a2ui.json_encode_val(c.args)) ?? return db_error(400,"invalid prompt")
     if t.archived_at.is_some() || (req.prompt.trim().is_empty() && req.attachments.is_empty() && req.citations.is_empty()) { return db_error(400,"archived thread or empty prompt") }
     let steer = req.mode=="steer"
-    if steer { out.interrupt = active.clone() }
     let qid = db_uuid()?
     let mode = if steer { "steer" } else { "queue" }
     let number = next_thread_number()?
-    let agent = if req.agent.is_empty() { t.harness } else { req.agent }
+    let agent = if !req.agent.trim().is_empty() { req.agent.clone() } else if !t.harness.trim().is_empty() { t.harness.clone() } else { std.sync.Shared.with_mutex(state,{ o => flesh.agents.orchestrator_active_provider_id(o) }) }
     let command = flesh.agents.shell_selected(agent) && !req.prompt.trim().is_empty() &&
         (!arg(c.args,"typed_by").is_empty() || !req.agent.is_empty())
+    if steer && !std.sync.Shared.with_mutex(state,{ o => flesh.agents.shell_blocks(o,agent,command) }) { out.interrupt = active.clone() }
     let msg = flesh.agents.QueuedMessage {
-        project_id: t.project_id.clone(), id: number, prompt: flesh.agents.text_or_default(req.prompt.trim(),req.citations), permission_ceiling: t.permission_ceiling,
+        project_id: t.project_id.clone(), id: number, prompt: if command { req.prompt.clone() } else { flesh.agents.text_or_default(req.prompt.trim(),req.citations) }, permission_ceiling: t.permission_ceiling,
         agent, shell_command: command,
         model: if req.model.is_empty() { t.model } else { req.model }, mode: mode.clone(), typed_by: arg(c.args,"typed_by"),
         panel_answer: !command && req.panel_answer && arg(c.args,"typed_by").is_empty(), attachments: req.attachments, citations: req.citations

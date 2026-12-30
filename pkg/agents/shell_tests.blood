@@ -71,11 +71,20 @@ test "shell safety: child reports and legacy pending prompts never run on a shel
     }
 }
 
-test "shell safety: schedule becomes a readable note" {
+test "shell review: refuse Shell schedules and stop changed targets with one warning" {
     provide { std.sys.MemFs, AgentRunner.Stub } {
         let o = shell_chat()
-        let _ = orchestrator_create_schedule(mut o,CreateScheduleReq { prompt: "later",delay_seconds: 1 },100, RunScope {})
-        assert orchestrator_tick_schedules(mut o,102)==1
+        let schedule = CreateScheduleReq { prompt: "later",interval_seconds: 300 }
+        assert orchestrator_create_schedule(mut o,schedule,100,RunScope {}).is_err()
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "pwd",harness: "shell" }) else { assert false }
+        o.active_agent = .Claude
+        assert orchestrator_create_schedule(mut o,schedule,100,RunScope {}).is_ok()
+        schedule.target_agent = a.id
+        assert orchestrator_create_schedule(mut o,schedule,100,RunScope {}).is_err()
+        o.active_agent = .Shell
+        assert orchestrator_tick_schedules(mut o,401)==1
+        assert orchestrator_tick_schedules(mut o,800)==0
+        assert o.notifications.len()==1 && o.notifications[0].body.contains("Skipped")
         assert o.message_queue.is_empty() && o.logs.any { l => l.contains("later") }
     }
 }
@@ -202,5 +211,132 @@ test "fair order skips a revoked linked Shell command between two allowed comman
         assert o.subagents[1].status=="failed" && o.subagents[1].message_queue.is_empty()
         assert orchestrator_begin_next_subagent_job(mut o,"").is_none()
         assert orchestrator_begin_next_job(mut o).is_none()
+    }
+}
+
+test "shell review: refuse shell ACP configs and block saved split strings" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = shell_chat()
+        let cfg = AcpProviderConfig { id: "sample",name: "Sample",command: "/usr/bin/env" }
+        let cases: Vec<Vec<str>> = [["-S","sh -c sample"],["-S/bin/bash -c sample"],["--split-string","'sh' -c sample"],["--split-string=/bin/sh -c sample"]]
+        for args in cases {
+            cfg.args = args.clone()
+            o.custom_providers = [cfg.clone()]
+            assert shell_blocks(o,"sample")
+            assert orchestrator_save_provider(mut o,cfg).is_err()
+        }
+        cfg.args = []
+        for name in ["/bin/sh","rbash","rksh","rzsh","ksh93","elvish","xonsh","a.BAT","a.cmd","a.com"] {
+            cfg.command = name.clone()
+            assert clean_provider_config(cfg,o.home_dir).is_err()
+        }
+        assert shell_program("env",["-S","adapter --stdio"])
+    }
+}
+
+test "shell review: promoting a note never interrupts the command" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = shell_chat()
+        o.is_running = true
+        o.active_job_project_id = "orchard"
+        o.message_queue.push(QueuedMessage { id: 8,project_id: "orchard",agent: "shell",prompt: "note" })
+        assert !orchestrator_promote_queued(mut o,8).interrupt_active
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "pwd",harness: "shell" }) else { assert false }
+        o.subagents[0].status = "running"
+        o.subagents[0].message_queue[0].shell_command = false
+        let .Ok((_,stop)) = orchestrator_force_send_agent_queue(mut o,a.id,[a.message_queue[0].id]) else { assert false }
+        assert !stop && o.subagents[0].cancel_gen==a.cancel_gen
+    }
+}
+
+test "shell review: implicit chat and parent Shell spawns leave no agent" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = shell_chat()
+        assert orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "review" }).is_err()
+        let .Ok(id) = orchestrator_template_request(mut o,TemplateReq { action: "copy",id: "minimal" },1) else { assert false }
+        assert orchestrator_template_request(mut o,TemplateReq { action: "ask",id,text: "Add a title" },1).is_err()
+        assert o.subagents.is_empty()
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "pwd",harness: "shell" }) else { assert false }
+        o.active_agent = .Claude
+        assert orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "review",parent_id: a.id }).is_err()
+        assert orchestrator_spawn_for_provider(mut o,SpawnAgentReq { task: "review" },"shell").is_err()
+        assert o.subagents.len()==1
+    }
+}
+
+test "shell review: owner followups and unarchive run once as raw commands" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = shell_chat()
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "pwd",harness: "shell",name: "worker" }) else { assert false }
+        let _ = orchestrator_archive_agent(mut o,a.id)
+        let script = "  echo first\necho last\n"
+        assert orchestrator_message_agent(mut o,MessageAgentReq { target: a.id.clone(),message: script.clone() },"owner","full-access",true).is_ok()
+        let .Some((_,req,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        assert req.prompt==script && req.system_prompt.is_empty() && o.subagents[0].message_queue.is_empty()
+        let _ = orchestrator_archive_agent(mut o,a.id)
+        assert orchestrator_unarchive_agent(mut o,UnarchiveAgentReq { target: a.id.clone(),message: script.clone() }).is_ok()
+        assert o.subagents[0].message_queue[0].body==script && o.subagents[0].message_queue[0].shell_command
+        let _ = orchestrator_submit_capped(mut o,PromptReq { prompt: "@worker pwd" },"full-access","owner")
+        assert o.subagents[0].message_queue.len()==2 && o.subagents[0].message_queue[1].body=="pwd"
+    }
+}
+
+test "shell review: private and generated messages are labelled and never steer" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = shell_chat()
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "pwd",harness: "shell" }) else { assert false }
+        let _ = orchestrator_begin_next_subagent_job(mut o,"")
+        let _ = orchestrator_message_agent(mut o,MessageAgentReq { target: a.id.clone(),message: "private data",private_delivery: true },"owner","full-access",true)
+        let _ = orchestrator_message_agent(mut o,MessageAgentReq { target: a.id.clone(),message: "generated",from_id: "user" },"","full-access")
+        let n = o.subagents[0]
+        assert n.message_queue.is_empty() && n.cancel_gen==a.cancel_gen
+        assert n.logs.any { l => l.contains("Shell skipped") && l.contains("generated") }
+        assert !std.text.join(n.logs," ").contains("private data")
+    }
+}
+
+test "shell review: retain script whitespace through the POSIX argument" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = shell_chat()
+        let script = "  echo first\necho last\n"
+        let _ = orchestrator_submit_capped(mut o,PromptReq { prompt: script.clone() },"full-access","owner")
+        let .Some(p) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert p.req.prompt==script && build_command(p.req).args[1]==script
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { name: "worker",task: "pwd",harness: "shell" }) else { assert false }
+        let _ = orchestrator_archive_agent(mut o,a.id)
+        let _ = orchestrator_submit_capped(mut o,PromptReq { prompt: "@worker $script" },"full-access","owner")
+        assert o.subagents[0].message_queue[0].body==script
+    }
+}
+
+test "env split options cannot launch or probe an ACP provider" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = shell_chat()
+        let cfg = AcpProviderConfig { id:"sample",name:"Sample",command:"/usr/bin/env" }
+        for option in ["-iSsh","-vSsh","-ivS","-S","-Sadapter","--s","--sp","--spl","--spli","--split","--split-","--split-s","--split-st","--split-str","--split-stri","--split-strin","--split-string","--spl=adapter","--split-string=adapter"] {
+            cfg.args = [option.clone(),"adapter"]
+            o.custom_providers = [cfg.clone()]
+            assert shell_blocks(o,"sample")
+            assert orchestrator_save_provider(mut o,cfg).is_err()
+            assert orchestrator_plan_probe(o,ProviderProbeReq { id:"sample" }).is_err()
+            assert orchestrator_plan_probe(o,ProviderProbeReq { command:cfg.command.clone(),args:cfg.args.clone() }).is_err()
+        }
+        cfg.args = ["NAME=value","sh"]
+        assert clean_provider_config(cfg,"").is_err()
+        cfg.args = ["NAME=value","adapter","--stdio"]
+        assert clean_provider_config(cfg,"").is_ok()
+        assert orchestrator_plan_probe(o,ProviderProbeReq { command:cfg.command.clone(),args:cfg.args.clone() }).is_ok()
+    }
+}
+
+test "saved env split provider stays listed and cannot start" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let cfg = AcpProviderConfig { id:"sample",name:"Sample",command:"env",args:["-vSadapter"] }
+        assert save_providers_disk("/home/test",[cfg],[],[])
+        let o = orchestrator_new_with_home(["/orchard"],"/home/test")
+        assert orchestrator_provider_states(o).any { row => row.id=="sample" }
+        assert shell_blocks(o,"sample")
+        let .Err(reason) = orchestrator_plan_probe(o,ProviderProbeReq { id:"sample" }) else { assert false }
+        assert reason.contains("split-string")
     }
 }

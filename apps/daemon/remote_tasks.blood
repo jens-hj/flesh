@@ -132,6 +132,14 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         let project = if proxy { w.project_id.clone() } else { w.remote_project_id.clone() }
         let .Some(p) = flesh.store.Project.find(project)? else { return db_error(404,"unknown project") }
         if p.archived_at.is_some() || w.task.is_empty() || w.task.len()>262144 { return db_error(400,"invalid project or task") }
+        let owner = if proxy && !c.thread.is_empty() && !c.thread.starts_with("main/") {
+            let .Some(t) = flesh.store.Thread.find(c.thread)? else { return db_error(404,"Unknown owning thread") }
+            t.harness
+        } else { "" }
+        if w.harness.trim().is_empty() {
+            w.harness = std.sync.Shared.with_mutex(state,{ o => flesh.agents.orchestrator_active_provider_id(o) })
+            if flesh.agents.shell_selected(w.harness) { return db_error(400,"Choose a chat provider or explicitly set harness to shell.") }
+        }
         if !proxy && w.isolated_copy && flesh.agents.shell_selected(w.harness) && !w.shell_command {
             return db_error(409,"Send the Shell task again from an updated machine")
         }
@@ -159,15 +167,17 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
                 return Result.Err("Select Shell explicitly to send a command")
             }
             if !(o.projects.any { prof => prof.id==project && prof.path==p.path }) { return Result.Err("Project changed during setup") }
+            // The stand-in never runs locally. Resolve it against its owner's local provider.
+            let local = if owner.is_empty() { flesh.agents.orchestrator_active_provider_id(o) } else { owner.clone() }
             let spawn = flesh.agents.SpawnAgentReq { attachments: files.clone(),task: w.task.clone(),project: project.clone(),name: w.name.clone(),
-                harness: if proxy { "" } else { w.harness.clone() },model: w.model.clone(),effort: w.effort.clone(),
+                harness: if proxy { local.clone() } else { w.harness.clone() },model: w.model.clone(),effort: w.effort.clone(),
                 permission_mode: w.permission_mode.clone(),parent_id: if proxy { c.run.clone() } else { "" } }
             if !proxy && w.isolated_copy && !w.project_note.is_empty() {
                 let .Ok(def) = flesh.agents.orchestrator_resolve_provider(o,w.harness) else { return Result.Err("Invalid project task") }
                 if !flesh.agents.shell_blocks(o,def.id) { spawn.task.push(w.project_note) }
                 if spawn.task.len()>262144 { return Result.Err("Invalid project task") }
             }
-            let node = match flesh.agents.orchestrator_spawn_for_provider(mut o,spawn,"",c.thread) {
+            let node = match flesh.agents.orchestrator_spawn_for_provider(mut o,spawn,local,c.thread) {
                 .Ok(a) => a
                 .Err(reason) => return Result.Err(reason)
             }
@@ -311,7 +321,7 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
             if w.action=="message" && (!w.message.is_empty() || !files.is_empty() || !w.citations.is_empty()) {
                 let .Some(i) = flesh.agents.find_agent_idx(o.subagents,row.agent) else { return false }
                 let ceiling = o.subagents[i].permission_mode.clone()
-                return flesh.agents.orchestrator_message_agent(mut o,flesh.agents.MessageAgentReq { target: row.agent.clone(),message: w.message.clone(),mode: "queue",attachments: files.clone(),citations: w.citations.clone() }, "", ceiling).is_ok()
+                return flesh.agents.orchestrator_message_agent(mut o,flesh.agents.MessageAgentReq { target: row.agent.clone(),message: w.message.clone(),mode: "queue",attachments: files.clone(),citations: w.citations.clone() }, "", ceiling, w.shell_command).is_ok()
             }
             if w.action=="answer" && (w.decision=="approve_once" || w.decision=="deny") {
                 let allowed = false
@@ -323,13 +333,18 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
             }
             false
         })
-        if !ok { return db_error(409,"control refused") }
+        if !ok { return db_error(409,if w.action=="message" && w.shell_command { flesh.agents.SHELL_RIGHTS } else { "control refused" }) }
         if !w.control_id.is_empty() { let _ = sql"INSERT INTO kv(key,value) VALUES($receipt,'ok')".exec()? }
         // A message recorded only in the chat starts no new remote turn.
         if w.action=="message" && std.sync.Shared.with_mutex(state,{ o =>
             let .Some(i) = flesh.agents.find_agent_idx(o.subagents,row.agent) else { return false }
-            flesh.agents.shell_blocks(o,o.subagents[i].harness)
-        }) { return sync_state(DbCommand { op: "sync" },state,now)? }
+            flesh.agents.shell_blocks(o,o.subagents[i].harness,w.shell_command)
+        }) {
+            let out = sync_state(DbCommand { op: "sync" },state,now)?
+            out.status = 409
+            out.json = db_error(409,"Shell skipped this message. Update FLESH on the sending machine and send the command again.").json
+            return out
+        }
         // Even a follow-up that finishes between polls starts a distinct turn.
         if w.action=="message" && final_report(row.state) {
             let queued = TaskWire { task_id: id.clone(),status: "queued",seq: row.seq+1 }
@@ -439,12 +454,18 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
         let w = std.json.decode<TaskWire>(raw) ?? return db_error(400,"invalid task")
         if !w.task_id.is_empty() && !w.action.is_empty() {
             if caller.run_id!=0 { return db_error(403,"use agent messaging tools") }
+            if w.action=="message" {
+                let node = std.sync.Shared.with_mutex(state,{ o =>
+                    for n in o.subagents { if n.remote_id==w.task_id && n.environment_id==target { return Option.Some(n.id.clone()) } }
+                    Option.None
+                }) ?? return db_error(404,"Unknown remote agent")
+                return message_remote_agent(state,mesh,flesh.agents.MessageAgentReq { target: node,message: w.message,citations: w.citations },caller.project_id) ?? db_error(404,"Unknown remote agent")
+            }
             return Store.call(DbCommand { op: "remote_send",scope_id: caller.project_id.clone(),payload: std.json.encode(w) })
         }
         w = TaskWire { task_id: flesh.mesh.Crypto.random_hex(16),task: w.task.clone(),name: w.name.clone(),harness: w.harness.clone(),
             model: w.model.clone(),effort: w.effort.clone(),permission_mode: outgoing_permission(args,caller),project_id: w.project_id.clone(),
             remote_project_id: w.remote_project_id.clone() }
-        w.shell_command = flesh.agents.shell_selected(w.harness)
         let wanted = match flesh.agents.attachments_named("$home/.cache/flesh/attachments",str_list(args,"attachments")) { .Ok(list) => list
             .Err(reason) => return db_error(400,reason) }
         w.files = match pack_task_files("$home/.cache/flesh/attachments",sp,wanted) { .Ok(list) => list
@@ -453,12 +474,15 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
             w.project_id = caller.project_id.clone()
         }
         if w.project_id.is_empty() { w.project_id = std.sync.Shared.with_mutex(state,{ o => flesh.agents.orchestrator_active_profile(o).id }) }
+        w.harness = w.harness.trim()
+        w.shell_command = flesh.agents.shell_selected(w.harness)
+        if w.harness.is_empty() { w.harness = caller.provider_id.clone() }
+        let (provider,model,effort) = project_defaults(state,w.project_id,w.harness)
+        if !w.shell_command && flesh.agents.shell_selected(provider) { return db_error(400,"Choose a chat provider or explicitly set harness to shell.") }
+        w.harness = provider
         if w.remote_project_id.is_empty() {
             if caller.run_id!=0 && caller.effective_permission_mode!="full-access" { return db_error(403,"Sharing a project requires full access") }
             if w.task.trim().is_empty() || w.task.len()>262144 { return db_error(400,"Invalid agent task") }
-            let (provider,model,effort) = project_defaults(state,w.project_id,w.harness)
-            if !w.shell_command && flesh.agents.shell_selected(provider) { return db_error(400,"Select Shell explicitly to send a command") }
-            w.harness = provider
             let ready = prepare_project(state,local,sp,env,ProjectPacket { action: "",id: w.task_id.clone(),project_id: w.project_id.clone() },
                 "",false,w.harness.trim().is_empty())
             if ready.status!=200 { return ready }

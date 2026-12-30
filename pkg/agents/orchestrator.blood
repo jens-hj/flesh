@@ -3083,7 +3083,8 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
     if effective_text.starts_with("@") && !effective_text.starts_with("@ui[") {
         let (head, rest) = split_first_word(effective_text)
         if head.len() > 1u64 && !rest.is_empty() {
-            if find_agent_idx(o.subagents, head) is .Some(_) {
+            if find_agent_idx(o.subagents, head) is .Some(i) {
+                if shell_selected(o.subagents[i].harness) { rest = addressed_body(req.prompt,head,rest) }
                 let is_q = req.mode == "queue"
                 let res = orchestrator_message_agent(mut o, MessageAgentReq {
                     target: head
@@ -3093,11 +3094,14 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
                     mode: if is_q { "queue" } else { "steer" }
                     attachments: req.attachments.clone()
                     citations: req.citations.clone()
-                }, typed_by, ceiling)
+                }, typed_by, ceiling, true)
                 match res {
                     // The subagent stops through its own `cancel_gen`; the workspace turn keeps running
                     .Ok(_) => return SubmitOutcome { handled_sync: false, interrupt_active: false, wake_worker: true, job_id: o.next_queue_id }
-                    .Err(_) => {}
+                    .Err(reason) => {
+                        reject_provider(mut o,reason)
+                        return SubmitOutcome { handled_sync: true }
+                    }
                 }
             }
         }
@@ -3135,7 +3139,7 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
         project_id: project_id.clone()
         permission_ceiling: ceiling.clone()
         id: qid
-        prompt: effective_text.clone()
+        prompt: if def.driver=="shell" && !trimmed.is_empty() { req.prompt.clone() } else { effective_text.clone() }
         panel_answer: req.panel_answer && typed_by.is_empty() && def.driver!="shell"
         agent: def.id.clone()
         model: model.clone()
@@ -3201,6 +3205,7 @@ pub fn orchestrator_promote_queued(mut o: Orchestrator, id: u64) -> SubmitOutcom
     let promoted = o.message_queue[idx].clone()
     promoted.mode = "steer"
     let interrupt = o.is_running && promoted.project_id == o.active_job_project_id
+        && !shell_blocks(o,promoted.agent,promoted.shell_command && !promoted.private_delivery)
     promoted.prev_prompt = if interrupt { o.active_prompt.clone() } else { "" }
     let display = if promoted.private_delivery { "[Private reply]" } else { promoted.prompt.clone() }
     let next_q: Vec<QueuedMessage> = []
@@ -3358,7 +3363,7 @@ pub fn orchestrator_edit_queued(mut o: Orchestrator, req: QueueEditReq, who: str
         if old.id != req.id { continue }
         if who.is_empty() || old.typed_by != who { return .Err("Only the person who wrote this message can change it") }
         if old.shell_command && text.is_empty() { return .Err("Write a shell command") }
-        let prompt = text_or_default(text, req.citations)
+        let prompt = if old.shell_command { req.prompt.clone() } else { text_or_default(text, req.citations) }
         // The new text must pass the same check as a new message with this access
         if old.permission_ceiling != "full-access" && !restricted_prompt_allowed(o, PromptReq { prompt: prompt.clone(), agent: old.agent.clone(), model: old.model.clone() }) {
             return .Err("Full access required for this prompt")
