@@ -70,8 +70,8 @@ newer one, nor other code under the same version. The machine that sent it shows
 ## Protocol
 
     page  ->  frame   one message on load, checked by source and a random number, hands over a MessagePort
-    page  ->  frame   {start: {runtime, script, style}} | {theme, data: {inputs, live, theme}} | {fonts}
-    frame ->  page    {press: true} | {alive} | {drawn} | {error} | {stopped} | {leave} | {wheel} | {pan} | {menu}
+    page  ->  frame   {start: {runtime, script, style}} | {theme, data: {inputs, live, theme}} | {fonts} | {labelled: true}
+    frame ->  page    {press: true} | {alive} | {drawn} | {fields: true} | {error: true} | {stopped} | {leave} | {wheel} | {pan} | {menu}
     frame ->  worker  {data} | {event: {name, value}} | {ping}
     worker -> frame   {tree} | {error} | {pong}
 
@@ -80,6 +80,10 @@ nothing else. FLESH's code in the worker turns the HTML into a plain tree, so th
 The frame counts what is in the tree, and only then builds it. It cannot fetch, so the page also sends it the bytes of the
 fonts it uses itself. `leave`, `wheel`, `pan` and `menu` give keys, scrolling and the right-click menu back to the page; the
 page keeps the places they report inside the frame's own area.
+
+The first drawing that requests an input, textarea, select or editable region waits for the page to acknowledge
+`fields` with `labelled`. This check precedes filtering, so even a request for a blocked control can trigger the cue.
+A worker error may contain typed text. The frame displays its message as text and sends only `{error: true}` to the page.
 
 When a component changes, the daemon sends the event `components` and every open page asks for the library again, also while
 an agent's turn runs and whichever thread is on screen.
