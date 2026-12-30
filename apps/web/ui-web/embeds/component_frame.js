@@ -22,7 +22,7 @@ export const LIMITS = Object.freeze({
   drawMs: 100, slowMs: 400, slowTimes: 3, stuckMs: 1500, // at most ten drawings a second, and drawing takes a tenth of the time
   perSecond: 120, // messages from the worker
   pingMs: 500, missed: 6, // no answer to that many pings in a row ends it
-  holdMs: 2000, // how long a finger on an agent keeps the next drawing waiting
+  holdMs: 2000, // how long a press keeps the next drawing waiting
   value: 400, inline: 800, attribute: 2000, sheet: 40_000, selectors: 300, compounds: 4, tracks: 24, layers: 3, // see component_rules.js
 })
 
@@ -313,33 +313,72 @@ export function bridge(nonce, L, rulebook) {
   const near = (e, name) => { const el = e.target?.closest?.(`[${name}]`); return el && root.contains(el) && !el.disabled ? el : null }
   const field = el => /^(input|textarea)$/.test(el.localName)
   const event = (el, value) => worker?.postMessage({ event: { name: String(el.getAttribute('data-on')).slice(0, 80), value } })
-  // The agent that the user saw when the press began. Until it ends nothing is drawn, so that no other one slides under it
-  let held = null
-  function hold(e) {
-    if (!e.isTrusted || (held && e.type === 'mousedown')) return // it follows the pointer's own event
-    const on = e.button === 0 ? near(e, 'data-agent') : null
-    held = on ? { agent: on.getAttribute('data-agent'), until: performance.now() + L.holdMs } : null
+  // Choose the innermost action once, including a press that starts on neither.
+  // Expiry of the drawing pause never expires the check on release.
+  function action(e) {
+    const act = near(e, 'data-press'), on = near(e, 'data-agent'), local = near(e, 'data-on')
+    const agent = on && (!act || act === on || !on.contains(act))
+    return {
+      kind: agent ? 'agent' : act ? 'press' : 'none',
+      target: agent ? on.getAttribute('data-agent') : act,
+      name: local?.getAttribute('data-on'), value: local?.getAttribute('data-value'),
+    }
   }
-  // After a right-click WebKit leaves out the next `pointerdown`, so the mouse counts as well
-  for (const name of ['pointerdown', 'mousedown']) root.addEventListener(name, hold)
-  // The click comes right after the end, for a finger a little later
-  for (const name of ['pointerup', 'pointercancel', 'mouseup']) addEventListener(name, () => { const was = held; if (was) setTimeout(() => { if (held === was) held = null }, 400) })
-  /** What a click means: the inner one of an agent and the action of the part. Without a pointer (`detail` 0) it is a key. */
-  function pressed(e) {
-    const act = near(e, 'data-press'), on = near(e, 'data-agent'), was = held
-    held = null
-    if (!on || (act && act !== on && on.contains(act))) { if (act) say({ press: true }); return }
-    const agent = on.getAttribute('data-agent')
-    if (e.detail === 0 || was?.agent === agent) say({ agent })
+  const same = (a, b) => a?.kind === b.kind && a.target === b.target && a.name === b.name && a.value === b.value
+  let held = null, keyPress = null
+  function hold(e) {
+    if (!e.isTrusted || e.button !== 0 || e.isPrimary === false || (held && e.type === 'mousedown')) return
+    const start = action(e)
+    held = { ...start, until: start.kind === 'none' ? 0 : performance.now() + L.holdMs }
+  }
+  // After a right-click WebKit leaves out the next pointerdown.
+  for (const name of ['pointerdown', 'mousedown']) addEventListener(name, hold)
+  addEventListener('pointercancel', () => { held = null })
+  for (const name of ['pointerup', 'mouseup']) addEventListener(name, e => {
+    const was = held
+    if (!was || e.button !== 0) return
+    // Click can land on a common ancestor of the two ends of the gesture.
+    if (!same(was, action(e))) was.cancelled = true
+    setTimeout(() => { if (held === was) held = null }, 400)
+  })
+  function activate(e, start) {
+    const now = action(e)
+    if (!same(start, now) || start.cancelled) { e.preventDefault(); return }
+    const on = near(e, 'data-on')
+    if (on && !field(on)) event(on, String(on.getAttribute('data-value') ?? '').slice(0, L.value))
+    if (now.kind === 'press') say({ press: true })
+    if (now.kind === 'agent') say({ agent: now.target })
   }
   root.addEventListener('click', e => {
     if (!e.isTrusted) return
-    const on = near(e, 'data-on')
-    if (on && !field(on)) event(on, String(on.getAttribute('data-value') ?? '').slice(0, L.value))
-    pressed(e)
-    // Keys go back to the page, unless the user is filling something in
+    // Assistive clicks have no preceding pointer or key event.
+    const start = held ?? (e.detail === 0 ? keyPress?.start ?? action(e) : null)
+    held = null
+    activate(e, start)
     if (e.detail > 0 && !field(e.target)) say({ leave: true })
   })
+  // Native Enter clicks on keydown and Space clicks on keyup. Use the same
+  // release check for both, without synthesising clicks or trusting the worker.
+  root.addEventListener('keydown', e => {
+    if (!e.isTrusted || (e.key !== ' ' && e.key !== 'Enter')) return
+    if (e.target.localName === 'button') e.preventDefault()
+    else if (!['checkbox', 'radio'].includes(e.target.type)) return
+    if (!e.repeat) keyPress = { key: e.key, button: e.target, start: action(e) }
+  })
+  root.addEventListener('keyup', e => {
+    if (!e.isTrusted || keyPress?.key !== e.key) return
+    const was = keyPress
+    if (was.button.localName !== 'button') {
+      // Checkboxes and radios need their default click to change state.
+      setTimeout(() => { if (keyPress === was) keyPress = null }, 0)
+      return
+    }
+    e.preventDefault()
+    keyPress = null
+    if (e.target === was.button && !was.button.disabled) activate(e, was.start)
+  })
+  root.addEventListener('focusout', () => { keyPress = null })
+  addEventListener('blur', () => { keyPress = held = null })
   root.addEventListener('input', e => {
     const on = near(e, 'data-on')
     if (e.isTrusted && on && field(on)) event(on, on.type === 'checkbox' ? on.checked : String(on.value).slice(0, L.value))

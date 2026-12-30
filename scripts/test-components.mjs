@@ -41,6 +41,7 @@ const png = (w, h) => {
   return `data:image/png;base64,${Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', head), chunk('IDAT', deflateSync(Buffer.alloc((Math.ceil(w / 8) + 1) * h), { level: 9 })), chunk('IEND', Buffer.alloc(0))]).toString('base64')}`
 }
 const CODE = {
+  change: { script: show('${inputs.kind === "press" ? html`<button class="swap" style="width:160px;height:60px" data-press>press</button>` : html`<button class="swap" style="width:160px;height:60px" data-agent="${inputs.kind}">${inputs.kind}</button>`}') },
   good: { script: show('<h2 class="t">${inputs.title}</h2><p class="l">${live ? live.headline : "none"}</p><i class="m">${theme.mode}/${theme.style}</i><b class="s">${state.q ?? ""}</b><button class="go" data-press>Go</button><button class="on" data-on="pick" data-value="one">Pick</button>', 'flesh.on("pick", (v, c) => { c.state.q = v })') },
   // A list that puts another agent in the first place, and then a much shorter one, whenever its number changes
   agents: { script: show('<div class="n">${inputs.n}</div>${inputs.list.map(a => html`<button class="a" data-agent="${a}" style="display:block;height:30px">${a}<b class="in-${a}" data-press style="display:inline-block;width:36px">!</b></button>`)}<button class="bad" data-agent="../../x">x</button>') },
@@ -312,6 +313,59 @@ const button = async (half, x, y) => {
 const only = async (...a) => { for (const id of await js('[...slots.keys()]')) await js(`drop(${JSON.stringify(id)}) ?? 1`); await sleep(160); await js('(log.events.length=log.heard.length=0)'); return place(...a) }
 
 const tests = {
+  async 'a pointer cannot exchange an agent for a workspace action or the reverse'() {
+    const data = kind => ({ action: true, inputs: { kind } })
+    await only('a', 'change', data('paper'))
+    await until('paper', async () => await text('a', '.swap') === 'paper')
+    const events = () => js('log.events.filter(e => ["press","open_agent"].includes(e.type)).map(e => e.agent ?? e.type)')
+    for (const kind of ['press', 'paper']) {
+      await button('down', 60, 30)
+      await place('a', 'change', data(kind))
+      await until('redraw during hold', async () => await text('a', '.swap') === kind)
+      await button('up', 60, 30)
+    }
+    assert.deepEqual(await events(), [])
+    await press('a', '.swap')
+    assert.deepEqual(await events(), ['paper'])
+  },
+  async 'a workspace action cannot be replaced under a held button'() {
+    const data = actionKey => ({ action: true, actionKey, inputs: { kind: 'press' } })
+    await only('a', 'change', data('first'))
+    await until('button', () => text('a', '.swap'))
+    await button('down', 60, 30)
+    await place('a', 'change', data('second'))
+    await until('updated button', () => text('a', '.swap'))
+    await button('up', 60, 30)
+    assert.deepEqual(await js('log.events.filter(e => e.type === "press")'), [])
+    await press('a', '.swap')
+    assert.equal(await js('log.events.filter(e => e.type === "press").length'), 1)
+  },
+  ...(!gecko && !webkit && {
+    async 'Space and Enter keep their original action until release'() {
+      const results = []
+      for (const [key, code, virtual] of [[' ', 'Space', 32], ['Enter', 'Enter', 13]]) {
+        const keyEvent = type => call('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode: virtual, text: type === 'keyDown' ? (key === 'Enter' ? '\r' : key) : '' })
+        await only('a', 'change', { inputs: { kind: 'paper' } })
+        await until('paper', async () => await text('a', '.swap') === 'paper')
+        for (let i = 0; i < 5 && !await inside('a', 'document.hasFocus() && document.activeElement.matches(".swap")'); i++) {
+          for (const type of ['rawKeyDown', 'keyUp']) await call('Input.dispatchKeyEvent', { type, key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 })
+          await sleep(100)
+        }
+        assert.equal(await inside('a', 'document.hasFocus() && document.activeElement.matches(".swap")'), true)
+        await keyEvent('keyDown')
+        await place('a', 'change', { inputs: { kind: 'paper-2' } })
+        await until('replacement', async () => await text('a', '.swap') === 'paper-2')
+        await keyEvent('keyUp')
+        await sleep(500)
+        results.push(await js('log.events.filter(e => e.type === "open_agent").map(e => e.agent)'))
+        await keyEvent('keyDown')
+        await keyEvent('keyUp')
+        await sleep(250)
+        results.push(await js('log.events.filter(e => e.type === "open_agent").map(e => e.agent)'))
+      }
+      assert.deepEqual(results, [[], ['paper-2'], [], ['paper-2']])
+    },
+  }),
   async 'a component draws its inputs, live data and theme, and follows changes'() {
     await only('a', 'good', { inputs: { title: '<b>One</b>' }, live: { headline: '7' }, action: true })
     await place('b', 'good', { inputs: { title: 'Two' } }, [320, 0, 300, 200])
@@ -399,7 +453,9 @@ const tests = {
     assert.equal(await opened(), 'type-setter')
     // The inner mark is the part's own action, and none was placed here
     await sleep(400)
+    await inside('a', '(addEventListener("mousedown", e => window.hitInner = e.target.matches(".in-type-setter"), { once: true }),1)')
     await press('a', '.in-type-setter')
+    assert.equal(await inside('a', 'window.hitInner'), true, 'the driver missed the nested action')
     assert.equal(await opened(), 'type-setter')
     // New data between down and up: the drawing waits for the press, and comes right after it
     await sleep(400)
@@ -431,6 +487,12 @@ const tests = {
     await until('the drawing after a long press', async () => (await text('a', '.n')) === '21')
     await button('up', ...spot)
     assert.equal(await opened(), '', 'a long press opened another agent')
+    await button('down', ...spot)
+    await place('a', 'agents', { inputs: { n: 22, list: ['type-setter', 'paper'] } })
+    await until('an update beside a held row', async () => (await text('a', '.n')) === '22')
+    await button('up', ...spot)
+    assert.equal(await opened(), 'type-setter', 'an unrelated update cancelled a press')
+    await js('(log.events.length=0)')
     await js('edit(true) ?? 1')
     await sleep(500)
     await press('a', '.a')
@@ -453,9 +515,7 @@ const tests = {
   async 'a style sheet loads nothing and cannot leave its tag'() {
     await only('a', 'css')
     assert.match(await until('the end', () => js('note("a")')), /has a \\ or a </)
-    await inside('a', '(addEventListener("mousedown", e => window.hitInner = e.target.matches(".in-type-setter"), { once: true }),1)')
     await place('a', 'css2')
-    assert.equal(await inside('a', 'window.hitInner'), true, 'the driver missed the nested action')
     await until('drawing', async () => (await text('a', '.t')) === 'css')
     await sleep(1200)
     assert.doesNotMatch(await inside('a', 'document.getElementById("style").textContent'), /url|image|import|font-face|--/)

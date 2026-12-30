@@ -289,7 +289,9 @@ export function mount(root, ctx) {
       d = next
       const paused = d.props?.paused === true, turned = paused !== seen && paused !== resting // somewhere else
       seen = paused
-      if (turned || d.props?.hash !== was.props?.hash || d.props?.project !== was.props?.project) load()
+      // A different workspace action or thread must not inherit an in-flight press.
+      if (turned || d.props?.hash !== was.props?.hash || d.props?.project !== was.props?.project ||
+          d.thread_id !== was.thread_id || d.props?.actionKey !== was.props?.actionKey || d.props?.action !== was.props?.action) load()
       else send()
     },
     setVisible(on) { visible = on },

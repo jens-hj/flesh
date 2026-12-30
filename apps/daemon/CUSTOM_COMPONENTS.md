@@ -84,20 +84,22 @@ page keeps the places they report inside the frame's own area.
 When a component changes, the daemon sends the event `components` and every open page asks for the library again, also while
 an agent's turn runs and whichever thread is on screen.
 
-A press is a trusted click on an element with `data-press`, which only the frame's own code can see. The message carries no
+A press comes from trusted pointer, keyboard or assistive input on an element with `data-press`. The message carries no
 action and no values: the page looks up the action that the workspace placed on that component, as it does for a `Button`.
 
 A press on an element with `data-agent` asks the page to show one agent. This is the only wish that names something, so it is
 kept small:
 
-- It takes the same trusted click, and the frame's own code reads the handle. The worker has no message for it.
+- It takes the same trusted input, and the frame's own code reads the handle. The worker has no message for it.
 - The page takes a plain handle and nothing beside it, from a visible component, at most once in 0.4 s (`openAllowed`).
 - FLESH looks the handle up among the agents of the project on screen, those on other machines included, and does what a press in
   the sidebar does (`component_opens`): it shows a page. Nothing is sent, started or changed, and the way back is the usual one.
   Not in Edit Mode or in a preview.
 - The component gets no answer, so it cannot find out which agents exist. If there is none, the user stays where they are.
-- The frame keeps the handle that was there when the press began, and draws nothing new until it ends, two seconds at most.
-  So new data never puts another agent under the finger.
+- The frame records the innermost action and target on pointer down or key down. It compares both on release.
+  The pointer can pause drawing for two seconds. The check still applies when drawing resumes.
+- When the resolved workspace action changes, the host discards the old frame. Its action fingerprint stays in the host
+  and never goes to the worker or frame. Updating ordinary live data leaves the frame in place.
 
 ## Threats
 
