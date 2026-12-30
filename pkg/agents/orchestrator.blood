@@ -222,12 +222,17 @@ pub struct HealthResp {
 pub struct Orchestrator {
     pub settings_blocked: bool = false
     pub settings_bad_files: Vec<str> = []
+    // Rebuilt from paired, directional links before workers start. Never restored from a chat.
+    pub task_origins: Vec<str> = []
+    pub task_targets: Vec<str> = []
     pub focused_window: str = ""
     pub build_queue: Vec<BuildRequest> = []
     pub daemon_url: str = ""
     pub next_run_seq: u64 = 1
     pub pending_mcp: Vec<(str,McpUpdate)> = []
     pub run_grants: Vec<RunGrant> = []
+    /// Only the current inbound command description, keyed by agent. Never persisted.
+    pub task_descriptions: Map<str, StepNote> = Map.new()
     pub projects: Vec<flesh.project.Profile>
     pub active_idx: u64 = 0
     pub active_agent: AgentKind = AgentKind.Claude
@@ -238,6 +243,8 @@ pub struct Orchestrator {
     pub project_workspaces: Vec<ProjectWorkspaceState> = []
     pub active_job_project_id: str = ""
     /// The run that `live_activities` belongs to. `active_run_id` also moves when a run is told to stop.
+    pub active_from_id: str = ""
+    pub origin_cancelled: bool = false
     pub turn_id: u64 = 0
     /// Only on a page: see `WorkspaceSnapshot.waits_for`
     pub waits_for: str = ""
@@ -2986,6 +2993,7 @@ fn xml_escape(s: str) -> str {
 
 /// Extra threads save their own log in the database. Private answers stay out of both logs.
 fn route_followup(mut o: Orchestrator, thread: str, move job: QueuedMessage) needs { std.sys.Fs } {
+    if sender_ceiling(o,job.from_id,job.permission_ceiling).is_none() { return }
     if thread.is_empty() || thread.starts_with("main/") {
         if shell_blocks(o,job.agent) { keep_shell_note(mut o,job) }
         else { o.message_queue.push(move job) }
@@ -2993,11 +3001,12 @@ fn route_followup(mut o: Orchestrator, thread: str, move job: QueuedMessage) nee
     else { o.thread_followups.push((thread.clone(),move job)) }
 }
 
-priv fn enqueue_followup(mut o: Orchestrator, project_id: str, provider_id: str, ceiling: str, body: str, private_delivery: bool = false, thread: str = "") needs { std.sys.Fs } {
+priv fn enqueue_followup(mut o: Orchestrator, project_id: str, provider_id: str, ceiling: str, body: str, private_delivery: bool = false, thread: str = "", from_id: str = "") needs { std.sys.Fs } {
     let pid = if project_id.is_empty() { orchestrator_active_profile(o).id } else { project_id.clone() }
     let provider = if provider_id.is_empty() { orchestrator_active_provider_id(o) } else { provider_id.clone() }
     let blocked = shell_blocks(o,provider)
     route_followup(mut o,thread,QueuedMessage {
+        from_id: from_id.clone()
         id: o.next_queue_id
         project_id: pid
         private_delivery
@@ -3369,7 +3378,8 @@ pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: 
     for pi in 0..picked.len() {
         if picked[pi].typed_by != typed_by { typed_by = "" }
         if picked[pi].shell_command || picked[pi].private_delivery || picked[pi].project_id != base.project_id { return .None }
-        ceiling = clamp_permission_mode(ceiling, picked[pi].permission_ceiling)
+        let limit = sender_ceiling(o,picked[pi].from_id,picked[pi].permission_ceiling) ?? return .None
+        ceiling = clamp_permission_mode(ceiling,limit)
         let m = picked[pi].clone()
         if m.from_handle != base.from_handle {
             same_author = false
@@ -3380,7 +3390,12 @@ pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: 
     let merged_id = o.next_queue_id
     o.next_queue_id += 1u64
     if !provider_allowed_under_ceiling(provider_or_placeholder(o, base.agent), ceiling) { return .None }
+    // An explicit merge with the owner's words belongs to the owner. Never
+    // collapse two independent agent grants into the first one's identity.
+    let owner = picked.any { m => m.typed_by=="owner" }
+    if !owner && (picked.any { m => m.from_id!=base.from_id }) { return .None }
     let merged = QueuedMessage {
+        from_id: if owner { "" } else { base.from_id.clone() }
         project_id: base.project_id.clone()
         permission_ceiling: ceiling
         id: merged_id
@@ -3516,6 +3531,11 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
             reject_provider(mut o, "Dropped message #${head.id}: project no longer exists")
             continue
         }
+        let .Some(limit) = sender_ceiling(o,head.from_id,head.permission_ceiling) else {
+            cancelled_work(mut o,"Cancelled message #${head.id} because its sender lost access.")
+            continue
+        }
+        head.permission_ceiling = limit
         if shell_blocks(o,head.agent,head.shell_command && !head.private_delivery) {
             keep_shell_note(mut o,head)
             continue
@@ -3629,6 +3649,8 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     o.active_run_id += 1u64
     let run_id = o.active_run_id
     o.turn_id = run_id
+    o.active_from_id = job.from_id.clone()
+    o.origin_cancelled = false
     o.active_job_project_id = prof.id.clone()
     o.active_prompt = if job.private_delivery { "[Private reply]" } else { job.prompt.clone() }
     o.live_activities = []
@@ -3711,6 +3733,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
         kind
         project_id: prof.id.clone()
         agent_id: "workspace"
+        background: job.typed_by!="owner"
         cwd: run_cwd
         prompt: eff_prompt
         warm_prompt: if def.driver=="acp" && !is_raw_slash { .Some(before_history) } else { .None }
@@ -3737,6 +3760,8 @@ pub fn orchestrator_finish_job(mut o: Orchestrator, job: QueuedMessage, res: Age
         else if !o.active_job_project_id.is_empty() { o.active_job_project_id.clone() }
         else { orchestrator_active_profile(o).id }
     o.active_job_project_id = ""
+    o.active_from_id = ""
+    o.origin_cancelled = false
     o.active_prompt = ""
     o.finishing = false
     let .Some(idx) = project_index(o, target_pid) else {
@@ -3875,6 +3900,17 @@ pub fn redact_agent(mut node: AgentNode) {
     if agent_state([], node) == "queued" { node.status = "queued" }
     node.inbox = []
     node.message_queue = []
+    if !node.remote_id.is_empty() || !node.remote_origin.is_empty() {
+        node.active_phase = ""
+        node.news_note = ""
+        node.news_host = ""
+        node.news_lines = 0
+        node.news_seq = 0
+        node.started_unix = 0
+        node.news_unix = 0
+        node.is_thinking = false
+        node.finishing = false
+    }
     node.logs = []
     node.active_prompt = ""
     node.pending_prompt = ""

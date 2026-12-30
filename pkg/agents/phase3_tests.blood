@@ -241,7 +241,7 @@ test "MCP project overrides, provider filters, private files and injection" {
         let servers = effective_mcp_servers(home,"a","codex",env)
         assert servers.len()==2 && servers[0].headers[0].value=="Bearer private-token"
         assert servers[1].env[0].value=="secret-value" && servers[1].env[1].value=="west"
-        let req = AgentRequest { kind: .Codex, cwd: home.clone(), prompt: "go", mcp_servers: servers.clone(), daemon_url: "http://localhost", run_token: "unit-run-private" }
+        let req = AgentRequest { kind: .Codex, cwd: home.clone(), prompt: "go", mcp_servers: servers.clone(), daemon_url: "http://localhost", run_token: "placeholder" }
         let args = std.text.join(build_command(req).args," ")
         assert !args.contains("secret-value") && !args.contains("private-token") && args.contains("env_http_headers") && args.contains("env_vars")
         let .Some(child_env) = acp_child_env([],run_environment(req)) else { assert false }
@@ -257,7 +257,14 @@ test "MCP project overrides, provider filters, private files and injection" {
         assert flesh.a2ui.json_encode_val(acp_session_params(turn,"")).contains("docs")
         req.kind = .Antigravity
         req.mcp_config = "/tmp/config"
-        assert build_command(req).args[1].contains("--settings") && mcp_config_body(req).contains("serverUrl")
+        assert uses_acp(req) && !std.json.encode(build_command(req).args).contains("--settings")
+        assert !std.json.encode(build_windows_command(req).args).contains("--settings")
+        agy_acp_command(mut req)
+        assert req.acp_command=="agy" && req.acp_args==["acp","--stdio"]
+        let agy = acp_turn_new(req)
+        let wire = acp_talk(mut agy,[r#"{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true}}}}"#])
+        assert wire.contains("session/new") && wire.contains("Bearer placeholder")
+        assert wire.contains("docs") && wire.contains("tools") && wire.contains("Bearer private-token")
         assert mcp_save(home,McpUpdate { id: "docs", project_id: "a", action: "toggle", enabled: false })
         assert effective_mcp_servers(home,"a","claude",env).len()==1 && effective_mcp_servers(home,"b","claude",env).len()==1
         assert mcp_save(home,McpUpdate { id: "docs", action: "delete" })
@@ -429,5 +436,274 @@ test "MCP env templates protect mixed literals and plain settings remain public"
         assert servers.len()==1 && servers[0].sensitive_keys==["HEADER"] && servers[0].env[2].value=="prefix-value"
         assert mcp_save(home,McpUpdate { id: "local",action: "delete" })
         assert std.sys.Fs.read_text("$home/.config/flesh/mcp-secrets.json")?.trim()=="[]"
+    }
+}
+
+test "agy negotiates session permissions before the prompt and fails closed on older servers" {
+    let req = AgentRequest { kind: .Antigravity, cwd: "/w", prompt: "go", model: "gemini-4-neon" }
+    assert !uses_acp(req)
+    req.daemon_url = "http://localhost"
+    req.run_token = "unit-run-private"
+    assert uses_acp(req)
+    let old = acp_turn_new(req)
+    let sent = acp_talk(mut old,[r#"{"id":1,"result":{"protocolVersion":1}}"#])
+    assert old.step==.Failed && !sent.contains("session/new") && !sent.contains(req.run_token)
+    for (mode,want) in [("plan","plan"),("supervised","default"),("accept-edits","accept-edits"),("auto","auto"),("full-access","auto")] {
+        req.permission_mode = mode.clone()
+        agy_acp_command(mut req)
+        assert req.acp_args.contains("--dangerously-skip-permissions")==(mode=="full-access")
+        let t = acp_turn_new(req)
+        let model = acp_talk(mut t,[
+            r#"{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true}}}}"#
+            r#"{"id":2,"result":{"sessionId":"s","modes":{"currentModeId":"other","availableModes":[{"id":"plan"},{"id":"auto"},{"id":"default"},{"id":"accept-edits"}]},"configOptions":[{"id":"thought_level","options":[{"value":"high"}]}]}}"#
+        ])
+        assert model.contains("gemini-4-neon") && !model.contains("session/prompt")
+        let change = acp_talk(mut t,[r#"{"id":3,"result":{}}"#])
+        assert change.contains("session/set_mode") && change.contains(std.json.encode(want))
+        let failed = t.clone()
+        assert acp_talk(mut failed,[r#"{"id":4,"error":{"message":"denied"}}"#]).is_empty() && failed.step==.Failed
+        assert acp_talk(mut t,[r#"{"id":4,"result":{}}"#]).contains("thought_level")
+        assert acp_talk(mut t,[r#"{"id":5,"result":{}}"#]).contains("session/prompt")
+        assert acp_auto_approve(t)==(mode=="full-access")
+    }
+}
+
+// agy 1.6.5 returns a complete selector list in the reply, with no notification.
+fn fake_agy_switch(model: str,effort: str) -> (AcpTurn,str) {
+    let req = AgentRequest { kind: .Antigravity,cwd: "/w",prompt: "go",model: model.clone(),effort_level: effort.clone() }
+    agy_acp_command(mut req)
+    let t = acp_turn_new(req)
+    let sent = acp_talk(mut t,[
+        r#"{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true}}}}"#
+        r#"{"id":2,"result":{"sessionId":"s","modes":{"currentModeId":"plan","availableModes":[{"id":"plan"}]},"configOptions":[{"id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon"},{"value":"gemini-helium"},{"value":"gemini-4-carbon"},{"value":"claude-opus-5-5"},{"value":"gemini-pro-orchestrator-neon"}]},{"id":"thought_level","currentValue":"high","options":[{"value":"low"},{"value":"medium"},{"value":"high"},{"value":"xhigh"}]}]}}"#
+    ])
+    (move t,sent)
+}
+
+test "agy uses the advertised helium id for saved selections" {
+    let (_,sent) = fake_agy_switch("gemini-4-helium","high")
+    assert sent.contains(r#""value":"gemini-helium""#)
+    assert strip_effort_id("gemini-helium")=="gemini-helium"
+}
+
+test "agy uses the new model thinking choices without notifications" {
+    for model in ["gemini-4-carbon","claude-opus-5-5"] {
+        let (t,_) = fake_agy_switch(model,"xhigh")
+        let out = acp_talk(mut t,[r#"{"id":3,"result":{"configOptions":[{"id":"thought_level","currentValue":"medium","options":[{"value":"low"},{"value":"medium"},{"value":"high"}]}]}}"#])
+        assert out.contains("session/prompt") && !out.contains("xhigh")
+    }
+    let (orch,_) = fake_agy_switch("gemini-pro-orchestrator-neon","low")
+    assert acp_talk(mut orch,[r#"{"id":3,"result":{"configOptions":[{"id":"model","currentValue":"gemini-pro-orchestrator-neon"}]}}"#]).contains("session/prompt")
+    let (opus,_) = fake_agy_switch("claude-opus-5-5","high")
+    assert acp_talk(mut opus,[r#"{"id":3,"result":{"configOptions":[{"id":"thought_level","currentValue":"medium","options":[{"value":"low"},{"value":"medium"},{"value":"high"}]}]}}"#]).contains(r#""value":"high""#)
+    assert acp_talk(mut opus,[r#"{"id":4,"result":{"configOptions":[]}}"#]).contains("session/prompt")
+    assert opus.meta.options.is_empty()
+}
+
+test "remote turns fail closed without a current grant even below a restored root" {
+    provide { std.sys.MemFs,AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/project"],"")
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "root" }) else { assert false }
+        let .Ok(b) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "child",parent_id: a.id.clone() }) else { assert false }
+        let _ = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "leaf",parent_id: b.id.clone() })
+        o.subagents[0].remote_origin = "other"
+        let _ = orchestrator_archive_agent(mut o,a.id)
+        assert orchestrator_begin_next_subagent_job(mut o,"").is_none()
+        assert o.subagents[1].message_queue.is_empty() && o.subagents[2].message_queue.is_empty()
+    }
+}
+
+@timeout(ms: 15000)
+test "an unanswered background ACP approval is refused and explained" {
+    provide { std.sys.Host,SessionCache.Off } {
+        let dir = std.r#test.TempDir.with_prefix("acp-approval")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = dir.join("agent.py")?
+        let log = dir.join("log")?
+        std.sys.write_text(script,FAKE_ACP)?
+        let req = AgentRequest { kind: .Claude,provider_id: "fake",agent_id: "ag-42",cwd: dir.path(),prompt: "go",
+            acp_command: test_python(),acp_args: [script,log.clone()],timeout_ms: 600 }
+        let start = std.sys.Clock.now()
+        let r = run_acp(req,std.sys.Env.vars(),false,{ _ => () },{ => std.sys.Clock.now()-start>3000000000 },{ => false },
+            { _parser,_text,_final => () },{ _ => ("waiting","") },{ _ => "" },{ _ => () })
+        assert !r.ok && r.summary.contains("Permission denied") && std.sys.Fs.read_text(log)?.contains(r#""optionId":"no""#)
+    }
+}
+
+test "ACP leaves chat open and refuses an unreachable remote terminal immediately" {
+    provide { std.sys.Host } {
+        let req = AgentRequest { kind: .Antigravity,cwd: "/tmp",prompt: "go",agent_id: "workspace",timeout_ms: 0 }
+        assert approval_budget(req).is_none()
+        req.background = true
+        assert approval_budget(req)==.Some(120000000000)
+        req.remote_child = true
+        assert approval_budget(req)==.Some(0)
+        if std.os.windows() { return }
+        let t = acp_prompting("accept-edits")
+        t.remote_child = true
+        t.cwd = "/tmp"
+        let terms = Vec.new_linear<AcpTerminal>()
+        defer { for term in move terms { close_terminal(move term) } }
+        assert test_client(mut t,mut terms,"terminal/create",r#""command":"sleep","args":["1"]"#,"").is_empty()
+        assert t.pending_ops.len()==1 && t.pending_ops[0].prompt_id.is_empty()
+        refuse_unanswered(mut t,"Permission denied",{ _ => assert false })
+        assert acp_talk(mut t,[]).contains("-32001") && terms.is_empty_linear()
+    }
+}
+
+test "losing one incoming grant stops only that tree and removes pending approvals" {
+    provide { std.sys.MemFs,AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/project"],"")
+        o.task_origins = ["north","south"]
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "root" }) else { assert false }
+        o.subagents[0].remote_origin = "north"
+        let .Ok(b) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "child",parent_id: a.id.clone() }) else { assert false }
+        let _ = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "leaf",parent_id: b.id.clone() })
+        let _ = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "other" })
+        o.subagents[3].remote_origin = "south"
+        let _ = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "local" })
+        let .Some((_,root,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        let .Some((_,child,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        assert !root.remote_child && child.remote_child
+        let _ = orchestrator_message_agent(mut o,MessageAgentReq { target: a.id.clone(),message: "later",mode: "queue" })
+        o.user_prompts.push(UserPromptItem { id: "q",agent_id: a.id.clone(),title: "Wait",kind: "approval" })
+        o.task_origins = ["south"]
+        let _ = stop_unlinked_agents(mut o)
+        for i in 0..3u64 {
+            assert o.subagents[i].cancel_gen==1 && o.subagents[i].status=="failed"
+            assert o.subagents[i].message_queue.is_empty() && o.subagents[i].pending_prompt.is_empty()
+        }
+        assert o.user_prompts.is_empty()
+        for i in 3u64..5u64 { assert o.subagents[i].cancel_gen==0 && o.subagents[i].message_queue.len()==1 }
+        let .Some((_,next,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        assert next.agent_id==o.subagents[3].id
+    }
+}
+
+test "scheduled workspace turns have a permission deadline and owner chat does not" {
+    provide { std.sys.MemFs,AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/project"],"")
+        o.schedules.push(ScheduledTask { id: "s",title: "check",prompt: "go",next_run_unix: 5 })
+        assert orchestrator_tick_schedules(mut o,5)==1
+        let .Some(scheduled) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert approval_budget(scheduled.req).is_some()
+        let chat = orchestrator_new_with_home(["/project"],"")
+        let _ = orchestrator_submit_capped(mut chat,asked("hello","steer"),"full-access","owner")
+        let .Some(turn) = orchestrator_begin_next_job(mut chat) else { assert false }
+        assert approval_budget(turn.req).is_none()
+    }
+}
+
+test "remote schedules and waiting messages belong to the originating tree" {
+    provide { std.sys.MemFs,AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/project"],"")
+        o.task_origins = ["north","south"]
+        o.settings.runtime_mode = "full-access"
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "root" }) else { assert false }
+        o.subagents[0].remote_origin = "north"
+        let .Ok(b) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "child",parent_id: a.id.clone() }) else { assert false }
+        let .Ok(c) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "leaf",parent_id: b.id.clone() }) else { assert false }
+        let .Ok(d) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "other" }) else { assert false }
+        o.subagents[3].remote_origin = "south"
+        let .Ok(local) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "local" }) else { assert false }
+        for id in ["",local.id.clone(),d.id.clone(),c.id.clone()] {
+            let caller = RunScope { agent_id: id.clone(),run_id: 1,effective_permission_mode: "full-access" }
+            let _ = orchestrator_create_schedule(mut o,CreateScheduleReq { prompt: "visit $id",interval_seconds: 10 },1,caller)
+            for target in ["workspace",local.id.clone()] {
+                assert orchestrator_message_agent(mut o,MessageAgentReq { target: target.clone(),from_id: id.clone(),mode: "queue",message: "work $id" }).is_ok()
+            }
+        }
+        let restored = o.clone()
+        restored.schedules = std.json.decode<Vec<ScheduledTask>>(std.json.encode(o.schedules))?
+        restored.message_queue = std.json.decode<Vec<QueuedMessage>>(std.json.encode(o.message_queue))?
+        restored.subagents = std.json.decode<Vec<AgentNode>>(std.json.encode(o.subagents))?
+        restored.task_origins = ["south"]
+        assert orchestrator_tick_schedules(mut restored,11)==3
+        assert restored.schedules[3].status=="cancelled"
+        o.task_origins = ["south"]
+        let _ = stop_unlinked_agents(mut o)
+        assert o.schedules[3].status=="cancelled" && o.message_queue.len()==3 && o.subagents[4].message_queue.len()==4
+        for i in 0u64..3u64 { assert o.schedules[i].status=="active" }
+        assert !o.subagents[4].pending_prompt.contains(c.id)
+        assert orchestrator_snapshot(o).a2ui_jsonl.contains("Cancelled work requested by the stopped agents")
+    }
+}
+
+test "a schedule cannot lend its author more access at dispatch" {
+    provide { std.sys.MemFs,AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/project"],"")
+        o.settings.runtime_mode = "full-access"
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "root" }) else { assert false }
+        let caller = RunScope { agent_id: a.id.clone(),run_id: 1,effective_permission_mode: "full-access" }
+        let _ = orchestrator_create_schedule(mut o,CreateScheduleReq { prompt: "work",delay_seconds: 10 },1,caller)
+        o.subagents[0].permission_mode = "accept-edits"
+        assert orchestrator_tick_schedules(mut o,11)==1
+        assert o.message_queue[0].permission_ceiling=="accept-edits"
+        o.subagents[0].permission_mode = "plan"
+        let .Some(job) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert job.req.permission_mode=="plan"
+    }
+}
+
+test "only a main turn owned by the stopped agent is interrupted" {
+    provide { std.sys.MemFs,AgentRunner.Stub } {
+        for kind in ["owner","joined","remote","stale"] {
+            let o = orchestrator_new_with_home(["/project"],"")
+            o.task_origins = ["north"]
+            let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "root" }) else { assert false }
+            o.subagents[0].remote_origin = "north"
+            if kind!="owner" {
+                assert orchestrator_message_agent(mut o,MessageAgentReq { target: "workspace",from_id: a.id.clone(),mode: "queue",message: "remote" }).is_ok()
+            }
+            if kind=="owner" || kind=="joined" {
+                let _ = orchestrator_submit_capped(mut o,asked("my own","queue"),"full-access","owner")
+            }
+            if kind=="joined" {
+                let ids: Vec<u64> = [o.message_queue[0].id,o.message_queue[1].id]
+                assert orchestrator_merge_queued(mut o,ids," ").is_some()
+            }
+            if kind=="stale" {
+                o.task_origins = []
+                assert orchestrator_begin_next_job(mut o).is_none()
+                continue
+            }
+            assert orchestrator_begin_next_job(mut o).is_some()
+            o.task_origins = []
+            let _ = stop_unlinked_agents(mut o)
+            assert o.origin_cancelled==(kind=="remote")
+        }
+    }
+}
+
+test "saved remote counts are bounded before summing" {
+    let huge = 9223372036854775807u64
+    let a = AgentNode { id: "ag-1",handle: "a",title: "A",project_id: "p",project_path: "/p",remote_id: "task",below: WorkBelow { working: huge,queued: huge,asking: huge,unknown: .Some(huge) } }
+    restore_proxy_mode(mut a)
+    assert a.below==WorkBelow { working: 10000,queued: 10000,asking: 10000,unknown: .Some(10000) }
+    assert work_goes_on(a.below)
+}
+
+test "agent queue rechecks a scheduled sender before running a restored message" {
+    provide { std.sys.MemFs,AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/project"],"")
+        o.settings.runtime_mode = "full-access"
+        o.task_origins = ["north"]
+        let .Ok(local) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "local",permission_mode: "full-access" }) else { assert false }
+        let .Ok(remote) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "remote",permission_mode: "full-access" }) else { assert false }
+        o.subagents[0].message_queue = []
+        o.subagents[0].pending_prompt = ""
+        o.subagents[1].remote_origin = "north"
+        let caller = RunScope { agent_id: remote.id.clone(),run_id: 1,effective_permission_mode: "full-access" }
+        let _ = orchestrator_create_schedule(mut o,CreateScheduleReq { prompt: "visit",target_agent: local.id.clone(),interval_seconds: 10 },1,caller)
+        assert orchestrator_tick_schedules(mut o,11)==1
+        let lower = o.clone()
+        lower.subagents[1].permission_mode = "plan"
+        assert orchestrator_tick_schedules(mut lower,21)==0
+        assert lower.schedules[0].status=="cancelled"
+        assert orchestrator_message_agent(mut o,MessageAgentReq { target: local.id.clone(),message: "keep me",mode: "queue" },"owner").is_ok()
+        o.subagents = std.json.decode<Vec<AgentNode>>(std.json.encode(o.subagents))?
+        o.task_origins = []
+        let .Some((id,req,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        assert id==local.id && req.prompt.contains("keep me") && !req.prompt.contains("visit")
     }
 }

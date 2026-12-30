@@ -76,7 +76,7 @@ fn save_agents(s: flesh.agents.WorkspaceSnapshot, now: i64) needs { sql.Db } fai
         t.status = status
         t.harness = a.harness.clone()
         t.model = a.model.clone()
-        t.permission_ceiling = a.permission_mode.clone()
+        t.permission_ceiling = flesh.agents.target_ceiling(a)
         t.worktree_path = a.worktree_path.clone()
         t.worktree_pending = a.worktree_pending
         t.isolation = a.isolation.clone()
@@ -148,6 +148,12 @@ fn sync_state(c: DbCommand, state: std.sync.Shared<std.sync.Mutex<flesh.agents.O
     if !c.event.is_empty() { out.changed = move changed }
     for pair in followups {
         let (target,m) = pair.clone()
+        let bound = std.sync.Shared.with_mutex(state,{ o => flesh.agents.sender_ceiling(o,m.from_id,m.permission_ceiling) })
+        let .Some(limit) = bound else {
+            out.delivered += 1
+            continue
+        }
+        m.permission_ceiling = limit
         if std.sync.Shared.with_mutex(state,{ o => flesh.agents.shell_blocks(o,m.agent) }) {
             save_shell_note(target,m,now)?
             out.delivered += 1
@@ -253,7 +259,12 @@ fn restore_state(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator
                 if agent.kind!="agent" { continue }
                 let .Some(raw) = agent.agent_json else { continue }
                 let n = std.json.decode<flesh.agents.AgentNode>(raw) ?? fail sql.Error.Decode
+                flesh.agents.restore_proxy_mode(mut n)
                 n.worker_busy = false
+                if flesh.agents.follows_task(n) {
+                    n.news_seq = sql"SELECT seq FROM remote_tasks WHERE id=${n.remote_id} AND agent=${n.id} AND direction='out'".scalar_opt<i64>()? ?? 0
+                }
+                flesh.agents.reset_progress(mut n)
                 if n.environment_id.is_empty() && n.status=="running" { n.status = "failed"
                     n.active_prompt = "" }
                 n.message_queue = n.message_queue.filter { m => !m.private_delivery }

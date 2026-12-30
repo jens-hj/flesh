@@ -240,6 +240,7 @@ fn send_signed_mesh_request(
     path: str,
     body_s: str,
     command: str = "",
+    budget_ms: u64 = 0,
 ) -> Option<http.ClientResponse> needs { flesh.mesh.Crypto, http.Client } {
     if !flesh.mesh.valid_endpoint(sp.peer.endpoint) { return .None }
     let ts = flesh.mesh.Crypto.now_unix_sec()
@@ -247,7 +248,7 @@ fn send_signed_mesh_request(
     if !flesh.mesh.valid_hex(sig, 64u64) { return .None }
     let url = "${sp.peer.endpoint}$path"
     // Settings and component changes wait for every peer in turn, so a peer that just timed out gets a short retry only
-    let total_ms = if sp.peer.status == "offline" && (path.starts_with("/api/mesh/settings/") || path=="/api/mesh/components/sync") {
+    let total_ms = if budget_ms!=0 { budget_ms } else if sp.peer.status == "offline" && (path.starts_with("/api/mesh/settings/") || path=="/api/mesh/components/sync") {
         2_000u64
     } else if path == "/api/providers/probe" {
         // The peer may wait 15 s for a slow agent
@@ -831,7 +832,7 @@ pub fn run_one_subagent_job(
     let job = flesh.agents.QueuedMessage { id: 0, prompt, citations, attachments: sub_req.attachments.clone(), agent: sub_req.provider_id.clone(), model: sub_req.model.clone(), permission_ceiling: sub_req.permission_mode.clone() }
     let start = Store.call(DbCommand { op: "start", thread: sub_id.clone(), event: "thread_update", job: .Some(job) })
     sub_req.run_id = start.run
-    let sub_res = if start.status==200 && start_run(state, mut sub_req) {
+    let sub_res = if start.status==200 && start_run(state, mut sub_req,.Some(sub_gen)) {
         flesh.agents.AgentRunner.run_subagent_streaming(sub_req, sub_gen, state, sub_id.clone())
     } else { run_auth_failure() }
     let cached = flesh.agents.AgentRunner.session_cached(sub_req.run_token)
@@ -1075,7 +1076,7 @@ fn serve_live(port: u16,listener: std.os.Fd,home_dir: str,mesh_dir: str,project_
         let local_agents_list = orch.available_agents.clone()
         std.sync.Shared.with_mutex(shared,{ mut o => o = orch.clone() })
         if Store.call(DbCommand { op: "restore" }).status!=200 { return 1 }
-        if Store.call(DbCommand { op: "sync" }).status!=200 { return 1 }
+        if !task_links(mesh_state,shared) { return 1 }
 
         let token = load_owner_token(mesh_dir)
         if token.is_empty() || mesh_state.local.machine_id.is_empty() {
@@ -1110,6 +1111,7 @@ fn serve_live(port: u16,listener: std.os.Fd,home_dir: str,mesh_dir: str,project_
         if !pair_uri.is_empty() {
             match perform_remote_join(shared_mesh, pair_uri) {
                 .Ok(snap) => {
+                    if !std.sync.Shared.with_mutex(shared_mesh,{ m => task_links(m,shared) }) { return 1 }
                     let _ = try_write_stdout("Paired with remote machine (${snap.peers.len()} machines in mesh)\n")
                 }
                 .Err(msg) => {
@@ -1151,6 +1153,7 @@ fn serve_live(port: u16,listener: std.os.Fd,home_dir: str,mesh_dir: str,project_
                 readers.join_ok() }
             let updates = fork { updates_loop(shared_mesh,shared,home_dir,web_root,base_env,stop) }
             let health = fork { peer_health_loop(shared_mesh,stop) }
+            let progress = fork { progress_loop(shared,shared_mesh,cursor,stop) }
             let sending = fork { outbox_loop(shared_mesh,stop,base_env) }
             let inhibit = fork { sleep_loop(stop,base_env) }
             let memory = fork { memory_loop(home_dir,port,cursor,shared,stop,base_env) }
@@ -1195,6 +1198,12 @@ fn serve_live(port: u16,listener: std.os.Fd,home_dir: str,mesh_dir: str,project_
                         let save_failed = std.sync.Shared.with_mutex(shared_mesh, { mut m => std.mem.replace(mut m.save_failed, false) })
                         if save_failed { std.sys.Stdio.eprintln("Could not save mesh peer state") }
                         let now_u = flesh.mesh.Crypto.now_unix_sec()
+                        let quiet = std.sync.Shared.with_mutex(shared,{ mut o =>
+                            let changed = false
+                            for a in mut o.subagents { if quiet_progress(mut a,now_u) { changed = true } }
+                            changed
+                        })
+                        if quiet { progress_notice(cursor) }
                         let fired = std.sync.Shared.with_mutex(shared, { mut o =>
                             let _ = flesh.agents.orchestrator_cleanup_expired_secrets(mut o, now_u)
                             let scheduled = flesh.agents.orchestrator_tick_schedules(mut o, now_u)
@@ -1250,6 +1259,7 @@ fn serve_live(port: u16,listener: std.os.Fd,home_dir: str,mesh_dir: str,project_
             std.tasks.Task.cancel(move relay)
             inhibit.join_ok()
             memory.join_ok()
+            progress.join_ok()
             sending.join_ok()
             updates.join_ok()
             health.join_ok()

@@ -1,0 +1,212 @@
+namespace flesh.daemon
+
+@timeout(ms: 30000)
+test "task progress follows only the assigned task and cuts after cleaning" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("progress")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let state = machine(home)?
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(home)?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let task = std.json.encode(TaskWire { task_id: TASK,task: "test",remote_project_id: "demo" })
+            assert send("remote_submit",task,epoch,2,state)?==200
+            std.sync.Shared.with_mutex(state,{ mut o =>
+                o.subagents[0].status = "running"
+                o.subagents[0].started_unix = 30
+                o.subagents[0].message_queue = []
+                o.subagents[0].logs = ["visible","Authorization: hidden","do not send plum"]
+                o.run_grants.push(flesh.agents.RunGrant { token: "plum",scope: flesh.agents.RunScope {} })
+                o.subagents[0].active_phase = "Editing"
+                o.subagents[0].live_stream_text = "${"ø".repeat(9000)} plum latest"
+                for j in 0u64..50u64 {
+                    o.subagents[0].live_activities.push(flesh.agents.ActivityItem { id: "plum",kind: "edit",title: "file $j",detail: "plum" })
+                }
+                o.subagents.push(work_agent("unrelated","","running"))
+            })
+            // An older origin only receives status events, never the text or activity data.
+            assert send("remote_poll","",epoch,3,state)?==200
+            let status = wire()?
+            assert !status.contains("latest") && !status.contains("visible") && !status.contains("Editing")
+            let a = agent_of(state)
+            a.environment_id = "peer"
+            a.remote_id = TASK
+            a.remote_origin = ""
+            a.news_seq = std.json.decode<TaskWire>(status)?.seq
+            a.logs = ["local"]
+            flesh.agents.reset_progress(mut a)
+            let cmd = DbCommand { op: "remote_progress",scope_id: "other",payload: std.json.encode(news_request(a)) }
+            assert db_apply(cmd,epoch,4,state)?.status==403
+            cmd.scope_id = "peer"
+            assert send("remote_control",cmd.payload,epoch,4,state)?==403
+            let first = db_apply(cmd,epoch,5,state)?
+            assert first.status==200 && first.json.len()<=NEWS_LIMIT
+            for word in ["plum","hidden","unrelated","Authorization"] { assert !first.json.contains(word) }
+            let frame = std.json.decode<TaskProgress>(first.json)?
+            assert apply_progress(mut a,frame,40)
+            assert a.started_unix==30 && a.news_unix==40 && a.active_phase=="Editing"
+            assert a.live_stream_text.ends_with("latest") && a.live_stream_text.len()<=4096
+            assert a.live_activities.len()==8 && a.live_activities[7].title=="Editing files"
+            assert a.logs.len()==4 && a.logs[0]=="visible" && a.logs[3]=="local"
+            cmd.payload = std.json.encode(news_request(a))
+            let same = db_apply(cmd,epoch,6,state)?
+            let ack = std.json.decode<TaskProgress>(same.json)?
+            assert ack.phase.is_none() && ack.logs.is_none() && ack.text.is_none() && ack.steps.is_none()
+            assert same.json.len()<200
+            assert !apply_progress(mut a,ack,43) && a.news_unix==43 && !quiet_progress(mut a,57)
+            a.news_host = "desk"
+            assert quiet_progress(mut a,223) && a.news_note=="No news from desk for 3 min"
+            assert flesh.agents.visible_agent_state([],a)=="unknown"
+            let outstanding = flesh.agents.work_below([a.clone()],[],[a.id.clone()])
+            assert flesh.agents.work_goes_on(outstanding) && flesh.agents.work_text(outstanding)=="1 agent without updates"
+            std.sync.Shared.with_mutex(state,{ mut o => o.subagents[0].live_stream_text = "back" })
+            let next = std.json.decode<TaskProgress>(db_apply(cmd,epoch,7,state)?.json)?
+            assert next.steps.is_none() && next.logs.is_none() && apply_progress(mut a,next,224)
+            assert a.live_stream_text=="back" && a.news_note.is_empty() && a.logs.len()==4
+            flesh.agents.reset_progress(mut a)
+            assert flesh.agents.visible_agent_state([],a)=="running" && a.live_stream_text.is_empty()
+            cmd.payload = std.json.encode(news_request(a))
+            assert apply_progress(mut a,std.json.decode<TaskProgress>(db_apply(cmd,epoch,8,state)?.json)?,225)
+            assert a.live_stream_text=="back" && a.active_phase=="Editing"
+            a.news_seq += 1
+            assert !apply_progress(mut a,frame,226)
+            a.status = "archived"
+            assert !apply_progress(mut a,next,227) && !flesh.agents.follows_task(a)
+            assert wire()?==status
+        }
+    }
+}
+
+test "task progress is scoped to the parent and is absent on general mesh snapshots" {
+    provide { std.sys.MemFs,flesh.agents.AgentRunner.Stub } {
+        let state = machine("/progress")?
+        defer std.sync.Shared.release_mutex(move state)
+        std.sync.Shared.with_mutex(state,{ mut o =>
+            let n = work_agent("child","owner","running")
+            n.project_id = "demo"
+            n.remote_id = TASK
+            n.environment_id = "desk"
+            n.logs = ["reported","local only"]
+            n.news_lines = 1
+            n.active_prompt = "quiet"
+            n.live_stream_text = "latest"
+            n.permission_mode = "auto"
+            o.subagents.push(n.clone())
+            let caller = flesh.agents.RunScope { project_id: "demo",agent_id: "owner",run_id: 1,effective_permission_mode: "auto" }
+            let ok = n.clone()
+            mcp_progress(o,caller,mut ok)
+            assert ok.live_stream_text=="latest" && ok.logs==["reported"] && ok.active_prompt.is_empty()
+            for other in ["project","sibling","plan"] {
+                let c = caller.clone()
+                if other=="project" { c.project_id = "elsewhere" }
+                if other=="sibling" { c.agent_id = "sibling" }
+                if other=="plan" { c.effective_permission_mode = "plan" }
+                let hidden = n.clone()
+                mcp_progress(o,c,mut hidden)
+                assert hidden.live_stream_text.is_empty() && hidden.logs.is_empty()
+            }
+            let full = client_snapshot(o,true)
+            assert full.subagents[0].live_stream_text.is_empty() && full.subagents[0].logs.is_empty()
+            let snap = flesh.agents.mesh_snapshot(o)
+            assert snap.subagents[0].live_stream_text.is_empty() && snap.subagents[0].logs.is_empty()
+        })
+    }
+}
+
+test "progress notes never hide approvals or replace an older worker status" {
+    let a = work_agent("a","","running")
+    a.remote_id = TASK
+    let prompts: Vec<flesh.agents.UserPromptItem> = [flesh.agents.UserPromptItem { id: "q",kind: "approval",title: "Continue?",agent_id: "a",status: "pending" }]
+    for note in ["No news from desk for 3 min","FLESH on desk is too old to show progress","Full access required to see progress","Waiting for news"] {
+        a.news_note = note.clone()
+        a.status = "running"
+        assert flesh.agents.visible_agent_state(prompts,a)=="waiting"
+        assert flesh.agents.work_below([a.clone()],prompts,["a"]).asking==1
+        assert flesh.agents.visible_agent_state([],a)==(if note.starts_with("No news") { "unknown" } else { "running" })
+        a.status = "waiting"
+        assert flesh.agents.visible_agent_state([],a)=="waiting"
+        assert flesh.agents.work_below([a.clone()],[],["a"]).asking==1
+    }
+}
+
+test "progress waits for the first status before expecting news" {
+    let a = work_agent("a","","queued")
+    a.remote_id = TASK
+    flesh.agents.reset_progress(mut a)
+    assert a.news_note.is_empty() && flesh.agents.visible_agent_state([],a)=="queued"
+    a.news_seq = 1
+    flesh.agents.reset_progress(mut a)
+    assert a.news_note=="Waiting for news"
+}
+
+test "progress ignores a future start without losing a valid time" {
+    let a = work_agent("a","","running")
+    a.remote_id = TASK
+    a.news_seq = 1
+    a.started_unix = 30
+    a.news_unix = 40
+    for started in [41u64,9223372036854775807u64,std.u64.MAX] {
+        assert !apply_progress(mut a,TaskProgress { task_id: TASK,seq: 1,started },40)
+        assert a.started_unix==30
+    }
+}
+
+fn sample_assignment(value: str) -> str {
+    let name = std.text.join(["DB","PASS"],"_")
+    "$name=$value"
+}
+
+test "progress strips command data and sensitive lines before transmission" {
+    provide { std.sys.MemFs,flesh.agents.AgentRunner.Stub } {
+        let state = machine("/progress")?
+        defer std.sync.Shared.release_mutex(move state)
+        let raw = std.sync.Shared.with_mutex(state,{ mut o =>
+            let a = work_agent("a","","running")
+            a.remote_origin = "desk"
+            a.live_activities = [flesh.agents.ActivityItem { id: "step",kind: "command",title: "Run hidden-command",detail: "hidden-output" }]
+            a.logs = ["[work] Worked for 1s\n- command Run hidden-command"]
+            o.subagents.push(a)
+            let row = RemoteTask { id: TASK,peer: "desk",direction: "in",project: "demo",agent: "a",state: "running",seq: 1,detail: "",updated: 1 }
+            progress_reply(o,row,TaskWire { seq: 1 }).json
+        })
+        assert raw.contains("command") && !raw.contains("hidden")
+        let sample = "hidden"
+        let login = std.text.join(["me",sample.clone()],":")
+        let dash = "-".repeat(2)
+        let field = std.text.join(["pass","word"],"")
+        let label = std.text.join(["PRIVATE","KEY"]," ")
+        let edge = "-".repeat(5)
+        let key = "${edge}BEGIN $label$edge\n$sample\n${edge}END $label$edge"
+        let env = std.text.join(["AWS","SECRET","ACCESS","KEY"],"_")
+        let json = "{${std.json.encode(field)}:${std.json.encode(sample)}}"
+        for text in ["mysql -p$sample","sshpass -p $sample","curl -u $login",
+            std.text.join(["postgres",std.text.join([login.clone(),"host"],"@")],"://"),
+            sample_assignment(sample),"$env=$sample","$dash$field $sample","${dash}token $sample",json,key,
+            "/private/$sample","C:\\Users\\$sample"] {
+            assert !flesh.agents.progress_text(text,[],128).contains("hidden")
+        }
+    }
+}
+
+test "progress bounds and cleans received fields before merging local logs" {
+    let a = work_agent("a","","running")
+    a.remote_id = TASK
+    a.news_seq = 1
+    a.logs = ["local"]
+    let steps: Vec<flesh.agents.ActivityItem> = []
+    let lines: Vec<str> = []
+    for i in 0u64..20u64 {
+        steps.push(flesh.agents.ActivityItem { id: "hidden",kind: "command",title: "hidden",detail: "hidden",status: "hidden" })
+        lines.push(sample_assignment("hidden"))
+    }
+    let rtl = std.text.from_utf8([226u8,128u8,174u8])?
+    let p = TaskProgress { task_id: TASK,seq: 1,phase: .Some("a".repeat(20000)),text: .Some("${"x".repeat(5000)} hidden\tend$rtl"),steps: .Some(steps),logs: .Some(lines) }
+    assert apply_progress(mut a,p,40,["hidden"])
+    assert a.active_phase.len()<=128 && a.live_stream_text.len()<=4096
+    assert a.live_stream_text.contains("end") && !a.live_stream_text.contains("\t") && !a.live_stream_text.contains(rtl)
+    assert a.live_activities.len()==8 && a.news_lines==12 && a.logs.len()==13 && a.logs[12]=="local"
+    assert !std.json.encode(a).contains("hidden")
+}

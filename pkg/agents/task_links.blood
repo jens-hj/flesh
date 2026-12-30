@@ -1,0 +1,102 @@
+namespace flesh.agents
+
+pub fn agent_authorized(o: Orchestrator,i: u64) -> bool {
+    let peer = agent_origin(o.subagents,i)
+    peer.is_empty() || o.task_origins.contains(peer)
+}
+
+// Resolve only canonical ids. A handle can change or even be reused.
+pub fn sender_ceiling(o: Orchestrator,id: str,limit: str) -> Option<str> {
+    if !id.starts_with("ag-") { return .Some(limit.clone()) }
+    let i = find_agent_idx(o.subagents,id) ?? return .None
+    let a = o.subagents[i]
+    if a.id!=id || !agent_authorized(o,i) { return .None }
+    .Some(clamp_permission_mode(limit,effective_mode(o,a.project_id,a.permission_mode)))
+}
+
+fn remove_waiting(mut a: AgentNode,ids: Vec<str>) -> bool {
+    let count = a.message_queue.len()
+    a.message_queue = a.message_queue.filter { m => !ids.contains(m.from_id) }
+    if count==a.message_queue.len() { return false }
+    a.inbox = a.inbox.filter { m => m.delivered || !ids.contains(m.from_id) }
+    // This legacy mirror is also a fallback when the queue is empty.
+    a.pending_prompt = if a.message_queue.is_empty() { "" } else { a.message_queue[0].body.clone() }
+    if a.message_queue.is_empty() && a.status=="queued" { a.status = "idle" }
+    true
+}
+
+fn cancelled_work(mut o: Orchestrator,line: str) {
+    o.logs.push(line.clone())
+    // There may be no next turn to refresh the owner's console.
+    sync_console_logs(mut o,if o.is_running { "Running" } else if o.queue_paused { "Paused" } else { "Ready" })
+}
+
+fn stop_requested_work(mut o: Orchestrator,ids: Vec<str>,reason: str) needs { std.sys.Fs } {
+    let changed = false
+    for s in mut o.schedules {
+        if s.status=="active" && ids.contains(s.from_id) {
+            s.status = "cancelled"
+            s.next_run_unix = 0
+            changed = true
+        }
+    }
+    if changed { record_save(mut o.logs,"schedules",save_schedules_disk(o.home_dir,o.schedules)) }
+    let count = o.message_queue.len()
+    o.message_queue = o.message_queue.filter { q => !ids.contains(q.from_id) }
+    for a in mut o.subagents {
+        if !ids.contains(a.id) && remove_waiting(mut a,ids) { changed = true }
+    }
+    if o.is_running && !o.origin_cancelled && ids.contains(o.active_from_id) {
+        o.origin_cancelled = true
+        let thread = "main/${o.active_job_project_id}"
+        for g in o.run_grants {
+            if g.scope.thread_id==thread {
+                o.user_prompts = o.user_prompts.filter { p => p.run_id!=g.scope.run_id || p.status!="pending" }
+            }
+        }
+        o.run_grants = o.run_grants.filter { g => g.scope.thread_id!=thread }
+        changed = true
+    }
+    if changed || o.message_queue.len()!=count { cancelled_work(mut o,"$reason. Cancelled work requested by the stopped agents.") }
+}
+
+/// Stop only the indicated trees. A completed parent may still have active children.
+/// Return task ids for any children delegated one hop further.
+pub fn stop_agent_trees(mut o: Orchestrator,roots: Vec<str>,reason: str) -> Vec<str> needs { std.sys.Fs } {
+    let tasks: Vec<str> = []
+    if roots.is_empty() { return tasks }
+    let ids = with_agents_below(o.subagents,roots)
+    stop_requested_work(mut o,ids,reason)
+    o.run_grants = o.run_grants.filter { g => !ids.contains(g.scope.agent_id) }
+    o.user_prompts = o.user_prompts.filter { p => !ids.contains(p.agent_id) || p.status!="pending" }
+    for n in mut o.subagents {
+        if !ids.contains(n.id) { continue }
+        if !n.remote_id.is_empty() {
+            if follows_task(n) || work_goes_on(n.below) { tasks.push(n.remote_id.clone()) }
+            n.no_report = true
+        }
+        if !n.worker_busy && n.status!="running" && n.status!="waiting" && n.status!="queued" &&
+            n.message_queue.is_empty() && n.pending_prompt.is_empty() && !work_goes_on(n.below) { continue }
+        n.cancel_gen += 1
+        n.message_queue = []
+        n.pending_prompt = ""
+        n.active_prompt = ""
+        n.active_quotes = []
+        finish_subagent_activity(mut n)
+        n.below = WorkBelow {}
+        n.status = "failed"
+        n.result_summary = reason.clone()
+        n.logs.push(reason.clone())
+    }
+    o.store.revision += 1
+    record_save(mut o.logs,"agents",try_save_agents_disk(o.home_dir,o.subagents))
+    tasks
+}
+
+pub fn stop_unlinked_agents(mut o: Orchestrator) -> Vec<str> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    for n in o.subagents {
+        if !n.remote_origin.is_empty() && !o.task_origins.contains(n.remote_origin) { roots.push(n.id.clone()) }
+    }
+    stop_agent_trees(mut o,roots,"Stopped because the originating machine lost Full access")
+}

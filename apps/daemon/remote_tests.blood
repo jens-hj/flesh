@@ -18,6 +18,8 @@ fn send(op: str,payload: str,epoch: str,now: i64,state: std.sync.Shared<std.sync
 fn machine(home: str) -> std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>> needs { std.sys.Fs,flesh.agents.AgentRunner } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$home/demo")?
     let o = flesh.agents.orchestrator_new(["$home/demo"])
+    o.task_origins = ["peer"]
+    o.task_targets = ["peer"]
     o.attachment_dir = "$home/files"
     std.sync.Shared.new_mutex(move o)
 }
@@ -257,5 +259,231 @@ test "mesh creates a canonical project directory and refuses to reuse it" {
         assert folder==std.path.join_in(std.path.host_flavor(),projects,"mesh-${flesh.mesh.Crypto.random_hex(16)}")
         // The stub supplies the same name twice.
         assert mesh_folder(home.path()).is_none()
+    }
+}
+
+// Inspect exactly what the MCP path hands to the store, before delivery.
+layer CaptureSpawn: Store {
+    fn call(move c: DbCommand) -> DbReply {
+        if c.op!="remote_new" { return db_error(400,"expected a new task") }
+        DbReply { json: c.payload.clone() }
+    }
+}
+
+test "remote spawn inherits the caller, can ask for less and needs a full link" {
+    provide { std.sys.MemFs,std.sys.SystemProcess,http.Client.Stub(.empty()),CaptureSpawn,
+        flesh.mesh.Crypto.Stub("a","box",1700000000),flesh.agents.AgentRunner.Stub } {
+        let state = machine("/here")?
+        defer std.sync.Shared.release_mutex(move state)
+        let st = flesh.mesh.mesh_init("","",9911u16)
+        let local = st.local.machine_id.clone()
+        let p = flesh.mesh.Peer { machine_id: "peer",hostname: "box",endpoint: "http://127.0.0.1:9912",
+            transport: "lan",status: "offline",fingerprint: "",pubkey_b64: "" }
+        st.stored_peers.push(flesh.mesh.StoredPeer { peer: p,shared_secret: "",caps: ["tasks1"] })
+        let mesh = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move mesh)
+        let ch = std.sync.Channel.new<u64>(4)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let args = flesh.a2ui.parse_json_val(r#"{"task":"go","environment_id":"peer","remote_project_id":"demo"}"#)?
+        let caller = flesh.agents.RunScope { run_id: 1,project_id: "demo",effective_permission_mode: "full-access" }
+        provide { MeshTools.Live(mesh,state,sink,[],"") } {
+            for access in ["Blocked","Read-only","Supervised","Auto-accept edits","Auto","Full access"] {
+                std.sync.Shared.with_mutex(mesh,{ mut m =>
+                    flesh.mesh.mesh_set_link_nosave(mut m,flesh.mesh.Link { from_id: local.clone(),to_id: "peer",transport: "lan",access: access.clone() })
+                })
+                let reply = MeshTools.call("flesh_spawn_agent",args,caller)
+                if access!="Full access" { assert reply.status==403 }
+                else { assert std.json.decode<TaskWire>(reply.json)?.permission_mode=="full-access" }
+            }
+            // An older worker chooses its own default. Ask for a harness before copying
+            // anything when we cannot know if the project note belongs in a script.
+            std.sync.Shared.with_mutex(mesh,{ mut m =>
+                m.stored_peers[0].caps.push("projects1")
+                m.stored_peers[0].peer.status = "online"
+            })
+            std.sync.Shared.with_mutex(state,{ mut o =>
+                o.project_configs = [flesh.agents.ProjectConfig { project_id: "demo",name: "demo",
+                    links: [flesh.agents.ProjectLink { id: "l",label: "other",target: "/other" }] }]
+            })
+            let copy = flesh.a2ui.parse_json_val(r#"{"task":"go","environment_id":"peer"}"#)?
+            let refusal = MeshTools.call("flesh_spawn_agent",copy,caller)
+            assert refusal.status==409 && refusal.json.contains("harness")
+            let explicit = args.clone()
+            for ceiling in ["plan","supervised","accept-edits","auto","full-access"] {
+                caller.effective_permission_mode = ceiling.clone()
+                let inherited = MeshTools.call("flesh_spawn_agent",args,caller)
+                assert std.json.decode<TaskWire>(inherited.json)?.permission_mode==ceiling
+                for request in ["plan","supervised","accept-edits","auto","full-access","invalid"] {
+                    explicit = flesh.a2ui.json_obj_set(move explicit,"permission_mode",.Str(request.clone()))
+                    let reply = MeshTools.call("flesh_spawn_agent",explicit,caller)
+                    let w = std.json.decode<TaskWire>(reply.json)?
+                    if request=="invalid" { assert w.permission_mode=="plan" }
+                    else if flesh.agents.permission_rank(request)>flesh.agents.permission_rank(ceiling) {
+                        assert w.permission_mode==ceiling
+                    } else { assert w.permission_mode==request }
+                }
+            }
+        }
+        let schema = flesh.a2ui.parse_json_val(mcp_tools_list_json())?
+        let .Some(.Arr(tools)) = flesh.a2ui.json_get_path(schema,"/tools") else { assert false }
+        let checked = 0u64
+        for tool in tools {
+            let name = arg(tool,"name")
+            let mode = flesh.a2ui.json_get_path(tool,"/inputSchema/properties/permission_mode")
+            if name=="flesh_spawn_agent" {
+                let .Some(prop) = mode else { assert false }
+                assert str_list(prop,"enum")==["plan","supervised","accept-edits","auto","full-access"]
+                checked += 1
+            }
+            if name=="flesh_thread_create" { assert mode.is_none(); checked += 1 }
+        }
+        assert checked==2
+    }
+}
+
+@timeout(ms: 30000)
+test "remote spawn sends the project ceiling, respects legacy submits and reports the receiving mode" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("remote-mode")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (a,b) = ("${dir.path()}/here","${dir.path()}/there")
+        let here = machine(a)?
+        defer std.sync.Shared.release_mutex(move here)
+        let there = machine(b)?
+        defer std.sync.Shared.release_mutex(move there)
+        std.sync.Shared.with_mutex(here,{ mut o => o.settings.runtime_mode = "auto" })
+        std.sync.Shared.with_mutex(there,{ mut o => o.settings.runtime_mode = "accept-edits" })
+        let db = flesh.store.database_path(a)?
+        let db2 = flesh.store.database_path(b)?
+        let submit = ""
+        let event = ""
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,here)?
+            let w = TaskWire { task_id: TASK,task: "work",project_id: "demo",remote_project_id: "demo",permission_mode: "full-access" }
+            assert send("remote_new",std.json.encode(w),epoch,2,here)?==200
+            submit = wire()?
+            assert std.json.decode<TaskWire>(submit)?.permission_mode=="auto" && agent_of(here).permission_mode.is_empty()
+            assert flesh.agents.target_ceiling(agent_of(here))=="auto"
+        }
+        provide { sql.sqlite.Open(db2,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,there)?
+            assert send("remote_submit",submit,epoch,2,there)?==200
+            assert agent_of(there).permission_mode=="accept-edits"
+            assert send("remote_poll","",epoch,3,there)?==200
+            event = wire()?
+            let legacy = r#"{"task_id":"11111111111111111111111111111111","remote_project_id":"demo","task":"review"}"#
+            assert send("remote_submit",legacy,epoch,4,there)?==200
+            let blank = TaskWire { task_id: "22222222222222222222222222222222",remote_project_id: "demo",task: "review",permission_mode: "" }
+            assert send("remote_submit",std.json.encode(blank),epoch,5,there)?==200
+            assert std.sync.Shared.with_mutex(there,{ o => o.subagents[1].permission_mode=="plan" && o.subagents[2].permission_mode=="plan" })
+        }
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            assert send("remote_event",event,epoch,5,here)?==200
+            assert agent_of(here).permission_mode=="accept-edits"
+            let old = TaskWire { task_id: TASK,seq: 2,status: "running" }
+            assert send("remote_event",std.json.encode(old),epoch,6,here)?==200
+            assert agent_of(here).permission_mode.is_empty()
+            old.seq = 3
+            old.effective_permission_mode = "full-access"
+            assert send("remote_event",std.json.encode(old),epoch,7,here)?==200
+            assert agent_of(here).permission_mode=="accept-edits"
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "remote shell tasks keep the exact script while AI agents get the project note" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("remote-script")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let script = "set -eu\nprintf done"
+            let note = "\nOnly the main Git checkout is here."
+            let i = 0u64
+            for (harness,active,shell) in [("shell",flesh.agents.AgentKind.Claude,true),(" Shell Task ",flesh.agents.AgentKind.Claude,true),
+                ("claude",flesh.agents.AgentKind.Shell,false),("",flesh.agents.AgentKind.Shell,true),("",flesh.agents.AgentKind.Claude,false)] {
+                std.sync.Shared.with_mutex(state,{ mut o => o.active_agent = active })
+                let id = "$i".repeat(32)
+                let w = TaskWire { task_id: id.clone(),project_id: "demo",harness: harness.clone(),task: script.clone() }
+                w.shell_command = flesh.agents.shell_selected(harness)
+                set_project_copy(mut w,note)
+                assert w.isolated_copy && w.remote_project_id=="demo"
+                keep_copy("peer",id,ProjectCopy { project: "demo",root: "${dir.path()}/demo",path: "${dir.path()}/work",top: "" })?
+                if shell {
+                    w.shell_command = false
+                    assert send("remote_submit",std.json.encode(w),epoch,2,state)?==409
+                    if harness.is_empty() { continue }
+                    w.shell_command = true
+                }
+                assert send("remote_submit",std.json.encode(w),epoch,2,state)?==200
+                let a = std.sync.Shared.with_mutex(state,{ o => o.subagents[i].clone() })
+                assert (a.harness=="shell")==shell
+                if shell { assert a.message_queue[0].body==script }
+                else { assert a.message_queue[0].body=="$script$note" }
+                i += 1
+            }
+        }
+    }
+}
+
+test "cancel overtakes a retry and returns queued user text" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("stop-first")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let w = TaskWire { task_id: TASK,task: "work",project_id: "demo",remote_project_id: "demo" }
+            assert send("remote_new",std.json.encode(w),epoch,1,state)?==200
+            let _ = sql.exec("DELETE FROM mesh_outbox",[])?
+            let id = say_to("still mine","user",[],epoch,2,state)?
+            let _ = db_apply(DbCommand { op: "remote_retry",revision: id,route: 403 },epoch,3,state)?
+            enqueue(TASK,CONTROL_PATH,std.json.encode(TaskWire { task_id: TASK,action: "answer",decision: "approve_once" }),4)?
+            let _ = db_apply(cancel_of(TASK),epoch,5,state)?
+            let due = std.json.decode<Vec<Delivery>>(db_apply(DbCommand { op: "remote_due" },epoch,6,state)?.json)?
+            assert due.len()==1 && std.json.decode<TaskWire>(due[0].payload)?.action=="cancel"
+            assert waiting_deliveries(TASK)?.len()==1 && draft_of(state)?.shown.draft.text=="still mine"
+        }
+    }
+}
+
+test "a local downgrade drops queued approvals and returns retrying messages before a new grant" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("rights-out")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let w = TaskWire { task_id: TASK,task: "work",project_id: "demo",remote_project_id: "demo" }
+            assert send("remote_new",std.json.encode(w),epoch,1,state)?==200
+            let _ = sql.exec("DELETE FROM mesh_outbox",[])?
+            let id = say_to("still here","user",[],epoch,2,state)?
+            let _ = db_apply(DbCommand { op: "remote_retry",revision: id,route: 403 },epoch,3,state)?
+            let answer = DbCommand { op: "remote_send",payload: std.json.encode(TaskWire { task_id: TASK,action: "answer",decision: "approve_once" }) }
+            assert db_apply(answer,epoch,4,state)?.status==200
+            std.sync.Shared.with_mutex(state,{ mut o => o.task_targets = [] })
+            assert send("remote_links","[]",epoch,5,state)?==200
+            assert draft_of(state)?.shown.draft.text=="still here"
+            assert db_apply(answer,epoch,6,state)?.status==403
+            assert waiting_deliveries(TASK)?.is_empty()
+            assert db_apply(cancel_of(TASK),epoch,7,state)?.status==200
+            assert std.json.decode<TaskWire>(wire()?)?.action=="cancel"
+        }
     }
 }

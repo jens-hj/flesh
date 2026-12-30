@@ -151,6 +151,21 @@ const status = (settings = {}) => (p, w) => {
   p.press('New thread in alpha')
 }
 screens.push(['every status, 1300 px', 1300, 860, status()], ['every status, Business', 1300, 860, status({ no_gore: true })], ['every status, phone', 400, 820, status()])
+const progress = (p, w) => {
+  const a2ui_jsonl = snapshot.a2ui_jsonl.split('\n').map(line => {
+    const m = JSON.parse(line)
+    if (m.updateComponents?.surfaceId === 'workspace') m.updateComponents.components = [{ ...live[0], id: 'root' }]
+    return JSON.stringify(m)
+  }).join('\n')
+  const remote = { ...agent('orchard','running'), remote_id:'seed', environment_id:'garden', news_unix:220, started_unix:100, active_phase:'Editing files' }
+  p.send('flesh_apply_snapshot', { ...snapshot, a2ui_jsonl, subagents: [remote, { ...remote,id:'pear',handle:'pear',news_note:'No news from garden for 3 min' }] })
+  p.send('flesh_apply_threads', { threads })
+  if (w >= 780) {
+    const text = p.draw().runs.map(r => r.text).join(' ')
+    if (!text.includes('Editing files · Last update') || !text.includes('No news from garden')) throw Error('Missing progress on the Agents card')
+  }
+}
+screens.push(['linked progress', 1300, 860, progress], ['linked progress, phone', 400, 820, progress])
 const building = (p, w) => {
   const job = (thread, since) => ({ thread, project: 'alpha', owner: '@' + thread, gb: 6, since, ahead: since ? 0 : 1, blocker: since ? '' : '@typesetter' })
   const a2ui_jsonl = snapshot.a2ui_jsonl.split('\n').map(line => {

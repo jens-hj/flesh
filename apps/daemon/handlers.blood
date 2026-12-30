@@ -342,6 +342,15 @@ fn dispatch(
             if rid==177 && req.body_bytes().len()>1048576u64 && arg(args,"action")!="project-copy" && arg(args,"action")!="project-seed" {
                 return protected_response(http.Response.error_json(413u16,"body_too_large","Request exceeds 1 MiB"))
             }
+            // A task can outlive a full-access grant. Cancellation must still
+            // get through, but a follow-up or approval can start more work.
+            if rid==174 && flesh.mesh.mesh_access_rank(access)<5 && arg(args,"action")!="cancel" && arg(args,"action")!="status" {
+                let refusal = link_refusal()
+                if (arg(args,"action")=="message" || arg(args,"action")=="answer") && arg(args,"link_errors")!="true" {
+                    refusal.status = 409
+                }
+                return db_response(refusal)
+            }
             return db_response(distributed(state,mesh,wakeup,base_env,web_root,rid,peer_id,args))
         }
         if !is_peer && is_proxyable_workspace_route(rid) && (req.header("X-Flesh-Proxy") ?? "") == "1" {
@@ -445,7 +454,7 @@ fn dispatch(
                 a = flesh.a2ui.json_obj_set(move a,"typed_by",.Str(typed_by.clone()))
             }
             let archive = if rid==ROUTE_THREAD_ORGANIZE && arg(a,"action")=="archive" { arg(a,"thread_id") } else { "" }
-            let cmd = DbCommand { receipt, route: rid, args: a, op: if is_peer && flesh.mesh.mesh_access_rank(access)<5 { "redacted" } else { "" } }
+            let cmd = DbCommand { receipt, route: rid, args: a, op: if is_peer && flesh.mesh.mesh_access_rank(access)<5 { "redacted" } else if is_peer && rid==ROUTE_BOOTSTRAP { "peer_view" } else { "" } }
             let result = Store.call(move cmd)
             if result.status==200 && !archive.is_empty() { flesh.agents.AgentRunner.evict_sessions(archive,false) }
             if targeted && result.status==200 {
@@ -465,7 +474,7 @@ fn dispatch(
             if prior.status==200 {
                 return json_ok(std.sync.Shared.with_mutex(state,{ o =>
                     if is_peer && flesh.mesh.mesh_access_rank(access)<5 { flesh.agents.mesh_snapshot(o) }
-                    else { flesh.agents.orchestrator_snapshot(o) }
+                    else { client_snapshot(o,is_peer) }
                 }))
             }
             if prior.status!=0 { return db_response(prior) }
@@ -535,7 +544,7 @@ fn legacy(
             }
             let (snap, should_wake) = std.sync.Shared.with_mutex(state, { mut o =>
                 let out = flesh.agents.orchestrator_set_goal(mut o, body.text.clone())
-                (flesh.agents.orchestrator_snapshot(o), out.wake_worker)
+                (client_snapshot(o,is_peer), out.wake_worker)
             })
             if should_wake {
                 let _ = wakeup.try_send(1u64)
@@ -545,7 +554,7 @@ fn legacy(
         if rid == ROUTE_GOAL_CLEAR {
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 flesh.agents.orchestrator_clear_goal(mut o)
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -556,7 +565,7 @@ fn legacy(
             let now_u = flesh.mesh.Crypto.now_unix_sec()
             let res_and_snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let (r, wake) = flesh.agents.orchestrator_resolve_secret_with_time(mut o, body, now_u)
-                (move r, wake, flesh.agents.orchestrator_snapshot(o))
+                (move r, wake, client_snapshot(o,is_peer))
             })
             let (r, wake, snap) = move res_and_snap
             return match move r {
@@ -575,7 +584,7 @@ fn legacy(
             }
             let res = std.sync.Shared.with_mutex(state, { mut o =>
                 let (opt, wake) = flesh.agents.orchestrator_resolve_question(mut o, body.clone())
-                (opt.is_some(), wake, flesh.agents.orchestrator_snapshot(o))
+                (opt.is_some(), wake, client_snapshot(o,is_peer))
             })
             let (ok, wake, snap) = move res
             if !ok {
@@ -593,23 +602,30 @@ fn legacy(
             if body.prompt_id.starts_with("remote/") {
                 if is_peer { return db_response(db_error(403,"owner approval required")) }
                 let parts = body.prompt_id.split("/")
-                if parts.len()!=3 || !std.sync.Shared.with_mutex(state,{ o =>
-                    for p in o.user_prompts { if p.id==body.prompt_id && p.source=="remote" && p.status=="pending" { return true } }
-                    false
-                }) { return db_response(db_error(404,"unknown remote approval")) }
+                if parts.len()!=3 { return db_response(db_error(404,"unknown remote approval")) }
+                let target = std.sync.Shared.with_mutex(state,{ o =>
+                    for p in o.user_prompts {
+                        if p.id!=body.prompt_id || p.source!="remote" || p.status!="pending" { continue }
+                        let i = flesh.agents.find_agent_idx(o.subagents,p.agent_id) ?? continue
+                        if o.subagents[i].remote_id==parts[1] { return o.subagents[i].environment_id.clone() }
+                    }
+                    ""
+                })
+                if target.is_empty() { return db_response(db_error(404,"unknown remote approval")) }
+                if !std.sync.Shared.with_mutex(mesh,{ m => full_outbound(m,target) }) { return db_response(link_refusal()) }
                 let wire = TaskWire { action: "answer",task_id: parts[1].clone(),prompt_id: parts[2].clone(),decision: body.decision.clone() }
                 let response = Store.call(DbCommand { op: "remote_send",payload: std.json.encode(wire) })
                 if response.status!=200 { return db_response(response) }
                 return json_ok(std.sync.Shared.with_mutex(state,{ mut o =>
                     o.user_prompts = o.user_prompts.filter { p => p.id!=body.prompt_id }
-                    flesh.agents.orchestrator_snapshot(o)
+                    client_snapshot(o,is_peer)
                 }))
             }
             let now_u = flesh.mesh.Crypto.now_unix_sec()
             let res = std.sync.Shared.with_mutex(state, { mut o =>
                 let (opt, wake) = flesh.agents.orchestrator_resolve_approval(mut o, body.clone(), now_u)
                 let changed = resolve_server_update(mut o,body.prompt_id,opt)
-                (opt.is_some(), wake, flesh.agents.orchestrator_snapshot(o),changed)
+                (opt.is_some(), wake, client_snapshot(o,is_peer),changed)
             })
             let (ok, wake, snap, changed) = move res
             if changed<0 { return db_response(db_error(500,"Could not save server configuration")) }
@@ -628,7 +644,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let _ = flesh.agents.orchestrator_revoke_approval_rule(mut o, body.rule_id.clone())
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -645,7 +661,7 @@ fn legacy(
             let now_u = flesh.mesh.Crypto.now_unix_sec()
             let res = std.sync.Shared.with_mutex(state, { mut o =>
                 let r = flesh.agents.orchestrator_create_schedule(mut o, body.clone(), now_u)
-                (move r, flesh.agents.orchestrator_snapshot(o))
+                (move r, client_snapshot(o,is_peer))
             })
             let (r, snap) = move res
             return match move r {
@@ -659,7 +675,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let _ = flesh.agents.orchestrator_cancel_schedule(mut o, body.id.clone())
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -670,7 +686,7 @@ fn legacy(
             let now_u = flesh.mesh.Crypto.now_unix_sec()
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let _ = flesh.agents.orchestrator_notify_user(mut o, body.clone(), now_u)
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -680,7 +696,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let _ = flesh.agents.orchestrator_dismiss_notification(mut o, body.id.clone())
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -694,7 +710,7 @@ fn legacy(
         if rid == ROUTE_USAGE_REFRESH {
             refresh_usage(state)
             let snap = std.sync.Shared.with_mutex(state, { o =>
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -720,8 +736,10 @@ fn legacy(
         if rid == ROUTE_AGENTS_LIST {
             let list = std.sync.Shared.with_mutex(state, { o =>
                 let nodes = o.subagents.clone()
-                if is_peer && flesh.mesh.mesh_access_rank(access) < 5 {
-                    for node in mut nodes { flesh.agents.redact_agent(mut node) }
+                if is_peer {
+                    for node in mut nodes {
+                        if flesh.mesh.mesh_access_rank(access)<5 || !node.remote_id.is_empty() || !node.remote_origin.is_empty() { flesh.agents.redact_agent(mut node) }
+                    }
                 }
                 nodes
             })
@@ -732,7 +750,7 @@ fn legacy(
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"task\": \"...\"}"))
             }
             let r = spawn_subagent(state, body)
-            let snap = std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_snapshot(o) })
+            let snap = std.sync.Shared.with_mutex(state, { o => client_snapshot(o,is_peer) })
             return match move r {
                 .Ok(_) => {
                     let _ = wakeup.try_send(2u64)
@@ -747,11 +765,11 @@ fn legacy(
             }
             if message_remote_agent(state, mesh, body) is .Some(reply) {
                 if reply.status != 200u16 { return protected_response(http.Response.error_json(reply.status, "message_failed", refusal(reply.status, reply.json))) }
-                return json_ok(std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_snapshot(o) }))
+                return json_ok(std.sync.Shared.with_mutex(state, { o => client_snapshot(o,is_peer) }))
             }
             let res = std.sync.Shared.with_mutex(state, { mut o =>
                 let r = flesh.agents.orchestrator_message_agent(mut o, body.clone(), typed_by)
-                (move r, flesh.agents.orchestrator_snapshot(o))
+                (move r, client_snapshot(o,is_peer))
             })
             let (r, snap) = move res
             return match move r {
@@ -773,7 +791,7 @@ fn legacy(
             }
             let res = std.sync.Shared.with_mutex(state, { mut o =>
                 let r = flesh.agents.orchestrator_return_result(mut o, body.clone())
-                (move r, flesh.agents.orchestrator_snapshot(o))
+                (move r, client_snapshot(o,is_peer))
             })
             let (r, snap) = move res
             return match move r {
@@ -790,7 +808,7 @@ fn legacy(
             }
             let res = std.sync.Shared.with_mutex(state, { mut o =>
                 let r = flesh.agents.orchestrator_unarchive_agent(mut o, body.clone())
-                (move r, flesh.agents.orchestrator_snapshot(o))
+                (move r, client_snapshot(o,is_peer))
             })
             let (r, snap) = move res
             return match move r {
@@ -809,7 +827,7 @@ fn legacy(
             }
             let res = std.sync.Shared.with_mutex(state, { mut o =>
                 let r = flesh.agents.orchestrator_archive_agent(mut o, body.target.clone())
-                (move r, flesh.agents.orchestrator_snapshot(o))
+                (move r, client_snapshot(o,is_peer))
             })
             let (r, snap) = move res
             return match move r {
@@ -824,7 +842,7 @@ fn legacy(
             let body = req.json<flesh.agents.CancelAgentReq>() ?? return db_response(db_error(400,"Expected an agent id or handle"))
             let result = std.sync.Shared.with_mutex(state,{ mut o =>
                 if !flesh.agents.agent_front(mut o,body.target) { return db_response(db_error(409,"This agent is not waiting on this machine")) }
-                json_ok(flesh.agents.orchestrator_snapshot(o))
+                json_ok(client_snapshot(o,is_peer))
             })
             if result.status==200 { let _ = wakeup.try_send(1) }
             return result
@@ -842,11 +860,11 @@ fn legacy(
                 let wire = TaskWire { task_id: remote, action: "cancel" }
                 let sent = Store.call(DbCommand { op: "remote_send", payload: std.json.encode(wire) })
                 if sent.status != 200 { return db_response(sent) }
-                return json_ok(std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_snapshot(o) }))
+                return json_ok(std.sync.Shared.with_mutex(state, { o => client_snapshot(o,is_peer) }))
             }
             let res = std.sync.Shared.with_mutex(state, { mut o =>
                 let r = flesh.agents.orchestrator_cancel_subagent(mut o, body.target.clone())
-                (move r, flesh.agents.orchestrator_snapshot(o))
+                (move r, client_snapshot(o,is_peer))
             })
             let (r, snap) = move res
             return match move r {
@@ -868,7 +886,7 @@ fn legacy(
         if rid == ROUTE_WORKSPACE {
             let snap = std.sync.Shared.with_mutex(state, { o =>
                 if is_peer && flesh.mesh.mesh_access_rank(access) < 5 { flesh.agents.mesh_snapshot(o) }
-                else { flesh.agents.orchestrator_snapshot(o) }
+                else { client_snapshot(o,is_peer) }
             })
             return json_ok(snap)
         }
@@ -899,7 +917,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 flesh.agents.orchestrator_open_project(mut o, body.path.clone())
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -909,7 +927,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let _ = flesh.agents.orchestrator_remove_project(mut o, body.path.clone())
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -919,14 +937,14 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 flesh.agents.orchestrator_set_project_archived(mut o, body.path.clone(), body.archived)
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
         if rid == ROUTE_WORKSPACE_RESET {
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 flesh.agents.orchestrator_reset_workspace(mut o)
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -936,7 +954,7 @@ fn legacy(
             }
             return provider_response(std.sync.Shared.with_mutex(state, { mut o =>
                 let r = flesh.agents.orchestrator_select_provider(mut o, body.agent)
-                (move r, flesh.agents.orchestrator_snapshot(o))
+                (move r, client_snapshot(o,is_peer))
             }))
         }
         if rid == ROUTE_PROVIDERS_LIST {
@@ -948,7 +966,7 @@ fn legacy(
             }
             return provider_response(std.sync.Shared.with_mutex(state, { mut o =>
                 let r = flesh.agents.orchestrator_save_provider(mut o, body)
-                (move r, flesh.agents.orchestrator_snapshot(o))
+                (move r, client_snapshot(o,is_peer))
             }))
         }
         if rid == ROUTE_PROVIDERS_DELETE {
@@ -957,7 +975,7 @@ fn legacy(
             }
             return provider_response(std.sync.Shared.with_mutex(state, { mut o =>
                 let r = flesh.agents.orchestrator_delete_provider(mut o, body.id)
-                (move r, flesh.agents.orchestrator_snapshot(o))
+                (move r, client_snapshot(o,is_peer))
             }))
         }
         if rid == ROUTE_PROVIDERS_TOGGLE {
@@ -966,7 +984,7 @@ fn legacy(
             }
             return provider_response(std.sync.Shared.with_mutex(state, { mut o =>
                 let r = flesh.agents.orchestrator_toggle_provider(mut o, body.id, body.enabled)
-                (move r, flesh.agents.orchestrator_snapshot(o))
+                (move r, client_snapshot(o,is_peer))
             }))
         }
         if rid == ROUTE_PROVIDERS_SELECT {
@@ -979,7 +997,7 @@ fn legacy(
                 } else {
                     flesh.agents.orchestrator_select_provider_model(mut o, body.id, body.model)
                 }
-                (move r, flesh.agents.orchestrator_snapshot(o))
+                (move r, client_snapshot(o,is_peer))
             }))
         }
         if rid == ROUTE_PROVIDERS_PROBE {
@@ -1016,7 +1034,7 @@ fn legacy(
                 } else {
                     Result.Ok("")
                 }
-                (move r, flesh.agents.orchestrator_snapshot(o))
+                (move r, client_snapshot(o,is_peer))
             }))
         }
         if rid == ROUTE_SETTINGS || rid == ROUTE_PROJECT_SETTINGS_OVERRIDE {
@@ -1040,7 +1058,7 @@ fn legacy(
                 let (_,failed) = fanout_cluster_settings(state, mesh, false, raw)
                 missed = move failed
             }
-            let snap = std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_snapshot(o) })
+            let snap = std.sync.Shared.with_mutex(state, { o => client_snapshot(o,is_peer) })
             snap.settings_failed_peers = move missed
             return json_ok(snap)
         }
@@ -1051,7 +1069,7 @@ fn legacy(
             let ceiling = flesh.mesh.mesh_access_to_permission_mode(access)
             if ceiling == "full-access" && std.sync.Shared.with_mutex(state, { o => flesh.agents.remote_addressed(o, body) }) is .Some(direct) {
                 if message_remote_agent(state, mesh, direct) is .Some(reply) && reply.status != 200u16 { return db_response(reply) }
-                return json_ok(std.sync.Shared.with_mutex(state, { o => flesh.agents.orchestrator_snapshot(o) }))
+                return json_ok(std.sync.Shared.with_mutex(state, { o => client_snapshot(o,is_peer) }))
             }
             let submitted = std.sync.Shared.with_mutex(state, { mut o =>
                 if !thread_id.is_empty() && thread_id!="main/${flesh.agents.orchestrator_active_profile(o).id}" {
@@ -1065,7 +1083,7 @@ fn legacy(
                 } else {
                     let out = flesh.agents.orchestrator_submit_capped(mut o, body, ceiling, typed_by)
                     if out.interrupt_active { bump_cancel_gen(cancel_gen) }
-                    let snap = if ceiling == "full-access" { flesh.agents.orchestrator_snapshot(o) } else { flesh.agents.mesh_snapshot(o) }
+                    let snap = if ceiling == "full-access" { client_snapshot(o,is_peer) } else { flesh.agents.mesh_snapshot(o) }
                     Result.Ok((move snap, out.wake_worker))
                 }
             })
@@ -1081,7 +1099,7 @@ fn legacy(
                 if flesh.agents.orchestrator_cancel_active(mut o) {
                     bump_cancel_gen(cancel_gen)
                 }
-                Option.Some(flesh.agents.orchestrator_snapshot(o))
+                Option.Some(client_snapshot(o,is_peer))
             })
             let .Some(snapshot) = snap else { return db_response(db_error(409,"select this project first")) }
             flesh.agents.AgentRunner.evict_sessions("main/${snapshot.project_id}",false)
@@ -1096,7 +1114,7 @@ fn legacy(
                 if out.interrupt_active {
                     bump_cancel_gen(cancel_gen)
                 }
-                (flesh.agents.orchestrator_snapshot(o), out.wake_worker)
+                (client_snapshot(o,is_peer), out.wake_worker)
             })
             if should_wake {
                 let _ = wakeup.try_send(1u64)
@@ -1109,7 +1127,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let _ = flesh.agents.orchestrator_remove_queued(mut o, body.id)
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -1121,7 +1139,7 @@ fn legacy(
                 let done = if body.target.is_empty() { flesh.agents.orchestrator_edit_queued(mut o, body, typed_by) }
                     else { flesh.agents.orchestrator_edit_agent_queued(mut o, body, typed_by) }
                 match move done {
-                    .Ok(_) => json_ok(flesh.agents.orchestrator_snapshot(o))
+                    .Ok(_) => json_ok(client_snapshot(o,is_peer))
                     .Err(reason) => db_response(db_error(if reason==flesh.agents.QUEUE_EDIT_LATE { 409 } else { 403 },reason))
                 }
             })
@@ -1132,7 +1150,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let _ = flesh.agents.orchestrator_reorder_queued(mut o, body.ids)
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -1142,7 +1160,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let _ = flesh.agents.orchestrator_merge_queued(mut o, body.ids, body.separator)
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -1152,7 +1170,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let _ = flesh.agents.orchestrator_cancel_queued_many(mut o, body.ids)
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -1165,7 +1183,7 @@ fn legacy(
                 if out.interrupt_active {
                     bump_cancel_gen(cancel_gen)
                 }
-                (flesh.agents.orchestrator_snapshot(o), out.wake_worker)
+                (client_snapshot(o,is_peer), out.wake_worker)
             })
             if should_wake {
                 let _ = wakeup.try_send(1u64)
@@ -1178,7 +1196,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let _ = flesh.agents.orchestrator_merge_agent_queue(mut o, body.target.clone(), body.ids, body.separator)
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -1188,7 +1206,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let _ = flesh.agents.orchestrator_cancel_agent_queue(mut o, body.target.clone(), body.ids)
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -1208,7 +1226,7 @@ fn legacy(
                     }
                     .Err(_) => false
                 }
-                (flesh.agents.orchestrator_snapshot(o), wake)
+                (client_snapshot(o,is_peer), wake)
             })
             if should_wake {
                 let _ = wakeup.try_send(1u64)
@@ -1221,14 +1239,14 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let _ = flesh.agents.orchestrator_reorder_agent_queue(mut o, body.target.clone(), body.ids)
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
         if rid == ROUTE_QUEUE_RESUME {
             let (snap, should_wake) = std.sync.Shared.with_mutex(state, { mut o =>
                 let w = flesh.agents.orchestrator_resume_queue(mut o)
-                (flesh.agents.orchestrator_snapshot(o), w)
+                (client_snapshot(o,is_peer), w)
             })
             if should_wake {
                 let _ = wakeup.try_send(1u64)
@@ -1266,7 +1284,7 @@ fn legacy(
                     return Result.Err(db_error(403,"run_command requires full-access"))
                 }
                 let out = flesh.agents.orchestrator_submit_message(mut o, preq.clone())
-                Result.Ok((flesh.agents.orchestrator_snapshot(o), out.wake_worker))
+                Result.Ok((client_snapshot(o,is_peer), out.wake_worker))
             })
             let (snap,should_wake) = match move action { .Ok(v) => v, .Err(e) => return db_response(e) }
             if should_wake {
@@ -1283,7 +1301,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 flesh.agents.orchestrator_mutate(mut o, body.clone())
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -1293,7 +1311,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 flesh.agents.orchestrator_set_ui_pref(mut o, body.surface_id.clone(), body.component_id.clone(), body.status.clone())
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -1303,7 +1321,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let _ = flesh.agents.orchestrator_remove_ui_element(mut o, body.surface_id.clone(), body.component_id.clone())
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -1313,7 +1331,7 @@ fn legacy(
             }
             let done: Result<flesh.agents.WorkspaceSnapshot, str> = std.sync.Shared.with_mutex(state, { mut o =>
                 if flesh.agents.orchestrator_apply_template(mut o, body.template) is .Err(why) { return .Err(why) }
-                .Ok(flesh.agents.orchestrator_snapshot(o))
+                .Ok(client_snapshot(o,is_peer))
             })
             return match move done { .Ok(snap) => json_ok(snap), .Err(why) => db_response(db_error(404, why)) }
         }
@@ -1324,7 +1342,7 @@ fn legacy(
             let now_u = flesh.mesh.Crypto.now_unix_sec()
             let done: Result<flesh.agents.WorkspaceSnapshot, str> = std.sync.Shared.with_mutex(state, { mut o =>
                 if flesh.agents.orchestrator_template_request(mut o, body, now_u) is .Err(why) { return .Err(why) }
-                .Ok(flesh.agents.orchestrator_snapshot(o))
+                .Ok(client_snapshot(o,is_peer))
             })
             if body.action == "ask" { let _ = wakeup.try_send(2u64) }
             return match move done { .Ok(snap) => json_ok(snap), .Err(why) => db_response(db_error(400, why)) }
@@ -1350,7 +1368,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let _ = flesh.agents.orchestrator_update_project_config(mut o, body.clone())
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -1360,7 +1378,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let _ = flesh.agents.orchestrator_add_project_link(mut o, body.clone())
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -1370,7 +1388,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(state, { mut o =>
                 let _ = flesh.agents.orchestrator_remove_project_link(mut o, body.clone())
-                flesh.agents.orchestrator_snapshot(o)
+                client_snapshot(o,is_peer)
             })
             return json_ok(snap)
         }
@@ -1399,7 +1417,9 @@ fn legacy(
                 flesh.agents.shared_settings_json(std.json.encode(o.settings.clone()))
             })
             let resp = std.sync.Shared.with_mutex(mesh, { mut m =>
-                flesh.mesh.mesh_accept_pair_with_settings(mut m, body.clone(), cur_settings_json.clone())
+                let result = flesh.mesh.mesh_accept_pair_with_settings(mut m, body.clone(), cur_settings_json.clone())
+                if result.ok { let _ = task_links(m,state) }
+                result
             })
             let status: u16 = if resp.ok { 200u16 } else { 403u16 }
             return protected_response(http.Response.json<flesh.mesh.PairHandshakeResp>(status, resp))
@@ -1409,7 +1429,10 @@ fn legacy(
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"uri\": \"flesh-pair://...\"}"))
             }
             match perform_remote_join(mesh, body.uri) {
-                .Ok(snap) => return json_ok(snap)
+                .Ok(snap) => {
+                    let _ = std.sync.Shared.with_mutex(mesh,{ m => task_links(m,state) })
+                    return json_ok(snap)
+                }
                 .Err(msg) => return protected_response(http.Response.error_json(400u16, "pair_failed", msg))
             }
         }
@@ -1426,7 +1449,7 @@ fn legacy(
                     update_restricted: flesh.mesh.mesh_access_rank(access)<5
                     install: m.local_install.clone()
                     agents_busy: busy
-                    caps: ["query_sig","sse","tasks1","handoff1","self_update1","task_files1","projects1","device_settings1"]
+                    caps: ["query_sig","sse","tasks1","handoff1","self_update1","task_files1","projects1","device_settings1","task_progress1","project_note1"]
                     version: flesh.agents.DAEMON_VERSION
                     ok: true
                     machine_id: m.local.machine_id.clone()
@@ -1476,6 +1499,7 @@ fn legacy(
                     access: body.access.clone()
                     active: true
                 })
+                let _ = task_links(m,state)
                 flesh.mesh.mesh_snapshot(m)
             })
             check_peer_streams(mesh,cursor)
@@ -1488,6 +1512,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(mesh, { mut m =>
                 flesh.mesh.mesh_remove_link(mut m, body.from_id, body.to_id)
+                let _ = task_links(m,state)
                 flesh.mesh.mesh_snapshot(m)
             })
             check_peer_streams(mesh,cursor)
@@ -1499,7 +1524,10 @@ fn legacy(
             let sync_req = try { std.json.decode<flesh.mesh.PeerLinkSyncReq>(body_s)? } catch {
                 std.json.Bad { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid link sync payload"))
             }
-            let applied = std.sync.Shared.with_mutex(mesh, { mut m => apply_peer_link(mut m, peer_id, sync_req) })
+            let applied = std.sync.Shared.with_mutex(mesh, { mut m =>
+                if !apply_peer_link(mut m, peer_id, sync_req) { return false }
+                task_links(m,state)
+            })
             if !applied { return protected_response(http.Response.error_json(403u16, "forbidden", "Peers can only lower or revoke their own access")) }
             return protected_response(http.Response.text(200u16, r#"{"ok":true}"#).with_content_type("application/json"))
         }
@@ -1513,6 +1541,7 @@ fn legacy(
             })
             let snap = std.sync.Shared.with_mutex(mesh, { mut m =>
                 flesh.mesh.mesh_revoke_peer(mut m, body.machine_id.clone())
+                let _ = task_links(m,state)
                 flesh.mesh.mesh_snapshot(m)
             })
             check_peer_streams(mesh,cursor)
@@ -1525,7 +1554,10 @@ fn legacy(
             return json_ok(snap)
         }
         if rid == ROUTE_MESH_REVOKE_NOTIFY {
-            std.sync.Shared.with_mutex(mesh, { mut m => flesh.mesh.mesh_revoke_peer(mut m, peer_id) })
+            std.sync.Shared.with_mutex(mesh, { mut m =>
+                flesh.mesh.mesh_revoke_peer(mut m, peer_id)
+                let _ = task_links(m,state)
+            })
             settle_unpaired(mesh)
             let _ = wakeup.try_send(1u64)
             return protected_response(http.Response.text(200u16, r#"{"ok":true}"#).with_content_type("application/json"))
@@ -1604,6 +1636,7 @@ fn legacy(
             }
             let snap = std.sync.Shared.with_mutex(mesh, { mut m =>
                 m.local_enabled = body.enabled
+                let _ = task_links(m,state)
                 flesh.mesh.mesh_persist(mut m)
                 flesh.mesh.mesh_snapshot(m)
             })

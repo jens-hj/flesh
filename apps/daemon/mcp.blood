@@ -176,7 +176,7 @@ fn mcp_tools_list_json() -> str {
   {"name":"flesh_add_project_link","description":"Register a repository, worktree, directory or external document in this project.","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"kind":{"type":"string","enum":["dir","repo","url","ref"]},"label":{"type":"string"},"target":{"type":"string"},"note":{"type":"string"}},"required":["kind","target"]}},
   {"name":"flesh_update_project_link","description":"Update only the supplied fields of a project link.","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"id":{"type":"string"},"kind":{"type":"string","enum":["dir","repo","url","ref"]},"label":{"type":"string"},"target":{"type":"string"},"note":{"type":"string"}},"required":["id"]}},
   {"name":"flesh_remove_project_link","description":"Remove a link without deleting its target.","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"id":{"type":"string"}},"required":["id"]}},
-  {"name":"flesh_spawn_agent","description":"Spawn a FLESH subagent with an initial task instruction. Returns its agent_id and @handle immediately while it runs asynchronously. In a project or thread chat, end your turn instead of sleeping or polling. Reports from agents you started wake you. As a subagent, wait within your turn. Use flesh_schedule_task for CI or deployments.","inputSchema":{"type":"object","properties":{"environment_id":{"type":"string","description":"Optional paired machine to run on, from flesh_environment_links. Needs a full access link."},"remote_project_id":{"type":"string","description":"Omit to prepare this project in an isolated checkout and return commits on a local branch. Supply an id only to use an existing remote project directly."},"task":{"type":"string","description":"Initial task instruction for the subagent"},"name":{"type":"string","description":"Optional short @handle slug (e.g. auth-audit)"},"parent_id":{"type":"string","description":"Optional parent agent id"},"project":{"type":"string","description":"Optional target project name, id, or path (defaults to current project)"},"harness":{"type":"string","description":"Optional provider id: claude, codex, antigravity, opencode, shell, pi, amp, roo, aider, an ACP preset, or a custom provider id. An unknown or disabled id is an error."},"model":{"type":"string","description":"Optional model id"},"effort":{"type":"string","description":"Optional effort level: low, medium, high, xhigh"},"isolation":{"type":"string","enum":["shared","worktree"],"description":"shared or worktree"},"attachments":{"type":"array","items":{"type":"string"},"description":"Optional attachments to pass on: the path from each <attachment> block of your own message"}},"required":["task"]}},
+  {"name":"flesh_spawn_agent","description":"Spawn a FLESH subagent with an initial task instruction. Returns its agent_id and @handle immediately while it runs asynchronously. In a project or thread chat, end your turn instead of sleeping or polling. Reports from agents you started wake you. As a subagent, wait within your turn. Use flesh_schedule_task for CI or deployments.","inputSchema":{"type":"object","properties":{"environment_id":{"type":"string","description":"Optional paired machine to run on, from flesh_environment_links. Needs a full access link."},"remote_project_id":{"type":"string","description":"Omit to prepare this project in an isolated checkout and return commits on a local branch. Supply an id only to use an existing remote project directly."},"task":{"type":"string","description":"Initial task instruction for the subagent"},"name":{"type":"string","description":"Optional short @handle slug (e.g. auth-audit)"},"parent_id":{"type":"string","description":"Optional parent agent id"},"project":{"type":"string","description":"Optional target project name, id, or path (defaults to current project)"},"harness":{"type":"string","description":"Optional provider id: claude, codex, antigravity, opencode, shell, pi, amp, roo, aider, an ACP preset, or a custom provider id. An unknown or disabled id is an error."},"model":{"type":"string","description":"Optional model id"},"effort":{"type":"string","description":"Optional effort level: low, medium, high, xhigh"},"permission_mode":{"type":"string","enum":["plan","supervised","accept-edits","auto","full-access"],"description":"Defaults to your permissions on either machine. Ask for less if needed. Project limits still apply."},"isolation":{"type":"string","enum":["shared","worktree"],"description":"shared or worktree"},"attachments":{"type":"array","items":{"type":"string"},"description":"Optional attachments to pass on: the path from each <attachment> block of your own message"}},"required":["task"]}},
   {"name":"flesh_message_agent","description":"Send a message to any FLESH agent by @handle or id (or @workspace), within this project. Automatically unarchives the target if archived. Supports mode='steer' (default: interrupts active turn & jumps to front) or mode='queue' (appends FIFO without interrupting). In a project or thread chat, end your turn instead of sleeping or polling. Reports from agents you started wake you. As a subagent, wait within your turn. Use flesh_schedule_task for CI or deployments.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target @handle, agent_id, or @workspace"},"message":{"type":"string","description":"Message content"},"from_id":{"type":"string","description":"Optional sender agent_id"},"mode":{"type":"string","enum":["steer","queue"],"default":"steer","description":"steer (default) interrupts active turn & jumps to front; queue appends FIFO without interrupting"},"attachments":{"type":"array","items":{"type":"string"},"description":"Optional attachments to pass on: the path from each <attachment> block of your own message"}},"required":["target","message"]}},
   {"name":"flesh_return_result","description":"Return the complete final result to the parent agent/workspace and auto-archive yourself.","inputSchema":{"type":"object","properties":{"agent_id":{"type":"string","description":"Your agent_id or @handle"},"summary":{"type":"string","description":"Concise one-line answer/outcome"},"details":{"type":"string","description":"Full result answering/completing the task"}},"required":["agent_id","summary"]}},
   {"name":"flesh_unarchive_agent","description":"Explicitly unarchive an archived agent and optionally send a new follow-up message.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target @handle or agent_id"},"message":{"type":"string","description":"Optional follow-up instruction"}},"required":["target"]}},
@@ -398,10 +398,34 @@ fn mcp_node_json(move node: flesh.agents.AgentNode, scoped: bool) -> str {
     std.json.encode(node)
 }
 
+/// Keep the usual queue, prompt and session exclusions. Only the assigning chat or parent
+/// gets the bounded, already cleaned projection of an outbound task.
+fn mcp_progress(o: flesh.agents.Orchestrator,caller: flesh.agents.RunScope,mut a: flesh.agents.AgentNode) {
+    if caller.run_id!=0 {
+        let main = caller.agent_id.is_empty() || caller.agent_id=="workspace"
+        let allowed = !a.remote_id.is_empty() && allowed_agent_target(o,caller,a.id)
+            && (if main { a.workspace_thread_id.is_empty() || a.workspace_thread_id==caller.thread_id } else { a.parent_id==caller.agent_id })
+        if !allowed { flesh.agents.redact_agent(mut a); return }
+        a.logs = peer_lines(a)
+        a.inbox = []
+        a.message_queue = []
+        a.active_prompt = ""
+        a.active_quotes = []
+        a.pending_prompt = ""
+        a.session_id = ""
+    }
+    if flesh.agents.follows_task(a) && !a.news_note.is_empty() {
+        a.status = flesh.agents.visible_agent_state(o.user_prompts,a)
+        a.active_phase = a.news_note.clone()
+        a.is_thinking = false
+        a.finishing = false
+    }
+}
+
 fn allowed_agent_target(o: flesh.agents.Orchestrator, caller: flesh.agents.RunScope, target: str) -> bool {
     let .Some(idx) = flesh.agents.find_agent_idx(o.subagents, target) else { return false }
     o.subagents[idx].project_id == caller.project_id &&
-        flesh.agents.permission_rank(o.subagents[idx].permission_mode) <= flesh.agents.permission_rank(caller.effective_permission_mode)
+        flesh.agents.permission_rank(flesh.agents.target_ceiling(o.subagents[idx])) <= flesh.agents.permission_rank(caller.effective_permission_mode)
 }
 
 fn dispatch_mcp_tool(
@@ -526,7 +550,7 @@ fn dispatch_mcp_tool(
             for i in 0..o.subagents.len() {
                 let a = o.subagents[i].clone()
                 if scoped && a.project_id != caller.project_id { continue }
-                if scoped { flesh.agents.redact_agent(mut a) }
+                mcp_progress(o,caller,mut a)
                 if !inc_arch && a.status == "archived" { continue }
                 if !proj_filter.is_empty()
                     && !a.project_id.lower().contains(proj_filter)
@@ -550,7 +574,11 @@ fn dispatch_mcp_tool(
             }
         }
         return match move found {
-            .Some(node) => mcp_tool_text_result(id_json, mcp_node_json(move node, scoped), false)
+            .Some(node) => {
+                let a = node.clone()
+                mcp_progress(o,caller,mut a)
+                mcp_tool_text_result(id_json,std.json.encode(a),false)
+            }
             .None => mcp_tool_text_result(id_json, "agent not found: $target", true)
         }
     }

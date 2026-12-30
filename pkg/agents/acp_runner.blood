@@ -84,6 +84,7 @@ pub struct AcpTurn {
     mcp_servers: Vec<McpServer> = []
     client_requests: Vec<flesh.a2ui.JsonVal> = []
     pending_ops: Vec<AcpPending> = []
+    remote_child: bool = false
     pub step: AcpStep = AcpStep.Initialize
     pub parser: StreamParserState
     /// Encoded frames waiting to be written, without the trailing newline
@@ -195,6 +196,7 @@ pub fn acp_turn_new(req: AgentRequest) -> AcpTurn {
 fn acp_turn_for(req: AgentRequest) -> AcpTurn {
     AcpTurn {
         parser: stream_parser_for(req)
+        remote_child: req.remote_child
         daemon_url: req.daemon_url.clone()
         run_token: req.run_token.clone()
         private_env: req.acp_env.clone()
@@ -228,7 +230,7 @@ fn acp_session_params(t: AcpTurn, session_id: str) -> flesh.a2ui.JsonVal {
         ]))
     }
     for s in t.mcp_servers {
-        if s.url.is_empty() || t.meta.can_http_mcp { servers.push(server_json(s,true,false)) }
+        if s.url.is_empty() || t.meta.can_http_mcp { servers.push(server_json(s,true)) }
     }
     let fields: Vec<flesh.a2ui.JsonField> = [acp_str_field("cwd", t.cwd), acp_field("mcpServers", flesh.a2ui.JsonVal.Arr(move servers))]
     if !session_id.is_empty() { fields.push(acp_str_field("sessionId", session_id)) }
@@ -276,6 +278,9 @@ fn acp_on_initialized(mut t: AcpTurn, res: flesh.a2ui.JsonVal) {
     t.meta.can_image = jv_obj_bool(acp_sub(caps,"promptCapabilities"),"image")
     t.meta.can_load = jv_obj_bool(caps, "loadSession")
     t.meta.can_http_mcp = jv_obj_bool(acp_sub(caps, "mcpCapabilities"), "http")
+    if t.parser.driver==.AgyCli && !t.meta.can_http_mcp && (!t.run_token.is_empty() || (t.mcp_servers.any { s => !s.url.is_empty() })) {
+        return acp_fail(mut t,"Update agy to a version with HTTP MCP support in ACP")
+    }
     let resume = acp_sub(acp_sub(caps, "sessionCapabilities"), "resume")
     t.meta.can_resume = acp_is_obj(resume) || flesh.a2ui.json_val_bool(resume, false)
     for m in acp_items(res, "authMethods") {
@@ -320,6 +325,8 @@ fn acp_push_model(mut models: Vec<ModelOption>, id: str, name: str) {
 
 /// Reads models and modes from a session reply: `configOptions`, or the older `models` / `modes`.
 fn acp_read_session_config(mut t: AcpTurn, res: flesh.a2ui.JsonVal) {
+    // A selector list replaces the old one, including when a model offers no effort control.
+    if acp_sub(res,"configOptions") is .Arr(_) { t.meta.options = [] }
     for opt in acp_items(res, "configOptions") {
         let id = jv_obj_str(opt, "id")
         let category = jv_obj_str(opt, "category")
@@ -394,6 +401,9 @@ fn acp_set_config(mut t: AcpTurn, step: AcpStep, config_id: str, value: str) {
 }
 
 fn acp_choose_model(mut t: AcpTurn) {
+    // Older preferences used the display generation in Helium's id. Prefer exact ids.
+    if t.parser.driver==.AgyCli && t.model=="gemini-4-helium" && !(t.meta.models.any { m => m.id==t.model })
+        && (t.meta.models.any { m => m.id=="gemini-helium" }) { t.model = "gemini-helium" }
     if t.model.is_empty() || t.model == t.meta.current_model {
         acp_choose_mode(mut t)
         return
@@ -402,8 +412,22 @@ fn acp_choose_model(mut t: AcpTurn) {
     acp_set_config(mut t, AcpStep.SetModel, config_id, t.model)
 }
 
+fn session_mode(t: AcpTurn) -> str {
+    if t.parser.driver!=.AgyCli { return acp_match_mode(t.meta.modes,t.permission_mode) ?? "" }
+    // Never inherit a resumed session's mode. Auto is unavailable on some
+    // accounts. Default asks for approval and is safe there, but not for plan.
+    let mode = match t.permission_mode {
+        "supervised" => "default"
+        "accept-edits" => "accept-edits"
+        "auto" | "full-access" => "auto"
+        _ => "plan"
+    }
+    if mode!="plan" && !t.meta.modes.contains(mode) && t.meta.modes.contains("default") { return "default" }
+    mode
+}
+
 fn acp_choose_mode(mut t: AcpTurn) {
-    let want = acp_match_mode(t.meta.modes, t.permission_mode) ?? ""
+    let want = session_mode(t)
     if want.is_empty() || want == t.meta.current_mode {
         acp_send_prompt(mut t)
     } else if !t.meta.mode_config_id.is_empty() {
@@ -421,6 +445,8 @@ fn acp_send_prompt(mut t: AcpTurn) {
         let value = model_option(t.requested,t.meta.options[i].key)
         if value.is_empty() || value==t.meta.options[i].current_value { continue }
         if (t.meta.options[i].choices.filter { c => c.value==value }).is_empty() { continue }
+        // A server can echo an unchanged selector. Never request it twice in a turn.
+        t.requested = t.requested.filter { item => item.key!=t.meta.options[i].key }
         t.meta.options[i].current_value = value.clone()
         acp_set_config(mut t,.SetOption,t.meta.options[i].key,value)
         return
@@ -473,13 +499,17 @@ fn acp_on_result(mut t: AcpTurn, res: flesh.a2ui.JsonVal) {
         AcpStep.Resume | AcpStep.Load | AcpStep.NewSession => acp_on_session(mut t, res)
         AcpStep.SetModel | AcpStep.SetModelLegacy => {
             t.meta.current_model = t.model.clone()
+            acp_read_session_config(mut t,res)
             acp_choose_mode(mut t)
         }
         AcpStep.SetMode => {
-            t.meta.current_mode = acp_match_mode(t.meta.modes,t.permission_mode) ?? ""
+            t.meta.current_mode = session_mode(t)
             acp_send_prompt(mut t)
         }
-        AcpStep.SetOption => acp_send_prompt(mut t)
+        AcpStep.SetOption => {
+            acp_read_session_config(mut t,res)
+            acp_send_prompt(mut t)
+        }
         AcpStep.Prompt => acp_on_prompt_done(mut t, res)
         AcpStep.Done | AcpStep.Failed => {}
     }
@@ -553,10 +583,16 @@ fn acp_on_error(mut t: AcpTurn, err: flesh.a2ui.JsonVal) {
                 acp_fail(mut t, "The agent rejected model '${t.model}': $msg")
             }
         }
-        AcpStep.SetOption => acp_fail(mut t,"Agent rejected the model option: $msg")
+        AcpStep.SetOption => {
+            // agy may withdraw a thinking level between selection and acknowledgement.
+            if t.parser.driver==.AgyCli && code == -32602 {
+                t.meta.options = []
+                acp_send_prompt(mut t)
+            } else { acp_fail(mut t,"Agent rejected the model option: $msg") }
+        }
         AcpStep.SetMode => {
             // Never run in a looser mode than the user picked
-            if t.permission_mode == "auto" || t.permission_mode == "full-access" {
+            if t.parser.driver!=.AgyCli && (t.permission_mode == "auto" || t.permission_mode == "full-access") {
                 acp_send_prompt(mut t)
             } else {
                 acp_fail(mut t, "The agent could not switch to '${t.permission_mode}' mode: $msg")
@@ -634,6 +670,12 @@ fn cancel_terminals(mut t: AcpTurn,mut terms: Vec<AcpTerminal>) needs { std.sys.
     }
 }
 
+// In agy auto mode the harness handles safe commands itself. A request
+// that still reaches the client needs an explicit decision.
+fn acp_auto_approve(t: AcpTurn) -> bool {
+    t.permission_mode=="full-access" || (t.permission_mode=="auto" && t.parser.driver!=.AgyCli)
+}
+
 fn acp_on_permission(mut t: AcpTurn, id: flesh.a2ui.JsonVal, params: flesh.a2ui.JsonVal) {
     let session_id = jv_obj_str(params,"sessionId")
     if t.step != AcpStep.Prompt || t.cancelling || (!session_id.is_empty() && session_id!=t.meta.session_id) {
@@ -644,7 +686,7 @@ fn acp_on_permission(mut t: AcpTurn, id: flesh.a2ui.JsonVal, params: flesh.a2ui.
     for o in acp_items(params, "options") {
         options.push(AcpPermissionOption { id: jv_obj_str(o, "optionId"), kind: jv_obj_str(o, "kind") })
     }
-    if t.permission_mode == "auto" || t.permission_mode == "full-access" {
+    if acp_auto_approve(t) {
         acp_reply_permission(mut t, id, acp_pick_allow(options, true))
         return
     }
@@ -1124,6 +1166,38 @@ fn acp_failed_result(req: AgentRequest, msg: str) -> AgentRunResult {
     }
 }
 
+fn agy_acp_command(mut run: AgentRequest) {
+    run.acp_command = "agy"
+    run.acp_args = ["acp","--stdio"]
+    if run.permission_mode=="full-access" { run.acp_args.push("--dangerously-skip-permissions") }
+    // Only the thinking selector belongs here. Mode and model are negotiated
+    // separately, so a saved model option cannot change the permission mode.
+    run.model_options = []
+    if !cli_effort_flag(run.effort_level).is_empty() {
+        run.model_options.push(KeyValueOption { key: "thought_level", value: run.effort_level.clone() })
+    }
+}
+
+// A normal chat can wait for its user. All unattended permissions share a two-minute
+// budget per turn, even when the overall command has no timeout.
+fn approval_budget(req: AgentRequest) -> Option<u64> {
+    if req.remote_child { return .Some(0) }
+    if !req.background && (req.agent_id.is_empty() || req.agent_id=="workspace") { return .None }
+    .Some((if req.timeout_ms==0 { 120000u64 } else { std.num.min(req.timeout_ms,120000u64) })*1000000)
+}
+
+fn refuse_unanswered(mut t: AcpTurn,reason: str,withdraw: str -> ()) {
+    while !t.permissions.is_empty() {
+        if !t.permissions[0].prompt_id.is_empty() { withdraw(t.permissions[0].prompt_id) }
+        acp_answer_permission(mut t,0,"denied")
+    }
+    for op in move std.mem.replace(mut t.pending_ops,[]) {
+        if !op.prompt_id.is_empty() { withdraw(op.prompt_id) }
+        client_error(mut t,acp_sub(op.frame,"id"),-32001,reason)
+    }
+    acp_fail(mut t,reason)
+}
+
 /// Runs one prompt turn. `ask` shows a permission to the user and returns `(prompt id, decision)`;
 /// `decision_of` is "" while the user has not answered; `withdraw` drops an unanswered question.
 fn run_acp(
@@ -1153,6 +1227,7 @@ fn run_acp(
     }
     let run = req.clone()
     normalize_request(mut run)
+    if request_driver(run)==.AgyCli { agy_acp_command(mut run) }
     let session = try { open_session(run,base_env,false)? } catch { e => return acp_failed_result(req,"spawn failed: $e") }
     run.cwd = acp_abs_cwd(req.cwd, base_env)
     run.acp_env = run_environment(req)
@@ -1177,6 +1252,8 @@ fn run_acp(
     let interrupted = false
     let timed_out = false
     let last = std.sys.Clock.now()
+    let budget = approval_budget(req)
+    let waiting_ns = 0u64
     let active_ns: u64 = 0u64
     let step_ns: u64 = 0u64
     let cancel_ns: u64 = 0u64
@@ -1207,7 +1284,7 @@ fn run_acp(
         }
 
         let i: u64 = 0u64
-        while i < t.permissions.len() {
+        while !req.remote_child && i < t.permissions.len() {
             let decision = if t.permissions[i].prompt_id.is_empty() {
                 let (prompt_id, now) = ask(t.permissions[i])
                 t.permissions[i].prompt_id = prompt_id
@@ -1231,6 +1308,16 @@ fn run_acp(
         }
         // The user's thinking time is not the agent's
         if t.permissions.is_empty() && t.pending_ops.is_empty() { active_ns += dt }
+        else if budget is .Some(limit) {
+            waiting_ns += dt
+            if waiting_ns>=limit {
+                let reason = if req.remote_child { "Permission denied because a remote child cannot forward approval requests" }
+                    else { "Permission denied because nobody answered within ${limit/1000000} ms" }
+                refuse_unanswered(mut t,reason,withdraw)
+                acp_flush(mut session.child,mut session.pipe,mut t)
+                break
+            }
+        }
         step_ns = if t.step == step { step_ns + dt } else { 0u64 }
         step = t.step
         let limit = if step == AcpStep.Authenticate { ACP_AUTH_NS } else { ACP_SETUP_NS }

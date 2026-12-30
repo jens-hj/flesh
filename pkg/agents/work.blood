@@ -13,12 +13,16 @@ pub struct WorkBelow {
     pub queued: u64 = 0
     /// Those that wait for the user
     pub asking: u64 = 0
+    /// Outstanding, but no longer confirmed to be working.
+    @std.Json(omit_empty)
+    pub unknown: Option<u64> = .None
 }
 
-pub fn work_goes_on(w: WorkBelow) -> bool { w.working + w.queued + w.asking > 0u64 }
+pub fn work_goes_on(w: WorkBelow) -> bool { w.working + w.queued + w.asking + (w.unknown ?? 0) > 0u64 }
 
 fn work_sum(a: WorkBelow, b: WorkBelow) -> WorkBelow {
-    WorkBelow { working: a.working + b.working, queued: a.queued + b.queued, asking: a.asking + b.asking }
+    let unknown = (a.unknown ?? 0u64) + (b.unknown ?? 0u64)
+    WorkBelow { working: a.working + b.working, queued: a.queued + b.queued, asking: a.asking + b.asking, unknown: if unknown>0 { .Some(unknown) } else { .None } }
 }
 
 /// The agent or thread that asked.
@@ -56,7 +60,8 @@ pub fn main_queue_state(o: Orchestrator, project_id: str) -> str {
 }
 
 fn count_agent(prompts: Vec<UserPromptItem>, a: AgentNode) -> WorkBelow {
-    let own = match agent_state(prompts, a) {
+    let own = match visible_agent_state(prompts, a) {
+        "unknown" => return WorkBelow { asking: a.below.asking, unknown: .Some(1u64 + a.below.working + a.below.queued + (a.below.unknown ?? 0)) }
         "running" => WorkBelow { working: 1u64 }
         "queued" => WorkBelow { queued: 1u64 }
         "waiting" => WorkBelow { asking: 1u64 }
@@ -119,7 +124,7 @@ pub fn busy_agents(agents: Vec<AgentNode>, prompts: Vec<UserPromptItem>, ids: Ve
 /// "4 agents working, 1 waits for you, 2 queued"
 pub fn work_text(w: WorkBelow) -> str {
     let parts: Vec<str> = []
-    for (n, does) in [(w.working, "working"), (w.asking, if w.asking == 1u64 { "waits for you" } else { "wait for you" }), (w.queued, "queued")] {
+    for (n, does) in [(w.working, "working"), (w.asking, if w.asking == 1u64 { "waits for you" } else { "wait for you" }), (w.queued, "queued"), (w.unknown ?? 0, "without updates")] {
         if n == 0u64 { continue }
         let who = if !parts.is_empty() { "$n" } else if n == 1u64 { "1 agent" } else { "$n agents" }
         parts.push("$who $does")
@@ -133,4 +138,14 @@ pub fn queued_text(agents: Vec<AgentNode>, a: AgentNode) -> str {
     let busy = 0u64
     for b in agents { if b.environment_id.is_empty() && (b.status == "running" || b.worker_busy) { busy += 1u64 } }
     if a.environment_id.is_empty() && busy < SUBAGENTS_AT_ONCE { "About to start" } else { "Starts when an agent is done" }
+}
+
+/// Remote counts are display hints. Bound them before any sums, including on upgrade.
+pub fn bounded_below(w: WorkBelow) -> WorkBelow {
+    let count = w.clone()
+    count.working = std.num.min(w.working,10000u64)
+    count.queued = std.num.min(w.queued,10000u64)
+    count.asking = std.num.min(w.asking,10000u64)
+    if w.unknown is .Some(n) { count.unknown = .Some(std.num.min(n,10000u64)) }
+    count
 }

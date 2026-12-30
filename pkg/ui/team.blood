@@ -46,22 +46,32 @@ pub fn page_prompts(s: FleshState) -> Vec<flesh.agents.UserPromptItem> {
     }
 }
 
+fn agent_rights(ag: flesh.agents.AgentNode) -> str {
+    if ag.permission_mode.is_empty() { "Permissions unconfirmed" }
+    else { flesh.agents.permission_short_label(ag.permission_mode) }
+}
+
 fn team_rows(s: FleshState) -> Vec<TeamRow> {
     let out: Vec<TeamRow> = []
     for id in flesh.agents.busy_agents(s.orch.subagents, s.orch.user_prompts, page_roots(s)) {
         let .Some(i) = flesh.agents.find_agent_idx(s.orch.subagents, id) else { continue }
         let ag = s.orch.subagents[i].clone()
-        let state = flesh.agents.agent_state(s.orch.user_prompts, ag)
+        let state = flesh.agents.visible_agent_state(s.orch.user_prompts, ag)
         let there = flesh.agents.work_text(ag.below)
         let does = match state {
+            "unknown" => ag.news_note.clone()
             "running" => subagent_phase(ag)
             "waiting" => "Waiting for you"
             "queued" => flesh.agents.queued_text(s.orch.subagents, ag)
             _ => there.clone()
         }
         let where_ = if ag.environment_id.is_empty() { "" } else { " on ${machine_name(s, ag.environment_id)}" }
+        let rights = if ag.environment_id.is_empty() { "" } else { " · ${agent_rights(ag)}" }
+        let news = if !ag.news_note.is_empty() {
+            if state=="waiting" || state=="queued" { " · ${ag.news_note}" } else { "" }
+        } else if ag.news_unix==0 { "" } else { " · updated ${clock_label(s,ag.news_unix)}" }
         out.push(TeamRow { id: ag.id.clone(), handle: ag.handle.clone(), mark: agent_mark(state, ag.below)
-            text: "${provider_name(s.orch, ag.harness, true)}$where_ · $does", started_unix: if state == "running" { ag.started_unix } else { 0u64 } })
+            text: if state=="unknown" { does.clone() } else { "${provider_name(s.orch, ag.harness, true)}$where_$rights · $does$news" }, started_unix: if state == "running" { ag.started_unix } else { 0u64 } })
     }
     out
 }
@@ -101,7 +111,12 @@ fn team_line_text(s: FleshState) -> str {
     // What it showed last stays while it folds away
     let work = page_below(s)
     if work.asking == 0 && s.active_subagent_id.is_empty() && flesh.agents.orchestrator_active_goal(s.orch) is .Some(g) && g.waiting.is_some() { return goal_head(g) }
-    if flesh.agents.work_goes_on(work) { flesh.agents.work_text(work) } else { s.team_text.clone() }
+    if flesh.agents.work_goes_on(work) {
+        let rows = team_rows(s)
+        if rows.len()==1 && rows[0].mark==.Idle { return rows[0].text.clone() }
+        return flesh.agents.work_text(work)
+    }
+    s.team_text.clone()
 }
 
 /// Moves the line and its list. `(still going on, something to draw)`
@@ -166,7 +181,7 @@ fn draw_team_line(s: FleshState, mut v: ui.View<Msg>, th: Theme, key: str, is_mo
     let quiet_st = v.style(ui.Style { color: .Some(th.fg_muted), font: ui.Font.sized(12.5, FACE_BODY_REG) })
     let name_st = style_body(mut v, th)
     // Only those that wait for the user: then the mark says so
-    let mark = if (rows.any { r => r.mark != .Waiting }) { StatusMark.AgentsWorking } else { StatusMark.Waiting }
+    let mark = if !rows.is_empty() && !(rows.any { r => r.mark != .Idle }) { StatusMark.Idle } else if (rows.any { r => r.mark != .Waiting }) { StatusMark.AgentsWorking } else { StatusMark.Waiting }
     let moves = page_marks_move(s)
     let now = s.clock_unix
     flesh_anim_reveal(mut v, "${key}_rev", line_t, true, row_h + list_h * list_t, true) { mut v, _e =>

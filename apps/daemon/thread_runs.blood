@@ -58,12 +58,15 @@ fn claim_thread(now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orch
     let key = "rollback/${checkout_path(t)?}"
     if sql"SELECT value FROM kv WHERE key=$key".scalar_opt<str>()?.is_some() { return DbReply {} }
     let m = std.json.decode<flesh.agents.QueuedMessage>(item.message_json) ?? fail sql.Error.Decode
-    if std.sync.Shared.with_mutex(state,{ o => flesh.agents.shell_blocks(o,m.agent,m.shell_command && !m.private_delivery) }) {
-        save_shell_note(t.id,m,now)?
+    // A stored turn can outlive its sender's grant. Check before displaying even a Shell note.
+    let bound = std.sync.Shared.with_mutex(state,{ o => flesh.agents.sender_ceiling(o,m.from_id,m.permission_ceiling) })
+    if bound.is_none() || std.sync.Shared.with_mutex(state,{ o => flesh.agents.shell_blocks(o,m.agent,m.shell_command && !m.private_delivery) }) {
+        if bound.is_some() { save_shell_note(t.id,m,now)? }
         let _ = sql"DELETE FROM queue_items WHERE id=${item.id}".exec()?
         let _ = sql"UPDATE threads SET status='idle' WHERE id=${t.id} AND NOT EXISTS (SELECT 1 FROM queue_items WHERE thread_id=${t.id} AND state='queued')".exec()?
         return DbReply { claimed: if m.private_delivery { item.id } else { "" },thread: t.id,event: "thread_update" }
     }
+    m.permission_ceiling = bound ?? "plan"
     // Consecutive steers or panel answers start one turn together
     let parts: Vec<flesh.agents.QueuedMessage> = [m.clone()]
     if m.mode=="steer" || flesh.agents.panel_answer(m) {
