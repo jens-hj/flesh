@@ -850,7 +850,13 @@ export function createRadialOverlay(surface, getUiScale = () => 1) {
       ctx.textBaseline = 'middle'
       ctx.font = `600 ${((inCenter || outside ? 10.2 : 14) * s).toFixed(1)}px ${fontBody}`
       ctx.fillStyle = isCancel ? pal.textMuted : pal.text
-      ctx.fillText(hubText, cx, cy)
+      const note = inCenter && !outside ? menuSpec.note : ''
+      ctx.fillText(hubText, cx, note ? cy - 5 * s : cy)
+      if (note) {
+        ctx.font = `400 ${(9 * s).toFixed(1)}px ${fontBody}`
+        ctx.fillStyle = pal.textMuted
+        ctx.fillText(note, cx, cy + 7 * s)
+      }
     }
   }
 
