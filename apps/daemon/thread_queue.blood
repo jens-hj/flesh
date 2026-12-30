@@ -1,5 +1,47 @@
 namespace flesh.daemon
 
+// Serialized by the store actor. Keep the high-water mark in kv so older releases can still
+// open this database. Never derive a public message number from a reusable SQLite rowid.
+fn queue_high() -> u64 needs { sql.Db } fails { sql.Error } {
+    let saved = sql.scalar_opt<str>("SELECT value FROM kv WHERE key='thread_queue_high'",[])? ?? "0"
+    std.num.parse_u64(saved) ?? fail sql.Error.Decode
+}
+
+fn save_queue_high(n: u64) needs { sql.Db } fails { sql.Error } {
+    let value = "$n"
+    let _ = sql"INSERT OR REPLACE INTO kv(key,value) VALUES('thread_queue_high',$value)".exec()?
+}
+
+fn next_thread_number() -> u64 needs { sql.Db } fails { sql.Error } {
+    let high = queue_high()?
+    if high >= 9007199254740991u64 { fail sql.Error.Decode }
+    save_queue_high(high+1)?
+    high+1
+}
+
+// Replace every copy of a duplicate, so a stale client cannot address even the first one.
+// Reserve each new number before updating its row, making an interrupted repair repeatable.
+fn repair_thread_numbers() needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<flesh.store.QueueItem>("SELECT q.* FROM queue_items q JOIN threads t ON t.id=q.thread_id WHERE t.kind='main' AND t.id NOT LIKE 'main/%' ORDER BY q.rowid",[])?
+    let high = queue_high()?
+    let seen: Set<u64> = Set.new()
+    let duplicate: Set<u64> = Set.new()
+    for row in rows {
+        let msg = std.json.decode<flesh.agents.QueuedMessage>(row.message_json) ?? fail sql.Error.Decode
+        high = std.num.max(high,msg.id)
+        if !seen.insert(msg.id) || msg.id==0 { let _ = duplicate.insert(msg.id) }
+    }
+    save_queue_high(high)?
+    if duplicate.len()==0 { return }
+    for row in rows {
+        let msg = std.json.decode<flesh.agents.QueuedMessage>(row.message_json) ?? fail sql.Error.Decode
+        if !duplicate.contains(msg.id) { continue }
+        msg.id = next_thread_number()?
+        let raw = std.json.encode(msg)
+        let _ = sql"UPDATE queue_items SET message_json=$raw WHERE id=${row.id}".exec()?
+    }
+}
+
 /// Routes that change the messages waiting in a chat. `?thread=` names the chat; without it they mean the main one.
 fn changes_queue(rid: u32) -> bool {
     rid==ROUTE_QUEUE_EDIT || rid==ROUTE_QUEUE_PROMOTE || rid==ROUTE_QUEUE_REMOVE || rid==ROUTE_QUEUE_REORDER
@@ -18,8 +60,7 @@ fn change_thread_queue(c: DbCommand, state: std.sync.Shared<std.sync.Mutex<flesh
     o.message_queue = []
     for row in rows { o.message_queue.push(std.json.decode<flesh.agents.QueuedMessage>(row.message_json) ?? fail sql.Error.Decode) }
     let before = o.message_queue.clone()
-    o.next_queue_id = sql.scalar<i64>("SELECT coalesce(max(rowid),0)+1 FROM queue_items",[])?.to_u64()
-    for m in before { o.next_queue_id = std.num.max(o.next_queue_id,m.id+1) }
+    o.queue_paused = false
     let active = sql"SELECT id FROM runs WHERE thread_id=$id AND status='running'".scalar_opt<str>()? ?? ""
     o.is_running = !active.is_empty()
     o.active_job_project_id = t.project_id.clone()
@@ -32,10 +73,15 @@ fn change_thread_queue(c: DbCommand, state: std.sync.Shared<std.sync.Mutex<flesh
         }
     } else if c.route==ROUTE_QUEUE_PROMOTE || c.route==ROUTE_QUEUE_REMOVE {
         let req = std.json.decode<flesh.agents.QueueItemReq>(body) ?? return db_error(400,"expected a message id")
+        if !flesh.agents.valid_queue_ids(o,[req.id]) { return db_error(409,"queue changed") }
         if c.route==ROUTE_QUEUE_REMOVE { let _ = flesh.agents.orchestrator_remove_queued(mut o,req.id) }
         else { interrupt = flesh.agents.orchestrator_promote_queued(mut o,req.id).interrupt_active }
     } else {
         let req = std.json.decode<flesh.agents.QueueIdsReq>(body) ?? return db_error(400,"expected message ids")
+        if !flesh.agents.valid_queue_ids(o,req.ids) { return db_error(409,"queue changed") }
+        if c.route==ROUTE_QUEUE_MERGE || (c.route==ROUTE_QUEUE_FORCE_SEND && req.ids.len()>1) {
+            o.next_queue_id = next_thread_number()?
+        }
         if c.route==ROUTE_QUEUE_REORDER { let _ = flesh.agents.orchestrator_reorder_queued(mut o,req.ids) }
         else if c.route==ROUTE_QUEUE_CANCEL_MANY { let _ = flesh.agents.orchestrator_cancel_queued_many(mut o,req.ids) }
         else if c.route==ROUTE_QUEUE_MERGE { let _ = flesh.agents.orchestrator_merge_queued(mut o,req.ids,req.separator) }

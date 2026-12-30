@@ -9,6 +9,7 @@ struct OutboundRpc {
 }
 
 struct WebApp {
+    queue_thread: str = ""
     state: flesh.ui.FleshState
     outbound: Vec<str>
     dirty: bool = false
@@ -158,7 +159,24 @@ fn draw_web_app(app: WebApp, mut v: ui.View<flesh.ui.Msg>) {
     flesh.ui.draw(app.state, mut v)
 }
 
+// A switch is immediate, its snapshot is not. Drop the old rows and all their
+// transient controls before the next frame can address the new destination.
+fn check_queue_owner(mut app: WebApp) {
+    if app.queue_thread.is_empty() || app.queue_thread==flesh.ui.active_thread_id(app.state) { return }
+    app.queue_thread = ""
+    app.state.orch.message_queue.clear()
+    app.state.selected_queue_ids.clear()
+    app.state.drag_queue_id = 0
+    if app.state.rad_queue_id!=0 { app.state.rad_open = false; app.state.rad_queue_id = 0 }
+}
+
 fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<flesh.ui.Msg>) -> ui.Cmds<flesh.ui.Msg> {
+    let out = dispatch_web_msg(mut app,move msg,move cmds)
+    check_queue_owner(mut app)
+    move out
+}
+
+fn dispatch_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<flesh.ui.Msg>) -> ui.Cmds<flesh.ui.Msg> {
     flesh.ui.drafts_follow(mut app.state)
     let was_in_project = app.state.show_project_settings
     if flesh.ui.provider_rpc(mut app.state, msg) is .Some(rpc) {
@@ -914,7 +932,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
             if was_dragging && !target.is_empty() {
                 if flesh.agents.find_agent_idx(app.state.orch.subagents, target) is .Some(aidx) {
                     let ids: Vec<u64> = []
-                    for i in 0..app.state.orch.subagents[aidx].message_queue.len() {
+                    for i in flesh.agents.agent_arriving(app.state.orch.subagents[aidx])..app.state.orch.subagents[aidx].message_queue.len() {
                         ids.push(app.state.orch.subagents[aidx].message_queue[i].id)
                     }
                     if ids.len() >= 2u64 {
@@ -951,7 +969,7 @@ fn handle_web_msg(mut app: WebApp, move msg: flesh.ui.Msg, move cmds: ui.Cmds<fl
             }
             if was_dragging && app.state.orch.message_queue.len() >= 2u64 {
                 let ids: Vec<u64> = []
-                for i in 0..app.state.orch.message_queue.len() {
+                for i in flesh.agents.main_arriving(app.state.orch)..app.state.orch.message_queue.len() {
                     ids.push(app.state.orch.message_queue[i].id)
                 }
                 push_outbound(mut app, thread_scoped_endpoint("/api/agent/queue/reorder", app.state), std.json.encode(flesh.agents.QueueReorderReq { ids: move ids }))
@@ -1872,6 +1890,7 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
         if !snap.is_running { flesh.ui.live_over(mut sess.app.state) }
         sess.app.state.orch.queue_paused = snap.queue_paused
         if sess.app.state.drag_queue_id == 0u64 {
+            sess.app.queue_thread = if snap.queue_thread_id.is_empty() { flesh.ui.default_thread_id_for_project(snap.project_id) } else { snap.queue_thread_id.clone() }
             sess.app.state.orch.message_queue = snap.queue.clone()
         }
         sess.app.state.orch.active_template = snap.active_template.clone()
@@ -1963,6 +1982,7 @@ pub fn flesh_apply_snapshot(handle: u64, data: [u8]) -> u32 {
             }
             sess.app.state.pending_fleet_jump = .None
         }
+        check_queue_owner(mut sess.app)
         flesh.ui.templates_sync(mut sess.app.state)
         flesh.ui.embeds_sync_descriptors(mut sess.app.state)
         sess.app.dirty = true
@@ -3096,6 +3116,7 @@ pub fn flesh_apply_event(handle: u64, data: [u8]) -> u32 {
 
 @derive(std.Json)
 struct QueueView {
+    queue_thread_id: str = ""
     builds: Vec<flesh.agents.Build> = []
     queue: Vec<flesh.agents.QueuedMessage> = []
     queue_paused: bool = false
@@ -3122,9 +3143,13 @@ pub fn flesh_apply_queue(handle: u64, data: [u8]) -> u32 {
         let view = std.json.decode_bytes<QueueView>(data)?
         let ran = sess.app.state.orch.is_running
         // A reply that the page has already and this state has not: a newer state follows
-        if view.logs is .Some(logs) && flesh.ui.reply_is_ahead(sess.app.state, logs, view.is_running && !view.finishing) {
+        let owner = if view.queue_thread_id.is_empty() { flesh.ui.default_thread_id_for_project(flesh.agents.orchestrator_active_profile(sess.app.state.orch).id) } else { view.queue_thread_id.clone() }
+        if owner!=flesh.ui.active_thread_id(sess.app.state) {
+            false
+        } else if view.logs is .Some(logs) && flesh.ui.reply_is_ahead(sess.app.state, logs, view.is_running && !view.finishing) {
             false
         } else {
+            sess.app.queue_thread = owner
             if sess.app.state.drag_queue_id == 0u64 { sess.app.state.orch.message_queue = view.queue.clone() }
             sess.app.state.orch.queue_paused = view.queue_paused
             sess.app.state.orch.is_running = view.is_running
@@ -3182,6 +3207,7 @@ pub fn flesh_apply_threads(handle: u64, data: [u8]) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     let raw = std.text.from_utf8_slice(data) ?? ""
     let ok = flesh.ui.threads_apply_list_json(mut sess.app.state, raw)
+    check_queue_owner(mut sess.app)
     if ok { sess.app.dirty = true }
     std.hot.box_put(handle, move sess)
     if ok { 1u32 } else { 0u32 }
@@ -3198,8 +3224,9 @@ pub fn flesh_apply_thread_single(handle: u64, data: [u8]) -> u32 {
             let thread = flesh.ui.thread_from_wire(resp.thread)
             let archived = thread.archived
             flesh.ui.threads_upsert(mut sess.app.state, move thread)
-            if !archived {
+            if resp.open_created && !archived {
                 sess.app.state.active_thread_id = tid
+                check_queue_owner(mut sess.app)
             }
             flesh.ui.embeds_sync_descriptors(mut sess.app.state)
             sess.app.dirty = true
@@ -3374,6 +3401,7 @@ pub fn flesh_resume(handle: u64, data: [u8]) -> u32 {
 pub fn flesh_reset_active_thread(handle: u64) -> u32 {
     let .Some(sess) = std.hot.try_box_take<WebSession>(handle) else { return 0u32 }
     sess.app.state.active_thread_id = ""
+    check_queue_owner(mut sess.app)
     flesh.ui.embeds_sync_descriptors(mut sess.app.state)
     sess.app.dirty = true
     std.hot.box_put(handle, move sess)
