@@ -21,6 +21,65 @@ const REQUEST_TIMEOUT_MS = 20_000
 const REFRESH_ATTEMPTS = 6
 const BUFFER_MAX = 4096
 
+// Before 0.3.3 only the bootstrap envelope identified the queue. A proxy
+// can drop the query, so require confirmation before attributing extra rows.
+export function bootstrapSnapshot(boot, thread, peer = false) {
+  const snap = boot?.snapshot
+  if (!snap || !thread) return snap
+  if (boot.thread_id && boot.thread_id !== thread) return null
+  if (snap.queue_thread_id && snap.queue_thread_id !== thread) return null
+  // A restricted peer echoes even the queue ID, but blanks every main prompt.
+  // The relay can still report full access during a downgrade.
+  if (peer && !thread.startsWith('main/') && !snap.queue?.some(row => row.prompt)) {
+    return { ...snap, queue: [], queue_thread_id: thread }
+  }
+  if (snap.queue_thread_id) return snap
+  if (!boot.thread_id && !thread.startsWith('main/')) return null
+  return { ...snap, queue_thread_id: thread }
+}
+
+// The page can change destination while an action waits in the outbox or
+// while its reply is being read. The epoch covers machine, project, chat and agent.
+export function queueRequest(rpc, epoch, release, notify, restoreEdit) {
+  const action = rpc.endpoint.match(/^\/api\/agents?\/queue\/(edit|merge|cancel|force-send|remove|promote|reorder)(?:\?|$)/)?.[1]
+  if (!action) return null
+  const current = () => rpc.queue_epoch === epoch()
+  const merge = action === 'merge' && JSON.parse(rpc.body_json)
+  return {
+    current,
+    finish(ok, text) {
+      if (action === 'edit' && !ok) {
+        restoreEdit(rpc.edit)
+        if (!current()) return 'stale'
+        notify(text || 'FLESH did not answer', 'Your changes are in the input box.')
+        return 'failed'
+      }
+      if (!current()) return 'stale'
+      const result = !ok ? 'failed' : merge ? mergeOutcome(merge, text) : 'done'
+      if (merge && result !== 'merged') {
+        const released = release({ ...merge, queue_epoch: rpc.queue_epoch, refused: result === 'refused' })
+        if (!released) return 'stale'
+      }
+      if (result === 'refused') notify('These messages cannot be merged.')
+      if (!ok && text) notify(`Action failed (${rpc.endpoint})`, text)
+      return result
+    },
+  }
+}
+
+// Old peers can return 200 without merging. Only the requesting window's
+// reply can prove a refusal. A successful merge may reuse one original ID.
+export function mergeOutcome({ ids, target }, text) {
+  let snap
+  try { snap = JSON.parse(text) } catch { return 'unknown' }
+  const rows = target
+    ? Array.isArray(snap?.subagents) && snap.subagents.find(a => a?.id === target)?.message_queue
+    : snap?.queue
+  if (!Array.isArray(rows) || !rows.every(row => Number.isSafeInteger(row?.id))) return 'unknown'
+  const remaining = new Set(rows.map(row => row.id))
+  return ids.every(id => remaining.has(id)) ? 'refused' : 'merged'
+}
+
 /** Feed decoded text with `push`; complete frames go to `onFrame({ id, event, data })`. */
 export function createSseParser(onFrame, onComment) {
   let buf = '', data = [], event = '', id = '', first = true
@@ -210,7 +269,7 @@ const isEph = ev => ev.eph === true || ev.eph === 1
  *
  * @param getQuery   () => ({ thread, ... }) added to every request
  * @param onEvent    (event) for each event in order, exactly once per durable `seq`
- * @param onSnapshot (bootstrapJson, { reason }) after every bootstrap, including the first
+ * @param onSnapshot (bootstrapJson, { reason, thread }) after every bootstrap, including the first
  * @param onResync   ({ scope, reason, thread_id }) when local state can no longer be patched.
  *                   scope "all": a new snapshot follows. scope "thread": refetch only that thread.
  * @param onStatus   ({ state, fallbackToPolling?, ... }); states: connecting, open, live, reconnecting,
@@ -263,7 +322,8 @@ export function createEventStream({ apiFetch, onEvent, onSnapshot, onResync, onS
     mode = 'hello'
     buffer = []
     if (!needBootstrap) return true
-    const res = await apiFetch(`/api/bootstrap${query()}`, { signal })
+    const scope = query()
+    const res = await apiFetch(`/api/bootstrap${scope}`, { signal })
     if (signal.aborted) return false
     if (!res.ok) {
       if (res.status === 404) {
@@ -279,7 +339,7 @@ export function createEventStream({ apiFetch, onEvent, onSnapshot, onResync, onS
     epoch = String(snapshot.epoch ?? '')
     cursor = Number(snapshot.head_seq ?? 0)
     needBootstrap = false
-    onSnapshot?.(snapshot, { reason: bootReason })
+    onSnapshot?.(snapshot, { reason: bootReason, thread: new URLSearchParams(scope).get('thread') })
     return true
   }
 

@@ -765,7 +765,7 @@
   <pre id="error" hidden></pre>
 
   <script type="module">
-    import { createEventStream, createRefresher, createTurnWatch } from './ui-web/events.js';
+    import { createEventStream, createRefresher, createTurnWatch, queueRequest, bootstrapSnapshot } from './ui-web/events.js';
     import { createAttention, createAlertTracker } from './ui-web/attention.js';
     import { daemonClock } from './ui-web/step_time.js';
     import { createPageRefresh } from './ui-web/fresh.js';
@@ -787,7 +787,8 @@
     const secureOrigin = location.protocol === 'https:' ||
       ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
 
-    function apiFetch(path, options = {}) {
+    let initialMesh = '', shownMachine = '', followingMachine = null;
+    async function apiFetch(path, { machine = shownMachine, ...options } = {}) {
       const url = new URL(path, location.origin);
       if (url.origin !== location.origin || !url.pathname.startsWith('/api/')) {
         throw new Error('Invalid API destination');
@@ -799,7 +800,14 @@
         || url.pathname === '/api/bootstrap'
         || url.pathname === '/api/events/replay';
       if (!isStreamRoute) headers.set('X-Flesh-Proxy', '1');
-      return fetch(url, { ...options, headers, mode: 'same-origin', redirect: 'error', cache: 'no-store' });
+      if (headers.get('X-Flesh-Proxy') === '1') headers.set('X-Flesh-Machine', machine || shownMachine);
+      const res = await fetch(url, { ...options, headers, mode: 'same-origin', redirect: 'error', cache: 'no-store' });
+      if (res.status === 409 && (await res.clone().json().catch(() => null))?.code === 'machine_changed') {
+        // Never replay the operation on the destination selected by another window.
+        followingMachine ??= followMachine().finally(() => { followingMachine = null; });
+        await followingMachine;
+      }
+      return res;
     }
     window.__fleshApiFetch = apiFetch;
 
@@ -820,6 +828,7 @@
           const check = await apiFetch('/api/mesh/status');
           rejected = check.status === 401 || check.status === 403;
           if (check.ok) {
+            initialMesh = await check.text();
             if (dialog.open) {
               if (remember.checked) { try { localStorage.setItem('flesh.owner', owner); ownerKept = true; } catch {} }
               dialog.close();
@@ -985,7 +994,7 @@
       }
     }
 
-    let lastWorkspaceSnapText = '';
+    let lastWorkspaceSnapText = '', lastWorkspaceEpoch;
     let seenNotifySeq = -1;
     window.addEventListener('flesh-press-changed', () => {
       showToast({ id: 'press-' + Date.now(), level: 'info', title: 'This action changed. Please check and press again.' });
@@ -1090,13 +1099,16 @@
     let settingsHeldInSse = false;
     function applyWorkspaceSnapshotText(text) {
       // Before WASM is up nothing can take the snapshot, so do not record it as applied
-      if (text === lastWorkspaceSnapText || !window.__fleshWasm) return;
+      if (!window.__fleshWasm || (text === lastWorkspaceSnapText && lastWorkspaceEpoch === queueEpoch())) return;
       // First the time, or a page that just opened knows none for its first 20 seconds
       tellClock();
       // 2: WASM kept its own settings because an edit is still being saved, so this text must stay
       // eligible for a full apply later
-      const settingsHeld = pushJsonToWasm('flesh_apply_snapshot', text) === 2;
-      lastWorkspaceSnapText = settingsHeld ? '' : text;
+      const applied = pushJsonToWasm('flesh_apply_snapshot', text);
+      lastWorkspaceSnapText = applied === 1 ? text : '';
+      if (!applied) return;
+      lastWorkspaceEpoch = queueEpoch();
+      const settingsHeld = applied === 2;
       if (settingsHeld && !sseFallback && !remotePeerActive) {
         settingsHeldInSse = true;
       } else if (!settingsHeld) {
@@ -1133,19 +1145,31 @@
     }
 
     let lastMeshSnapText = '';
+    let peerScopesThreads = false;
     let updatingMachines = false;
     let lastMeshPollMs = 0;
     function applyMeshSnapshotText(text) {
       if (!text || text === lastMeshSnapText || !window.__fleshWasm) return;
+      const before = queueEpoch();
+      if (!pushJsonToWasm('flesh_apply_mesh_snapshot', text)) return;
       lastMeshSnapText = text;
       const previous = updatingMachines;
       try {
-        updatingMachines = JSON.parse(text).peers.some(p => ['queued','waiting','updating','restarting'].includes(p.update?.phase));
-      } catch (_) { updatingMachines = false; }
+        const mesh = JSON.parse(text);
+        if (mesh.local?.machine_id) shownMachine = mesh.active_machine_id || mesh.local.machine_id;
+        // Restricted peers echo the requested thread but return the redacted main queue.
+        peerScopesThreads = mesh.links?.some(link => link.active !== false && link.from_id === mesh.local.machine_id
+          && link.to_id === mesh.active_machine_id && link.access === 'Full access');
+        updatingMachines = mesh.peers.some(p => ['queued','waiting','updating','restarting'].includes(p.update?.phase));
+      } catch (_) { updatingMachines = peerScopesThreads = false; }
       if (!previous && updatingMachines) scheduleMeshSlowPoll();
-      pushJsonToWasm('flesh_apply_mesh_snapshot', text);
+      if (before !== queueEpoch()) lastWorkspaceSnapText = '';
     }
 
+    const queueEpoch = () => {
+      const bridge = window.__fleshWasm;
+      return bridge?.exports.flesh_queue_epoch?.(bridge.handle);
+    };
     const readActiveThreadIdFromWasm = () => readWasmText('flesh_active_thread_id');
     function readWasmText(name) {
       const bridge = window.__fleshWasm;
@@ -1200,9 +1224,11 @@
 
     async function refreshThreadsList() {
       try {
+        const machine = shownMachine;
         const res = await apiFetch('/api/threads');
         if (!res.ok) return;
-        pushJsonToWasm('flesh_apply_threads', await res.text());
+        const text = await res.text();
+        if (machine === shownMachine) pushJsonToWasm('flesh_apply_threads', text);
       } catch (_) {}
     }
 
@@ -1210,12 +1236,13 @@
     async function refreshThreadPrs(tidOverride) {
       const tid = String(tidOverride ?? readActiveThreadIdFromWasm() ?? '').trim();
       if (!tid) return;
+      const machine = shownMachine;
       lastPrFetchTid = tid;
       try {
         const res = await apiFetch(`/api/git/prs?thread=${encodeURIComponent(tid)}`);
         if (!res.ok) return;
         const data = await res.json();
-        if (lastPrFetchTid !== tid) return;
+        if (machine !== shownMachine || lastPrFetchTid !== tid) return;
         pushJsonToWasm('flesh_apply_thread_prs', JSON.stringify({
           thread_id: tid,
           prs: Array.isArray(data?.prs) ? data.prs : [],
@@ -1400,6 +1427,18 @@
       }, ms);
     }
 
+    async function followMachine() {
+      const res = await apiFetch('/api/mesh/status');
+      if (!res.ok) return;
+      const text = await res.text();
+      applyMeshSnapshotText(text);
+      drafts.refresh();
+      lastWorkspaceSnapText = '';
+      setRemotePeerMode(isRemotePeerFromMeshText(text));
+      refreshThreadsList();
+      showToast({ id: 'machine-changed', level: 'warning', title: 'Another window switched machines. Nothing was changed.' });
+    }
+
     function setRemotePeerMode(isRemote) {
       if (isRemote) {
         remotePeerActive = true;
@@ -1437,12 +1476,12 @@
     };
     const refreshThreadState = createRefresher({
       // A snapshot asked for before the turn ended would show it as running again
-      version: () => `${rpcSeq}:${turnsEnded}`,
+      version: () => `${rpcSeq}:${turnsEnded}:${queueEpoch()}`,
       load: async () => {
         const tid = readActiveThreadIdFromWasm();
         const res = await apiFetch(`/api/bootstrap${tid ? `?thread=${encodeURIComponent(tid)}` : ''}`);
         if (res.status >= 500) throw new Error(`HTTP ${res.status}`);
-        return res.ok ? (await res.json()).snapshot : null;
+        return res.ok ? bootstrapSnapshot(await res.json(), tid) : null;
       },
       apply: (snap, { full }) => {
         if (remotePeerActive) return;
@@ -1541,11 +1580,13 @@
             const tid = readActiveThreadIdFromWasm();
             return tid ? { thread: tid } : {};
           },
-          onSnapshot: boot => {
+          onSnapshot: (boot, { thread }) => {
+            if (thread && thread !== readActiveThreadIdFromWasm()) return;
             bootstrapped = true;
-            if (boot && boot.snapshot) {
+            const snap = bootstrapSnapshot(boot, thread);
+            if (snap) {
               lastWorkspaceSnapText = '';
-              applyWorkspaceSnapshotText(JSON.stringify(boot.snapshot));
+              applyWorkspaceSnapshotText(JSON.stringify(snap));
               tellClock();
               if (resumeAt) {
                 pushJsonToWasm('flesh_resume', resumeAt);
@@ -1734,8 +1775,11 @@
       const seq = rpcSeq;
       let overtaken = false;
       const guard = setTimeout(() => ctl.abort(), 12000);
-      const getText = async url => {
-        const res = await apiFetch(url, { signal: ctl.signal });
+      const epoch = queueEpoch();
+      const tid = readActiveThreadIdFromWasm();
+      const extra = (!remotePeerActive || peerScopesThreads) && tid && !tid.startsWith('main/');
+      const getText = async (url, headers) => {
+        const res = await apiFetch(url, { signal: ctl.signal, headers });
         if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
         return res.text();
       };
@@ -1744,19 +1788,29 @@
         const wantMesh = now - lastMeshPollMs >= 3000;
         if (wantMesh) { lastMeshPollMs = now; drafts.refresh(); }
         const [wsText, meshText] = await Promise.all([
-          getText('/api/workspace'),
+          // Peer polling uses the snapshot only. Its event cursor stays on the peer.
+          extra ? getText(`/api/bootstrap?thread=${encodeURIComponent(tid)}`, { 'X-Flesh-Proxy': '1' }) : getText('/api/workspace'),
           wantMesh ? getText('/api/mesh/status').catch(() => '') : '',
         ]);
         if (pollCtl !== ctl) return; // superseded by a resume or a newer reply
         pollFails = 0;
         // An RPC started or ended meanwhile, so this may be the state from before it: fetch again
-        overtaken = seq !== rpcSeq;
+        overtaken = seq !== rpcSeq || epoch !== queueEpoch();
         if (overtaken) {
           if (wantMesh) lastMeshPollMs = 0;
           return;
         }
-        applyWorkspaceSnapshotText(wsText);
         applyMeshSnapshotText(meshText);
+        if (meshText && isRemotePeerFromMeshText(meshText) !== remotePeerActive) {
+          setRemotePeerMode(!remotePeerActive);
+          refreshThreadsList();
+          return;
+        }
+        if (epoch !== queueEpoch() || (extra && remotePeerActive && !peerScopesThreads)) { overtaken = true; return; }
+        if (extra) {
+          const snap = bootstrapSnapshot(JSON.parse(wsText), tid, remotePeerActive);
+          if (snap) applyWorkspaceSnapshotText(JSON.stringify(snap));
+        } else applyWorkspaceSnapshotText(wsText);
       } catch (err) {
         if (pollCtl === ctl && pollFails++ === 0) console.warn('flesh-daemon unreachable; retrying', err);
       } finally {
@@ -1818,6 +1872,7 @@
       let reply;
       try {
         const res = await apiFetch(rpc.endpoint, {
+          machine: rpc.machine,
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: rpc.body_json,
@@ -1858,6 +1913,7 @@
         const guard = setTimeout(() => ctl.abort(), 60000);
         try {
           const res = await apiFetch(rpc.endpoint, {
+            machine: rpc.machine,
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: rpc.body_json,
@@ -1885,6 +1941,7 @@
       let result;
       try {
         const res = await apiFetch(rpc.endpoint, {
+          machine: rpc.machine,
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: rpc.body_json,
@@ -1908,6 +1965,7 @@
       let result;
       try {
         const res = await apiFetch(rpc.endpoint, {
+          machine: rpc.machine,
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: rpc.body_json,
@@ -1931,6 +1989,7 @@
       const timer = setTimeout(() => ctl.abort(), 120000);
       try {
         const res = await apiFetch(rpc.endpoint, {
+          machine: rpc.machine,
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: rpc.body_json,
@@ -1965,11 +2024,11 @@
       }
     }
 
-    async function runGetRpc(endpoint, targetExport) {
+    async function runGetRpc(endpoint, targetExport, machine) {
       const ctl = new AbortController();
       const timer = setTimeout(() => ctl.abort(), 20000);
       try {
-        const res = await apiFetch(endpoint, { signal: ctl.signal });
+        const res = await apiFetch(endpoint, { machine, signal: ctl.signal });
         const text = await res.text();
         if (res.ok) {
           pushJsonToWasm(targetExport, text);
@@ -2002,6 +2061,7 @@
       let providerEdit = false;
       let mcpEdit = false;
       let rpcEndpoint = '';
+      let queue = null;
       let sentDraft = null;
       let sentBody = null;
       let questionId = '';
@@ -2016,6 +2076,14 @@
         rpcEndpoint = rpc.endpoint || '';
         // Another project may be on screen now, whose workspace this undo is not about
         syncUndoToast();
+        queue = queueRequest(rpc, queueEpoch,
+          req => pushJsonToWasm('flesh_merge_failed', JSON.stringify(req)),
+          (title, body) => showToast({ id: 'rpc-' + Date.now(), seq: Date.now(), level: 'error', title, body }),
+          edit => {
+            pushJsonToWasm('flesh_queue_edit_failed', JSON.stringify(edit));
+            drafts.refresh();
+          });
+        if (queue && !queue.current()) { queue.finish(false); saved = true; return; }
         if (/^\/api\/(agent\/prompt|agents\/message)(\?|$)/.test(rpcEndpoint)) sentBody = rpc.body_json;
         if (rpcEndpoint === '/api/prompts/answer') questionId = JSON.parse(rpc.body_json).prompt_id;
         if (rpc.sent) {
@@ -2028,6 +2096,7 @@
           if (!remotePeerActive) {
             try {
               const res = await apiFetch(rpc.endpoint, {
+                machine: rpc.machine,
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: rpc.body_json, signal: AbortSignal.timeout(30000),
               });
@@ -2044,7 +2113,7 @@
           return;
         }
         if (rpc.endpoint === '/api/mcp/servers') {
-          runGetRpc('/api/mcp/servers', 'flesh_apply_mcp_config');
+          runGetRpc('/api/mcp/servers', 'flesh_apply_mcp_config', rpc.machine);
           saved = true;
           return;
         }
@@ -2054,7 +2123,7 @@
           return;
         }
         if (rpc.endpoint === '/api/providers/registry' || rpc.endpoint.startsWith('/api/providers/registry?')) {
-          runGetRpc(rpc.endpoint, 'flesh_apply_registry');
+          runGetRpc(rpc.endpoint, 'flesh_apply_registry', rpc.machine);
           saved = true;
           return;
         }
@@ -2145,6 +2214,7 @@
         const ctl = new AbortController();
         guard = setTimeout(() => ctl.abort(), 60000);
         const res = await apiFetch(rpc.endpoint, {
+          machine: rpc.machine,
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Flesh-Window': windowId.split('-')[0] },
           body: rpc.body_json,
@@ -2162,9 +2232,15 @@
           }
           const isMessage = sentBody !== null;
           sentAnswered('');
+          if (queue) {
+            const outcome = queue.finish(true, text);
+            if (outcome === 'stale' || outcome === 'refused') return;
+            // Extra chats normally return only thread metadata. Keep their usual refresh.
+            if (outcome === 'unknown') { queueMayBeStale = true; return; }
+          }
           if (mcpEdit) {
             pushJsonToWasm('flesh_mcp_done', JSON.stringify(''));
-            runGetRpc('/api/mcp/servers', 'flesh_apply_mcp_config');
+            runGetRpc('/api/mcp/servers', 'flesh_apply_mcp_config', rpc.machine);
           } else if (rpc.endpoint === '/api/mesh/self-update') {
             let envId = '', ver = '';
             try {
@@ -2219,9 +2295,11 @@
                 stopPolling();
                 pollCtl?.abort();
                 pollCtl = null;
-                if (!sseFallback && sseStream) {
-                  sseStream.reload('peer');
-                  scheduleMeshSlowPoll();
+                if (!sseFallback) {
+                  if (sseStream) {
+                    sseStream.reload('peer');
+                    scheduleMeshSlowPoll();
+                  } else startLiveTransport();
                 } else {
                   try {
                     const ws = await apiFetch('/api/workspace');
@@ -2252,6 +2330,10 @@
             if (errJson?.message) detail = `${errJson.message} (${res.status})`;
             else if (errJson?.error) detail = `${errJson.error} (${res.status})`;
           } catch (_) {}
+          if (queue) {
+            saved = queue.finish(false, detail) === 'stale';
+            return;
+          }
           const shown = sentAnswered(detail.replace(/ \(\d+\)$/, ''));
           if (providerEdit) pushJsonToWasm('flesh_provider_done', JSON.stringify(detail));
           if (mcpEdit) pushJsonToWasm('flesh_mcp_done', JSON.stringify(detail));
@@ -2267,16 +2349,11 @@
             }));
           }
           console.error('flesh-daemon RPC rejected:', rpc.endpoint, detail);
-          const queueEdit = rpc.endpoint.startsWith('/api/agent/queue/edit');
           if ((res.status === 409 || res.status === 404) && rpcEndpoint.startsWith('/api/prompts/')) {
             showToast({ id: 'answered-' + Date.now(), seq: Date.now(), level: 'warning', title: detail.replace(/ \(4\d\d\)$/, ''), body: accepted ? 'Recorded response: ' + accepted : 'Your response was not applied.' });
             schedulePoll(0);
           } else if (questionId) {
             pushJsonToWasm('flesh_question_failed', questionId);
-          } else if (queueEdit) {
-            const why = detail.replace(/ \(\d+\)$/, '');
-            pushJsonToWasm('flesh_queue_edit_failed', why);
-            showToast({ id: 'qe-' + Date.now(), seq: Date.now(), level: 'warning', title: why, body: 'Your changes are in the input box.' });
           } else if (rpc.endpoint === '/api/ui/templates' || rpc.endpoint === '/api/ui/live' || rpc.endpoint === '/api/components') {
             const why = detail.replace(/ \(\d+\)$/, '');
             if (rpc.endpoint === '/api/components') pushJsonToWasm('flesh_components_said', '!' + why);
@@ -2288,13 +2365,13 @@
         }
       } catch (err) {
         if (questionId) pushJsonToWasm('flesh_question_failed', questionId);
+        if (queue?.finish(false) === 'stale') { saved = true; return; }
         const shown = sentAnswered('FLESH did not answer');
         if (rpcEndpoint === '/api/mesh/select') {
           bridge.exports.flesh_clear_pending_fleet_jump?.(bridge.handle);
         }
         if (rpcEndpoint === '/api/ui/templates') pushJsonToWasm('flesh_templates_failed', 'FLESH did not answer');
         if (rpcEndpoint === '/api/components') pushJsonToWasm('flesh_components_said', '!FLESH did not answer');
-        if (rpcEndpoint.startsWith('/api/agent/queue/edit')) pushJsonToWasm('flesh_queue_edit_failed', 'FLESH did not answer');
         if (providerEdit) pushJsonToWasm('flesh_provider_done', JSON.stringify(String(err)));
         if (mcpEdit) pushJsonToWasm('flesh_mcp_done', JSON.stringify(String(err)));
         if (rpcEndpoint === '/api/mesh/self-update') {
@@ -2311,7 +2388,6 @@
         rpcDone();
         // A failed save or held settings snapshot leaves the UI out of sync; recover in both polling and SSE modes
         if (!saved) {
-          if (/^\/api\/agents?\/queue\/merge(?:\?|$)/.test(rpcEndpoint)) pushJsonToWasm('flesh_merge_failed', 'failed')
           lastWorkspaceSnapText = '';
           if (!sseFallback && !remotePeerActive && sseStream) sseStream.reload('rpc-error');
         } else if (settingsHeldInSse && !sseFallback && !remotePeerActive && sseStream) {
@@ -2341,6 +2417,7 @@
         showToast({ id: 'upload-' + Date.now(), level: 'error', title: 'Attachment exceeds 8 MB', body: file.name });
         return;
       }
+      const machine = shownMachine;
       const chat = drafts.openKey(); // the user may go to another one before the upload ends
       const name = file.name || `pasted-${Date.now()}.${(file.type || 'image/png').split('/')[1] || 'bin'}`;
       const mime = file.type || 'application/octet-stream';
@@ -2348,6 +2425,7 @@
         const buf = await file.arrayBuffer();
         const data_b64 = arrayBufferToBase64(buf);
         const res = await apiFetch('/api/attachments/upload', {
+          machine,
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name, mime, data_b64, draft: true }),
@@ -2455,6 +2533,9 @@
       );
       window.__fleshWasm?.exports?.flesh_set_platform_caps?.(window.__fleshWasm.handle, canPickFolder ? 1 : 0);
       syncAttentionPrefsToWasm();
+      applyMeshSnapshotText(initialMesh);
+      remotePeerActive = isRemotePeerFromMeshText(initialMesh);
+      if (remotePeerActive) refreshThreadsList();
       startLiveTransport();
       startAlertStream();
       drafts.start();

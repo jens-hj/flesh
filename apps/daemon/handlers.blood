@@ -246,7 +246,7 @@ layer DaemonWorker(
         }
         if (meta.route_id==ROUTE_PROMPT || meta.route_id==ROUTE_AGENTS_MESSAGE) && response.status<300 { draft_was_sent(mesh,req) }
         if meta.route_id==ROUTE_TERM_STREAM {
-            if response.status==204 { return terminal_pipe(mesh,req.param(0) ?? "") }
+            if response.status==204 { return terminal_pipe(mesh,req.param(0) ?? "",req.header("X-Flesh-Machine")) }
             if response.status==200 {
                 let sub = Subscription { conn: meta.conn_id, peer: req.header("X-Flesh-Peer") ?? "", thread: "", topics: "", terminal: req.param(0) ?? "" }
                 std.sync.Shared.with_mutex(cursor,{ mut h => h.clients.push(sub.clone()) })
@@ -289,6 +289,10 @@ layer DaemonExchange(auth: OwnerAuth, cursor: std.sync.Shared<std.sync.Mutex<Cur
 
 fn db_response(out: DbReply) -> http.Response {
     protected_response(http.Response.text(out.status,out.json.clone()).with_content_type("application/json"))
+}
+
+fn machine_changed() -> http.Response {
+    protected_response(http.Response.error_json(409u16, "machine_changed", "Another window switched machines. Nothing was changed."))
 }
 
 fn dispatch(
@@ -383,16 +387,20 @@ fn dispatch(
             return db_response(distributed(state,mesh,wakeup,base_env,web_root,rid,peer_id,args))
         }
         if !is_peer && is_proxyable_workspace_route(rid) && (req.header("X-Flesh-Proxy") ?? "") == "1" {
-            let (local_id, active_id, sp_opt, out_acc) = std.sync.Shared.with_mutex(mesh, { m =>
+            // This is a precondition only. The destination and its permissions always come from the relay.
+            let expected = req.header("X-Flesh-Machine")
+            let (local_id, active_id, sp_opt, out_acc, changed) = std.sync.Shared.with_mutex(mesh, { m =>
                 let lid = m.local.machine_id.clone()
                 let aid = m.active_machine_id.clone()
+                let changed = if expected is .Some(id) { if aid.is_empty() { id != lid } else { id != aid } } else { false }
                 if aid != lid && !aid.is_empty() {
-                    (lid.clone(), aid.clone(), flesh.mesh.mesh_find_stored_peer(m, aid), flesh.mesh.mesh_link_access(m, lid, aid))
+                    (lid.clone(), aid.clone(), flesh.mesh.mesh_find_stored_peer(m, aid), flesh.mesh.mesh_link_access(m, lid, aid), changed)
                 } else {
                     let no_sp: Option<flesh.mesh.StoredPeer> = .None
-                    (lid, aid, no_sp, "Full access")
+                    (lid, aid, no_sp, "Full access", changed)
                 }
             })
+            if changed { return machine_changed() }
             if active_id != local_id && !active_id.is_empty() {
                 if move sp_opt is .Some(sp) {
                     if flesh.mesh.mesh_access_rank(out_acc) == 0 {
@@ -1197,11 +1205,10 @@ fn legacy(
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"ids\": [1, 2]}"))
             }
             let snap: Option<flesh.agents.WorkspaceSnapshot> = std.sync.Shared.with_mutex(state, { mut o =>
-                if !flesh.agents.valid_queue_ids(o,body.ids) { return .None }
-                let _ = flesh.agents.orchestrator_merge_queued(mut o, body.ids, body.separator)
+                if flesh.agents.orchestrator_merge_queued(mut o, body.ids, body.separator).is_none() { return .None }
                 .Some(client_snapshot(o,is_peer))
             })
-            let .Some(snapshot) = snap else { return db_response(db_error(409,"queue changed")) }
+            let .Some(snapshot) = snap else { return db_response(db_error(409, flesh.agents.QUEUE_MERGE_REFUSED)) }
             return json_ok(snapshot)
         }
         if rid == ROUTE_QUEUE_CANCEL_MANY {
@@ -1242,7 +1249,7 @@ fn legacy(
                 if flesh.agents.orchestrator_merge_agent_queue(mut o, body.target.clone(), body.ids, body.separator) is .Err(_) { return .None }
                 .Some(client_snapshot(o,is_peer))
             })
-            let .Some(snapshot) = snap else { return db_response(db_error(409,"queue changed")) }
+            let .Some(snapshot) = snap else { return db_response(db_error(409, flesh.agents.QUEUE_MERGE_REFUSED)) }
             return json_ok(snapshot)
         }
         if rid == ROUTE_AGENTS_QUEUE_CANCEL {

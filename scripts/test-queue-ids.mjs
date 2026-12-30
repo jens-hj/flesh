@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // node scripts/test-queue-ids.mjs <daemon> [v0.3.2 daemon]. Only the rig's fake CLI and projects.
 import assert from 'node:assert/strict'
+import { mkdirSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { resolve } from 'node:path'
 import { AGENT, openRig, until } from './drafts-rig.mjs'
 
@@ -40,6 +42,18 @@ try {
   const repaired = await ids()
   assert.equal(new Set(repaired).size, 3)
   if (old) assert(repaired[0] > Math.max(...before) && repaired[2] > Math.max(...before))
+  // An extra chat normally stamps every row with its project. Seed one
+  // mismatched row in this rig's database to exercise a refusal with valid IDs.
+  const db = new DatabaseSync(resolve(m.home, '.config/flesh/db/flesh.db'))
+  try {
+    const change = db.prepare(`UPDATE queue_items SET message_json=json_set(message_json,'$.project_id',?)
+      WHERE thread_id=? AND state='queued' AND json_extract(message_json,'$.id')=?`)
+    assert.equal(change.run('beta', id, repaired[1]).changes, 1)
+    await post('queue/merge', { ids: repaired.slice(0, 2) }, 409)
+    assert.deepEqual(await ids(), repaired)
+    assert.deepEqual(await texts(), ['A\n\nB', 'C', 'D'])
+    assert.equal(change.run('alpha', id, repaired[1]).changes, 1)
+  } finally { db.close() }
   await post('queue/merge', { ids: repaired.slice(0, 2) })
   await add('E'); await add('F')
   const [abc, d, e, f] = await ids()
@@ -82,4 +96,60 @@ try {
     assert.deepEqual(await texts(), ['survivor', 'replacement'])
     console.log('ok: v0.3.2 reopens the queue and stale IDs are refused after upgrade')
   }
+  const desk = await rig.machine('main', port + 1)
+  const prompt = text => desk.api('/api/agent/prompt', { prompt: text, agent: 'claude', mode: 'queue' })
+  await prompt('stay busy')
+  assert(await until(() => desk.turns().length))
+  await prompt('alpha row')
+  const path = resolve(desk.home, 'beta')
+  mkdirSync(path)
+  await desk.api('/api/projects/open', { path })
+  await prompt('beta row')
+  const paused = await desk.api('/api/agent/cancel', {})
+  assert(paused.queue_paused)
+  assert.deepEqual(paused.queue.map(q => q.project_id), ['alpha', 'beta'])
+  const pair = { ids: paused.queue.map(q => q.id) }
+  const route = '/api/agent/queue/merge'
+  const refused = await desk.api(route, pair)
+  assert.equal(refused.status_code, 409)
+  assert.equal(refused.error, 'These messages cannot be merged.')
+  const tool = async (target, ids) => {
+    const { result } = await desk.api('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'flesh_merge_agent_queue', arguments: { target, ids } } })
+    assert.equal(result.isError, true)
+    return result.content[0].text
+  }
+  assert.equal(await tool('@workspace', pair.ids), refused.error)
+  assert.equal((await desk.api('/api/agents/queue/merge', { target: '@workspace', ...pair })).status_code, 409)
+
+  const peer = await rig.machine('peer', port + 2)
+  await peer.api('/api/mesh/join', { uri: (await desk.api('/api/mesh/invite', {})).active_invite_uri })
+  const from_id = (await peer.api('/api/mesh/status')).local.machine_id
+  const to_id = (await desk.api('/api/mesh/status')).local.machine_id
+  await desk.api('/api/mesh/link', { from_id, to_id, access: 'Full access' })
+  assert(await until(async () => (await peer.api('/api/mesh/status')).links.some(l => l.to_id === to_id && l.access === 'Full access')))
+  await peer.api('/api/mesh/select', { machine_id: to_id })
+  const reply = await fetch(peer.url + route, { method: 'POST', body: JSON.stringify(pair),
+    headers: { Authorization: 'Bearer ' + peer.owner, 'Content-Type': 'application/json', 'X-Flesh-Proxy': '1' } })
+  assert.equal(reply.status, 409)
+  assert.equal((await reply.json()).error, refused.error)
+  assert.deepEqual((await desk.api('/api/workspace')).queue, paused.queue)
+  assert.equal((await desk.api('/api/agent/queue/cancel', pair)).status_code, 200)
+
+  // A single agent belongs to one project. Its private replies also cannot be merged.
+  const target = '@helper'
+  const helper = async () => (await desk.api('/api/workspace')).subagents.find(a => a.handle === 'helper')
+  await desk.api('/api/agents/spawn', { name: 'helper', harness: 'claude', task: 'stay busy' })
+  assert(await until(async () => (await helper())?.status === 'running'))
+  for (const message of ['one', 'two']) {
+    await desk.api('/api/agents/message', { target, message, mode: 'queue', private_delivery: message === 'two' })
+  }
+  const waiting = (await helper()).message_queue
+  assert.equal(waiting.length, 2)
+  const batch = { target, ids: waiting.map(q => q.id) }
+  assert.equal((await desk.api('/api/agents/queue/merge', batch)).status_code, 409)
+  await tool(target, batch.ids)
+  assert.deepEqual((await helper()).message_queue, waiting)
+  assert.equal((await desk.api('/api/agents/queue/cancel', batch)).status_code, 200)
+  console.log('ok: refused merges preserve main, extra and agent queues, including MCP and linked machines')
 } finally { await rig.stop() }
