@@ -700,10 +700,39 @@ test "agent queue rechecks a scheduled sender before running a restored message"
         lower.subagents[1].permission_mode = "plan"
         assert orchestrator_tick_schedules(mut lower,21)==0
         assert lower.schedules[0].status=="cancelled"
+        // A genuine refusal drops only the scheduled item, even with the same sender.
+        assert orchestrator_message_agent(mut lower,MessageAgentReq { target: local.id.clone(),from_id: remote.id.clone(),message: "second",mode: "queue" }).is_ok()
+        let .Some((target,next,_)) = orchestrator_begin_next_subagent_job(mut lower,"") else { assert false }
+        assert target==local.id && next.prompt.contains("second") && !next.prompt.contains("visit")
         assert orchestrator_message_agent(mut o,MessageAgentReq { target: local.id.clone(),message: "keep me",mode: "queue" },"owner").is_ok()
         o.subagents = std.json.decode<Vec<AgentNode>>(std.json.encode(o.subagents))?
         o.task_origins = []
         let .Some((id,req,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
         assert id==local.id && req.prompt.contains("keep me") && !req.prompt.contains("visit")
+    }
+}
+
+test "self schedules use current rights at fire and dequeue without cancelling" {
+    provide { std.sys.MemFs,AgentRunner.Stub } {
+        for peer in ["","north"] {
+            for waiting in [false,true] {
+                let o = orchestrator_new_with_home(["/project"],"")
+                o.settings.runtime_mode = "full-access"
+                o.task_origins = ["north"]
+                let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "start",permission_mode: "full-access" }) else { assert false }
+                o.subagents[0].remote_origin = peer.clone()
+                o.subagents[0].message_queue = []
+                o.subagents[0].pending_prompt = ""
+                let caller = RunScope { agent_id: a.id.clone(),run_id: 1,effective_permission_mode: "full-access" }
+                let _ = orchestrator_create_schedule(mut o,CreateScheduleReq { prompt: "visit",target_agent: a.id.clone(),interval_seconds: 10 },1,caller)
+                if !waiting { o.settings.runtime_mode = "accept-edits" }
+                assert orchestrator_tick_schedules(mut o,11)==1
+                o.settings.runtime_mode = "accept-edits"
+                let .Some((_,req,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+                assert req.permission_mode=="accept-edits" && req.prompt.contains("visit")
+                o.settings.runtime_mode = "full-access"
+                assert orchestrator_tick_schedules(mut o,21)==1 && o.schedules[0].status=="active"
+            }
+        }
     }
 }
