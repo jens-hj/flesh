@@ -65,7 +65,16 @@ const openPart = (name, then = () => {}) => (p, w, h) => {
 }
 const schedules = /scheduled, next|^Scheduled: /
 const fleetTab = tab => p => { openFleet(p, snapshot); switchTab(p, tab) }
+const questionnaire = p => {
+  const questions = ['Capacity', 'Settings'].map(id => ({ id, question: id + '?', options: [{ label: 'Keep' }, { label: 'Change' }] }))
+  p.send('flesh_apply_snapshot', { ...snapshot, is_running: false, queue: [], user_prompts: [
+    { id: 'ask', thread_id: 'main/alpha', project_id: 'alpha', kind: 'async_question', title: 'Review', blocking: false, questions },
+  ] })
+  p.press('Keep')
+}
 const screens = [
+  ['questions, phone', 393, 852, questionnaire],
+  ['questions, desktop', 1250, 852, questionnaire],
   ['Fleet updates', 1600, 2500, p => { openFleet(p, snapshot, updateMachines()); switchTab(p, 'Map') }],
   ['Fleet updates, phone', 390, 3200, p => { openFleet(p, snapshot, updateMachines()); switchTab(p, 'List') }],
   ['Fleet map, narrow', 867, 2400, fleetTab('Map')],
