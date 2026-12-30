@@ -454,7 +454,7 @@ fn dispatch(
                 a = flesh.a2ui.json_obj_set(move a,"typed_by",.Str(typed_by.clone()))
             }
             let archive = if rid==ROUTE_THREAD_ORGANIZE && arg(a,"action")=="archive" { arg(a,"thread_id") } else { "" }
-            let cmd = DbCommand { receipt, route: rid, args: a, op: if is_peer && flesh.mesh.mesh_access_rank(access)<5 { "redacted" } else if is_peer && rid==ROUTE_BOOTSTRAP { "peer_view" } else { "" } }
+            let cmd = DbCommand { receipt, route: rid, args: a, ceiling: flesh.mesh.mesh_access_to_permission_mode(access), op: if is_peer && flesh.mesh.mesh_access_rank(access)<5 { "redacted" } else if is_peer && rid==ROUTE_BOOTSTRAP { "peer_view" } else { "" } }
             let result = Store.call(move cmd)
             if result.status==200 && !archive.is_empty() { flesh.agents.AgentRunner.evict_sessions(archive,false) }
             if targeted && result.status==200 {
@@ -660,7 +660,7 @@ fn legacy(
             }
             let now_u = flesh.mesh.Crypto.now_unix_sec()
             let res = std.sync.Shared.with_mutex(state, { mut o =>
-                let r = flesh.agents.orchestrator_create_schedule(mut o, body.clone(), now_u)
+                let r = flesh.agents.orchestrator_create_schedule(mut o, body.clone(), now_u, caller)
                 (move r, client_snapshot(o,is_peer))
             })
             let (r, snap) = move res
@@ -763,18 +763,19 @@ fn legacy(
             let body = try { req.json<flesh.agents.MessageAgentReq>()? } catch {
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"target\": \"...\", \"message\": \"...\"}"))
             }
+            body.target = flesh.agents.agent_target(body.target)
             if message_remote_agent(state, mesh, body) is .Some(reply) {
                 if reply.status != 200u16 { return protected_response(http.Response.error_json(reply.status, "message_failed", refusal(reply.status, reply.json))) }
                 return json_ok(std.sync.Shared.with_mutex(state, { o => client_snapshot(o,is_peer) }))
             }
             let res = std.sync.Shared.with_mutex(state, { mut o =>
-                let r = flesh.agents.orchestrator_message_agent(mut o, body.clone(), typed_by)
+                let r = flesh.agents.orchestrator_message_agent(mut o, body.clone(), typed_by, flesh.mesh.mesh_access_to_permission_mode(access))
                 (move r, client_snapshot(o,is_peer))
             })
             let (r, snap) = move res
             return match move r {
                 .Ok((node, should_interrupt)) => {
-                    if node.id == "workspace" {
+                    if flesh.agents.is_workspace_target(node.id) {
                         if should_interrupt { bump_cancel_gen(cancel_gen) }
                         let _ = wakeup.try_send(1u64)
                     } else {
@@ -1288,7 +1289,7 @@ fn legacy(
                     return protected_response(http.Response.error_json(403u16, "access_denied", "run_command requires full-access"))
                 }
                 let args = flesh.a2ui.parse_json_val(std.json.encode(preq)) ?? flesh.a2ui.json_empty_obj()
-                let queued = Store.call(DbCommand { route: ROUTE_PROMPT, args: flesh.a2ui.json_obj_set(move args, "thread_id", .Str(thread_id.clone())) })
+                let queued = Store.call(DbCommand { route: ROUTE_PROMPT, ceiling: flesh.mesh.mesh_access_to_permission_mode(access), args: flesh.a2ui.json_obj_set(move args, "thread_id", .Str(thread_id.clone())) })
                 if queued.status == 200 { let _ = wakeup.try_send(3) }
                 return db_response(queued)
             }
@@ -1299,7 +1300,7 @@ fn legacy(
                 if body.action == "run_command" && !flesh.agents.shell_action_allowed(o) {
                     return Result.Err(db_error(403,"run_command requires full-access"))
                 }
-                let out = flesh.agents.orchestrator_submit_message(mut o, preq.clone())
+                let out = flesh.agents.orchestrator_submit_capped(mut o, preq.clone(), flesh.mesh.mesh_access_to_permission_mode(access))
                 Result.Ok((client_snapshot(o,is_peer), out.wake_worker))
             })
             let (snap,should_wake) = match move action { .Ok(v) => v, .Err(e) => return db_response(e) }

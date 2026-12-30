@@ -307,14 +307,14 @@ pub fn orchestrator_resolve_approval(
         "[Approval DENIED by user for '${item.title}' (${item.id}): `${item.command}` — do NOT execute this action.]"
     }
 
-    if !item.agent_id.is_empty() && item.agent_id != "workspace" {
+    if !item.agent_id.is_empty() && !is_workspace_target(item.agent_id) {
         let _ = orchestrator_message_agent(mut o, MessageAgentReq {
             target: item.agent_id.clone()
             message: notice
             from_id: "user"
             from_handle: "user"
             mode: "queue"
-        })
+        }, "", item.permission_ceiling)
     } else {
         enqueue_followup(mut o, item.project_id, item.provider_id, item.permission_ceiling, notice,false,item.thread_id)
     }
@@ -357,7 +357,12 @@ pub fn load_saved_schedules(home_dir: str) -> Vec<ScheduledTask> needs { std.sys
     if p.is_empty() { return [] }
     let .Some(raw) = try_read_text(p) else { return [] }
     let parsed = try { std.json.decode<SavedSchedules>(raw)? } catch { std.json.Bad { .. } => return [] }
+    for task in mut parsed.schedules { task.target_agent = schedule_target(task.target_agent) }
     parsed.schedules
+}
+
+pub fn schedule_target(target: str) -> str {
+    if target.trim().is_empty() { "workspace" } else { agent_target(target) }
 }
 
 fn save_schedules_disk(home_dir: str, schedules: Vec<ScheduledTask>) -> bool needs { std.sys.Fs } {
@@ -522,7 +527,7 @@ pub fn orchestrator_create_schedule(
     mut o: Orchestrator,
     req: CreateScheduleReq,
     now_unix: u64,
-    caller: RunScope = RunScope {},
+    caller: RunScope,
 ) -> Result<ScheduledTask, str> needs { std.sys.Fs } {
     let prompt = req.prompt.trim()
     if prompt.is_empty() {
@@ -557,6 +562,10 @@ pub fn orchestrator_create_schedule(
     }
 
     let prof = orchestrator_active_profile(o)
+    if caller.run_id!=0 && !caller.project_id.is_empty() {
+        let .Some(pi) = project_index(o,caller.project_id) else { return .Err("Schedule project no longer exists") }
+        if pi<o.projects.len() { prof = o.projects[pi].clone() }
+    }
     let id = "sch-${o.next_schedule_seq}"
     o.next_schedule_seq += 1u64
     let eff_title = if !req.title.trim().is_empty() {
@@ -567,12 +576,24 @@ pub fn orchestrator_create_schedule(
     } else {
         prompt.clone()
     }
-    let target = if req.target_agent.trim().is_empty() { "workspace" } else { req.target_agent.trim() }
+    let target = schedule_target(req.target_agent)
+    let thread = ""
+    if is_workspace_target(target) {
+        // A child runs on its own thread but reports to the chat that started it.
+        thread = if find_agent_idx(o.subagents,caller.agent_id) is .Some(i) {
+            o.subagents[i].workspace_thread_id.clone()
+        } else { caller.thread_id.clone() }
+    } else {
+        let i = find_agent_idx(o.subagents,target) ?? return .Err("Unknown scheduled agent")
+        if o.subagents[i].project_id!=prof.id { return .Err("Scheduled agent outside this project") }
+        target = o.subagents[i].id.clone()
+    }
     let created_by = if req.created_by.trim().is_empty() { "agent" } else { req.created_by.trim() }
     let task = ScheduledTask {
         from_id: if caller.agent_id.starts_with("ag-") { caller.agent_id.clone() }
             else if caller.thread_id.starts_with("main/") { o.active_from_id.clone() } else { "" }
-        permission_ceiling: if caller.run_id == 0 { "full-access" } else { caller.effective_permission_mode.clone() }
+        thread_id: thread
+        permission_ceiling: if caller.run_id == 0 { "full-access" } else { lower_ceiling("full-access",caller.effective_permission_mode) }
         provider_id: if caller.provider_id.is_empty() { orchestrator_active_provider_id(o) } else { caller.provider_id.clone() }
         id: id.clone()
         project_id: prof.id
@@ -640,19 +661,25 @@ pub fn orchestrator_tick_schedules(mut o: Orchestrator, now_unix: u64) -> u64 ne
     for di in 0..due_indices.len() {
         let idx = due_indices[di]
         let sc = o.schedules[idx].clone()
-        let bound = sender_ceiling(o,sc.from_id,sc.permission_ceiling)
-        let agent_target = !sc.target_agent.is_empty() && !is_workspace_target(sc.target_agent)
-        let denied = false
-        if agent_target && find_agent_idx(o.subagents,sc.target_agent) is .Some(i) {
-            denied = scheduled_target_rank(o,o.subagents[i]) > permission_rank(bound ?? "plan")
+        if sc.project_id.is_empty() && !sc.project_path.is_empty() {
+            for project in o.projects { if project.path==sc.project_path { sc.project_id = project.id.clone() } }
         }
-        if bound.is_none() || denied {
+        sc.permission_ceiling = lower_ceiling("full-access",sc.permission_ceiling)
+        let bound = sender_ceiling(o,sc.from_id,sc.permission_ceiling)
+        sc.permission_ceiling = bound ?? "plan"
+        sc.target_agent = schedule_target(sc.target_agent)
+        let to_agent = !is_workspace_target(sc.target_agent)
+        let valid = if to_agent {
+            if find_agent_idx(o.subagents,sc.target_agent) is .Some(i) {
+                o.subagents[i].project_id==sc.project_id && scheduled_target_rank(o,o.subagents[i])<=permission_rank(sc.permission_ceiling)
+            } else { false }
+        } else { !sc.project_id.is_empty() && project_index(o,sc.project_id).is_some() }
+        if bound.is_none() || !valid {
             o.schedules[idx].status = "cancelled"
             o.schedules[idx].next_run_unix = 0
-            cancelled_work(mut o,"Cancelled schedule ${sc.id} because its sender no longer has the required access.")
+            cancelled_work(mut o,"Cancelled schedule ${sc.id}: sender or target unavailable or outside its saved access")
             continue
         }
-        sc.permission_ceiling = bound ?? "plan"
         let next_count = sc.run_count + 1u64
         o.schedules[idx].run_count = next_count
         o.schedules[idx].last_run_unix = now_unix
@@ -676,16 +703,16 @@ pub fn orchestrator_tick_schedules(mut o: Orchestrator, now_unix: u64) -> u64 ne
         }
 
         let body = "[Scheduled task '${sc.title}' (${sc.id}, run #${next_count})]: ${sc.prompt}"
-        if agent_target {
+        if to_agent {
             let _ = orchestrator_message_agent(mut o, MessageAgentReq {
                 target: sc.target_agent.clone()
                 message: body
                 from_id: if sc.from_id.is_empty() { "scheduler" } else { sc.from_id.clone() }
                 from_handle: "scheduler"
                 mode: "queue"
-            })
+            }, "", sc.permission_ceiling)
         } else {
-            enqueue_followup(mut o, sc.project_id, sc.provider_id, sc.permission_ceiling, body,false,"",sc.from_id)
+            enqueue_followup(mut o, sc.project_id, sc.provider_id, sc.permission_ceiling, body,false,sc.thread_id,sc.from_id)
         }
         let _ = orchestrator_notify_user(mut o, NotifyUserReq {
             title: "Scheduled: ${sc.title}"
@@ -696,10 +723,8 @@ pub fn orchestrator_tick_schedules(mut o: Orchestrator, now_unix: u64) -> u64 ne
         fired += 1u64
     }
 
-    if !due_indices.is_empty() {
-        record_save(mut o.logs, "schedules", save_schedules_disk(o.home_dir, o.schedules))
-        o.store.revision += 1u64
-    }
+    record_save(mut o.logs, "schedules", save_schedules_disk(o.home_dir, o.schedules))
+    o.store.revision += 1u64
     fired
 }
 
