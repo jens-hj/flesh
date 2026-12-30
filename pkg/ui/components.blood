@@ -78,20 +78,39 @@ fn component_props(s: FleshState, surf: flesh.a2ui.Surface, comp: flesh.a2ui.Com
     let live = if component_live(s, surf, comp) is .Some(d) { std.json.encode(d) } else { "null" }
     let inputs = flesh.a2ui.json_encode_val(flesh.agents.component_inputs(surf, props, info.inputs))
     let title = flesh.a2ui.surface_resolve_str(surf, comp.label)
+    // Only the trusted host sees this identity. A replacement action must drop
+    // the old frame even when its component id, code and inputs stay the same.
+    let action_key = if comp.action.is_some() && flesh.a2ui.store_trigger_action(s.orch.store, surf.id, comp.id) is .Some(action) {
+        std.enc.hex_32(std.hash.blake3(flesh.a2ui.encode_user_action(action)))
+    } else { "" }
     // Pauses belong to the project on screen, also those of a template or a preview
     let here = flesh.agents.orchestrator_active_profile(s.orch).id
-    "{\"name\":${std.json.encode(info.name)},\"owner\":${std.json.encode(info.owner)},\"hash\":${std.json.encode(info.hash)},\"project\":${std.json.encode(here)},\"paused\":${info.paused_in.any { x => x == here }},\"inputs\":$inputs,\"live\":$live,\"action\":${comp.action.is_some()},\"title\":${std.json.encode(if title.is_empty() { info.name.clone() } else { title })},\"text\":${std.json.encode(flesh.a2ui.surface_resolve_str(surf, comp.text))}}"
+    "{\"name\":${std.json.encode(info.name)},\"owner\":${std.json.encode(info.owner)},\"hash\":${std.json.encode(info.hash)},\"project\":${std.json.encode(here)},\"paused\":${info.paused_in.any { x => x == here }},\"inputs\":$inputs,\"live\":$live,\"action\":${comp.action.is_some()},\"actionKey\":\"$action_key\",\"title\":${std.json.encode(if title.is_empty() { info.name.clone() } else { title })},\"text\":${std.json.encode(flesh.a2ui.surface_resolve_str(surf, comp.text))}}"
 }
 
-/// The user pressed a component. The page has checked the press; here it becomes the action the workspace placed on it.
+/// The page of the agent that a component names, by its handle. Only one of this project; the component hears nothing back.
+fn component_opens(s: FleshState, handle: str) -> Msg {
+    let here = flesh.agents.orchestrator_active_profile(s.orch).id
+    for a in s.orch.subagents { if a.project_id == here && a.handle == handle { return Msg.SelectSubagent(a.id.clone()) } }
+    // No agent has an id like this one, so the user stays where they are
+    Msg.SelectSubagent("?")
+}
+
+/// The user pressed a component. The page has checked the press; here it becomes the action the workspace placed on it, or
+/// the page of an agent.
 pub fn component_pressed(s: FleshState, raw: str) -> Option<Msg> {
     let ev = std.json.decode<EmbedEventDto>(raw) ?? return .None
-    if ev.r#type != "press" || surface_editing(s, ev.surface_id) || embeds_find_slot(s, ev.surface_id, ev.component_id) != ev.slot { return .None }
+    if !ev.thread_id.is_empty() && ev.thread_id != active_thread_id(s) { return .None }
+    let opens = ev.r#type == "open_agent"
+    if opens && is_preview(ev.surface_id) { return .None }
+    if (ev.r#type != "press" && !opens) || surface_editing(s, ev.surface_id) || embeds_find_slot(s, ev.surface_id, ev.component_id) != ev.slot { return .None }
     let surf = if ev.surface_id == COMPONENT_PREVIEW { s.cmp.preview.clone() ?? return .None }
         else if is_preview(ev.surface_id) { s.tpl.preview.clone() ?? return .None }
         else { flesh.a2ui.store_get_surface(s.orch.store, ev.surface_id) ?? return .None }
     let c = flesh.a2ui.surface_find_component(surf, ev.component_id) ?? return .None
-    if surf.id != ev.surface_id || c.kind != flesh.a2ui.ComponentKind.Custom || c.action.is_none() { return .None }
+    if surf.id != ev.surface_id || c.kind != flesh.a2ui.ComponentKind.Custom { return .None }
+    if opens { return .Some(component_opens(s, ev.agent)) }
+    if c.action.is_none() { return .None }
     .Some(Msg.A2uiAction { surface_id: ev.surface_id, component_id: ev.component_id })
 }
 

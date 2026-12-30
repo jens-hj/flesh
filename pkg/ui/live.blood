@@ -60,19 +60,139 @@ fn live_title(source: str) -> str {
     match source { "agents" => "Agents", "usage" => "Usage limits", "git" => "Git", "ci" => "GitHub checks", _ => "Command" }
 }
 
-/// `mark` is for rows about an agent: it says all that the dot and the word would.
-fn draw_live_row(mut v: ui.View<Msg>, th: Theme, key: str, r: flesh.agents.LiveRow, mark: Option<StatusMark>, moves: bool, building: str) {
+/// Page navigation takes a canonical id. A handle that happens to match a
+/// departed agent's id must never substitute for it.
+fn exact_agent_idx(s: FleshState, id: str) -> Option<u64> {
+    for i in 0..s.orch.subagents.len() {
+        if s.orch.subagents[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn project_agent_idx(s: FleshState, id: str) -> Option<u64> {
+    let i = exact_agent_idx(s, id) ?? return .None
+    if s.orch.subagents[i].project_id == flesh.agents.orchestrator_active_profile(s.orch).id { .Some(i) } else { .None }
+}
+
+fn live_scope(s: FleshState) -> str {
+    let project = flesh.agents.orchestrator_active_profile(s.orch).id
+    "${project.len()}:$project:${active_thread_id(s)}"
+}
+
+fn live_label(s: FleshState, rows: Vec<flesh.agents.LiveRow>, r: flesh.agents.LiveRow) -> str {
+    for other in rows {
+        if other.label == r.label && other.thread != r.thread {
+            if project_agent_idx(s, r.thread) is .Some(i) { return "${r.label} @${s.orch.subagents[i].handle}" }
+            break
+        }
+    }
+    r.label.clone()
+}
+
+/// The rows of the "Agents" cards. While one of them is held down they keep their places, so that the press ends on the
+/// agent on which it began, whatever starts or leaves meanwhile. What they say goes on changing.
+fn live_agent_rows(s: FleshState) -> Vec<flesh.agents.LiveRow> {
+    let now = flesh.agents.live_agents(s.orch, active_thread_id(s)).rows
+    if s.live_pressed.is_empty() || s.live_press_scope != live_scope(s) { return now }
+    let out: Vec<flesh.agents.LiveRow> = []
+    for held in s.live_held {
+        let row = held.clone()
+        for r in now { if r.thread == held.thread { row = r.clone() } }
+        out.push(row)
+    }
+    out
+}
+
+/// What the sidebar would open: the page of the agent, or the chat for the row of the chat itself.
+fn live_open(s: FleshState, thread: str) -> Msg {
+    if thread == active_thread_id(s) { return Msg.ProjectOpenRawChat(s.orch.active_idx) }
+    // A row held through a refresh can outlive its agent in this project.
+    if project_agent_idx(s, thread).is_none() { return Msg.SelectSubagent("?") }
+    Msg.SelectSubagent(thread.clone())
+}
+
+fn live_let_go(mut s: FleshState) {
+    s.live_pressed = ""
+    s.live_press_scope = ""
+    s.live_held = []
+    s.live_held_ms = 0.0f32
+}
+
+/// Lets go when the release never came, because the card left the screen for example. True when it did.
+fn live_hold_tick(mut s: FleshState, dt: f32) -> bool {
+    if s.live_pressed.is_empty() { return false }
+    s.live_held_ms += dt
+    if s.live_held_ms < 10000.0f32 && s.live_press_scope == live_scope(s) { return false }
+    live_let_go(mut s)
+    true
+}
+
+/// Rows about agents, which open them. Only what FLESH says about its own agents has a `thread`. The key and the
+/// messages carry it, never the number of the row.
+fn draw_live_agents(s: FleshState, mut v: ui.View<Msg>, th: Theme, surface_id: str, component_id: str, rows: Vec<flesh.agents.LiveRow>) {
+    let phone = is_phone(mut v)
+    let wheel_chat = chat_wheel_active(s)
+    let project = s.orch.active_idx
+    let label_st = style_muted(mut v, th)
+    let still = is_preview(surface_id) || surface_editing(s, surface_id)
+    // Concentric: card r=20, pad=12
+    let row_st = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(8.0, 0.0) })
+    let press_st = v.style(ui.Style {
+        hover_bg: .Some(ui.Color.with_alpha(th.bg_elevated, 0.75f32))
+        pressed_bg: .Some(th.bg_selected)
+        radius: 8.0
+        pad: ui.Insets.xy(8.0, 0.0)
+    })
+    let held_st = v.style(ui.Style { bg: .Some(th.bg_selected), radius: 8.0, pad: ui.Insets.xy(8.0, 0.0) })
+    v.col("agents:${live_scope(s)}", ui.Box { w: .Fill, h: .Hug, gap: if phone { 0.0f32 } else { 2.0f32 } }) { mut v =>
+        for i in 0..rows.len() {
+            let r = rows[i].clone()
+            let mark = if r.value == "agents working" { StatusMark.AgentsWorking } else { status_mark_for(if r.value == "working" { "running" } else { r.value }) }
+            let building = if r.thread.is_empty() { "" } else { build_phase(s, r.thread) }
+            let opens = !still && !r.thread.is_empty()
+            let label = if opens { live_label(s, rows, r) } else { r.label.clone() }
+            // Two lines fit as well, so a row keeps its height when its agent starts to build
+            v.row(if r.thread.is_empty() { "r$i" } else { "a:${r.thread}" }, ui.Box { w: .Fill, h: .Fixed(if phone { 44.0f32 } else { 28.0f32 }), align: .Center, gap: 8.0, style: if opens && s.live_pressed == r.thread { held_st } else if opens { press_st } else { row_st } }) { mut v =>
+                if opens {
+                    // For the keyboard and screen readers; the pointer is below
+                    v.on_click(live_open(s, r.thread.clone()))
+                    v.describe(0u8, "Open $label, ${status_mark_label(mark)}${if building.is_empty() { "" } else { ", $building" }}")
+                }
+                flesh_status_mark(mut v, th, "mark", mark, page_marks_move(s))
+                if building.is_empty() { flesh_cut_line(mut v, "l", label, 18.0f32, label_st) }
+                else { build_row(mut v, th, label, building) }
+            }
+            if !opens { continue }
+            let thread = r.thread.clone()
+            let open = live_open(s, r.thread)
+            let (on_surface, on_part) = (surface_id.clone(), component_id.clone())
+            // Only the innermost of these hears an event, so it also does what the card around it does
+            v.on_input({ move ev =>
+                match ev.kind {
+                    ui.InputKind.Down { button: ui.Button.Left, .. } => ui.Reply.Send(Msg.LivePress(thread.clone()))
+                    ui.InputKind.Down { button: ui.Button.Right, .. } => ui.Reply.Send(Msg.OpenRadialMenu {
+                        kind: "element", title: on_part.clone(), x: (ev.rect.x + ev.x).to_i64(), y: (ev.rect.y + ev.y).to_i64(), proj_idx: project
+                        sub_id: "", surf_id: on_surface.clone(), comp_id: on_part.clone(), queue_id: 0u64
+                    })
+                    ui.InputKind.Wheel { dy, .. } => chat_wheel_reply(wheel_chat, dy)
+                    ui.InputKind.Key { key: ui.KeyIn.Enter, repeat } if !repeat => ui.Reply.Send(open.clone())
+                    ui.InputKind.Up { button: ui.Button.Left } => {
+                        ui.Reply.Send(Msg.LiveRelease(ev.x >= 0.0f32 && ev.x <= ev.rect.w && ev.y >= 0.0f32 && ev.y <= ev.rect.h))
+                    }
+                    ui.InputKind.Cancel => ui.Reply.Send(Msg.LiveRelease(false))
+                    _ => ui.Reply.Pass
+                }
+            })
+        }
+    }
+}
+
+fn draw_live_row(mut v: ui.View<Msg>, th: Theme, key: str, r: flesh.agents.LiveRow) {
     let label_st = style_muted(mut v, th)
     let ink = live_tone(th, if r.tone.is_empty() { "ok" } else { r.tone })
     let value_st = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(12.5, FACE_BODY_SEMI) })
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
         v.row("r", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-            if mark is .Some(m) {
-                flesh_status_mark(mut v, th, "mark", m, moves)
-                if building.is_empty() { flesh_cut_line(mut v, "l", r.label, 18.0f32, label_st) }
-                else { build_row(mut v,th,r.label,building) }
-                return
-            }
             if !r.tone.is_empty() {
                 let dot_st = v.style(ui.Style { bg: .Some(ink), radius: 99.0 })
                 v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot_st })
@@ -154,12 +274,8 @@ fn draw_live(s: FleshState, mut v: ui.View<Msg>, th: Theme, surf: flesh.a2ui.Sur
             let head_st = v.style(ui.Style { color: .Some(if d.tone == "bad" || d.tone == "warn" { live_tone(th, d.tone) } else { th.fg_primary }), font: ui.Font.sized(21.5, 17u8) })
             flesh_cut_line(mut v, "h", d.headline, 28.0f32, head_st)
         }
-        for i in 0..d.rows.len() {
-            let status = d.rows[i].value.clone()
-            let mark: Option<StatusMark> = if spec.source == "agents" { .Some(if status == "agents working" { StatusMark.AgentsWorking } else { status_mark_for(if status == "working" { "running" } else { status }) }) } else { .None }
-            let building = if mark.is_some() && !d.rows[i].thread.is_empty() { build_phase(s,d.rows[i].thread) } else { "" }
-            draw_live_row(mut v, th, "r$i", d.rows[i], mark, page_marks_move(s), building)
-        }
+        if spec.source == "agents" { if !d.rows.is_empty() { draw_live_agents(s, mut v, th, surf.id, comp.id, if is_preview(surf.id) { d.rows } else { live_agent_rows(s) }) } }
+        else { for i in 0..d.rows.len() { draw_live_row(mut v, th, "r$i", d.rows[i]) } }
         if !d.text.is_empty() {
             let lines = d.text.split("\n")
             let from = if lines.len() > 14u64 { lines.len() - 14u64 } else { 0u64 }

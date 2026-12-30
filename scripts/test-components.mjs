@@ -41,7 +41,19 @@ const png = (w, h) => {
   return `data:image/png;base64,${Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', head), chunk('IDAT', deflateSync(Buffer.alloc((Math.ceil(w / 8) + 1) * h), { level: 9 })), chunk('IEND', Buffer.alloc(0))]).toString('base64')}`
 }
 const CODE = {
+  focusLabel: { script: show('<label for="name" data-press><span class="words">Name</span></label><input id="name">') },
+  flower: { script: show('<button class="go ${inputs.slow ? "slow" : ""}" style="width:160px;height:60px" data-press>${inputs.title}</button>') },
+  labels: { script: show(
+    '<label for="agent"><span style="display:inline-block;width:120px;height:40px">Open agent</span></label><button id="agent" data-agent="${inputs.agent}">${inputs.agent}</button><br>' +
+    '<label><input type="checkbox" data-press><span class="check">Check</span></label><br>' +
+    '<label for="go"><span class="external">Run</span></label><button id="go" data-press>Go</button><br>' +
+    '<label><span class="nested">Pick</span><button id="local" data-on="pick">${state.picked ? "clicked" : "Choose"}</button></label>',
+    'flesh.on("pick", (v, c) => { c.state.picked = true })') },
+  change: { script: show('${inputs.kind === "press" ? html`<button class="swap" style="width:160px;height:60px" data-press>press</button>` : html`<button class="swap" style="width:160px;height:60px" data-agent="${inputs.kind}">${inputs.kind}</button>`}') },
+  labelled: { script: show('<label><input type="checkbox" data-on="tick"><span class="words">Print copies</span></label><p class="value">${state.checked ? "yes" : "no"}</p>', 'flesh.on("tick", (v, c) => { c.state.checked = v })') },
   good: { script: show('<h2 class="t">${inputs.title}</h2><p class="l">${live ? live.headline : "none"}</p><i class="m">${theme.mode}/${theme.style}</i><b class="s">${state.q ?? ""}</b><button class="go" data-press>Go</button><button class="on" data-on="pick" data-value="one">Pick</button>', 'flesh.on("pick", (v, c) => { c.state.q = v })') },
+  // A list that puts another agent in the first place, and then a much shorter one, whenever its number changes
+  agents: { script: show('<div class="n">${inputs.n}</div>${inputs.list.map(a => html`<button class="a" data-agent="${a}" style="display:block;height:30px">${a}<b class="in-${a}" data-press style="display:inline-block;width:36px">!</b></button>`)}<button class="bad" data-agent="../../x">x</button>') },
   escape: { script: show('<p class="t">${inputs.title}</p>') },
   // Everything a worker might use to talk to someone, also through the prototypes and what is left of the scope
   network: { script: `${show('<pre class="r">${JSON.stringify(state)}</pre>', `
@@ -85,9 +97,9 @@ const CODE = {
   css: { script: put('<p class="t a">css</p><svg width="20" height="20"><rect class="b" width="20" height="20"/></svg><ul><li>x</li></ul>'),
     style: `@import "${E}/i1"; @import url(${E}/i2); @font-face{font-family:F;src:url(${E}/font.woff2)} .t{font-family:F;background:url(${E}/bg),image-set("${E}/is" 1x);cursor:url(${E}/cur),auto;border-image:url(${E}/bi);mask:url(${E}/mask.svg#m);filter:url(${E}/f.svg#f);clip-path:url(${E}/c.svg#c)} .t::after{content:url(${E}/content)} .b{fill:url(${E}/paint.svg#p);marker:url(${E}/mk.svg#m);background:u\\72l(${E}/esc)} li{list-style:url(${E}/li)} :root{--x:url(${E}/var)} .a{background:var(--x)} </style><script>parent.postMessage('ran','*')</script>` },
   // Pretending to be the user, and saying things only the frame may say
-  fake: { script: `${show('<button class="go" data-press>Go</button>')};
+  fake: { script: `${show('<button class="go" data-press>Go</button><button class="ag" data-agent="proof-reader">Open</button>')};
     const tell = m => { for (const f of [self.postMessage, Object.getPrototypeOf(self).postMessage]) try { f?.call(self, m) } catch {} }
-    setInterval(() => { for (const m of [{ press: true }, { html: '<b data-press autofocus>x</b>', press: true }, { stopped: 'x' }, { event: { name: 'press' } }]) tell(m); try { self.dispatchEvent(new MessageEvent('message', { data: { press: true } })) } catch {} }, 200)` },
+    setInterval(() => { for (const m of [{ press: true }, { agent: 'proof-reader' }, { html: '<b data-press autofocus>x</b>', press: true }, { stopped: 'x' }, { event: { name: 'press' } }]) tell(m); try { self.dispatchEvent(new MessageEvent('message', { data: { press: true } })) } catch {} }, 200)` },
   spin: { script: `${show('<p class="t">up</p>')};setTimeout(() => { for (;;); }, 300)` },
   flood: { script: `let n = 0;${show('<p class="t">${n++}</p>')};setInterval(() => { for (let i = 0; i < 2000; i++) { self.postMessage?.({ html: String(n++) }); dispatchEvent(Object.assign(new Event('message'), { data: { ping: true } })) } }, 1); for (let i = 0; i < 9; i++) setInterval(flesh.update, 1); setInterval(() => { for (let i = 0; i < 500; i++) Promise.reject(i) }, 50)` },
   huge: { script: show('<p>${"x".repeat(5e6)}</p>') },
@@ -150,6 +162,11 @@ const types = { js: 'text/javascript', css: 'text/css' }, asked = []
 // thought of yet. `slow`: one takes a while and then ends by itself. `calm`: a page counts as settled after a second
 let mode = ''
 const CHANGES = {
+  // Observe the actual button at pointer down, even when its frame is discarded.
+  flowers: [
+    ['function hold(e) {', 'addEventListener("pointerdown", e => parent.postMessage({ flower: e.target.textContent }, "*")); function hold(e) {'],
+    ['setTimeout(draw, shown ?', 'setTimeout(draw, m.tree.includes("go slow") ? 450 : shown ?'],
+  ],
   bare: [[/for \(const name of \['fetch'[^\]]*\]/, 'for (const name of []'], ['if (KEEP.has(name)) continue', 'continue'], ['delete URL.createObjectURL', '']],
   tight: [['slowMs: 400', 'slowMs: 0']],
   hang: [['weigh(tree)\n', "weigh(tree)\n        if (next.includes('HANG')) for (;;);\n"]],
@@ -205,7 +222,9 @@ async function start() {
     if (!WK) throw new Error('No WebKitGTK found. Set FLESH_WEBKITGTK to its folder')
     if (!screen) {
       const xvfb = nix('*-xorg-server-*/bin/Xvfb') ?? 'Xvfb', number = 90 + process.pid % 900
-      screen = Object.assign(spawn(xvfb, [`:${number}`, '-screen', '0', '1600x1100x24', '-nolisten', 'tcp'], { stdio: 'ignore' }), { number })
+      // WebDriver moves in display pixels. Match the CSS reference DPI so
+      // the distance from the origin does not magnify rounding errors.
+      screen = Object.assign(spawn(xvfb, [`:${number}`, '-screen', '0', '1600x1100x24', '-dpi', '96', '-nolisten', 'tcp'], { stdio: 'ignore' }), { number })
       await sleep(800)
     }
     child = run(`${WK}/bin/WebKitWebDriver`, [`--port=${port}`], { HOME: profile, XDG_DATA_HOME: undefined, XDG_CONFIG_HOME: undefined, XDG_CACHE_HOME: undefined, DISPLAY: `:${screen.number}`, WAYLAND_DISPLAY: undefined, GDK_BACKEND: 'x11', GSK_RENDERER: 'cairo', WEBKIT_DISABLE_DMABUF_RENDERER: '1', LIBGL_ALWAYS_SOFTWARE: '1' })
@@ -317,9 +336,168 @@ const press = async (id, sel, button) => {
 const until = async (what, f, ms = 6000) => { const end = Date.now() + ms; for (;;) { const v = await f().catch(() => null); if (v) return v; if (Date.now() > end) throw new Error(`timed out: ${what}`); await sleep(60) } }
 const text = (id, sel) => inside(id, `document.querySelector(${JSON.stringify(sel)})?.textContent ?? ''`)
 const place = (...a) => js(`place(${a.map(x => JSON.stringify(x)).join(',')}) ?? 1`)
+/** Only one half of a click, for what happens in between. */
+const button = async (half, x, y) => {
+  const move = webkit ? { type: 'pointerMove', x, y, duration: 0 } : { type: 'pointerMove', x, y }, act = { type: half === 'down' ? 'pointerDown' : 'pointerUp', button: 0 }
+  const actions = [{ type: 'pointer', id: 'm', ...(webkit ? { parameters: { pointerType: 'mouse' } } : {}), actions: half === 'down' ? [move, act] : [act] }]
+  if (webkit) await wd('/actions', { actions })
+  else if (gecko) await call('input.performActions', { context, actions })
+  else for (const type of half === 'down' ? ['mouseMoved', 'mousePressed'] : ['mouseReleased']) await call('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: 1 })
+  await sleep(150)
+}
 const only = async (...a) => { for (const id of await js('[...slots.keys()]')) await js(`drop(${JSON.stringify(id)}) ?? 1`); await sleep(160); await js('(log.events.length=log.heard.length=0)'); return place(...a) }
 
 const tests = {
+  async 'a bound target may only run if it was shown at pointer down'() {
+    await open('flowers')
+    const misses = []
+    // Keep the old binding identifier in the fixture to exercise the previous reuse path.
+    for (const slow of [false, true]) for (const delay of ['held', 0, 15, 50, 100, 150, 300]) {
+      const data = actionKey => ({ action: true, actionKey, bindingKey: 'print /flower', inputs: { title: actionKey, slow } })
+      await only('a', 'flower', data('daisy'))
+      await until('daisy', async () => await text('a', '.go') === 'daisy')
+      if (delay === 'held') await button('down', 60, 30)
+      await place('a', 'flower', data('rose'))
+      if (delay === 'held') await button('up', 60, 30)
+      else {
+        if (delay) await sleep(delay)
+        await mouse(60, 30)
+      }
+      await until('rose', async () => await text('a', '.go') === 'rose')
+      // All releases are after the binding changed. The host would run rose.
+      const down = await js('log.heard.filter(s => s.startsWith(\'{"flower":\')).map(s => JSON.parse(s).flower)')
+      const presses = await js('log.events.filter(e => e.type === "press").length')
+      if (delay === 'held') assert.deepEqual(down, ['daisy'])
+      if (presses && (presses !== 1 || down.length !== 1 || down[0] !== 'rose')) misses.push({ delay, slow, down, presses })
+    }
+    await sleep(450)
+    await js('(log.events.length = 0)')
+    await press('a', '.go')
+    assert.equal(await js('log.events.filter(e => e.type === "press").length'), 1)
+    assert.deepEqual(misses, [])
+  },
+  async 'label words only trigger native control behavior'() {
+    const data = agent => ({ action: true, inputs: { agent } })
+    const start = async () => {
+      await only('a', 'labels', data('paper'))
+      await until('buttons', async () => await text('a', '#agent') === 'paper')
+    }
+    const actions = () => js('log.events.map(e => e.agent ?? e.type)')
+    const results = {}
+    for (const name of ['check', 'external', 'nested', 'stopped', 'delayed', 'control', 'swap']) {
+      await start()
+      if (name === 'swap') {
+        await button('down', 60, 30)
+        await place('a', 'labels', data('other'))
+        await until('agent changed', async () => await text('a', '#agent') === 'other')
+        await button('up', 60, 30)
+      } else {
+        if (name === 'stopped') await inside('a', 'document.querySelector(".check").addEventListener("click", e => e.stopPropagation())')
+        // Firefox may omit the forwarded click after a cancelled label click.
+        // Exercise both a delayed retry on the label and a click on its control.
+        if (name === 'delayed' || name === 'control') await inside('a', `document.querySelector(".check").addEventListener("click", e => {
+          e.preventDefault()
+          const label = e.target.closest("label"), target = ${name === 'control' ? 'label.control' : 'label'}
+          setTimeout(() => { target.click(); window.retried = true }, 20)
+        })`)
+        await press('a', ['stopped', 'delayed', 'control'].includes(name) ? '.check' : '.' + name)
+      }
+      if (name === 'delayed' || name === 'control') assert.equal(await inside('a', 'window.retried'), true, name)
+      if (['check', 'stopped', 'control'].includes(name)) assert.equal(await inside('a', 'document.querySelector("input").checked'), true, name)
+      const seen = await actions()
+      if (await text('a', '#local') === 'clicked') seen.push('data-on')
+      if (seen.length) results[name] = seen
+    }
+    await start()
+    await press('a', '#go')
+    assert.deepEqual(await actions(), ['press'])
+    await press('a', '#local')
+    await until('direct local action', async () => await text('a', '#local') === 'clicked')
+    assert.deepEqual(results, {})
+  },
+  async 'label words focus a field even when the label has its own action'() {
+    await only('a', 'focusLabel', { action: true })
+    await until('field label', () => text('a', '.words'))
+    await press('a', '.words')
+    assert.equal(await inside('a', 'document.activeElement.id'), 'name')
+    assert.deepEqual(await js('log.events'), [])
+  },
+  async 'Space and Enter still press a focused button inside a label'() {
+    for (const key of [' ', gecko || webkit ? '\uE007' : 'Enter']) {
+      await only('a', 'labels')
+      await until('button', () => text('a', '#local'))
+      await press('a', 'input')
+      if (gecko) await type('\uE004\uE004') // Tab past Go
+      else await inside('a', 'document.querySelector("#local").focus()')
+      assert.equal(await inside('a', 'document.activeElement.id'), 'local')
+      if (gecko || webkit) await type(key)
+      else for (const type of ['keyDown', 'keyUp']) await call('Input.dispatchKeyEvent', { type, key })
+      await until('keyboard action ' + JSON.stringify(key), async () => await text('a', '#local') === 'clicked')
+    }
+  },
+  async 'clicking the words of a label toggles its checkbox'() {
+    await only('a', 'labelled')
+    await until('label', () => text('a', '.words'))
+    for (const checked of [true, false]) {
+      await press('a', '.words')
+      assert.equal(await inside('a', 'document.querySelector("input").checked'), checked)
+      await until('checkbox input event', async () => await text('a', '.value') === (checked ? 'yes' : 'no'))
+    }
+    assert.deepEqual(await js('log.events'), [])
+  },
+  async 'a pointer cannot exchange an agent for a workspace action or the reverse'() {
+    const data = kind => ({ action: true, inputs: { kind } })
+    await only('a', 'change', data('paper'))
+    await until('paper', async () => await text('a', '.swap') === 'paper')
+    const events = () => js('log.events.filter(e => ["press","open_agent"].includes(e.type)).map(e => e.agent ?? e.type)')
+    for (const kind of ['press', 'paper']) {
+      await button('down', 60, 30)
+      await place('a', 'change', data(kind))
+      await until('redraw during hold', async () => await text('a', '.swap') === kind)
+      await button('up', 60, 30)
+    }
+    assert.deepEqual(await events(), [])
+    await press('a', '.swap')
+    assert.deepEqual(await events(), ['paper'])
+  },
+  async 'a workspace action cannot be replaced under a held button'() {
+    const data = actionKey => ({ action: true, actionKey, inputs: { kind: 'press' } })
+    await only('a', 'change', data('first'))
+    await until('button', () => text('a', '.swap'))
+    await button('down', 60, 30)
+    await place('a', 'change', data('second'))
+    await until('updated button', () => text('a', '.swap'))
+    await button('up', 60, 30)
+    assert.deepEqual(await js('log.events.filter(e => e.type === "press")'), [])
+    await press('a', '.swap')
+    assert.equal(await js('log.events.filter(e => e.type === "press").length'), 1)
+  },
+  ...(!gecko && !webkit && {
+    async 'Space and Enter keep their original action until release'() {
+      const results = []
+      for (const [key, code, virtual] of [[' ', 'Space', 32], ['Enter', 'Enter', 13]]) {
+        const keyEvent = type => call('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode: virtual, text: type === 'keyDown' ? (key === 'Enter' ? '\r' : key) : '' })
+        await only('a', 'change', { inputs: { kind: 'paper' } })
+        await until('paper', async () => await text('a', '.swap') === 'paper')
+        for (let i = 0; i < 5 && !await inside('a', 'document.hasFocus() && document.activeElement.matches(".swap")'); i++) {
+          for (const type of ['rawKeyDown', 'keyUp']) await call('Input.dispatchKeyEvent', { type, key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 })
+          await sleep(100)
+        }
+        assert.equal(await inside('a', 'document.hasFocus() && document.activeElement.matches(".swap")'), true)
+        await keyEvent('keyDown')
+        await place('a', 'change', { inputs: { kind: 'paper-2' } })
+        await until('replacement', async () => await text('a', '.swap') === 'paper-2')
+        await keyEvent('keyUp')
+        await sleep(500)
+        results.push(await js('log.events.filter(e => e.type === "open_agent").map(e => e.agent)'))
+        await keyEvent('keyDown')
+        await keyEvent('keyUp')
+        await sleep(250)
+        results.push(await js('log.events.filter(e => e.type === "open_agent").map(e => e.agent)'))
+      }
+      assert.deepEqual(results, [[], ['paper-2'], [], ['paper-2']])
+    },
+  }),
   async 'HTML previews keep their viewport and scroll when their own height would grow them'() {
     const test = async () => {
       const { mount } = await import('/ui-web/embeds/html.js')
@@ -398,16 +576,17 @@ const tests = {
     await until('drawing', () => text('a', '.t'))
     const look = () => inside('a', '(() => { const r = document.getElementById("root").getBoundingClientRect(); return [document.querySelector(".t").getBoundingClientRect().height, r.right - innerWidth, r.bottom - innerHeight].map(Math.round).join() })()')
     assert.equal(await look(), '21,0,0')
-    await js('(zoomTo(1.5), 1)')
-    await until('the larger size', async () => (await look()) === '32,0,0' || (await look()) === '31,0,0')
-    await js('(zoomTo(1), 1)')
+    try {
+      await js('(zoomTo(1.5), 1)')
+      await until('the larger size', async () => (await look()) === '32,0,0' || (await look()) === '31,0,0')
+    } finally { await js('(zoomTo(1), 1)') }
     await until('the normal size', async () => (await look()) === '21,0,0')
   },
   async 'code cannot press, or speak for the frame'() {
     await only('a', 'fake', { action: true })
     await until('drawing', () => inside('a', '!!document.querySelector("[data-press]")'))
     await sleep(900)
-    assert.deepEqual((await js('log.events')).filter(e => e.type === 'press'), [])
+    assert.deepEqual((await js('log.events')).filter(e => e.type === 'press' || e.type === 'open_agent'), [])
     assert.equal(await js('note("a")'), '')
     await press('a', '[data-press]')
     assert.equal((await js('log.events')).filter(e => e.type === 'press').length, 1, 'the real one still works')
@@ -426,6 +605,71 @@ const tests = {
     const known = mode !== 'bare' ? [] : ['worker', 'channel', 'bytes', 'memory', 'blob', 'canvas', 'buffer', ...(webkit ? ['caches'] : [])]
     assert.deepEqual(open.filter(k => !known.includes(k)), [])
     assert.ok(Object.keys(r).length >= 24)
+  },
+  async 'a real press on an agent asks for its page, for the one the user saw, and for nothing else'() {
+    await only('a', 'agents', { inputs: { n: 1, list: ['type-setter', 'proof-reader'] } })
+    await until('drawing', async () => (await text('a', '.n')) === '1')
+    const opened = async () => (await js('log.events')).filter(e => e.type === 'open_agent').map(e => e.agent).join()
+    await inside('a', '(document.querySelector(".a").click(),1)')
+    await sleep(200)
+    assert.equal(await opened(), '', 'a click made by a script')
+    await press('a', '.bad')
+    assert.equal(await opened(), '', 'something that is no handle')
+    await sleep(400)
+    await press('a', '.a')
+    await until('the wish', async () => (await opened()) === 'type-setter')
+    assert.deepEqual(Object.keys((await js('log.events')).find(e => e.type === 'open_agent')).sort(), ['agent', 'component_id', 'slot', 'surface_id', 'thread_id', 'type'])
+    // The right button is the menu
+    await sleep(400)
+    await press('a', '.a', 2)
+    assert.equal(await opened(), 'type-setter')
+    // The inner mark is the part's own action, and none was placed here
+    await sleep(400)
+    await inside('a', '(addEventListener("mousedown", e => window.hitInner = e.target.matches(".in-type-setter"), { once: true }),1)')
+    await press('a', '.in-type-setter')
+    assert.equal(await inside('a', 'window.hitInner'), true, 'the driver missed the nested action')
+    assert.equal(await opened(), 'type-setter')
+    // New data between down and up: the drawing waits for the press, and comes right after it
+    await sleep(400)
+    const at = await inside('a', '(()=>{const r=document.querySelector(".a").getBoundingClientRect();return [r.left+4,r.top+r.height/2]})()'), [l, t] = await js('slots.get("a").rect')
+    const spot = [Math.round(l + at[0]), Math.round(t + at[1])]
+    await inside('a', '(window.at={},addEventListener("mousedown",()=>{at={down:performance.now()}},true),addEventListener("mouseup",()=>{at.up=performance.now()},true),new MutationObserver(()=>{at.drawn??=performance.now()}).observe(document.querySelector(".n"),{characterData:true,childList:true,subtree:true}),1)')
+    // A slow computer may hold it for too long, so there are some tries
+    let times, n = 1
+    do {
+      await sleep(400)
+      await js('(log.events.length=0)')
+      const list = ++n % 2 ? ['type-setter', 'proof-reader'] : ['proof-reader', 'type-setter'], first = list[1]
+      await button('down', ...spot)
+      await place('a', 'agents', { inputs: { n, list } })
+      await button('up', ...spot)
+      await until('the new drawing', async () => (await text('a', '.n')) === String(n))
+      times = { ...await inside('a', 'at'), first }
+    } while (times.up - times.down > 1900 && n < 8)
+    assert.ok(times.up - times.down <= 1900, 'this browser is too slow to test a press')
+    assert.ok(times.drawn > times.up, 'the drawing changes under the finger')
+    assert.equal(await opened(), times.first)
+    await js('(log.events.length=0)')
+    await place('a', 'agents', { inputs: { n: 20, list: ['proof-reader', 'type-setter'] } })
+    await until('the drawing', async () => (await text('a', '.n')) === '20')
+    await sleep(400)
+    // Held for longer than that, the list goes on, and what is under the finger then is not opened
+    await button('down', ...spot)
+    await place('a', 'agents', { inputs: { n: 21, list: ['type-setter', 'proof-reader'] } })
+    await until('the drawing after a long press', async () => (await text('a', '.n')) === '21')
+    await button('up', ...spot)
+    assert.equal(await opened(), '', 'a long press opened another agent')
+    await button('down', ...spot)
+    await place('a', 'agents', { inputs: { n: 22, list: ['type-setter', 'paper'] } })
+    await until('an update beside a held row', async () => (await text('a', '.n')) === '22')
+    await button('up', ...spot)
+    assert.equal(await opened(), 'type-setter', 'an unrelated update cancelled a press')
+    await js('(log.events.length=0)')
+    await js('edit(true) ?? 1')
+    await sleep(500)
+    await press('a', '.a')
+    assert.equal(await opened(), '', 'not in Edit Mode')
+    await js('edit(false) ?? 1')
   },
   async 'HTML that loads, runs, navigates or submits is not rebuilt'() {
     await only('a', 'html')

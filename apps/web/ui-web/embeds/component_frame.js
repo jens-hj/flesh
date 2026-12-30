@@ -22,6 +22,7 @@ export const LIMITS = Object.freeze({
   drawMs: 100, slowMs: 400, slowTimes: 3, stuckMs: 1500, // at most ten drawings a second, and drawing takes a tenth of the time
   perSecond: 120, // messages from the worker
   pingMs: 500, missed: 6, // no answer to that many pings in a row ends it
+  holdMs: 2000, // how long a press keeps the next drawing waiting
   value: 400, inline: 800, attribute: 2000, sheet: 40_000, selectors: 300, compounds: 4, tracks: 24, layers: 3, // see component_rules.js
 })
 
@@ -32,7 +33,7 @@ export const frameCsp = nonce => `default-src 'none'; script-src 'nonce-${nonce}
 // content twice or more, so each one inside another multiplies the work: they end some levels down.
 const LAID_OUT = 6
 const DEEPER = `#root${'>*'.repeat(LAID_OUT + 1)}`
-export const FRAME_CSS = `@layer{${DEEPER},${DEEPER} *{display:revert!important}.still *{animation:none!important;transition:none!important}textarea{resize:none!important}}html,body{margin:0;height:100%;background:transparent}body{color:var(--fg);font:14px/1.5 var(--font);overflow:hidden}#root{box-sizing:border-box;height:100%;padding:16px 18px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}h1,h2,h3,h4{margin:0;font-family:var(--display);color:var(--fg);line-height:1.25}p{margin:0}code,pre{font-family:var(--mono)}button,input,textarea{font:inherit;color:inherit}progress,input{accent-color:var(--accent)}[data-press],[data-on],button{cursor:pointer}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}`
+export const FRAME_CSS = `@layer{${DEEPER},${DEEPER} *{display:revert!important}.still *{animation:none!important;transition:none!important}textarea{resize:none!important}}html,body{margin:0;height:100%;background:transparent}body{color:var(--fg);font:14px/1.5 var(--font);overflow:hidden}#root{box-sizing:border-box;height:100%;padding:16px 18px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}h1,h2,h3,h4{margin:0;font-family:var(--display);color:var(--fg);line-height:1.25}p{margin:0}code,pre{font-family:var(--mono)}button,input,textarea{font:inherit;color:inherit}progress,input{accent-color:var(--accent)}[data-press],[data-agent],[data-on],button{cursor:pointer}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}`
 
 /** The whole document of the frame. It holds nothing of the component. */
 export function frameDocument(nonce) {
@@ -250,6 +251,7 @@ export function bridge(nonce, L, rulebook) {
   function draw() {
     drawing = 0
     if (!worker || wanted === null) return
+    if (held && performance.now() < held.until) { drawing = setTimeout(draw, 50); return }
     const next = wanted, at = performance.now()
     wanted = null
     if (next !== drawn) {
@@ -341,14 +343,84 @@ export function bridge(nonce, L, rulebook) {
   const near = (e, name) => { const el = e.target?.closest?.(`[${name}]`); return el && root.contains(el) && !el.disabled ? el : null }
   const field = el => /^(input|textarea)$/.test(el.localName)
   const event = (el, value) => worker?.postMessage({ event: { name: String(el.getAttribute('data-on')).slice(0, 80), value } })
-  root.addEventListener('click', e => {
-    if (!e.isTrusted) return
+  // Choose the innermost action once, including a press that starts on neither.
+  // Expiry of the drawing pause never expires the check on release.
+  function action(e) {
+    const act = near(e, 'data-press'), on = near(e, 'data-agent'), local = near(e, 'data-on')
+    const agent = on && (!act || act === on || !on.contains(act))
+    return {
+      kind: agent ? 'agent' : act ? 'press' : 'none',
+      target: agent ? on.getAttribute('data-agent') : act,
+      name: local?.getAttribute('data-on'), value: local?.getAttribute('data-value'),
+    }
+  }
+  const same = (a, b) => a?.kind === b.kind && a.target === b.target && a.name === b.name && a.value === b.value
+  let held = null, keyPress = null, forwarding = false
+  function hold(e) {
+    if (!e.isTrusted || e.button !== 0 || e.isPrimary === false || (held && e.type === 'mousedown')) return
+    forwarding = false
+    const start = action(e)
+    held = { ...start, until: start.kind === 'none' ? 0 : performance.now() + L.holdMs }
+  }
+  // After a right-click WebKit leaves out the next pointerdown.
+  for (const name of ['pointerdown', 'mousedown']) addEventListener(name, hold)
+  addEventListener('pointercancel', () => { held = null })
+  for (const name of ['pointerup', 'mouseup']) addEventListener(name, e => {
+    const was = held
+    if (!was || e.button !== 0) return
+    // Click can land on a common ancestor of the two ends of the gesture.
+    if (!same(was, action(e))) was.cancelled = true
+    setTimeout(() => { if (held === was) held = null }, 400)
+  })
+  function activate(e, start) {
+    // A label forwards a second click to its control without another pointerdown.
+    if (!start) return
+    const now = action(e)
+    if (!same(start, now) || start.cancelled) { e.preventDefault(); return }
     const on = near(e, 'data-on')
     if (on && !field(on)) event(on, String(on.getAttribute('data-value') ?? '').slice(0, L.value))
-    if (near(e, 'data-press')) say({ press: true })
-    // Keys go back to the page, unless the user is filling something in
+    if (now.kind === 'press') say({ press: true })
+    if (now.kind === 'agent') say({ agent: now.target })
+  }
+  // The label's default action can send a second trusted click with detail 0
+  // (WebKit). Notice the words before propagation can stop. Leave both clicks
+  // to the browser, including focus and the control's normal input event.
+  root.addEventListener('click', e => {
+    if (e.target.closest('button,input,textarea,label')?.localName !== 'label') return
+    held = null
+    forwarding = true
+    setTimeout(() => { forwarding = false }, 0)
+  }, true)
+  root.addEventListener('click', e => {
+    if (!e.isTrusted || forwarding) return
+    // Assistive clicks have no preceding pointer or key event.
+    const start = held ?? (e.detail === 0 ? keyPress?.start ?? action(e) : null)
+    held = null
+    activate(e, start)
     if (e.detail > 0 && !field(e.target)) say({ leave: true })
   })
+  // Native Enter clicks on keydown and Space clicks on keyup. Use the same
+  // release check for both, without synthesising clicks or trusting the worker.
+  root.addEventListener('keydown', e => {
+    if (!e.isTrusted || (e.key !== ' ' && e.key !== 'Enter')) return
+    if (e.target.localName === 'button') e.preventDefault()
+    else if (!['checkbox', 'radio'].includes(e.target.type)) return
+    if (!e.repeat) keyPress = { key: e.key, button: e.target, start: action(e) }
+  })
+  root.addEventListener('keyup', e => {
+    if (!e.isTrusted || keyPress?.key !== e.key) return
+    const was = keyPress
+    if (was.button.localName !== 'button') {
+      // Checkboxes and radios need their default click to change state.
+      setTimeout(() => { if (keyPress === was) keyPress = null }, 0)
+      return
+    }
+    e.preventDefault()
+    keyPress = null
+    if (e.target === was.button && !was.button.disabled) activate(e, was.start)
+  })
+  root.addEventListener('focusout', () => { keyPress = null })
+  addEventListener('blur', () => { keyPress = held = null })
   root.addEventListener('input', e => {
     const on = near(e, 'data-on')
     if (e.isTrusted && on && field(on)) event(on, on.type === 'checkbox' ? on.checked : String(on.value).slice(0, L.value))
