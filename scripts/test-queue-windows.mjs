@@ -22,11 +22,14 @@ try {
   // bootstrap names the chat only on the envelope, with three waiting rows.
   await a.js(`(async () => {
     const fetch = window.fetch, snap = await (await window.__fleshApiFetch('/api/workspace')).json()
+    const desk = (await (await window.__fleshApiFetch('/api/mesh/status')).json()).local.machine_id
     window.fetch = async (url, opts) => {
       const path = new URL(url)
       if (path.pathname.endsWith('/queue/merge')) return new Promise(resolve => {
         window.refuse = () => resolve(Response.json({ message: 'Late refusal' }, { status: 409 }))
       })
+      // This fixture serves the simulated peer from the local test daemon.
+      if (opts.headers?.get?.('X-Flesh-Machine') === 'peer') opts.headers.set('X-Flesh-Machine', desk)
       const res = await fetch(url, opts)
       if (path.pathname === '/api/mesh/status' && window.scoped) {
         const m = await res.json()
