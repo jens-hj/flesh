@@ -1163,6 +1163,14 @@ test('component: a press needs the right shape, an action, a visible part, the u
   for (const more of [{ action: false }, { action: 'yes' }, { visible: false }, { now: 300 }, { activation: { isActive: false } }]) assert.equal(allowed({ press: true }, more), false)
 })
 
+test('component: opening an agent needs a plain handle, a visible part, the user and some time', () => {
+  const ok = { visible: true, last: 0, now: 1000, activation: { isActive: true } }
+  const allowed = (m, more) => R.component.openAllowed(m, { ...ok, ...more })
+  assert.equal(allowed({ agent: 'proof-reader-2' }), true)
+  for (const m of [null, {}, { agent: '' }, { agent: 7 }, { agent: ['x'] }, { agent: 'a b' }, { agent: '../x' }, { agent: 'x'.repeat(65) }, { agent: 'x', press: true }, { agent: 'x', surface_id: 'y' }]) assert.equal(allowed(m), false)
+  for (const more of [{ visible: false }, { now: 300 }, { activation: { isActive: false } }]) assert.equal(allowed({ agent: 'x' }, more), false)
+})
+
 const PATCH = `diff --git a/src/a.js b/src/a.js
 index 1..2 100644
 --- a/src/a.js

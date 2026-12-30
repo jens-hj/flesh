@@ -2,7 +2,8 @@
 //   * The frame has an opaque origin and holds only FLESH's own code (component_frame.js). The component's code runs in a
 //     worker inside it and answers with text. It never gets this page, its key, its storage or the network.
 //   * The page talks to the frame through one MessagePort, handed over on the first load. A second load tears it down.
-//   * The only thing a frame can ask for is "the user pressed me". What that does was decided by the workspace.
+//   * A frame can ask for two things, both only after a real press: "the user pressed me", where the workspace decided what
+//     that does, and "open the page of this agent". The second only shows a page, and only of an agent of the project.
 //   * It can still be slow or use a lot of memory. When a page ends without saying goodbye, nothing custom starts by
 //     itself in that project until the user or an agent starts it (`components.start`). See "Ends without a goodbye".
 import { h, icon } from '../icons.js'
@@ -136,6 +137,12 @@ export function pressAllowed(message, { action, visible, last, now, activation =
     && now - last >= PRESS_GAP_MS && activation?.isActive !== false
 }
 
+/** True for a wish to see the page of an agent. Whether there is one by that name is up to the workspace, and the frame never hears. */
+export function openAllowed(message, { visible, last, now, activation = globalThis.navigator?.userActivation }) {
+  return typeof message?.agent === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(message.agent) && Object.keys(message).length === 1 && visible === true
+    && now - last >= PRESS_GAP_MS && activation?.isActive !== false
+}
+
 export function mount(root, ctx) {
   let d = ctx.descriptor, frame = null, port = null, hash = '', visible = true, last = -PRESS_GAP_MS, sent = '', fonts = '', abort = null, counted = null, resting = false, seen = false, silent = 0, ticker = 0, size = 1
   const note = h('div', { class: 'fcu-note' })
@@ -211,6 +218,11 @@ export function mount(root, ctx) {
       if (!pressAllowed(m, { action: d.props?.action, visible, last, now })) return
       last = now
       ctx.emit({ type: 'press' })
+    } else if (m.agent !== undefined) {
+      const now = performance.now()
+      if (!openAllowed(m, { visible, last, now })) return
+      last = now
+      ctx.emit({ type: 'open_agent', agent: m.agent })
     } else if (m.drawn) clear()
     else if (typeof m.error === 'string') tell(`${name()} has a mistake in it`, m.error)
     else if (typeof m.stopped === 'string') (m.slow === true ? haltSlow : halt)(m.stopped)

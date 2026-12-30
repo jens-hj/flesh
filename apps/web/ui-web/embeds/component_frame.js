@@ -22,6 +22,7 @@ export const LIMITS = Object.freeze({
   drawMs: 100, slowMs: 400, slowTimes: 3, stuckMs: 1500, // at most ten drawings a second, and drawing takes a tenth of the time
   perSecond: 120, // messages from the worker
   pingMs: 500, missed: 6, // no answer to that many pings in a row ends it
+  holdMs: 2000, // how long a finger on an agent keeps the next drawing waiting
   value: 400, inline: 800, attribute: 2000, sheet: 40_000, selectors: 300, compounds: 4, tracks: 24, layers: 3, // see component_rules.js
 })
 
@@ -32,7 +33,7 @@ export const frameCsp = nonce => `default-src 'none'; script-src 'nonce-${nonce}
 // content twice or more, so each one inside another multiplies the work: they end some levels down.
 const LAID_OUT = 6
 const DEEPER = `#root${'>*'.repeat(LAID_OUT + 1)}`
-export const FRAME_CSS = `@layer{${DEEPER},${DEEPER} *{display:revert!important}.still *{animation:none!important;transition:none!important}textarea{resize:none!important}}html,body{margin:0;height:100%;background:transparent}body{color:var(--fg);font:14px/1.5 var(--font);overflow:hidden}#root{box-sizing:border-box;height:100%;padding:16px 18px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}h1,h2,h3,h4{margin:0;font-family:var(--display);color:var(--fg);line-height:1.25}p{margin:0}code,pre{font-family:var(--mono)}button,input,textarea{font:inherit;color:inherit}progress,input{accent-color:var(--accent)}[data-press],[data-on],button{cursor:pointer}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}`
+export const FRAME_CSS = `@layer{${DEEPER},${DEEPER} *{display:revert!important}.still *{animation:none!important;transition:none!important}textarea{resize:none!important}}html,body{margin:0;height:100%;background:transparent}body{color:var(--fg);font:14px/1.5 var(--font);overflow:hidden}#root{box-sizing:border-box;height:100%;padding:16px 18px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}h1,h2,h3,h4{margin:0;font-family:var(--display);color:var(--fg);line-height:1.25}p{margin:0}code,pre{font-family:var(--mono)}button,input,textarea{font:inherit;color:inherit}progress,input{accent-color:var(--accent)}[data-press],[data-agent],[data-on],button{cursor:pointer}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}`
 
 /** The whole document of the frame. It holds nothing of the component. */
 export function frameDocument(nonce) {
@@ -229,6 +230,7 @@ export function bridge(nonce, L, rulebook) {
   function draw() {
     drawing = 0
     if (!worker || wanted === null) return
+    if (held && performance.now() < held.until) { drawing = setTimeout(draw, 50); return }
     const next = wanted, at = performance.now()
     wanted = null
     if (next !== drawn) {
@@ -311,11 +313,30 @@ export function bridge(nonce, L, rulebook) {
   const near = (e, name) => { const el = e.target?.closest?.(`[${name}]`); return el && root.contains(el) && !el.disabled ? el : null }
   const field = el => /^(input|textarea)$/.test(el.localName)
   const event = (el, value) => worker?.postMessage({ event: { name: String(el.getAttribute('data-on')).slice(0, 80), value } })
+  // The agent that the user saw when the press began. Until it ends nothing is drawn, so that no other one slides under it
+  let held = null
+  function hold(e) {
+    if (!e.isTrusted || (held && e.type === 'mousedown')) return // it follows the pointer's own event
+    const on = e.button === 0 ? near(e, 'data-agent') : null
+    held = on ? { agent: on.getAttribute('data-agent'), until: performance.now() + L.holdMs } : null
+  }
+  // After a right-click WebKit leaves out the next `pointerdown`, so the mouse counts as well
+  for (const name of ['pointerdown', 'mousedown']) root.addEventListener(name, hold)
+  // The click comes right after the end, for a finger a little later
+  for (const name of ['pointerup', 'pointercancel', 'mouseup']) addEventListener(name, () => { const was = held; if (was) setTimeout(() => { if (held === was) held = null }, 400) })
+  /** What a click means: the inner one of an agent and the action of the part. Without a pointer (`detail` 0) it is a key. */
+  function pressed(e) {
+    const act = near(e, 'data-press'), on = near(e, 'data-agent'), was = held
+    held = null
+    if (!on || (act && act !== on && on.contains(act))) { if (act) say({ press: true }); return }
+    const agent = on.getAttribute('data-agent')
+    if (e.detail === 0 || was?.agent === agent) say({ agent })
+  }
   root.addEventListener('click', e => {
     if (!e.isTrusted) return
     const on = near(e, 'data-on')
     if (on && !field(on)) event(on, String(on.getAttribute('data-value') ?? '').slice(0, L.value))
-    if (near(e, 'data-press')) say({ press: true })
+    pressed(e)
     // Keys go back to the page, unless the user is filling something in
     if (e.detail > 0 && !field(e.target)) say({ leave: true })
   })
