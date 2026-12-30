@@ -639,6 +639,8 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         if (b.disabled !== disabled) b.disabled = disabled
         const readOnly = !!(c.flags & A11Y_FLAG.readOnly)
         if (input) {
+          // The same field label is used on both phone and desktop.
+          if (c.name === 'Enter the secret' && b.type !== 'password') b.type = 'password'
           if (b.readOnly !== readOnly) b.readOnly = readOnly
           const managedByMd = isPromptControl(c)
           if (managedByMd) {
@@ -706,6 +708,12 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
       }
       for (const [id, b] of nodes) {
         if (live.has(id)) continue
+        if (b.type === 'password') {
+          b.cancelComposition?.(false)
+          b.value = ''
+          dropNode(id, b)
+          continue
+        }
         if (isInputElement(b) && frame.focus === id && frame.focusValue === null) {
           if (!b.readOnly) b.readOnly = true
           b.cancelComposition?.(false)
@@ -942,7 +950,7 @@ export async function start(opts = {}) {
   let touchScroll = null
   // Touch Down is deferred to distinguish taps from scrolling. Keep the
   // identity at the original point even if the list redraws in the meantime.
-  const buttonAt = (frame, [px, py]) => frame?.controls.findLast(({ role, rect: [x, y, w, h] }) =>
+  const touchButtonId = (frame, [px, py]) => frame?.controls.findLast(({ role, rect: [x, y, w, h] }) =>
     role === ROLE.button && px >= x * 16 && px < (x + w) * 16 && py >= y * 16 && py < (y + h) * 16)?.id
   let showShapes = el('back-toggle')?.checked !== false, showLabels = el('labels-toggle')?.checked !== false, lastInterleaved = false
   function applyShapesVis() {
@@ -1343,7 +1351,7 @@ export async function start(opts = {}) {
         return null
       }
       lastFrame = frame
-      if (touchScroll && touchScroll.button !== buttonAt(frame, touchScroll.pt)) touchScroll.changed = true
+      if (touchScroll && touchScroll.button !== touchButtonId(frame, touchScroll.pt)) touchScroll.changed = true
       frame.pointerFocus = lastInputWasPointer
       overlayHitRects = collectOverlayHitRects(frame)
       statusMarks?.follow(frame)
@@ -1615,6 +1623,52 @@ export async function start(opts = {}) {
     )
     setText('status', `Blood / Wasm / ${kind}`)
     setText('renderer', kind === 'WebGPU' ? 'WebGPU uses the shared WGSL shader' : 'Canvas 2D draws the shapes here')
+    let held = null
+    // Blood scopes button ids to their card (including the prompt id). Keep the
+    // meaning too: a toggle or a reused row can change under a stationary finger.
+    const containsPoint = ([x, y, w, h], [px, py]) =>
+      px >= x * 16 && px < (x + w) * 16 && py >= y * 16 && py < (y + h) * 16
+    const buttonAt = pt => {
+      let hit = null
+      for (const c of lastFrame?.controls ?? []) {
+        if (c.role !== ROLE.button && c.role !== ROLE.switch) continue
+        if (!containsPoint(c.rect, pt)) continue
+        if (!hit || (c.flags & CTRL_OVERLAY) || !(hit.flags & CTRL_OVERLAY)) hit = c
+      }
+      return hit
+    }
+    // The queue header id includes its waiting ids and current selection.
+    // Reflow may move a row, but a different batch invalidates a held pick.
+    const queueBatch = button => /^(Select queued message|Deselect message #)/.test(button?.name) || /^(Select queued message|Deselect message #)/.test(button?.value)
+      ? lastFrame?.controls.find(c => c.value === 'Select all queued messages' || c.name === 'Select all queued messages')?.id
+      : undefined
+    const finishButton = (start, e, touch) => {
+      const { button, pt, x, y } = start
+      const now = buttonAt(pt)
+      // A deferred Down on empty space must never press a newly arrived button.
+      if (!button && !(touch && now)) return false
+      const away = Math.hypot(e.clientX - x, e.clientY - y) > 8
+      const end = readPoint(e)
+      if (!end || (away && (touch || !button || !containsPoint(button.rect, end)))) {
+        if (!touch) send(ev.cancel)
+        return true
+      }
+      const current = button && lastFrame?.controls.find(c => c.id === button.id)
+      if (!current || start.batch !== queueBatch(current) || current.role !== button.role || current.name !== button.name ||
+          current.value !== button.value || current.flags !== button.flags ||
+          (current.flags & A11Y_FLAG.disabled) || current.rect[2] <= 0 || current.rect[3] <= 0) {
+        if (!touch) send(ev.cancel)
+        if (!(button?.flags & A11Y_FLAG.disabled)) window.dispatchEvent(new Event('flesh-press-changed'))
+        return true
+      }
+      // Preserve the usual Down/Up pair (including controls that act on Down).
+      // After a reflow use the same id-based activation as keyboard navigation.
+      if (now?.id === button.id && buttonAt(end)?.id === button.id) return false
+      if (!touch) send(ev.cancel)
+      const id = button.id
+      send(ev.access, A11Y_ACT.press, Number(id & 0xffffffffn), Number(id >> 32n))
+      return true
+    }
     let rightDragId = null
     let rightDragCaptured = false
     let rightDragWindowCleanup = null
@@ -1685,6 +1739,7 @@ export async function start(opts = {}) {
     }
     const onPointerUp = e => {
       if (pointer === e.pointerId && textSel?.onPointerUp(e)) {
+        held = null
         const pressed = !touchScroll || touchScroll.dragging
         touchScroll = null
         releasePointer()
@@ -1697,14 +1752,13 @@ export async function start(opts = {}) {
       }
       if (pointer === null || pointer !== e.pointerId) return
       const touch = touchScroll
+      const start = held
+      held = null
       touchScroll = null
       releasePointer()
       if (touch?.scrolling) return
-      if (touch && !touch.dragging) {
-        const up = readPoint(e)
-        if (touch.changed || !up || touch.button !== buttonAt(lastFrame, up)) return
-        press(touch.pt, touch.target)
-      }
+      if (start && !touch?.dragging && finishButton(start, e, touch)) return
+      if (touch && !touch.dragging) press(touch.pt, touch.target)
       if (!point(ev.up, e)) send(ev.cancel)
     }
     const onPointerCancel = e => {
@@ -1720,6 +1774,7 @@ export async function start(opts = {}) {
       }
       if (pointer === null || e.pointerId !== pointer) return
       textSel?.clear()
+      held = null
       touchScroll = null
       releasePointer()
       send(ev.cancel)
@@ -1813,8 +1868,10 @@ export async function start(opts = {}) {
       // Some Blood controls apply a value immediately on Down, even if a
       // subsequent Cancel arrives. Defer touch Down until tap or drag intent.
       const pressTarget = fromOverlayCapture ? surface : e.target
+      const hit = buttonAt(pt)
+      held = { button: hit, batch: queueBatch(hit), pt, x: e.clientX, y: e.clientY }
       touchScroll = e.pointerType === 'touch'
-        ? { x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, target: pressTarget, pt, button: buttonAt(lastFrame, pt) }
+        ? { x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, target: pressTarget, pt, button: touchButtonId(lastFrame, pt) }
         : null
       let captured = false
       if (typeof surface.setPointerCapture === 'function') {

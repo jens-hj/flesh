@@ -1,10 +1,10 @@
-// node scripts/test-questions.mjs [surface.wasm]
+// node scripts/test-questions.mjs [surface.wasm] [--browser]
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { openPage, control } from './page.mjs'
 import { EV, A11Y_FLAG } from '../apps/web/ui-web/abi.js'
 
-const wasm = readFileSync(process.argv[2] ?? new URL('../apps/web/surface.wasm', import.meta.url))
+const wasm = readFileSync(process.argv[2] && process.argv[2] !== '--browser' ? process.argv[2] : new URL('../apps/web/surface.wasm', import.meta.url))
 const fixture = JSON.parse(readFileSync(new URL('fixtures/corners.json', import.meta.url)))
 const questions = [
   { id: 'memory', question: 'How much memory?', options: ['48 GB', '24 GB', '8 GB'].map(label => ({ label, description: 'Build allowance' })) },
@@ -111,6 +111,35 @@ for (const w of [393, 1250]) {
   page.press('Submit')
   assert.deepEqual(sent()[0].selected, ['Only agent memory'])
 
+  show({ ...card, id: 'plain-a', questions: [{ id: 'why', question: 'Why?' }] })
+  type(1, 'Prior answer')
+  show({ ...card, id: 'plain-b', questions: [{ id: 'why', question: 'Why?' }] })
+  assert.ok(!find('Answer 1').value && disabled())
+  const secret = id => show({ ...card, title: 'Sample', kind: 'secret', id, questions: [], blocking: true })
+  secret('first')
+  page.press(/^Enter (the secret|Sample)/)
+  for (const c of 'Example') page.event(EV.text, 0, 0, c.codePointAt(0) / 16)
+  assert.ok(find(/^Enter (the secret|Sample)/).value)
+  secret('second')
+  assert.ok(!find(/^Enter (the secret|Sample)/).value, 'new requests must start empty')
+  page.press(/^Save/)
+  assert.equal(page.read('flesh_pop_outbound'), '')
+  secret('first')
+  assert.ok(!find(/^Enter (the secret|Sample)/).value)
+  for (const decline of [false, true]) {
+    const id = decline ? 'declined' : 'saved'
+    secret(id)
+    page.press('Enter the secret')
+    for (const c of 'Example') page.event(EV.text, 0, 0, c.codePointAt(0) / 16)
+    page.press(decline ? 'Decline' : /^Save/)
+    const req = JSON.parse(JSON.parse(page.read('flesh_pop_outbound')).body_json)
+    assert.ok(req.prompt_id === id && req.decline === decline && req.value === (decline ? '' : 'Example'))
+    secret(id)
+    assert.ok(!find('Enter the secret').value)
+  }
+  show({ ...card, id: 'empty', questions: [] })
+  assert.ok(disabled() && page.draw().runs.some(r => r.text.includes('No questions')))
+
   for (const [kind, button, endpoint] of [['secret', 'Decline', 'secret'], ['approval', 'Deny', 'approve']]) {
     show({ ...card, kind, id: kind, questions: [], blocking: true })
     assert.ok(!find('Submit') && !find('Answer 1'))
@@ -120,3 +149,4 @@ for (const w of [393, 1250]) {
   page.close()
 }
 console.log('ok: question choices, typed answers, open questions, retry and scrolling on phone and desktop')
+if (process.argv.includes('--browser')) await import('./test-question-press.mjs')
