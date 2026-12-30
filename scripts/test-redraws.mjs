@@ -13,10 +13,18 @@ async function checkFeedback() {
   const { createFeedbackView } = await import('/ui-web/feedback.js')
   const { FEEDBACK_SLOT } = await import('/ui-web/embeds.js')
   for (const can_post of [true, false]) {
-    const paths = []
-    const view = createFeedbackView({ container: document.body, onEvent() {}, apiFetch: async path => {
+    const paths = [], opened = []
+    let copied = ''
+    const win = { document, innerWidth: 1400, navigator: { clipboard: { writeText: value => { copied = value } } },
+      open: url => opened.push(url) }
+    const view = createFeedbackView({ container: document.body, win, onEvent() {}, apiFetch: async (path, opts) => {
       paths.push(path)
-      return { ok: true, json: () => ({ can_post, title: 'Title', body: 'Details', by_agent: true, issues_url: 'https://example.invalid' }) }
+      if (path.endsWith('/post')) {
+        const sent = JSON.parse(opts.body)
+        if (sent.login === 'visitor' && sent.body === 'Edited\n🩸\n\n<!-- flesh-feedback:1 -->') throw Error('offline')
+        return { ok: true, json: () => ({ url: 'https://github.com/jens-hj/flesh/issues/4' }) }
+      }
+      return { ok: true, json: () => ({ can_post, login: can_post ? 'visitor' : '' }) }
     } })
     view.sync({ surfaces: [{ slotId: FEEDBACK_SLOT, visible: true, rect: [0, 0, 240, 460] }] }, 1, 66536, 0)
     const form = view.el.querySelector('form')
@@ -56,6 +64,19 @@ async function checkFeedback() {
       input(field, 'x')
       if (submit.disabled) throw Error('Review did not recover')
     }
+    if (!form.innerText.includes(can_post ? '@visitor' : 'browser')) throw Error('No account notice')
+    input(body, 'Edited\n🩸')
+    if (can_post) {
+      form.requestSubmit()
+      await new Promise(resolve => setTimeout(resolve, 0))
+      if (body.value !== 'Edited\n🩸' || submit.textContent !== 'Open on GitHub' || opened.length) throw Error('Failed post lost text or retried')
+    }
+    form.requestSubmit()
+    if (new URL(opened[0]).searchParams.get('body') !== 'Edited\n🩸\n\n<!-- flesh-feedback:1 -->') throw Error('Wrong prefill')
+    input(body, '🩸'.repeat(5000))
+    if (form.querySelector('.fb-long').hidden) throw Error('No length warning')
+    form.querySelector('.fb-copy').click()
+    if (!copied.startsWith(body.value)) throw Error('Incomplete copy')
     view.destroy()
     view.el.remove()
   }

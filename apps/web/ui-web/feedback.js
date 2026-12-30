@@ -1,5 +1,5 @@
 // Feedback form in the sidebar (slot 0xF0002). It unfolds out of its button and the sidebar makes room for it.
-// The user writes what is wrong; the daemon has an agent write it up; the user reviews the result and posts it.
+// Keep the draft in the form until GitHub confirms the post.
 // Nothing is published before that last step.
 import { FEEDBACK_SLOT, surfaceStyle, applySurfaceStyle } from './embeds.js'
 
@@ -8,54 +8,39 @@ export const MARK = '<!-- flesh-feedback:1 -->'
 /** GitHub rejects longer addresses. */
 const URL_MAX = 7500
 
-/** What FLESH runs in, for the system details of the issue. */
-export function describeClient(win) {
-  const ua = win.navigator?.userAgent ?? ''
-  const app = win.webkit?.messageHandlers ? 'desktop app'
-    : win.matchMedia?.('(display-mode: standalone)').matches ? 'installed web app' : 'browser'
-  const hit = /(Firefox|Edg|Chrome)\/(\d+)/.exec(ua) ?? /(Version)\/(\d+).*Safari/.exec(ua)
-  const name = hit && `${{ Edg: 'Edge', Version: 'Safari' }[hit[1]] ?? hit[1]} ${hit[2]}`
-  const os = /Android|iPhone|iPad|Windows|Mac OS X|Linux/.exec(ua)?.[0].replace('Mac OS X', 'macOS')
-  return [app, name, os && `on ${os}`, `${win.innerWidth}×${win.innerHeight}`].filter(Boolean).join(', ')
-}
+const ISSUES = 'https://github.com/jens-hj/flesh/issues'
+const issueBody = body => `${body}\n\n${MARK}`
 
-/** GitHub's own form with everything filled in, for users without a signed-in `gh`. */
-export function issueUrl(issues, title, body) {
-  const base = `${issues}/new?title=${encodeURIComponent(title)}&body=`
-  const full = `${body}\n\n${MARK}`
-  if (base.length + encodeURIComponent(full).length <= URL_MAX) return base + encodeURIComponent(full)
-  // Whole characters only: half an emoji cannot be encoded
-  const chars = [...body]
-  const tail = `\n\n(shortened)\n\n${MARK}`
-  let lo = 0
-  let hi = chars.length
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1
-    if (base.length + encodeURIComponent(chars.slice(0, mid).join('') + tail).length <= URL_MAX) lo = mid
-    else hi = mid - 1
-  }
-  return base + encodeURIComponent(chars.slice(0, lo).join('') + tail)
+/** Keep the entire report here for pasting if it would not fit in the address. */
+export function issueUrl(title, body) {
+  const base = `${ISSUES}/new?title=${encodeURIComponent(title)}`
+  const full = `${base}&body=${encodeURIComponent(issueBody(body))}`
+  return full.length <= URL_MAX ? full : base
 }
 
 const HTML = `
 <form novalidate>
-  <h2 id="feedback-h">Send feedback</h2>
+  <h2 id="feedback-h">Feedback about FLESH</h2>
   <section data-step="write">
-    <label for="feedback-text">What went wrong, or what is missing?</label>
-    <textarea id="feedback-text" rows="5" maxlength="8000" placeholder="In your own words. An agent adds the rest."></textarea>
+    <label for="feedback-text">What happened? What would you like to change?</label>
+    <textarea id="feedback-text" rows="5" maxlength="8000"></textarea>
+    <p>Feedback is public on GitHub. Leave out private details. Text only.</p>
   </section>
   <section data-step="review">
     <p class="fb-note"></p>
-    <p class="fb-similar"></p>
     <label for="feedback-title">Title</label>
     <input id="feedback-title" type="text" maxlength="250" autocomplete="off" />
     <label for="feedback-body">Issue</label>
-    <textarea id="feedback-body" rows="11" maxlength="60000"></textarea>
+    <textarea id="feedback-body" rows="6" maxlength="60000"></textarea>
+    <p>GitHub hides this last line.<br>${MARK.replace('<', '&lt;')}</p>
+    <p class="fb-check" hidden><a href="${ISSUES}" target="_blank" rel="noopener noreferrer">Check FLESH issues</a></p>
+    <p class="fb-long" hidden>Only the title fits in the link. Copy the full text and paste it on GitHub.</p>
   </section>
   <section data-step="done"><p>Thanks, your feedback is posted. <a target="_blank" rel="noopener noreferrer">View it on GitHub</a></p></section>
   <output role="status"></output>
   <footer>
     <button type="button" class="fb-quiet"></button>
+    <button type="button" class="fb-copy">Copy text</button>
     <button type="submit" class="fb-main" disabled></button>
   </footer>
 </form>`
@@ -80,15 +65,32 @@ export function createFeedbackView({ container, apiFetch, onEvent, win = window 
   const status = $('output')
   const quiet = $('.fb-quiet')
   const main = $('.fb-main')
+  const copy = $('.fb-copy')
 
   let step = 'write'
   let busy = false
-  let draft = null
+  let login = ''
   let posted = null
 
   const ready = () => !busy && (step === 'write' ? !!text.value.trim()
     : step === 'done' || !!(title.value.trim() && body.value.trim()))
-  const syncSubmit = () => { main.disabled = !ready() }
+  const syncSubmit = () => {
+    main.disabled = !ready()
+    copy.hidden = step === 'done'
+    copy.disabled = busy || !(step === 'write' ? text : body).value.trim()
+    $('.fb-long').hidden = step !== 'review' || !!login || issueUrl(title.value.trim(), body.value).includes('&body=')
+  }
+  copy.addEventListener('click', async () => {
+    const field = step === 'write' ? text : body
+    try {
+      await win.navigator.clipboard.writeText(step === 'write' ? text.value : issueBody(body.value))
+      show('Text copied.')
+    } catch {
+      field.focus()
+      field.select()
+      show('Use Copy on the selected text.')
+    }
+  })
   root.addEventListener('input', syncSubmit)
 
   const show = (note = '', failed = false) => {
@@ -98,11 +100,14 @@ export function createFeedbackView({ container, apiFetch, onEvent, win = window 
     text.disabled = title.disabled = body.disabled = busy
     quiet.hidden = step === 'done'
     quiet.disabled = busy && step === 'review'
-    quiet.textContent = step === 'write' ? 'Close' : 'Back'
+    quiet.textContent = 'Close'
+    $('.fb-note').textContent = login
+      ? `This will be public on GitHub as @${login}. Check the title and text before sending.`
+      : 'Review and submit on GitHub. It will be public under the account you use in your browser.'
     syncSubmit()
-    main.textContent = step === 'write' ? (busy ? 'Writing it up…' : 'Preview')
+    main.textContent = step === 'write' ? (busy ? 'Checking GitHub…' : 'Preview')
       : step === 'done' ? 'Done'
-        : draft.can_post ? (busy ? 'Sending…' : 'Send to GitHub') : 'Open on GitHub'
+        : login ? (busy ? 'Sending…' : 'Send to GitHub') : 'Open on GitHub'
   }
 
   const post = async (path, data, seconds) => {
@@ -112,59 +117,49 @@ export function createFeedbackView({ container, apiFetch, onEvent, win = window 
       body: JSON.stringify(data),
       signal: AbortSignal.timeout(seconds * 1000),
     })
-    if (res.status === 404) throw Error('This FLESH daemon is too old for feedback. Restart or update it.')
     if (!res.ok) throw Error('')
     return res.json()
   }
 
   const write = async () => {
     busy = true
-    show('An agent is writing this up. It can take a minute, and you can close this meanwhile.')
-    // The disabled text box dropped the focus
+    show()
     quiet.focus({ preventScroll: true })
+    login = ''
     try {
-      draft = await post('/api/feedback/draft', { text: text.value.trim(), client: describeClient(win) }, 120)
-    } catch (err) {
-      busy = false
-      show(err.message && err.name === 'Error' ? err.message : 'Could not prepare the issue. Try again.', true)
-      return
-    }
+      const draft = await post('/api/feedback/draft', { text: text.value }, 28)
+      if (draft.can_post && draft.login) login = draft.login
+    } catch { /* The browser route works even when the daemon is offline. */ }
     busy = false
     step = 'review'
-    title.value = draft.title
-    body.value = draft.body
-    $('.fb-note').textContent = `${draft.by_agent ? '' : 'The agent did not answer, so this only has your text and system details. '}`
-      + `Everyone can read this on GitHub${draft.can_post ? ', under your account' : ''}. Remove anything private.`
-    const similar = $('.fb-similar')
-    similar.hidden = !draft.similar
-    similar.textContent = ''
-    if (draft.similar) {
-      const link = doc.createElement('a')
-      link.href = `${draft.issues_url}/${draft.similar.number}`
-      link.target = '_blank'
-      link.rel = 'noopener noreferrer'
-      link.textContent = `#${draft.similar.number} ${draft.similar.title}`
-      similar.append('This may already be reported: ', link)
-    }
+    $('.fb-check').hidden = true
+    // Keep exactly what was typed, including when talking to an older daemon.
+    title.value = [...text.value.trim().split('\n')[0]].slice(0, 60).join('')
+    body.value = text.value
     show()
-    main.focus({ preventScroll: true })
+    root.scrollTop = 0
+    title.focus({ preventScroll: true })
   }
 
   const publish = async () => {
-    if (!draft.can_post) {
-      win.open(issueUrl(draft.issues_url, title.value.trim(), body.value.trim()), '_blank', 'noopener,noreferrer')
-      show('Finish it in your browser. Your text stays here in case you need it again.')
+    if (!login) {
+      try {
+        win.open(issueUrl(title.value.trim(), body.value), '_blank', 'noopener,noreferrer')
+      } catch { /* Some desktop hosts block new tabs. */ }
+      show('If GitHub didn’t open, copy the text to github.com/jens-hj/flesh/issues.')
       return
     }
     busy = true
     show()
     try {
-      posted = await post('/api/feedback/post', { title: title.value.trim(), body: `${body.value.trim()}\n\n${MARK}` }, 40)
+      posted = await post('/api/feedback/post', { title: title.value.trim(), body: issueBody(body.value), login }, 55)
+      if (!posted.url?.startsWith(`${ISSUES}/`)) throw Error()
     } catch {
       busy = false
       // It may have been created even though no answer came back, so do not simply offer to post it again
-      draft.can_post = false
-      show('GitHub did not confirm it. Check the issue list first, then open it on GitHub yourself if it is missing.', true)
+      login = ''
+      $('.fb-check').hidden = false
+      show('GitHub didn’t confirm. Check the issue list before submitting again. Your text is still here.', true)
       return
     }
     busy = false
@@ -182,15 +177,7 @@ export function createFeedbackView({ container, apiFetch, onEvent, win = window 
     else if (step === 'review') publish()
     else onEvent(0)
   })
-  quiet.addEventListener('click', () => {
-    if (step === 'write') {
-      onEvent(0)
-      return
-    }
-    step = 'write'
-    show()
-    text.focus({ preventScroll: true })
-  })
+  quiet.addEventListener('click', () => onEvent(0))
   root.addEventListener('keydown', e => {
     if (e.key === 'Escape' && !e.isComposing) {
       e.preventDefault()

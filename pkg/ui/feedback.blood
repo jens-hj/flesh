@@ -1,0 +1,103 @@
+namespace flesh.ui
+
+/// Native windows have no HTML layer. Keep the form here across project switches and failed requests.
+pub struct NativeFeedback {
+    title: ui.TextField = ui.TextField {}
+    body: ui.TextField = ui.TextField {}
+    login: str = ""
+    reviewed: bool = false
+    busy: bool = false
+    note: str = ""
+}
+
+const FEEDBACK_MARK: str = flesh.agents.FEEDBACK_MARK
+
+@derive(std.Json)
+struct FeedbackSend { title: str, body: str, login: str }
+
+fn feedback_url(title: str, body: str) -> str {
+    let base = "https://github.com/${flesh.agents.FEEDBACK_REPO}/issues/new?title=${remote_url_encode_query(title)}"
+    let full = "$base&body=${remote_url_encode_query(body)}"
+    if full.len()<=7500 { full } else if base.len()<=7500 { base } else { "https://github.com/${flesh.agents.FEEDBACK_REPO}/issues/new" }
+}
+
+fn draw_native_feedback(s: FleshState, mut v: ui.View<Msg>, h: f32) {
+    let th = device_theme(s)
+    let f = s.feedback
+    let width = if v.width()<780.0f32 { v.width()-40.0f32 } else { std.f32.max(200.0f32,s.sidebar_width)-40.0f32 }
+    let body = "${f.body.value}\n\n$FEEDBACK_MARK"
+    let browser = f.reviewed && f.login.is_empty()
+    let url = if browser { feedback_url(f.title.value,body) } else { "" }
+    v.scroll("feedback",ui.Box { w: .Fill,h: .Fixed(h),gap: 7.0 }) { mut v =>
+        let who = if !f.reviewed { "Check the account before sending." } else if browser {
+            "Review and submit with your browser’s GitHub account."
+        } else { "Posts as @${f.login}." }
+        flesh_wrapped_text(mut v,"about","Feedback about FLESH is public on GitHub. $who Text only.",width,ui.Font.sized(12.0,FACE_BODY_REG),th.fg_muted,.Start)
+        flesh_field(mut v,th,"title","Title",f.title,{ move ch => Msg.FeedbackTitle(move ch) })
+        flesh_field(mut v,th,"body","What happened?",f.body,{ move ch => Msg.FeedbackBody(move ch) })
+        if f.reviewed {
+            flesh_wrapped_text(mut v,"tag","GitHub hides this last line.\n$FEEDBACK_MARK",width,ui.Font.sized(12.0,FACE_BODY_REG),th.fg_muted,.Start)
+        }
+        if browser && !url.contains("&body=") {
+            flesh_wrapped_text(mut v,"long","Too long for a link. Copy the text and paste it on GitHub.",width,ui.Font.sized(12.0,FACE_BODY_REG),th.fg_muted,.Start)
+        }
+        if !f.note.is_empty() { flesh_wrapped_text(mut v,"note",f.note,width,ui.Font.sized(12.0,FACE_BODY_REG),th.fg_primary,.Start) }
+        v.row("actions",ui.Box { w: .Fill,align: .Center,gap: 4.0 }) { mut v =>
+            if !f.body.value.trim().is_empty() {
+                flesh_icon_button(mut v,th,"copy","copy","Copy feedback",false,"ghost",30.0,Msg.CopyText { label: "Feedback",text: body })
+            }
+            if !f.busy && !f.title.value.trim().is_empty() && !f.body.value.trim().is_empty() {
+                let action = if !f.reviewed { "Preview" } else if browser { "Open GitHub" } else { "Send to GitHub" }
+                flesh_button(mut v,th,"send",action,"primary",Msg.SubmitFeedback)
+            }
+        }
+    }
+}
+
+fn submit_feedback(mut app: RemoteClientState) {
+    let f = app.state.feedback.clone()
+    if f.busy || f.title.value.trim().is_empty() || f.body.value.trim().is_empty() { return }
+    let body = "${f.body.value}\n\n$FEEDBACK_MARK"
+    if f.reviewed && f.login.is_empty() {
+        remote_push(mut app,"__local__:feedback_url",feedback_url(f.title.value,body))
+        app.state.feedback.note = "If GitHub didn’t open, copy the text to github.com/jens-hj/flesh/issues."
+        return
+    }
+    app.state.feedback.busy = true
+    if f.reviewed {
+        app.state.feedback.note = "Sending…"
+        remote_push(mut app,"/api/feedback/post",std.json.encode(FeedbackSend { title: f.title.value,body,login: f.login }))
+    } else {
+        app.state.feedback.note = "Checking GitHub…"
+        remote_push(mut app,"/api/feedback/draft",std.json.encode(flesh.agents.FeedbackReq { text: f.body.value }))
+    }
+}
+
+pub fn feedback_reply(mut s: FleshState, posted: bool, raw: str) {
+    if posted && raw.contains("https://github.com/${flesh.agents.FEEDBACK_REPO}/issues/") {
+        s.feedback = NativeFeedback { note: "Thanks. Your feedback is on GitHub." }
+        return
+    }
+    s.feedback.busy = false
+    s.feedback.reviewed = true
+    s.feedback.login = ""
+    if (try std.json.decode<flesh.agents.FeedbackDraft>(raw)).ok() is .Some(d) { s.feedback.login = d.login }
+    s.feedback.note = if posted { "GitHub didn’t confirm. Check the issue list before submitting again." } else { "" }
+}
+
+test "native feedback keeps the draft after an unconfirmed post and offers a browser link" {
+    let app = RemoteClientState { state: state_empty() }
+    app.state.native_mode = true
+    app.state.feedback.title.set("Tabs & more")
+    app.state.feedback.body.set("One\ntwo #3")
+    submit_feedback(mut app)
+    assert app.outbound[0].endpoint=="/api/feedback/draft"
+    let preview = flesh.agents.FeedbackDraft { issues_url: "",title: "",body: "",can_post: true,login: "visitor" }
+    feedback_reply(mut app.state,false,std.json.encode(preview))
+    submit_feedback(mut app)
+    assert app.outbound[1].endpoint=="/api/feedback/post" && app.outbound[1].body_json.contains("visitor")
+    feedback_reply(mut app.state,true,"")
+    assert app.state.feedback.body.value=="One\ntwo #3"
+    submit_feedback(mut app)
+    assert app.outbound[2].body_json.starts_with("https://github.com/jens-hj/flesh/issues/new?title=Tabs%20%26%20more&body=One%0Atwo%20%233")
+}

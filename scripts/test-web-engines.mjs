@@ -164,7 +164,8 @@ test('every engine file passes node --check', async () => {
 test('engines load nothing from another origin', () => {
   for (const f of [...JS, ...CSS]) {
     const urls = (read(f).match(/https?:\/\/[^\s'"`)]+/g) ?? []).filter(u => u !== 'http://www.w3.org/2000/svg')
-    assert.deepEqual(urls, [], f)
+    // The feedback link opens only on request. The page never fetches it.
+    assert.deepEqual(urls, f === 'feedback.js' ? ['https://github.com/jens-hj/flesh/issues'] : [], f)
     for (const [, from] of read(f).matchAll(/^import .* from '([^']+)'/gm)) assert.match(from, /^\.\.?\//, f)
   }
 })
@@ -1568,22 +1569,14 @@ test('an open page loads a new version once, when nothing is lost, and returns t
 
 test('feedback: the GitHub address stays short enough and whole', async () => {
   const { issueUrl, MARK } = await import(new URL('feedback.js', DIR))
-  const short = new URL(issueUrl('https://github.com/a/b/issues', 'Tabs & "more"', 'Line one\nline #2'))
-  assert.equal(short.origin + short.pathname, 'https://github.com/a/b/issues/new')
+  const short = new URL(issueUrl('Tabs & "more"', 'Line one\nline #2 + % 🩸'))
+  assert.equal(short.origin + short.pathname, 'https://github.com/jens-hj/flesh/issues/new')
   assert.equal(short.searchParams.get('title'), 'Tabs & "more"')
-  assert.equal(short.searchParams.get('body'), `Line one\nline #2\n\n${MARK}`)
-  const long = issueUrl('https://github.com/a/b/issues', 't', '🩸'.repeat(5000))
-  assert.ok(long.length <= 7500 && long.length > 7400)
-  assert.match(new URL(long).searchParams.get('body'), /^🩸+\n\n\(shortened\)\n\n<!-- flesh-feedback:1 -->$/u)
-})
-
-test('feedback: names the app and browser', async () => {
-  const { describeClient } = await import(new URL('feedback.js', DIR))
-  const win = (userAgent, more = {}) => ({ navigator: { userAgent }, innerWidth: 390, innerHeight: 800, ...more })
-  const safari = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1'
-  assert.equal(describeClient(win(safari)), 'browser, Safari 18, on iPhone, 390×800')
-  assert.equal(describeClient(win('Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0')), 'browser, Firefox 140, on Linux, 390×800')
-  assert.equal(describeClient(win('', { webkit: { messageHandlers: {} } })), 'desktop app, 390×800')
+  assert.equal(short.searchParams.get('body'), `Line one\nline #2 + % 🩸\n\n${MARK}`)
+  const long = new URL(issueUrl('title', '🩸'.repeat(5000)))
+  assert.ok(long.href.length <= 7500)
+  assert.equal(long.searchParams.get('title'), 'title')
+  assert.equal(long.searchParams.has('body'), false)
 })
 
 test('a menu that opens beside the pointer picks nothing until the pointer moves', async () => {
