@@ -13,6 +13,11 @@ pub struct ProjectDto {
 
 @derive(std.Json, Eq)
 pub struct WorkspaceSnapshot {
+    /// Only on the save reply, for the window which made the change.
+    pub settings_failed_peers: Vec<str> = []
+    pub settings_patches: bool = false
+    pub settings_blocked: bool = false
+    pub settings_bad_files: Vec<str> = []
     pub builds: Vec<Build> = []
     pub project_id: str
     pub project_name: str
@@ -215,6 +220,8 @@ pub struct HealthResp {
 }
 
 pub struct Orchestrator {
+    pub settings_blocked: bool = false
+    pub settings_bad_files: Vec<str> = []
     pub focused_window: str = ""
     pub build_queue: Vec<BuildRequest> = []
     pub daemon_url: str = ""
@@ -316,7 +323,7 @@ fn probe_agents() -> Vec<str> needs { AgentRunner } {
     out
 }
 
-fn sync_console_logs(mut o: Orchestrator, label: str) {
+pub fn sync_console_logs(mut o: Orchestrator, label: str) {
     let log_arr: Vec<flesh.a2ui.JsonVal> = []
     for i in 0..o.logs.len() {
         log_arr.push(flesh.a2ui.json_str(o.logs[i].clone()))
@@ -1207,6 +1214,7 @@ pub fn orchestrator_effective_settings(o: Orchestrator, project_id: str) -> Harn
 }
 
 fn configured_settings(o: Orchestrator,project_id: str) -> HarnessSettings {
+    if o.settings_blocked { return HarnessSettings {} }
     if !project_id.is_empty() && project_id != "all" {
         if find_project_config_idx(o.project_configs, project_id) is .Some(cidx) {
             if o.project_configs[cidx].settings_override.clone() is .Some(ov) {
@@ -1379,17 +1387,21 @@ fn settings_file_path(home_dir: str) -> str {
     }
 }
 
-fn load_saved_settings(home_dir: str) -> Option<HarnessSettings> needs { std.sys.Fs } {
+// None means first use. A failed stat, read or decode must never look like first use.
+fn load_saved_settings(home_dir: str) -> Result<Option<HarnessSettings>,str> needs { std.sys.Fs } {
     let p = settings_file_path(home_dir)
-    if p.is_empty() { return .None }
-    let .Some(raw) = try_read_text(p) else { return .None }
-    let parsed = try { std.json.decode<HarnessSettings>(raw)? } catch { std.json.Bad { .. } => return .None }
-    .Some(move parsed)
+    if p.is_empty() || !(std.sys.Fs.exists(p) ?? return .Err("Cannot inspect settings.json")) { return .Ok(.None) }
+    let raw = try_read_text(p) ?? return .Err("Cannot read settings.json")
+    let parsed = std.json.decode<HarnessSettings>(raw) ?? return .Err("Cannot parse settings.json")
+    .Ok(.Some(move parsed))
 }
 
-fn save_settings_disk(home_dir: str, s: HarnessSettings) -> bool needs { std.sys.Fs } {
+// A repaired file must be loaded on restart before the fallback can be replaced.
+fn save_settings_disk(o: Orchestrator, s: HarnessSettings) -> bool needs { std.sys.Fs } {
+    let home_dir = o.home_dir.clone()
     let p = settings_file_path(home_dir)
     if p.is_empty() { return true }
+    if o.settings_blocked || load_saved_settings(home_dir).is_err() { return false }
     let dir = std.path.join(home_dir, ".config/flesh")
     if !try_make_dir_all(dir) { return false }
     let encoded = std.json.encode(s)
@@ -1486,7 +1498,7 @@ pub fn discover_and_merge_models(mut s: HarnessSettings, home_dir: str) needs { 
 
 pub fn orchestrator_refresh_models(mut o: Orchestrator) needs { std.sys.Fs, AgentRunner } {
     discover_and_merge_models(mut o.settings, o.home_dir.clone())
-    record_save(mut o.logs, "settings", save_settings_disk(o.home_dir, o.settings))
+    record_save(mut o.logs, "settings", save_settings_disk(o, o.settings))
     orchestrator_refresh_providers(mut o)
     let total = o.settings.claude_models.len() + o.settings.agy_models.len() + o.settings.codex_models.len() + o.settings.opencode_models.len()
     o.logs.push("Refreshed provider model catalogs ($total models across 4 providers)")
@@ -1554,20 +1566,24 @@ fn project_configs_disk_path(home_dir: str) -> str {
     if home_dir.is_empty() { "" } else { std.path.join(home_dir, ".config/flesh/project-configs.json") }
 }
 
-fn load_project_configs(home_dir: str) -> Vec<ProjectConfig> needs { std.sys.Fs } {
+// The second value identifies a zero-byte file left by older versions.
+fn load_project_configs(home_dir: str) -> Result<(Vec<ProjectConfig>,bool),str> needs { std.sys.Fs } {
     let p = project_configs_disk_path(home_dir)
-    if p.is_empty() { return [] }
-    let .Some(raw) = try_read_text(p) else { return [] }
-    try { std.json.decode<Vec<ProjectConfig>>(raw)? } catch { std.json.Bad { .. } => [] }
+    if p.is_empty() || !(std.sys.Fs.exists(p) ?? return .Err("Cannot inspect project-configs.json")) { return .Ok(([],false)) }
+    let raw = try_read_text(p) ?? return .Err("Cannot read project-configs.json")
+    if raw.is_empty() { return .Ok(([],true)) }
+    let configs = std.json.decode<Vec<ProjectConfig>>(raw) ?? return .Err("Cannot parse project-configs.json")
+    .Ok((move configs,false))
 }
 
 fn save_project_configs_disk(home_dir: str, cfgs: Vec<ProjectConfig>) -> bool needs { std.sys.Fs } {
     let p = project_configs_disk_path(home_dir)
     if p.is_empty() { return true }
+    if load_project_configs(home_dir).is_err() { return false }
     let dir = std.path.join(home_dir, ".config/flesh")
     if !try_make_dir_all(dir) { return false }
-    let body = std.json.encode(cfgs)
-    try_write_text(p, body)
+    let buf = std.bytes.Bytes.from_vec(std.bytes.of_str(std.json.encode(cfgs)))
+    try_write_atomic(p, buf.view_of())
 }
 
 pub fn slugify_project_name(raw: str) -> str {
@@ -1925,11 +1941,12 @@ pub fn orchestrator_set_project_settings(
         }
     }
     let .Some(pidx) = pidx_opt else { return false }
+    let configs = o.project_configs.clone()
     let prof = o.projects[pidx].clone()
-    if find_project_config_idx(o.project_configs, prof.id) is .Some(cidx) {
-        o.project_configs[cidx].settings_override = move next
+    if find_project_config_idx(configs, prof.id) is .Some(cidx) {
+        configs[cidx].settings_override = move next
     } else {
-        o.project_configs.push(ProjectConfig {
+        configs.push(ProjectConfig {
             project_id: prof.id.clone()
             name: prof.name.clone()
             root_override: ""
@@ -1937,7 +1954,8 @@ pub fn orchestrator_set_project_settings(
             settings_override: move next
         })
     }
-    record_save(mut o.logs, "project configs", save_project_configs_disk(o.home_dir, o.project_configs))
+    if !save_project_configs_disk(o.home_dir,configs) { return false }
+    o.project_configs = move configs
     true
 }
 
@@ -1965,9 +1983,16 @@ fn next_file_seq(dir: str, prefix: str) -> u64 needs { std.sys.Fs } {
 }
 
 pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str, stored_paths: Option<Vec<str>> = .None, stored_ids: Map<str,str> = Map.new()) -> Orchestrator needs { std.sys.Fs, AgentRunner } {
-    let settings = match load_saved_settings(home_dir) {
-        .Some(saved) => move saved
-        .None => settings_default()
+    let loaded = load_saved_settings(home_dir)
+    let configs = load_project_configs(home_dir)
+    // An unreadable per-project Plan override must not fall through to full global access.
+    let settings_bad_files: Vec<str> = []
+    if loaded.is_err() { settings_bad_files.push(settings_file_path(home_dir)) }
+    if configs.is_err() { settings_bad_files.push(project_configs_disk_path(home_dir)) }
+    let settings_blocked = !settings_bad_files.is_empty()
+    let settings = match move loaded {
+        .Ok(.Some(saved)) if !settings_blocked => move saved
+        _ => settings_default()
     }
     discover_and_merge_models(mut settings, home_dir)
     let managed_base = default_projects_base_dir(settings, home_dir)
@@ -2009,7 +2034,7 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str, stored
         }
     }
     let migration_saved = !migrated_projects || projects.is_empty() || save_projects_disk(home_dir, projects)
-    let project_configs = load_project_configs(home_dir)
+    let (project_configs,empty_configs) = configs.ok() ?? ([],false)
     let identified: Vec<flesh.project.Profile> = []
     let reserved: Set<str> = Set.new()
     for path in stored_ids.keys_view() {
@@ -2050,6 +2075,7 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str, stored
         "Available vessels: ${std.text.join(avail, ", ")} · default model: $model_lbl"
         "Discovered ${skills.len()} skills (invoke with $$skill or /skill:<name>)"
     ]
+    if empty_configs { logs.push("${project_configs_disk_path(home_dir)} is empty. Starting without project overrides.") }
     record_save(mut logs, "migrated projects", migration_saved)
     let project_workspaces: Vec<ProjectWorkspaceState> = []
     for pi in 0..projects.len() {
@@ -2147,6 +2173,8 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str, stored
         active_idx: 0
         active_agent
         settings: move settings
+        settings_blocked
+        settings_bad_files: move settings_bad_files
         skills: move skills
         home_dir: home_dir.clone()
         store: move store
@@ -2592,21 +2620,26 @@ fn failed_directive(mut o: Orchestrator, reason: str) -> AgentRunResult {
 
 pub fn orchestrator_set_effort(mut o: Orchestrator, effort: str) needs { std.sys.Fs } {
     o.settings.effort_level = effort.clone()
-    record_save(mut o.logs, "settings", save_settings_disk(o.home_dir, o.settings))
+    record_save(mut o.logs, "settings", save_settings_disk(o, o.settings))
     let m_lbl = provider_model_label(o, orchestrator_active_provider_id(o), orchestrator_active_model(o))
     o.logs.push("Effort level -> ${effort_label(effort)} ($m_lbl)")
     sync_agent_badges(mut o)
 }
 
 pub fn orchestrator_update_settings(mut o: Orchestrator, move next: HarnessSettings) needs { std.sys.Fs } {
+    if !commit_settings(mut o,move next) { record_save(mut o.logs,"settings",false) }
+}
+
+pub fn commit_settings(mut o: Orchestrator, move next: HarnessSettings) -> bool needs { std.sys.Fs } {
     // Publish a safe legacy projection to peers which only understand permission_mode.
     next.permission_mode = normalized_settings(next).permission_mode
+    if !save_settings_disk(o,next) { return false }
     o.settings = move next
     o.usage.allow_agent_access = o.settings.allow_agent_usage_access
-    record_save(mut o.logs, "settings", save_settings_disk(o.home_dir, o.settings))
     o.logs.push("Settings updated (mode=${o.settings.permission_mode}, slash_pipe=${if o.settings.pipe_slash_commands { "on" } else { "off" }})")
     sync_agent_badges(mut o)
     sync_console_logs(mut o, "Settings saved")
+    true
 }
 
 pub fn orchestrator_record_usage_delta(mut o: Orchestrator, d: RunUsageDelta, now_unix: u64) needs { std.sys.Fs } {
@@ -3885,6 +3918,9 @@ pub fn orchestrator_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
         active_agent: provider_label(provider_or_placeholder(o, ""))
         active_model: orchestrator_active_model(o)
         settings: o.settings.clone()
+        settings_blocked: o.settings_blocked
+        settings_bad_files: o.settings_bad_files.clone()
+        settings_patches: true
         skills: o.skills.clone()
         revision: o.store.revision
         surface_count: o.store.surfaces.len()
@@ -4266,7 +4302,7 @@ pub fn refresh_models_off_lock(state: std.sync.Shared<std.sync.Mutex<Orchestrato
         o.settings.agy_models = merge_model_catalog(sanitize_effort_variants(o.settings.agy_models),s.agy_models)
         o.settings.opencode_models = merge_model_catalog(o.settings.opencode_models,s.opencode_models)
         if custom == o.custom_providers { o.provider_probes = probes.clone() }
-        record_save(mut o.logs,"settings",save_settings_disk(home,o.settings))
+        record_save(mut o.logs,"settings",save_settings_disk(o,o.settings))
         sync_agent_badges(mut o)
         sync_console_logs(mut o,"Refreshed provider models")
         orchestrator_snapshot(o)

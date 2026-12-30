@@ -168,7 +168,7 @@ fn control_detail(a: ControlAction, args: flesh.a2ui.JsonVal) -> str {
     let out: Vec<str> = []
     let .Obj(fields) = args else { return "" }
     for f in fields {
-        let plain = a.name=="settings.update" || match f.key {
+        let plain = (a.name=="settings.update" && flesh.agents.setting_is_look(f.key)) || match f.key {
             "path" | "name" | "id" | "project_id" | "thread_id" | "machine_id" | "environment_id" | "target" | "target_machine_id" => true
             "template" | "model" | "effort" | "agent" | "enabled" | "archived" | "on" | "field" | "status" | "access" => true
             "from_id" | "to_id" | "surface_id" | "component_id" | "rule_id" | "version" | "signal" => true
@@ -177,7 +177,7 @@ fn control_detail(a: ControlAction, args: flesh.a2ui.JsonVal) -> str {
         }
         if plain { out.push("${f.key}: ${flesh.a2ui.json_val_display(f.val)}") }
         else if f.key=="settings" && f.val is .Obj(inner) {
-            for s in inner { out.push("${s.key}: ${flesh.a2ui.json_val_display(s.val)}") }
+            for s in inner { out.push(s.key.clone()) }
         } else { out.push(f.key.clone()) }
     }
     let text = std.text.join(out,", ").replace("\n"," ")
@@ -281,27 +281,27 @@ fn control_args(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>
             if !std.sync.Shared.with_mutex(state,{ o => o.projects.any { p => p.id==pid } }) { return .Err("Unknown project") }
             if patch is .Null { return .Ok(out) }
         }
-        let base = std.sync.Shared.with_mutex(state,{ o => if pid.is_empty() { o.settings.clone() } else { flesh.agents.orchestrator_effective_settings(o,pid) } })
-        let next = match flesh.agents.patch_settings(base,patch) { .Ok(s) => s, .Err(e) => return .Err(e) }
-        if local_display { flesh.agents.preserve_device(mut next,base) }
-        let whole = flesh.a2ui.parse_json_val(std.json.encode(next)) ?? return .Err("Invalid settings")
-        return .Ok(if pid.is_empty() { whole } else { flesh.a2ui.json_obj_set(move out,"settings",move whole) })
+        if flesh.agents.patch_settings(flesh.agents.HarnessSettings {},patch) is .Err(reason) { return .Err(reason) }
+        if !pid.is_empty() { return .Ok(out) }
+        if local_display && patch is .Obj(keys) {
+            return .Ok(.Obj(keys.filter { f => !flesh.agents.device_field(f.key) }))
+        }
+        return .Ok(patch)
     }
     if name=="machines.settings_push" || name=="machines.settings_sync" {
         let base = std.sync.Shared.with_mutex(state,{ o => o.settings.clone() })
         if name=="machines.settings_push" && arg(args,"reset_to_cluster")!="true" {
             let target = arg(args,"target_machine_id")
             if target.is_empty() { return .Err("target_machine_id is required") }
-            if target!="all" {
-                let view = fetch_peer_settings(state,mesh,target)
-                if !view.ok { return .Err(view.error) }
-                base = std.json.decode<flesh.agents.HarnessSettings>(view.settings_json) ?? return .Err("Could not read that machine's settings")
-            }
             let patch = flesh.a2ui.json_get_path(args,"/settings") ?? return .Err("settings is required")
             if patch is .Obj(keys) && (keys.any { f => flesh.agents.device_field(f.key) }) { return .Err("Use settings.update for this device") }
-            base = match flesh.agents.patch_settings(base,patch) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            return .Ok(flesh.a2ui.json_obj_set(move out,"settings_json",.Str(flesh.a2ui.json_encode_val(patch))))
         }
-        return .Ok(flesh.a2ui.json_obj_set(move out,"settings_json",.Str(std.json.encode(base))))
+        let src = if name=="machines.settings_sync" { flesh.agents.setting_group_json(base,arg(args,"field")) } else {
+            out = flesh.a2ui.json_obj_set(move out,"from_cluster",.Bool(true))
+            ""
+        }
+        return .Ok(flesh.a2ui.json_obj_set(move out,"settings_json",.Str(src)))
     }
     .Ok(out)
 }
@@ -489,7 +489,7 @@ fn control_tool(
         }
         if !target.is_empty() && !shared { .Ok("Sent to the last focused window") } else {
             let .Some(request) = control_request(auth,action.path,body) else { return mcp_tool_text_result(id,"Invalid id",true) }
-            let reply = dispatch(fleet,gate,base_env,cursor,state,mesh,cancel_gen,wakeup,web_root,auth,request)
+            let reply = dispatch(fleet,gate,base_env,cursor,state,mesh,cancel_gen,wakeup,web_root,auth,request,caller)
             let text = control_body(reply)
             if reply.status>=400 { .Err("${action.name} failed (${reply.status}): $text") } else { control_reply(action.name,text,home) }
         }

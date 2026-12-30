@@ -1,0 +1,146 @@
+namespace flesh.daemon
+
+test "settings merge under the lock and reject a bad edit as a whole" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let o = flesh.agents.orchestrator_new_with_home(["/first"],"/home/example")
+        let pid = o.projects[0].id.clone()
+        assert change_settings(mut o,r#"{"permission_mode":"full-access","agent_memory_gb":12}"#).is_ok()
+        assert change_settings(mut o,r#"{"usage_show_remaining":false}"#).is_ok()
+        let saved = o.settings.clone()
+        assert !saved.usage_show_remaining && saved.agent_memory_gb==12 && saved.permission_mode=="full-access"
+        for raw in ["{}",r#"{"unknown":true}"#,r#"{"runtime_mode":"oops","agent_memory_gb":8}"#,r#"{"agent_memory_gb":1,"agent_memory_gb":2}"#] {
+            assert change_settings(mut o,raw).is_err() && o.settings==saved
+        }
+        assert change_settings(mut o,"{}", "",true,false,"agent_memory_gb").is_err()
+        assert change_settings(mut o,r#"{"ui_scale_pct":120,"show_event_logs":true}"#,"",true,true).is_ok()
+        assert o.settings.ui_scale_pct==100 && o.settings.show_event_logs && o.settings.permission_mode=="full-access"
+        assert change_settings(mut o,r#"{"permission_mode":"plan"}"#,pid).is_ok()
+        assert change_settings(mut o,r#"{"theme_mode":"light"}"#,pid).is_ok()
+        let project = flesh.agents.orchestrator_effective_settings(o,pid)
+        assert project.theme_mode=="light" && project.permission_mode=="plan" && project.agent_memory_gb==12
+        assert change_settings(mut o,"null",pid).is_ok()
+        assert flesh.agents.orchestrator_effective_settings(o,pid).permission_mode=="full-access"
+    }
+}
+
+test "old whole settings preserve both higher and lower access and memory" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let o = flesh.agents.orchestrator_new_with_home(["/first"],"/home/example")
+        let old = flesh.agents.settings_default()
+        old.no_gore = true
+        assert change_settings(mut o,r#"{"permission_mode":"full-access","agent_memory_gb":12}"#).is_ok()
+        old.runtime_mode = "invalid"
+        assert change_settings(mut o,std.json.encode(old)).is_err()
+        assert !o.settings.no_gore
+        old.runtime_mode = ""
+        assert change_settings(mut o,std.json.encode(old)).is_ok()
+        assert o.settings.no_gore && o.settings.agent_memory_gb==12 && o.settings.permission_mode=="full-access"
+        assert o.logs.contains(KEPT_ACCESS)
+        let high = flesh.agents.shared_settings_json(std.json.encode(o.settings))
+        assert change_settings(mut o,r#"{"interaction_mode":"plan","runtime_mode":"supervised","agent_memory_gb":4}"#).is_ok()
+        assert change_settings(mut o,high,"",true,true).is_ok()
+        assert o.settings.permission_mode=="plan" && o.settings.runtime_mode=="supervised" && o.settings.agent_memory_gb==4
+        assert change_settings(mut o,high,"",true,false,"permission_mode").is_err()
+        let pid = o.projects[0].id.clone()
+        assert change_settings(mut o,high,pid).is_ok()
+        assert flesh.agents.orchestrator_effective_settings(o,pid).permission_mode=="plan"
+    }
+}
+
+test "access history attributes both directions and project reset without the payload" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let o = flesh.agents.orchestrator_new_with_home(["/first"],"/home/example")
+        let pid = o.projects[0].id.clone()
+        let actor = SettingsActor { who: "Window 123", at: 41 }
+        assert change_settings(mut o,r#"{"permission_mode":"auto","projects_base_dir":"private-marker"}"#,"",false,false,"",actor).is_ok()
+        assert change_settings(mut o,r#"{"permission_mode":"plan"}"#,pid,false,false,"",SettingsActor { who: "Agent ag-1", at: 42 }).is_ok()
+        assert change_settings(mut o,"null",pid,true,false,"",SettingsActor { who: "Machine example", at: 43 }).is_ok()
+        assert change_settings(mut o,r#"{"agent_memory_gb":4}"#).is_ok()
+        let log = flesh.agents.load_agent_changes("/home/example")
+        assert log.len()==3 && log[0].agent=="Window 123" && log[0].at_unix==41
+        assert log[1].agent=="Agent ag-1" && log[1].detail=="auto -> Plan (auto)"
+        assert log[2].agent=="Machine example" && log[2].detail=="Plan (auto) -> auto"
+        assert !std.json.encode(log).contains("private-marker")
+    }
+}
+
+test "marked settings sync restores Plan even when both catalogs and font differ" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a", "box", 1700000000u64),
+    } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let state = std.sync.Shared.new_mutex(flesh.agents.orchestrator_new_with_home(["/proj"], ""))
+        defer std.sync.Shared.release_mutex(move state)
+        let st = flesh.mesh.mesh_init("", test_auth().endpoint, 8787u16)
+        let local = st.local.machine_id.clone()
+        let id = flesh.mesh.Crypto.sha256_hex("key-b")[0..16u64].clone()
+        let .Some(inv) = flesh.mesh.mesh_create_invite(mut st) else { assert false }
+        assert flesh.mesh.mesh_accept_pair(mut st, flesh.mesh.PairHandshakeReq {
+            token: inv.token, machine_id: id.clone(), hostname: "b", endpoint: "https://b.ts.net:8787"
+            fingerprint: id.clone(), pubkey_b64: "key-b"
+        }).ok
+        let peer = st.stored_peers[0].clone()
+        let mesh = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(4u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        provide { std.sys.SystemProcess, DaemonApp(state, mesh, cancel, sink, "/web", test_auth()), http.Call.Loopback } {
+            let source = flesh.agents.normalized_settings(flesh.agents.HarnessSettings { body_font: "inter" })
+            let target = flesh.agents.normalized_settings(flesh.agents.settings_default())
+            target.interaction_mode = "default"
+            target.runtime_mode = "full-access"
+            target.permission_mode = "full-access"
+            target.agent_memory_gb = 12
+            std.sync.Shared.with_mutex(state,{ mut o => o.settings = target.clone() })
+            let delta = flesh.agents.settings_difference(target,source)
+            assert legacy_settings(flesh.a2ui.parse_json_val(delta)?)
+            let body = "{\"is_patch\":true,\"reset_to_cluster\":true,\"settings_json\":${std.json.encode(delta)}}"
+            for level in ["Blocked","Read-only","Supervised","Auto-accept edits","Auto","Full access"] {
+                std.sync.Shared.with_mutex(mesh,{ mut m =>
+                    flesh.mesh.mesh_set_link(mut m,flesh.mesh.Link { from_id: id.clone(), to_id: local.clone(), access: level.clone(), transport: "Direct Peer" })
+                })
+                let response = http.Call.execute(signed_call(peer,"/api/mesh/settings/sync",body)?)?
+                if level=="Full access" { assert response.status==200 }
+                else {
+                    assert response.status==403
+                    assert std.sync.Shared.with_mutex(state,{ o => o.settings==target })
+                }
+            }
+            assert std.sync.Shared.with_mutex(state,{ o => o.settings==source })
+        }
+    }
+}
+
+test "late settings forward takes saved access for the original keys" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a","box",1700000000u64) } {
+        let state = std.sync.Shared.new_mutex(flesh.agents.orchestrator_new_with_home([],""))
+        defer std.sync.Shared.release_mutex(move state)
+        let st = flesh.mesh.mesh_init("",test_auth().endpoint,18977u16)
+        let peer = flesh.mesh.StoredPeer { peer: flesh.mesh.Peer { machine_id: st.local.machine_id.clone(), hostname: "desk", endpoint: "", fingerprint: "", pubkey_b64: "", transport: "", status: "" }, shared_secret: "" }
+        let mesh = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move mesh)
+        let raw = r#"{"permission_mode":"full-access"}"#
+        let .Some((sent,marked)) = settings_for_peer(state,mesh,peer,raw,false,true) else { assert false }
+        assert marked
+        assert sent==r#"{"permission_mode":"plan"}"#
+    }
+}
+
+test "legacy settings warn in the first snapshot only for a protected difference" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let o = flesh.agents.orchestrator_new_with_home(["/first"],"/home/example")
+        let old = o.settings.clone()
+        old.agent_memory_gb = 12
+        assert change_settings(mut o,std.json.encode(old)).is_ok()
+        assert flesh.agents.orchestrator_snapshot(o).a2ui_jsonl.contains("Reload this page to change them")
+        let same = o.settings.clone()
+        same.no_gore = !same.no_gore
+        assert change_settings(mut o,std.json.encode(same)).is_ok()
+        assert (o.logs.filter { line => line==KEPT_ACCESS }).len()==1
+    }
+}

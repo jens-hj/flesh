@@ -1,0 +1,104 @@
+namespace flesh.daemon
+
+// A v0.3.2 snapshot has no base revision. It is never proof of a permission or
+// budget edit, even when forwarded with the device-only fields stripped.
+fn protected_setting(key: str) -> bool {
+    key=="permission_mode" || key=="runtime_mode" || key=="interaction_mode" || key=="agent_memory_gb"
+}
+
+fn legacy_settings(val: flesh.a2ui.JsonVal) -> bool {
+    let .Obj(fields) = val else { return false }
+    fields.any { f => f.key=="claude_models" } && fields.any { f => f.key=="codex_models" }
+        && fields.any { f => f.key=="body_font" }
+}
+
+const KEPT_ACCESS: str = "Older settings snapshot received. Kept saved access, work mode and agent memory. Reload this page to change them."
+
+// Single-field requests used to decode a missing source field as its default.
+// Old senders include unrelated fields. Only the named group may take effect.
+fn settings_patch(raw: str, field: str, is_patch: bool = false) -> Result<flesh.a2ui.JsonVal,str> {
+    let input = std.json.decode<flesh.agents.HarnessSettings>(raw) ?? return .Err("Invalid settings JSON or wrong type")
+    // JsonVal uses signed integers. Reject larger values before conversion can turn them into zero.
+    if input.agent_memory_gb>1024 || input.agent_timeout_sec>9223372036854775807u64 {
+        return .Err("Agent memory or timeout out of range")
+    }
+    let val = flesh.a2ui.parse_json_val(raw) ?? return .Err("Invalid settings JSON")
+    let .Obj(fields) = val else { return .Err("Expected settings object") }
+    if !is_patch && legacy_settings(val) {
+        // Validate even the values we will discard. Old daemons used an empty
+        // runtime to mean that permission_mode still carried both choices.
+        if (input.permission_mode!="plan" && flesh.agents.permission_rank(input.permission_mode)==0)
+            || (!input.runtime_mode.is_empty() && flesh.agents.permission_rank(input.runtime_mode)==0)
+            || (input.interaction_mode!="plan" && input.interaction_mode!="default") {
+            return .Err("Invalid access or work mode in settings snapshot")
+        }
+        if protected_setting(field) { return .Err(KEPT_ACCESS) }
+        if field.is_empty() { return .Ok(.Obj(fields.filter { f => !protected_setting(f.key) })) }
+    }
+    if field.is_empty() { return .Ok(val) }
+    let probe = flesh.agents.HarnessSettings {}
+    if !apply_single_setting_field(mut probe, flesh.agents.HarnessSettings {}, field) { return .Err("Unknown setting group") }
+    let keys = flesh.agents.setting_group(field)
+    let selected = fields.filter { f => keys.contains(f.key) }
+    if selected.is_empty() { return .Err("Missing setting for sync") }
+    .Ok(.Obj(move selected))
+}
+
+struct SettingsActor {
+    who: str = "Owner window"
+    at: u64 = 0
+}
+
+// The dispatch path supplies the authenticated peer or run. A window label is
+// only a short numeric hint, never a copy of a request header.
+fn settings_actor(req: http.Request, peer: str, run: flesh.agents.RunScope) -> SettingsActor needs { flesh.mesh.Crypto } {
+    let who = "Owner window"
+    if !peer.is_empty() { who = "Machine $peer" }
+    else if run.run_id!=0 {
+        let id = if run.agent_id.is_empty() { "workspace" } else { run.agent_id.clone() }
+        who = "Agent $id (run ${run.run_id})"
+    } else if req.header("X-Flesh-Window") is .Some(label) {
+        if (try std.num.parse_u64(label)).ok() is .Some(n) { who = "Window $n" }
+    }
+    SettingsActor { who, at: flesh.mesh.Crypto.now_unix_sec() }
+}
+
+// Called only inside the orchestrator lock. Never publish an edit which failed to save.
+fn change_settings(mut o: flesh.agents.Orchestrator, raw: str, project: str = "", peer: bool = false,
+    cluster: bool = false, field: str = "", actor: SettingsActor = SettingsActor {}, is_patch: bool = false) -> Result<flesh.agents.HarnessSettings,str> needs { std.sys.Fs } {
+    if o.settings_blocked { return .Err("Repair the settings files and restart FLESH before changing settings") }
+    if !project.is_empty() && !(o.projects.any { p => p.id==project }) { return .Err("Unknown project_id") }
+    let base = if project.is_empty() { o.settings.clone() } else { flesh.agents.orchestrator_effective_settings(o,project) }
+    if !project.is_empty() && raw=="null" {
+        if !flesh.agents.orchestrator_set_project_settings(mut o,project,.None) { return .Err("Cannot clear project settings") }
+        let global = o.settings.clone()
+        flesh.agents.record_access_change(mut o,actor.who,project,base,global,actor.at)
+        return .Ok(global)
+    }
+    let incoming = flesh.a2ui.parse_json_val(raw) ?? return .Err("Invalid settings")
+    let dropped = false
+    if !is_patch && legacy_settings(incoming) && field.is_empty() {
+        let saved = flesh.a2ui.parse_json_val(std.json.encode(base)) ?? return .Err("Cannot compare settings")
+        if incoming is .Obj(fields) {
+            dropped = fields.any { f => protected_setting(f.key) && flesh.a2ui.json_get_path(saved,"/${f.key}")!=.Some(f.val.clone()) }
+        }
+    }
+    let patch = match settings_patch(raw,field,is_patch) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let next = match flesh.agents.patch_settings(base,patch) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if peer { flesh.agents.preserve_device(mut next,base) }
+    if cluster { next.projects_base_dir = base.projects_base_dir.clone() }
+    next.permission_mode = flesh.agents.normalized_settings(next).permission_mode
+    let ok = if project.is_empty() { flesh.agents.commit_settings(mut o,next.clone()) }
+        else { flesh.agents.orchestrator_set_project_settings(mut o,project,.Some(next.clone())) }
+    if !ok { return .Err("Could not save settings. Check the target and file permissions.") }
+    flesh.agents.record_access_change(mut o,actor.who,project,base,next,actor.at)
+    if dropped {
+        o.logs.push(KEPT_ACCESS.clone())
+        flesh.agents.sync_console_logs(mut o,"Settings saved")
+    }
+    .Ok(move next)
+}
+
+fn settings_error(reason: str) -> http.Response {
+    protected_response(http.Response.error_json(400u16,"invalid_settings",reason))
+}

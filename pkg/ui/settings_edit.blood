@@ -1,0 +1,134 @@
+namespace flesh.ui
+
+// A later success may concern a different field. It cannot confirm delivery
+// of the missed change. Remember each name once for this window.
+pub fn remember_missed_settings(mut s: FleshState, failed: Vec<str>) {
+    for name in failed {
+        if !s.settings_missed.contains(name) { s.settings_missed.push(name.clone()) }
+    }
+}
+
+fn settings_notice(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
+    let room = v.width() - (if is_phone(mut v) { 20.0f32 } else { s.sidebar_anim_w + 24.0f32 })
+    if s.orch.settings_blocked {
+        let files = if s.orch.settings_bad_files.is_empty() { "the settings file" } else { std.text.join(s.orch.settings_bad_files,"\n") }
+        let text = "Plan mode. Cannot read $files\nTo start with defaults, move the file away. Or put back a good copy. Then run\nflesh daemon restart"
+        measured_text(mut v,th,"settings_unreadable",text,room,FACE_BODY_REG,12.0f32,th.fg_primary)
+    } else if !s.settings_notice.is_empty() {
+        flesh_note(mut v, th, "settings_notice", s.settings_notice.clone(), 0.0f32)
+    }
+    if !s.settings_missed.is_empty() {
+        let names = std.text.join(s.settings_missed,", ")
+        let verb = if s.settings_missed.len()==1 { "was" } else { "were" }
+        let text = "$names $verb not reached for a settings change. Check the access level there."
+        measured_text(mut v,th,"settings_missed",text,room,FACE_BODY_REG,12.0f32,th.fg_primary)
+    }
+}
+
+fn settings_body(s: FleshState, before: flesh.agents.HarnessSettings, after: flesh.agents.HarnessSettings, group: str) -> str {
+    // Older daemons only understand replacement. Never send them an incomplete object.
+    if !s.settings_patches { return std.json.encode(after) }
+    if !group.is_empty() { return flesh.agents.setting_group_json(after,group) }
+    flesh.agents.settings_difference(before,after)
+}
+
+pub fn take_early_usage(mut s: FleshState) -> Option<RemoteRpc> {
+    if !s.settings_ready || s.orch.settings_blocked { return .None }
+    let .Some(left) = s.pending_usage else { return .None }
+    s.pending_usage = .None
+    s.settings_notice = ""
+    if s.orch.settings.usage_show_remaining==left { return .None }
+    let before = s.orch.settings.clone()
+    s.orch.settings.usage_show_remaining = left
+    .Some(RemoteRpc { endpoint: "/api/settings", body_json: settings_body(s,before,s.orch.settings,"usage_show_remaining") })
+}
+
+// Both frontends must decide the target before the optimistic edit. In particular
+// settings_write_active can itself mark a still-loading peer as loaded.
+pub fn settings_edit(mut s: FleshState, msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Vec<RemoteRpc>> {
+    let global = match msg {
+        Msg.ToggleUsageDirection | Msg.ToggleAgentUsageAccess | Msg.CyclePermissionMode | Msg.PickPermSliderMode(_)
+        | Msg.SetEffortLevel(_) | Msg.SetModelOption { .. } => true
+        Msg.SetRuntimeMode(_) | Msg.SetInteractionMode(_) => !s.show_settings
+        Msg.SaveProjectsBaseDir | Msg.ResetProjectsBaseDir | Msg.SetPermissionMode(_) | Msg.TogglePipeSlash
+        | Msg.ToggleInjectA2ui | Msg.ToggleModelEnabled { .. } | Msg.MoveModelPriority { .. } | Msg.ModelDragEnd
+        | Msg.AddCustomModel | Msg.RemoveCustomModel { .. } | Msg.SetAllModelsEnabled { .. } | Msg.SetBodyFont(_)
+        | Msg.SetMonoFont(_) | Msg.SetNoGore(_) | Msg.SetShowEventLogs(_) | Msg.SetBloodSeepSpeed { .. }
+        | Msg.SetBloodFadeReach { .. } | Msg.SetBloodCursorResponse { .. } | Msg.SetAgentTimeout(_) | Msg.SetAgentMemory(_) => false
+        Msg.ResetProjectSettingsToGlobal(_) | Msg.ResetMachineToCluster(_) | Msg.SyncClusterSettingsNow
+        | Msg.SyncSingleSetting(_) | Msg.SelectModel { .. } | Msg.SelectProviderModel { .. } | Msg.RefreshProviderModels
+        | Msg.ModelDragStart { .. } | Msg.ModelDragMove(_) => false
+        _ => return .None
+    }
+    let peer = !global && settings_is_remote(s)
+    let project = !global && !peer && settings_is_project_scoped(s)
+    if !s.settings_ready || s.orch.settings_blocked || (peer && !s.remote_settings_loaded) {
+        if msg is .ToggleUsageDirection && !s.settings_ready && !s.orch.settings_blocked {
+            s.orch.settings.usage_show_remaining = !s.orch.settings.usage_show_remaining
+            s.pending_usage = .Some(s.orch.settings.usage_show_remaining)
+            s.settings_notice = "Waiting for settings before saving Usage."
+        } else {
+            s.settings_notice = "Change not saved. Wait for settings to load and try again."
+        }
+        return .Some([])
+    }
+    s.settings_notice = ""
+    let group = match msg {
+        Msg.ResetProjectSettingsToGlobal(_) | Msg.ResetMachineToCluster(_) | Msg.SyncClusterSettingsNow
+        | Msg.SyncSingleSetting(_) | Msg.SelectModel { .. } | Msg.SelectProviderModel { .. } | Msg.RefreshProviderModels
+        | Msg.ModelDragStart { .. } | Msg.ModelDragMove(_) => return .None
+        // At release the preview may already equal the final value.
+        Msg.SetBloodSeepSpeed { commit, .. } => if commit { "blood_seep_speed_pct" } else { return .None }
+        Msg.SetBloodFadeReach { commit, .. } => if commit { "blood_fade_reach_pct" } else { return .None }
+        Msg.SetBloodCursorResponse { commit, .. } => if commit { "blood_cursor_response_pct" } else { return .None }
+        Msg.ModelDragEnd => if s.drag_model_id.is_empty() { return .None } else { "models_${flesh.agents.agent_slug(s.settings_provider)}" }
+        Msg.SetInteractionMode(_) => "interaction_mode"
+        Msg.SetRuntimeMode(_) | Msg.PickPermSliderMode(_) => "runtime_mode"
+        _ => ""
+    }
+    let before = if global { s.orch.settings.clone() } else { settings_read_active(s) }
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        handle_msg(mut s,msg.clone(),mut cmds)
+    }
+    let after = if global { s.orch.settings.clone() } else { settings_read_active(s) }
+    let body = settings_body(s,before,after,group)
+    if body.is_empty() { return .Some([]) }
+    let out: Vec<RemoteRpc> = []
+    if project {
+        let id = std.json.encode(s.settings_target_project)
+        out.push(RemoteRpc { endpoint: "/api/projects/settings-override", body_json: "{\"project_id\":$id,\"settings\":$body}" })
+    } else if !global && !s.settings_target_machine.is_empty() && s.settings_target_machine!="all" {
+        out.push(RemoteRpc { endpoint: "/api/mesh/settings/push", body_json: std.json.encode(flesh.mesh.SettingsPushReq {
+            target_machine_id: s.settings_target_machine.clone(), settings_json: body
+        }) })
+    } else {
+        out.push(RemoteRpc { endpoint: "/api/settings", body_json: body })
+    }
+    if !global && !project && s.mesh.peers.len()>1 {
+        out.push(RemoteRpc { endpoint: "/api/mesh/settings/all", body_json: "{}" })
+    }
+    .Some(move out)
+}
+
+// A derived decoder accepts {} by supplying every default. Do not treat it
+// as a reply from either generation of daemon.
+pub fn require_settings(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let _ = c.field("permission_mode")?.as_str()?
+    let _ = c.field("usage_show_remaining")?
+    let _ = c.field("claude_models")?
+    true
+}
+
+fn read_peer_settings(raw: str) -> flesh.agents.HarnessSettings fails { std.json.Bad } {
+    let _ = require_settings(std.json.Cursor.new(std.bytes.of_str(raw)))?
+    std.json.decode<flesh.agents.HarnessSettings>(raw)?
+}
+
+pub fn settings_switch_machine(mut s: FleshState) {
+    s.settings_ready = false
+    s.remote_settings_loaded = false
+    if s.pending_usage.is_some() {
+        s.pending_usage = .None
+        s.settings_notice = "Usage change not saved because the machine changed."
+    }
+}

@@ -29,3 +29,68 @@ test "the list of agent changes is capped and survives a restart" {
         assert orchestrator_snapshot(o).agent_changes.len() == AGENT_CHANGES_KEPT
     }
 }
+
+test "damaged settings survive saves and model discovery until a repaired restart" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/first"], "/h")
+        assert !o.settings_blocked
+        let full = HarnessSettings { permission_mode: "full-access", agent_memory_gb: 12 }
+        orchestrator_update_settings(mut o, full.clone())
+        assert o.settings == full
+        let path = settings_file_path("/h")
+        assert try_write_text(path, "{")
+        let broken = orchestrator_new_with_home(["/first"], "/h")
+        assert orchestrator_snapshot(broken).settings_blocked
+        assert orchestrator_set_project_settings(mut broken, broken.projects[0].id, .Some(full.clone()))
+        assert orchestrator_effective_settings(broken, broken.projects[0].id).permission_mode=="plan"
+        orchestrator_update_settings(mut broken, full.clone())
+        orchestrator_refresh_models(mut broken)
+        orchestrator_set_effort(mut broken,"medium")
+        assert try_read_text(path)==.Some("{") && broken.settings.permission_mode=="plan"
+        assert try_write_text(path,std.json.encode(full))
+        let fixed = orchestrator_new_with_home(["/first"], "/h")
+        assert !fixed.settings_blocked && fixed.settings.agent_memory_gb==12
+    }
+}
+
+test "changing either half of a legacy access setting preserves the other half" {
+    let .Ok(plan) = patch_settings(HarnessSettings {},flesh.a2ui.parse_json_val(r#"{"runtime_mode":"auto"}"#)?) else { assert false }
+    assert plan.permission_mode=="plan" && plan.interaction_mode=="plan" && plan.runtime_mode=="auto"
+    let legacy = HarnessSettings { permission_mode: "full-access" }
+    let .Ok(full) = patch_settings(legacy,flesh.a2ui.parse_json_val(r#"{"interaction_mode":"plan"}"#)?) else { assert false }
+    assert full.permission_mode=="plan" && full.runtime_mode=="full-access"
+    assert patch_settings(full,flesh.a2ui.parse_json_val(r#"{"permission_mode":"plan","interaction_mode":"default"}"#)?).is_err()
+}
+
+test "unreadable project overrides cannot expose the global access level" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/first"],"/h")
+        assert commit_settings(mut o,HarnessSettings { permission_mode: "full-access" })
+        let path = project_configs_disk_path("/h")
+        assert try_write_text(path,"[")
+        let broken = orchestrator_new_with_home(["/first"],"/h")
+        let id = broken.projects[0].id.clone()
+        assert broken.settings_blocked && orchestrator_effective_settings(broken,id).permission_mode=="plan"
+        assert !orchestrator_set_project_settings(mut broken,id,.None)
+        assert try_read_text(path)==.Some("[")
+    }
+}
+
+test "empty project configs preserve access and only broken files are named" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let home = "/home/example"
+        let o = orchestrator_new_with_home([],home)
+        assert commit_settings(mut o,HarnessSettings { permission_mode: "full-access" })
+        let path = project_configs_disk_path(home)
+        assert try_write_text(path,"")
+        let empty = orchestrator_new_with_home([],home)
+        assert !empty.settings_blocked && empty.settings.permission_mode=="full-access"
+        assert (empty.logs.filter { line => line.contains(path) && line.contains("empty") }).len()==1
+        assert try_write_text(path," ")
+        let damaged = orchestrator_new_with_home([],home)
+        assert damaged.settings_blocked && std.json.encode(orchestrator_snapshot(damaged)).contains(path)
+        assert try_write_text(path,"[]") && try_write_text(settings_file_path(home),"")
+        let locked = orchestrator_new_with_home([],home)
+        assert locked.settings_blocked && std.json.encode(orchestrator_snapshot(locked)).contains(settings_file_path(home))
+    }
+}

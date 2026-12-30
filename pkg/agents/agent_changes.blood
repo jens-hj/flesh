@@ -37,10 +37,30 @@ pub fn load_agent_changes(home_dir: str) -> Vec<AgentChange> needs { std.sys.Fs 
 pub fn orchestrator_record_agent_change(mut o: Orchestrator, caller: RunScope, action: str, detail: str, now_unix: u64) needs { std.sys.Fs } {
     let name = "workspace"
     if find_agent_idx(o.subagents, caller.agent_id) is .Some(i) { name = o.subagents[i].handle.clone() }
-    o.agent_changes.push(AgentChange {
+    record_change(mut o,AgentChange {
         at_unix: now_unix, agent: "@$name", provider_id: caller.provider_id.clone(), project_id: caller.project_id.clone()
         action: action.clone(), detail: detail.clone()
     })
+}
+
+pub fn record_access_change(mut o: Orchestrator, actor: str, project: str, before: HarnessSettings, after: HarnessSettings, now: u64) needs { std.sys.Fs } {
+    let a = access_description(before)
+    let b = access_description(after)
+    if a==b { return }
+    record_change(mut o,AgentChange {
+        at_unix: now, agent: actor.clone(), project_id: project.clone()
+        action: "settings.access", detail: "$a -> $b"
+    })
+}
+
+fn access_description(s: HarnessSettings) -> str {
+    let n = normalized_settings(s)
+    let runtime = if permission_rank(n.runtime_mode)==0 { "supervised" } else { n.runtime_mode.clone() }
+    if n.permission_mode=="plan" { "Plan ($runtime)" } else { runtime }
+}
+
+fn record_change(mut o: Orchestrator, move entry: AgentChange) needs { std.sys.Fs } {
+    o.agent_changes.push(move entry)
     if o.agent_changes.len() > AGENT_CHANGES_KEPT {
         let kept: Vec<AgentChange> = []
         for i in (o.agent_changes.len() - AGENT_CHANGES_KEPT)..o.agent_changes.len() { kept.push(o.agent_changes[i].clone()) }
@@ -93,12 +113,18 @@ fn setting_problem(key: str, v: flesh.a2ui.JsonVal) -> str {
 pub fn patch_settings(base: HarnessSettings, patch: flesh.a2ui.JsonVal) -> Result<HarnessSettings, str> {
     let .Obj(changes) = patch else { return .Err("Settings must be an object") }
     if changes.is_empty() { return .Err("No settings given") }
-    let whole = flesh.a2ui.parse_json_val(std.json.encode(base)) ?? return .Err("Could not read the current settings")
+    // Resolve the legacy empty runtime before editing either half. Otherwise
+    // choosing a runtime can implicitly cancel Plan, or Plan can lose full access.
+    let access = changes.any { c => c.key=="interaction_mode" || c.key=="runtime_mode" || c.key=="permission_mode" }
+    let initial = if access { normalized_settings(base) } else { base.clone() }
+    let whole = flesh.a2ui.parse_json_val(std.json.encode(initial)) ?? return .Err("Could not read the current settings")
     let known: Vec<str> = []
     if whole is .Obj(fields) { for f in fields { known.push(f.key.clone()) } }
     let mode = ""
     let split = false
+    let seen: Set<str> = Set.new()
     for c in changes {
+        if !seen.insert(c.key.clone()) { return .Err("Duplicate setting") }
         if !known.contains(c.key) { return .Err("Unknown setting ${c.key}. Settings: ${std.text.join(known, ", ")}") }
         let problem = setting_problem(c.key, c.val)
         if !problem.is_empty() { return .Err("${c.key} $problem") }
@@ -110,7 +136,40 @@ pub fn patch_settings(base: HarnessSettings, patch: flesh.a2ui.JsonVal) -> Resul
     // permission_mode is derived from the other two, which would otherwise win over it
     if !mode.is_empty() && !split {
         next.interaction_mode = if mode == "plan" { "plan" } else { "default" }
-        if mode != "plan" { next.runtime_mode = mode }
+        if mode != "plan" { next.runtime_mode = mode.clone() }
+    }
+    if access {
+        let effective = normalized_settings(next).permission_mode
+        if split && !mode.is_empty() && mode!=effective { return .Err("permission_mode disagrees with interaction_mode or runtime_mode") }
+        next.permission_mode = effective
     }
     .Ok(next)
+}
+
+/// Only the changed fields travel. A single-field sync may also name a group.
+pub fn settings_difference(before: HarnessSettings, after: HarnessSettings) -> str {
+    let old = flesh.a2ui.parse_json_val(std.json.encode(before)) ?? return ""
+    let val = flesh.a2ui.parse_json_val(std.json.encode(after)) ?? return ""
+    let .Obj(fields) = val else { return "" }
+    let changes = fields.filter { f => flesh.a2ui.json_get_path(old,"/${f.key}") != .Some(f.val.clone()) }
+    if changes.is_empty() { return "" }
+    flesh.a2ui.json_encode_val(.Obj(move changes))
+}
+
+pub fn setting_group(field: str) -> Vec<str> {
+    match field {
+        "permission_mode" => ["permission_mode","interaction_mode","runtime_mode"]
+        "models_claude" => ["claude_model","claude_models"]
+        "models_antigravity" => ["agy_model","agy_models"]
+        "models_codex" => ["codex_model","codex_models"]
+        "models_opencode" => ["opencode_model","opencode_models"]
+        _ => [field.clone()]
+    }
+}
+
+pub fn setting_group_json(s: HarnessSettings, field: str) -> str {
+    let val = flesh.a2ui.parse_json_val(std.json.encode(if field=="permission_mode" { normalized_settings(s) } else { s.clone() })) ?? return ""
+    let .Obj(fields) = val else { return "" }
+    let group = setting_group(field)
+    flesh.a2ui.json_encode_val(.Obj(fields.filter { f => group.contains(f.key) }))
 }
