@@ -163,26 +163,26 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         }
         if !proxy && w.permission_mode.trim().is_empty() { w.permission_mode = "plan" }
         let result = std.sync.Shared.with_mutex(state,{ mut o =>
-            if !takes_work(o) { return Result.Err("Daemon is stopping or updating") }
+            if !takes_work(o) { return Result.Err(db_error(if proxy { 409 } else { 503 },"Daemon is stopping or updating")) }
             // Recheck the directional link before resolving Shell or attaching project prose.
-            if proxy && !o.task_targets.contains(peer) || !proxy && !o.task_origins.contains(peer) { return Result.Err("Task link changed") }
+            if proxy && !o.task_targets.contains(peer) || !proxy && !o.task_origins.contains(peer) { return Result.Err(db_error(409,"Task link changed")) }
             if !proxy && w.harness.trim().is_empty() && flesh.agents.shell_blocks(o,w.harness) {
-                return Result.Err("Select Shell explicitly to send a command")
+                return Result.Err(db_error(409,"Select Shell explicitly to send a command"))
             }
-            if !(o.projects.any { prof => prof.id==project && prof.path==p.path }) { return Result.Err("Project changed during setup") }
+            if !(o.projects.any { prof => prof.id==project && prof.path==p.path }) { return Result.Err(db_error(409,"Project changed during setup")) }
             // The stand-in never runs locally. Resolve it against its owner's local provider.
             let local = if owner.is_empty() { flesh.agents.orchestrator_active_provider_id(o) } else { owner.clone() }
             let spawn = flesh.agents.SpawnAgentReq { attachments: files.clone(),task: w.task.clone(),project: project.clone(),name: w.name.clone(),
                 harness: if proxy { local.clone() } else { w.harness.clone() },model: w.model.clone(),effort: w.effort.clone(),
                 permission_mode: w.permission_mode.clone(),parent_id: if proxy { c.run.clone() } else { "" } }
             if !proxy && w.isolated_copy && !w.project_note.is_empty() {
-                let .Ok(def) = flesh.agents.orchestrator_resolve_provider(o,w.harness) else { return Result.Err("Invalid project task") }
+                let .Ok(def) = flesh.agents.orchestrator_resolve_provider(o,w.harness) else { return Result.Err(db_error(409,"Invalid project task")) }
                 if !flesh.agents.shell_blocks(o,def.id) { spawn.task.push(w.project_note) }
-                if spawn.task.len()>262144 { return Result.Err("Invalid project task") }
+                if spawn.task.len()>262144 { return Result.Err(db_error(409,"Invalid project task")) }
             }
             let node = match flesh.agents.orchestrator_spawn_for_provider(mut o,spawn,local,c.thread) {
                 .Ok(a) => a
-                .Err(reason) => return Result.Err(reason)
+                .Err(reason) => return Result.Err(db_error(409,reason))
             }
             if proxy {
                 // Spawn also applies the local parent and project ceilings.
@@ -208,7 +208,7 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
             flesh.agents.save_agents_disk(o.home_dir,o.subagents)
             Result.Ok(node.id.clone())
         })
-        let agent_id = match move result { .Ok(agent) => agent, .Err(reason) => return db_error(409,reason) }
+        let agent_id = match move result { .Ok(agent) => agent, .Err(reply) => return reply }
         let _ = sql"INSERT INTO remote_tasks(id,peer,direction,agent,project,state,updated) VALUES($id,$peer,$dir,$agent_id,$project,'queued',$now)".exec()?
         if proxy { enqueue(id,SUBMIT_PATH,std.json.encode(w),now)? }
         let _ = sync_state(DbCommand { op: "sync" },state,now)?
@@ -318,24 +318,26 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         })
         let out = DbReply {}
         stop_forwarded(stopped,mut out,now,state)?
-        let ok = std.sync.Shared.with_mutex(state,{ mut o =>
-            if w.action=="cancel" { return true }
-            if !takes_work(o) || !o.task_origins.contains(row.peer) { return false }
+        let accepted = std.sync.Shared.with_mutex(state,{ mut o =>
+            if w.action=="cancel" { return Option.Some(true) }
+            if !takes_work(o) { return Option.None }
+            if !o.task_origins.contains(row.peer) { return Option.Some(false) }
             if w.action=="message" && (!w.message.is_empty() || !files.is_empty() || !w.citations.is_empty()) {
-                let .Some(i) = flesh.agents.find_agent_idx(o.subagents,row.agent) else { return false }
+                let .Some(i) = flesh.agents.find_agent_idx(o.subagents,row.agent) else { return Option.Some(false) }
                 let ceiling = o.subagents[i].permission_mode.clone()
-                return flesh.agents.orchestrator_message_agent(mut o,flesh.agents.MessageAgentReq { target: row.agent.clone(),message: w.message.clone(),mode: "queue",attachments: files.clone(),citations: w.citations.clone() }, "", ceiling, w.shell_command).is_ok()
+                return Option.Some(flesh.agents.orchestrator_message_agent(mut o,flesh.agents.MessageAgentReq { target: row.agent.clone(),message: w.message.clone(),mode: "queue",attachments: files.clone(),citations: w.citations.clone() }, "", ceiling, w.shell_command).is_ok())
             }
             if w.action=="answer" && (w.decision=="approve_once" || w.decision=="deny") {
                 let allowed = false
                 for p in o.user_prompts { if p.id==w.prompt_id && p.agent_id==row.agent && p.kind=="approval" && p.source!="mcp_update" && p.status=="pending" { allowed = true } }
                 if allowed {
                     let _ = flesh.agents.orchestrator_resolve_approval(mut o,flesh.agents.RespondApprovalReq { prompt_id: w.prompt_id.clone(),decision: w.decision.clone() },(now/1000).to_u64())
-                    return true
+                    return Option.Some(true)
                 }
             }
-            false
+            Option.Some(false)
         })
+        let .Some(ok) = accepted else { return db_error(503,"Daemon is stopping or updating") }
         if !ok { return db_error(409,if w.action=="message" && w.shell_command { flesh.agents.SHELL_RIGHTS } else { "control refused" }) }
         if !w.control_id.is_empty() { let _ = sql"INSERT INTO kv(key,value) VALUES($receipt,'ok')".exec()? }
         // A message recorded only in the chat starts no new remote turn.

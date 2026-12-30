@@ -187,3 +187,35 @@ test "the store tick delivers nested schedules to a claimable chat and refuses s
         }
     }
 }
+
+test "joined review: an extra chat schedules independently of main and cancels once if switched to Shell" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("chat-provider")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        provide { sql.sqlite.Open(flesh.store.database_path(dir.path())?,readers:0,trusted:true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op:"sync" },epoch,1,state)?
+            let chat = db_apply(DbCommand { route:ROUTE_THREAD_CREATE,args:flesh.a2ui.parse_json_val(r#"{"project_id":"demo","title":"Later","harness":"claude"}"#)? },epoch,2,state)?
+            std.sync.Shared.with_mutex(state,{ mut o =>
+                o.active_agent = .Shell
+                let caller = flesh.agents.RunScope { run_id:1,project_id:"demo",provider_id:"claude",agent_id:"workspace",thread_id:chat.thread.clone(),effective_permission_mode:"full-access" }
+                assert flesh.agents.orchestrator_create_schedule(mut o,flesh.agents.CreateScheduleReq { prompt:"Orchids",interval_seconds:300 },100,caller).is_ok()
+            })
+            assert db_apply(DbCommand { op:"sync",tick:401,event:"thread_update" },epoch,401000,state)?.delivered==1
+            let .Some(work) = db_apply(DbCommand { op:"claim" },epoch,401001,state)?.work else { assert false }
+            assert work.t.id==chat.thread && work.job.agent=="claude"
+            let _ = sql"UPDATE threads SET harness='shell' WHERE id=${chat.thread}".exec()?
+            std.sync.Shared.with_mutex(state,{ mut o => o.active_agent = .Claude })
+            let saved = db_apply(DbCommand { op:"sync",tick:702,event:"thread_update" },epoch,702000,state)?
+            assert saved.deltas.any({ e => e.thread_id==chat.thread && e.r#type=="notify" && e.payload.contains("Orchids") && e.payload.contains("Shell") })
+            let _ = db_apply(DbCommand { op:"sync",tick:1003 },epoch,1003000,state)?
+            assert thread_log(chat.thread,state)?.filter({ l => l.contains("Cancelled schedule: Orchids") }).len()==1
+            std.sync.Shared.with_mutex(state,{ o =>
+                assert o.schedules[0].status=="cancelled" && o.schedules[0].run_count==1
+                assert !o.logs.any({ l => l.contains("Orchids") })
+            })
+        }
+    }
+}

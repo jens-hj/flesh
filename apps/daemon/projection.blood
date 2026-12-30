@@ -99,10 +99,15 @@ fn prepare_schedules(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestr
         (o.schedules.filter { s => s.status=="active" && !s.thread_id.is_empty() },o.projects.map { p => p.id.clone() })
     })
     let missing: Vec<str> = []
+    let providers: Map<str,str> = Map.new()
     for task in tasks {
         if task.thread_id=="main/${task.project_id}" && projects.contains(task.project_id) { continue }
-        if task.thread_id.starts_with("main/") || !sql"SELECT EXISTS(SELECT 1 FROM threads WHERE id=${task.thread_id} AND project_id=${task.project_id} AND kind='main' AND archived_at IS NULL)".scalar<bool>()? {
+        let provider = sql"SELECT harness FROM threads WHERE id=${task.thread_id} AND project_id=${task.project_id} AND kind='main' AND archived_at IS NULL".scalar_opt<str>()?
+        if task.thread_id.starts_with("main/") || provider.is_none() {
             missing.push(task.id.clone())
+        } else if tick>0 && task.next_run_unix<=tick && flesh.agents.is_workspace_target(flesh.agents.schedule_target(task.target_agent)) {
+            let harness = provider ?? ""
+            if !harness.is_empty() { providers.insert(task.id.clone(),harness) }
         }
     }
     if missing.is_empty() && tick==0 { return }
@@ -110,6 +115,8 @@ fn prepare_schedules(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestr
         for i in 0..o.schedules.len() {
             if missing.contains(o.schedules[i].id) {
                 flesh.agents.cancel_undeliverable(mut o,i,"The original chat is no longer available.",now.to_u64()/1000)
+            } else if providers.lookup(o.schedules[i].id) is .Some(provider) {
+                o.schedules[i].provider_id = provider
             }
         }
         if tick>0 && takes_work(o) {
