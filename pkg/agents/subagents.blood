@@ -64,6 +64,8 @@ pub struct AgentNode {
     pub cancel_gen: u64 = 0
     /// A CLI process or worktree setup still owns this agent; no new turn may start until it ends
     pub worker_busy: bool = false
+    /// A one-turn promotion, newest first. Cleared on claim or cancellation.
+    pub front: u64 = 0
     /// The main chat does not hear about its results
     pub no_report: bool = false
     /// When the current turn began, in Unix seconds
@@ -930,6 +932,7 @@ pub fn orchestrator_cancel_agent_queue(mut o: Orchestrator, target: str, ids: Ve
         }
     }
     o.subagents[idx].message_queue = move next_q
+    if o.subagents[idx].message_queue.is_empty() { o.subagents[idx].front = 0 }
     o.subagents[idx].pending_prompt = if o.subagents[idx].message_queue.is_empty() {
         ""
     } else {
@@ -1310,6 +1313,7 @@ pub fn orchestrator_archive_agent(mut o: Orchestrator, target: str) -> Result<Ag
     finish_subagent_activity(mut o.subagents[idx])
     o.subagents[idx].status = "archived"
     o.subagents[idx].message_queue = []
+    o.subagents[idx].front = 0
     o.subagents[idx].active_prompt = ""
     o.subagents[idx].pending_prompt = ""
     o.subagents[idx].cancel_gen += 1u64
@@ -1325,6 +1329,7 @@ pub fn orchestrator_cancel_subagent(mut o: Orchestrator, target: str) -> Result<
     }
     o.subagents[idx].cancel_gen += 1u64
     o.subagents[idx].message_queue = []
+    o.subagents[idx].front = 0
     o.subagents[idx].active_prompt = ""
     o.subagents[idx].pending_prompt = ""
     if o.subagents[idx].status == "running" {
@@ -1369,10 +1374,10 @@ pub fn orchestrator_begin_next_subagent_job(
     daemon_url: str,
 ) -> Option<(str, AgentRequest, u64)> needs { std.sys.Fs } {
     if o.command_pending { return .None }
-    for i in 0..o.subagents.len() {
+    for i in waiting_order(o.subagents) {
         let has_q = !o.subagents[i].message_queue.is_empty()
-        let has_legacy = !o.subagents[i].pending_prompt.is_empty()
-        if o.subagents[i].environment_id.is_empty() && o.subagents[i].status != "running" && !o.subagents[i].worker_busy && (has_q || has_legacy) {
+        if ready_agent(o.subagents[i]) {
+            o.subagents[i].front = 0
             if !isolation_ready(o.subagents[i]) {
                 fail_isolation(mut o.subagents[i])
                 queue_agent_result(mut o, i)

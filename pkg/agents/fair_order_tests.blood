@@ -1,0 +1,41 @@
+namespace flesh.agents
+
+fn waiting_pair() -> Orchestrator needs { std.sys.Fs, AgentRunner } {
+    let o = orchestrator_new_with_home(["/demo"],"")
+    for name in ["elm","ash"] {
+        assert orchestrator_spawn_agent(mut o,SpawnAgentReq { task: name.clone(),name: name.clone() }).is_ok()
+    }
+    o
+}
+
+test "fair order uses waiting messages after restore and resumes interrupted work immediately" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = waiting_pair()
+        let .Some((id,_,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        assert orchestrator_message_agent(mut o,MessageAgentReq { target:id.clone(),message:"redirect" }).is_ok()
+        orchestrator_finish_subagent_job(mut o,id,ended_run(false))
+        let .Some((again,_,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        assert again==id
+        assert orchestrator_message_agent(mut o,MessageAgentReq { target:id.clone(),message:"later",mode:"queue" }).is_ok()
+        orchestrator_finish_subagent_job(mut o,id,ended_run(true))
+        o.subagents = std.json.decode<Vec<AgentNode>>(std.json.encode(o.subagents)) ?? []
+        let .Some((next,_,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        assert next!=id
+    }
+}
+
+test "fair order front is one turn and independent of running and remote agents" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = waiting_pair()
+        let .Ok(node) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task:"third" }) else { assert false }
+        let .Some((id,_,gen)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        assert agent_place(o.subagents,node.id)==2 && !agent_front(mut o,id)
+        assert agent_front(mut o,node.id)
+        o.subagents = std.json.decode<Vec<AgentNode>>(std.json.encode(o.subagents)) ?? []
+        assert agent_place(o.subagents,node.id)==1 && o.subagents[0].cancel_gen==gen
+        let .Some((next,_,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        assert next==node.id && o.subagents[2].front==0
+        o.subagents[1].environment_id = "peer"
+        assert agent_place(o.subagents,o.subagents[1].id)==0 && !agent_front(mut o,"@ash")
+    }
+}
