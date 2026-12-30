@@ -96,6 +96,26 @@ try {
     assert.deepEqual(await texts(), ['survivor', 'replacement'])
     console.log('ok: v0.3.2 reopens the queue and stale IDs are refused after upgrade')
   }
+  // Two real local agents on the same project still have distinct authority.
+  const garden = await rig.machine('garden', port + 3)
+  await garden.api('/api/agent/prompt', { prompt: 'stay busy', agent: 'claude', mode: 'queue' })
+  assert(await until(() => garden.turns().length))
+  for (const name of ['ash', 'elm']) {
+    const snap = await garden.api('/api/agents/spawn', { name, harness: 'claude', task: 'stay busy' })
+    const from_id = snap.subagents.find(a => a.handle === name).id
+    const sent = await garden.api('/api/agents/message', { from_id, target: '@workspace', message: name, mode: 'queue' })
+    assert.equal(sent.status_code, 200)
+  }
+  const both = (await garden.api('/api/workspace')).queue
+  assert.equal(both.length, 2)
+  assert.notEqual(both[0].from_id, both[1].from_id)
+  for (const path of ['agent','agents']) {
+    const res = await garden.api('/api/' + path + '/queue/merge', { target: '@workspace', ids: both.map(q => q.id) })
+    assert.equal(res.status_code, 409)
+    assert.deepEqual((await garden.api('/api/workspace')).queue, both)
+  }
+  console.log('ok: two local senders stay separate')
+
   const desk = await rig.machine('main', port + 1)
   const prompt = text => desk.api('/api/agent/prompt', { prompt: text, agent: 'claude', mode: 'queue' })
   await prompt('stay busy')

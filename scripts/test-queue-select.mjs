@@ -190,6 +190,14 @@ try {
           await shot(`heading-${count}-${width}-${pct}-${light}`)
         }
       }
+      if (view === 'main' && width === 390 && pct === 100 && !light) {
+        const { x, y } = await check('false')
+        await call('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+        await load([8, 3, 5])
+        await call('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+        await sleep(180)
+        await check('false', [0, 0, 0])
+      }
       const box = await check('false')
       if (width < 780) assert(box.width >= 44 && box.height >= 44)
       await click(box)

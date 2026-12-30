@@ -44,6 +44,8 @@ try {
     ['/api/agent/queue/edit', { id: ids[0], prompt: 'edited' }], ['/api/agent/queue/reorder', { ids: [...ids].reverse() }],
     ['/api/agent/prompt', { prompt: 'new message', mode: 'queue', agent: 'claude' }],
     ['/api/prompts/approve', { prompt_id: before[0].prompts[0][0], decision: 'deny' }],
+    ['/api/prompts/answer', { prompt_id: 'sample', answers: [] }], ['/api/agents/front', { target: 'sample' }],
+    ['/api/agents'], ['/api/threads'],
     ['/api/settings', { theme_mode: before[0].theme === 'light' ? 'dark' : 'light' }],
     ['/api/workspace'], ['/api/drafts?thread=main/alpha'], ['/api/terminal/123/stream'],
     ['/api/attachments/upload', { name: 'test.txt', mime: 'text/plain', data_b64: 'YQ==' }],
