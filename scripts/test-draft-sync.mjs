@@ -120,7 +120,12 @@ const two = async () => { timers = []; const m = machine(); return [m, await pag
 
 test('one save for a pause, and the other page follows', async () => {
   const [m, a, b] = await two()
-  for (let i = 0; i < 20; i++) { a.type('x'.repeat(i + 1)); await pass(150) }
+  for (let i = 0; i < 20; i++) {
+    a.type('x'.repeat(i + 1))
+    await pass(150)
+    const copy = JSON.parse(a.store.getItem(a.store.key(0)))
+    assert.ok(i + 1 - (copy?.draft.text.length ?? 0) <= 7, 'browser copy more than a second behind continuous typing')
+  }
   assert.equal(m.posts, 0)
   await pass(1200)
   assert.deepEqual([m.posts, b.text(), a.copies()], [1, 'x'.repeat(20), 0])

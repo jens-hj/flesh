@@ -34,7 +34,7 @@ export function createDrafts({ apiFetch, selected = () => true, read, push, sett
   const env = { ...defaultEnv(), ...envIn }
   const chats = new Map() // key -> what this page knows about the chat's draft
   const locks = new Map() // line -> release
-  let open = '', local = '', active = '', pauseTimer = 0, copyTimer = 0, marks = [], shownMarks = '[]', loaded = false
+  let open = '', local = '', active = '', pauseTimer = 0, copyTimer = 0, tickTimer = 0, marks = [], shownMarks = '[]', loaded = false, dead = false
   let composing = false, typed = false, lastTouch = -Infinity, left = -Infinity
 
   // ---- Is someone typing in the field? Then nothing from outside may change it.
@@ -53,6 +53,7 @@ export function createDrafts({ apiFetch, selected = () => true, read, push, sett
   const claim = line => new Promise(got => {
     if (!env.locks?.request) return got(true)
     env.locks.request(KEEP + line, { ifAvailable: true }, lock => {
+      if (dead) return got(false)
       got(!!lock)
       return lock ? new Promise(done => locks.set(line, done)) : undefined
     }).catch(() => got(true))
@@ -81,6 +82,7 @@ export function createDrafts({ apiFetch, selected = () => true, read, push, sett
 
   /** Reads what was typed since the last time, and whether the user pressed "Other draft". */
   function collect() {
+    if (dead) return
     const text = read('flesh_drafts_changed')
     if (!text) return
     const r = JSON.parse(text)
@@ -98,6 +100,7 @@ export function createDrafts({ apiFetch, selected = () => true, read, push, sett
   }
 
   function showMarks() {
+    if (dead) return
     const all = new Set(marks)
     for (const c of chats.values()) {
       if (machineOf(c.key) !== active) continue
@@ -123,7 +126,7 @@ export function createDrafts({ apiFetch, selected = () => true, read, push, sett
 
   function settle(c, force = false) {
     const v = c.view
-    if (!v || c.sending || (!force && (c.dirty || c.extras.length))) return
+    if (dead || !v || c.sending || (!force && (c.dirty || c.extras.length))) return
     const mine = same(v.shown.draft, c.draft)
     if (v.rev !== c.base && (force || mine || !inUse(c.key))) {
       if (c.line && v.shown.line !== c.line) { forget(c.key, c.line); c.line = '' }
@@ -150,6 +153,7 @@ export function createDrafts({ apiFetch, selected = () => true, read, push, sett
   // Use changes the open key immediately, before the relay confirms the selection.
   const reachable = c => c.key && machineOf(c.key) === active && draftMachine(c) && selected(draftMachine(c))
   const failed = (c, err) => {
+    if (dead) return
     c.fails++
     c.retry = env.now() + (err.wait ? 60000 : Math.min(60000, 2000 * 2 ** Math.min(c.fails, 5)))
     if (err.gone) {
@@ -176,7 +180,7 @@ export function createDrafts({ apiFetch, selected = () => true, read, push, sett
       settle(c)
       showMarks()
     } catch (err) { failed(c, err) } finally { c.busy = false }
-    if (c.dirty || c.extras.length) plan()
+    if (!dead && (c.dirty || c.extras.length)) plan()
     again(c)
   }
 
@@ -201,6 +205,7 @@ export function createDrafts({ apiFetch, selected = () => true, read, push, sett
       while (reachable(c) && (c.extras.length || c.dirty)) {
         const extra = c.extras[0], e = extra ?? { ...copyOf(c), line: c.line }
         const v = await save(c, asSave(e), last)
+        if (dead) return
         c.fails = c.retry = 0
         c.view = v
         if (extra) {
@@ -235,15 +240,17 @@ export function createDrafts({ apiFetch, selected = () => true, read, push, sett
 
   /** The button: the other text comes into the composer, this one goes behind the button. */
   async function swap() {
+    if (dead) return
     collect()
     const c = chat(open)
     let other
     const want = c.extras[0]?.draft ?? hidden(c)[0]?.draft // what the button showed
     // Saving can start another request, so wait until both are done
-    for (let i = 0; i < 40 && (c.busy || c.dirty || c.extras.length); i++) {
+    for (let i = 0; !dead && i < 40 && (c.busy || c.dirty || c.extras.length); i++) {
       if (!c.busy) await flush(c)
       if (c.busy || c.dirty || c.extras.length) await new Promise(r => env.setTimeout(r, 50))
     }
+    if (dead) return
     if (want && same(c.draft, want)) return // it came by itself in the meantime
     other = hidden(c).find(e => same(e.draft, want)) ?? hidden(c)[0]
     if (!other || !c.view || c.busy || c.dirty || !reachable(c)) return
@@ -269,6 +276,7 @@ export function createDrafts({ apiFetch, selected = () => true, read, push, sett
   const plan = () => { env.clearTimeout(pauseTimer); pauseTimer = env.setTimeout(pause, PAUSE) }
   /** Something may have been typed, attached or quoted. */
   function touch() {
+    if (dead) return
     plan()
     // Someone who types without a pause would lose more than a second in a crash
     if (!copyTimer) copyTimer = env.setTimeout(() => { copyTimer = 0; collect() }, PAUSE)
@@ -307,6 +315,7 @@ export function createDrafts({ apiFetch, selected = () => true, read, push, sett
 
   /** Copies that an earlier page left behind. */
   async function restore(again = true) {
+    if (dead) return
     const found = []
     let refused = false
     for (let i = 0; i < (env.store?.length ?? 0); i++) {
@@ -319,6 +328,7 @@ export function createDrafts({ apiFetch, selected = () => true, read, push, sett
     for (const e of found) {
       if (!e.draft) continue
       if (!await claim(e.line)) { refused = true; continue } // another page is still writing it
+      if (dead) return
       const c = chat(e.key)
       if (!c.line && !c.dirty && isEmpty(c.draft)) {
         Object.assign(c, { line: e.line, n: e.n, base: e.base, at: e.at, draft: e.draft, dirty: true })
@@ -334,11 +344,12 @@ export function createDrafts({ apiFetch, selected = () => true, read, push, sett
       listen()
       collect()
       await restore()
+      if (dead) return
       loaded = true
       collect()
       flushAll(false)
       if (open) load(chat(open))
-      setInterval(tick, 1000)
+      tickTimer = setInterval(tick, 1000)
     },
     touch,
     /** The chat that is open, for an upload that ends later. */
@@ -354,8 +365,19 @@ export function createDrafts({ apiFetch, selected = () => true, read, push, sett
     },
     /** After the connection was away, and regularly while there are no events. */
     refresh() { collect(); if (open) load(chat(open)) },
+    // The field could belong to a different machine or a queue edit. Only
+    // restore copies collected with their chat keys while WASM was healthy.
+    preserve() {
+      dead = true
+      loaded = false
+      env.clearTimeout(pauseTimer); env.clearTimeout(copyTimer); clearInterval(tickTimer)
+      pauseTimer = copyTimer = tickTimer = 0
+      for (const release of locks.values()) release()
+      locks.clear()
+    },
     /** Adds to a message which draft it is, so that the machine clears it. Returns the new body and what to call with the outcome. */
     sending(id, body) {
+      if (dead) return { body, done() {} }
       const got = JSON.parse(read('flesh_draft_sent', id) || 'null')
       if (!got) return { body, done() {} }
       const c = chat(got.key), after = hidden(c)[0]
@@ -371,6 +393,7 @@ export function createDrafts({ apiFetch, selected = () => true, read, push, sett
       return {
         body: JSON.stringify({ ...JSON.parse(body), draft: ref }),
         done(ok) {
+          if (dead) return
           c.sending--
           const where = settled(id, ok)
           if (ok) forget(c.key, e.line)

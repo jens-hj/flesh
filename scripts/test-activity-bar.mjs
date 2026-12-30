@@ -132,6 +132,26 @@ for (const [name, view] of Object.entries(views)) for (const waiting of [0, 2]) 
   page.close()
 }
 
+{
+  const page = await openPage(wasm, 1300, 860)
+  const rows = Array.from({ length: 60 }, (_, i) => ({ id: 'b' + i, component: 'Button', label: 'Card ' + i, action: { name: 'sample' } }))
+  const a2ui_jsonl = chat(60).split('\n').map(line => {
+    const m = JSON.parse(line)
+    if (m.updateComponents?.surfaceId === 'workspace') {
+      m.updateComponents.components = [{ id: 'root', component: 'Column', children: rows.map(r => r.id) }, ...rows]
+    }
+    return JSON.stringify(m)
+  }).join('\n')
+  page.send('flesh_apply_snapshot', { ...base, a2ui_jsonl, queue: queue(1) })
+  const before = control(settle(page), 'Card 4')?.rect[1]
+  wheel(page, [700, 300], -450)
+  const after = control(settle(page), 'Card 4')?.rect[1]
+  say(before !== undefined && before !== after, 'workspace did not scroll')
+  page.press('Open raw chat')
+  say(JSON.parse(page.read('flesh_resume_point') || '{}').raw_chat, 'bar over scrolled cards did not open chat')
+  page.close()
+}
+
 { // The workspace has no live card, so the bar comes at once and leads to the chat
   const page = await openPage(wasm, 1300, 860)
   page.send('flesh_apply_snapshot', { ...base, is_running: false }); settle(page)
@@ -143,6 +163,9 @@ for (const [name, view] of Object.entries(views)) for (const waiting of [0, 2]) 
   page.send('flesh_apply_snapshot', { ...base, subagents: [helper()] }); settle(page)
   page.press('Expand subagents'); page.press(/helper/)
   say(look(settle(page), 860).bar?.text.startsWith('Main · '), "the main chat's run has no bar on a subagent's page")
+  page.press('Open raw chat')
+  const resume = JSON.parse(page.read('flesh_resume_point') || '{}')
+  say(resume.raw_chat && resume.thread_id === 'main/alpha', 'the Main bar must leave the agent page and open its chat')
   page.close()
 }
 // Coming and going, frame by frame: the bar stays one whole piece, slides behind the composer and never jumps

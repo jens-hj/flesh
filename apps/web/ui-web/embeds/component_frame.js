@@ -356,7 +356,9 @@ export function bridge(nonce, L, rulebook) {
   }
   const same = (a, b) => a?.kind === b.kind && a.target === b.target && a.name === b.name && a.value === b.value
   let held = null, keyPress = null, forwarding = false
+  let menuPress = false
   function hold(e) {
+    if (e.isTrusted) menuPress = e.button === 2 || e.pointerType === 'touch' || e.ctrlKey
     if (!e.isTrusted || e.button !== 0 || e.isPrimary === false || (held && e.type === 'mousedown')) return
     forwarding = false
     const start = action(e)
@@ -428,13 +430,22 @@ export function bridge(nonce, L, rulebook) {
     if (e.target === was.button && !was.button.disabled) activate(e, was.start)
   })
   root.addEventListener('focusout', () => { keyPress = null })
-  addEventListener('blur', () => { keyPress = held = null })
+  addEventListener('blur', () => { keyPress = held = null; menuPress = false })
   root.addEventListener('input', e => {
     const on = near(e, 'data-on')
     if (e.isTrusted && on && field(on)) event(on, on.type === 'checkbox' ? on.checked : String(on.value).slice(0, L.value))
   })
   addEventListener('keydown', e => { if (e.isTrusted && e.key === 'Escape') say({ leave: true }) })
-  addEventListener('contextmenu', e => { if (!e.isTrusted || field(e.target)) return; e.preventDefault(); say({ menu: { x: e.clientX, y: e.clientY } }) })
+  addEventListener('contextmenu', e => {
+    if (!e.isTrusted) return
+    // WebKit can deliver contextmenu here after the surface handled both
+    // down and up. Only a press that began in this frame opens its menu.
+    const here = menuPress
+    menuPress = false
+    if (field(e.target)) return
+    e.preventDefault()
+    if (here || e.button !== 2) say({ menu: { x: e.clientX, y: e.clientY } })
+  })
 
   const room = (el, dx, dy) => {
     for (; el && el !== body; el = el.parentNode) {
