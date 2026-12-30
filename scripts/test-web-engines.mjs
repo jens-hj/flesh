@@ -1858,13 +1858,19 @@ test('a card fits its measured content and keeps its size when scrolled between 
   try {
     for (const dpr of [1, 1.25, 1.5, 2]) for (const s of [...SIZES, 1.25]) {
       globalThis.devicePixelRatio = dpr
-      const { host, log } = hostRig({ table: async () => ({ mount(root, ctx) { ctx.measured(natural); return {} } }) })
+      const { host, log } = hostRig({ table: async () => ({ mount(root, ctx) {
+        ctx.measured(natural - 1)
+        ctx.measured(natural)
+        ctx.measured(natural - 1)
+        return {}
+      } }) })
       const descriptors = [desc(slot, 'table')]
       const rect = [281, 143, 301.25, 200]
       const sync = () => host.sync({ surfaces: [surface(slot, rect)] }, s, { descriptors })
       sync()
       await settle()
-      rect[3] = log.measured[0][1] / 16
+      assert.equal(log.measured.length, 2, 'accept small increases without bouncing back')
+      rect[3] = log.measured.at(-1)[1] / 16
       sync()
       const { w, h } = em.surfaceStyle(surface(slot, rect), s, dpr)
       assert.ok(h >= natural && h < natural + 1 / dpr + 0.01)

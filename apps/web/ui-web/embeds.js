@@ -132,7 +132,9 @@ export function createEmbedHost({
   }
 
   const report = (rec, height) => {
-    if (rec.dead || rec.hidden || !(height > 0) || Math.abs(height - rec.measured) < MEASURE_EPS) return
+    if (rec.dead || rec.hidden || !(height > 0)) return
+    // As in embeds_record_measured, ignore tiny decreases but always make room for growth.
+    if (height <= rec.measured && rec.measured - height < MEASURE_EPS) return
     rec.measured = height
     // Round up before converting to sixteenths so fitting a measured card cannot cut off its last row.
     const dpr = globalThis.devicePixelRatio || 1

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The outline of cards whose content is a page element (components, charts, terminals ...), compared pixel by pixel in a real
 // browser with made-up data and without a daemon:
-//   node scripts/test-embed-outline.mjs [webkit|firefox|brave|chromium] [surface.wasm] [scale of the monitor, 1 or 1.25]
+//   node scripts/test-embed-outline.mjs [webkit|firefox|brave|chromium] [surface.wasm] [scale of the monitor, 1, 1.25 or 1.5]
 // The canvas draws the outline and the page element lies on top, so no other test sees both. Each view is taken as it is,
 // without the elements, and with elements in one flat colour, which tells how much of each pixel they cover. The outline must stay
 // free of them. FLESH_SHOT=folder keeps the pictures.
@@ -57,21 +57,28 @@ async function setUp(fixture) {
   /** Waits until nothing moves any more, and says where the cards are. */
   window.settle = async () => {
     let was = '', same = 0
-    for (let i = 0; i < 80 && same < 4; i++) {
-      await new Promise(r => setTimeout(r, 40))
-      const now = embeds().map(x => { const b = x.getBoundingClientRect(); return [x.dataset.kind, b.top, b.height] }).join()
+    // Timers can run several times before a busy browser delivers even one ResizeObserver callback.
+    for (let i = 0; i < 80 && same < 6; i++) {
+      await new Promise(r => requestAnimationFrame(() => setTimeout(r, 40)))
+      const now = embeds().map(el => {
+        const b = el.getBoundingClientRect(), body = el.querySelector('.flesh-embed-body')
+        return [el.dataset.kind, b.left, b.top, b.width, b.height, body.getBoundingClientRect().height]
+      }).join()
       same = now && now === was ? same + 1 : 0
       was = now
     }
-    if (same < 4) throw Error('Card positions did not settle')
+    if (same < 6) throw Error('Card positions did not settle')
     for (const selector of ['.fcu-frame', '.fh-frame', '.ft tbody tr', '.fch-svg', '.fc-row', '.fd-file-head', '.fx-view']) {
       if (!document.querySelector(selector)) throw Error('Missing content in ' + selector)
     }
     if (!document.querySelector('.fi-img')?.naturalWidth) throw Error('Missing image')
     return was
   }
-  /** Cards that got a scroll bar for a pixel or two, though they are as high as their content. */
-  window.barred = () => embeds().filter(x => [x, ...x.querySelectorAll('*')].some(y => { const over = y.scrollHeight - y.clientHeight; return over > 0 && over < 6 && /auto|scroll/.test(getComputedStyle(y).overflowY) && getComputedStyle(y).scrollbarWidth !== 'none' })).map(x => x.dataset.kind)
+  // Every measured body here fits below the height limit, so its slot should never scroll.
+  window.barred = () => embeds().filter(el => {
+    const box = el.querySelector('.flesh-embed-scroll')
+    return !el.classList.contains('is-fill') && box.scrollHeight > box.clientHeight
+  }).map(el => el.dataset.kind)
   /** `gone` hides the page elements, `flat` paints them in one colour, '' is how they look. */
   window.look = how => {
     still.textContent = { gone: '.flesh-embed, .flesh-embed * { visibility: hidden !important }', flat: '.flesh-embed { background: #f0f !important } .flesh-embed * { visibility: hidden !important }' }[how] ?? ''
@@ -158,7 +165,8 @@ try {
         if (process.env.FLESH_SHOT) writeFileSync(join(process.env.FLESH_SHOT, `${name}-${how || 'real'}.png`), Buffer.from(png, 'base64'))
       }
       await js("look('')")
-      if (await js('settle()') !== before) bad.push(`${name}: the layout moved between pictures`)
+      const after = await js('settle()')
+      if (after !== before) bad.push(`${name}: the layout moved between pictures (${before} to ${after})`)
       const got = await js(`compare(${pictures.join(',')}, ${pct})`)
       if (new Set(got.map(([kind, part]) => kind + part)).size !== 8 * cards.length) bad.push(`${name}: missing corners or edges`)
       for (const [kind, part, share, count, spilt] of got) {
