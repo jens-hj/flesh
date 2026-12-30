@@ -77,7 +77,10 @@ async function api(path, body) {
 const queue = async () => (await api('/api/workspace')).builds
 const empty = () => until('empty queue', async () => !(await queue()).length)
 async function start() {
-  const env = { HOME: home, PATH: file('bin') + ':' + process.env.PATH, XDG_RUNTIME_DIR: home }
+  // Under flesh heavy the caller already has an agent-bin on PATH. Two
+  // flock shims would pass unrelated locks back and forth forever.
+  const path = process.env.PATH.split(':').filter(p => !p.endsWith('/.cache/flesh/agent-bin'))
+  const env = { HOME: home, PATH: [file('bin'), ...path].join(':'), XDG_RUNTIME_DIR: home }
   proc = spawn(daemon, ['--port', String(port), '--endpoint', url, '--web-root', web, file('alpha'), file('beta')], { cwd: home, detached: true, env, stdio: 'ignore' })
   await until('private daemon', () => fetch(url + '/api/health').then(r => r.ok, () => false))
   // The outer test runner may itself hold the machine lock.
