@@ -21,6 +21,29 @@ const REQUEST_TIMEOUT_MS = 20_000
 const REFRESH_ATTEMPTS = 6
 const BUFFER_MAX = 4096
 
+// The page can change destination while an action waits in the outbox or
+// while its reply is being read. The epoch covers machine, project, chat and agent.
+export function queueRequest(rpc, epoch, release, notify) {
+  const action = rpc.endpoint.match(/^\/api\/agents?\/queue\/(merge|cancel|force-send|remove|promote|reorder)(?:\?|$)/)?.[1]
+  if (!action) return null
+  const current = () => rpc.queue_epoch === epoch()
+  const merge = action === 'merge' && JSON.parse(rpc.body_json)
+  return {
+    current,
+    finish(ok, text) {
+      if (!current()) return 'stale'
+      const result = !ok ? 'failed' : merge ? mergeOutcome(merge, text) : 'done'
+      if (merge && result !== 'merged') {
+        const released = release({ ...merge, queue_epoch: rpc.queue_epoch, refused: result === 'refused' })
+        if (!released) return 'stale'
+      }
+      if (result === 'refused') notify('These messages cannot be merged.')
+      if (!ok && text) notify(`Action failed (${rpc.endpoint})`, text)
+      return result
+    },
+  }
+}
+
 // Old peers can return 200 without merging. Only the requesting window's
 // reply can prove a refusal. A successful merge may reuse one original ID.
 export function mergeOutcome({ ids, target }, text) {
