@@ -71,7 +71,7 @@ newer one, nor other code under the same version. The machine that sent it shows
 
     page  ->  frame   one message on load, checked by source and a random number, hands over a MessagePort
     page  ->  frame   {start: {runtime, script, style}} | {theme, data: {inputs, live, theme}} | {fonts} | {labelled: true}
-    frame ->  page    {press: true} | {alive} | {drawn} | {fields: true} | {error: true} | {stopped} | {leave} | {wheel} | {pan} | {menu}
+    frame ->  page    {press: true} | {alive} | {drawn} | {fields: boolean} | {error: true} | {stopped} | {leave} | {wheel} | {pan} | {menu}
     frame ->  worker  {data} | {event: {name, value}} | {ping}
     worker -> frame   {tree} | {error} | {pong}
 
@@ -81,8 +81,9 @@ The frame counts what is in the tree, and only then builds it. It cannot fetch, 
 fonts it uses itself. `leave`, `wheel`, `pan` and `menu` give keys, scrolling and the right-click menu back to the page; the
 page keeps the places they report inside the frame's own area.
 
-The first drawing that requests an input, textarea, select or editable region waits for the page to acknowledge
-`fields` with `labelled`. This check precedes filtering, so even a request for a blocked control can trigger the cue.
+The first drawing with a typing field waits for the page to acknowledge `fields` with `labelled`.
+Checkboxes, radio buttons and sliders need no cue. Blocked controls such as file and colour pickers are omitted
+so they cannot fall back to text boxes. An unknown input type gets the cue.
 A worker error may contain typed text. The frame displays its message as text and sends only `{error: true}` to the page.
 
 When a component changes, the daemon sends the event `components` and every open page asks for the library again, also while
@@ -225,8 +226,8 @@ second argument picks tests by name. `FLESH_MEASURE=all` prints the numbers of t
 
 - A component decides what a click on it means, so it can draw a misleading label on its button.
 - A component can imitate a password prompt, read what you type and display it again. Never enter secrets.
-  Browsers or password managers may ignore autocomplete settings. Once a component requests a field, the cue
-  stays for the life of that frame. For other cards, check the right-click menu or the list in settings.
+  Browsers or password managers may ignore autocomplete settings. The page removes the cue only after the frame
+  has removed its last typing field. For other cards, check the right-click menu or the list in settings.
 - In WebKitGTK the policy alone does not close Cache storage in a worker. FLESH's code takes it away before the component
   starts; there is no second lock. The frame has an origin of its own that no other page shares, so what would be kept there reaches nobody.
 - **A worker that fills the memory quickly ends the page the first time** (measured: 3 GB within a few seconds, in Firefox and

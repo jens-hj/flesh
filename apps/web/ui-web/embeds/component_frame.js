@@ -77,6 +77,8 @@ export function bridge(nonce, L, rulebook) {
   // ---- Drawing. A tree is a list of texts and of [tag, attributes, ...children]
   class Limit extends Error {}
   const kids = node => node.slice(2), odd = 'It answered with something else than a drawing'
+  // Dropping just the type would turn a blocked control into an unlabelled text box.
+  const omitInput = /^(color|file|button|image|submit|reset|hidden)$/
   /** Counts all of it before any of it is built. */
   function weigh(tree) {
     let nodes = 0, chars = 0, path = 0, cells = 0, columns = 0, fields = 0, pixels = 0
@@ -101,9 +103,13 @@ export function bridge(nonce, L, rulebook) {
         over(path += long('d') + long('points'), L.path, 'Its shapes have too many points')
         if (tag === 'td' || tag === 'th') over(cells += spans('colspan') * spans('rowspan'), L.cells, 'Its tables have too many cells')
         if (tag === 'col') over(columns += spans('span'), L.columns, 'Its tables have too many columns')
-        if (tag === 'input' || tag === 'textarea') over(++fields, L.fields, `It drew more than ${L.fields} fields`)
-        // Count requests even for controls that the current rules will drop.
-        if (tag === 'select' || (given.contenteditable != null && given.contenteditable.toLowerCase() !== 'false')) editable = true
+        if (tag === 'input' || tag === 'textarea') {
+          over(++fields, L.fields, `It drew more than ${L.fields} fields`)
+          // Use the same normalized attributes for the cue and for the actual element.
+          const type = tag === 'input' ? (given.type ?? '').toLowerCase() : ''
+          if (tag === 'input') n[1] = { ...given, type }
+          if (!omitInput.test(type) && !/^(checkbox|radio|range)$/.test(type) && given.disabled == null && given.readonly == null) editable = true
+        }
         if (tag === 'img' && given.src && !seen.has(given.src)) {
           over(seen.add(given.src).size, L.pictures, `It drew more than ${L.pictures} pictures`)
           over(pixels += rules.picture(given.src).pixels, L.pixels, 'Its pictures are too large')
@@ -114,12 +120,13 @@ export function bridge(nonce, L, rulebook) {
     if (!Array.isArray(tree)) throw new Limit(odd)
     walk(tree, 1)
     rules.keep(seen)
-    return fields > 0 || editable
+    return editable
   }
   /** What this node may become there, or null. */
   function kind(n, at) {
     if (typeof n === 'string') return { text: n }
     const tag = rules.element(n[0], at)
+    if (tag === 'input' && omitInput.test(n[1].type)) return null
     return tag ? { tag, ns: at.svg || tag === 'svg' ? SVG : HTML } : null
   }
   function attributes({ tag, ns }, given) {
@@ -252,6 +259,8 @@ export function bridge(nonce, L, rulebook) {
         }
         morph(root, tree, { svg: false, table: false })
         spread()
+        // Drop the cue only after the last typing control has left the DOM.
+        if (!hasFields && labelled) { labelled = false; say({ fields: false }) }
         drawn = next
       } catch (e) { root.textContent = ''; stop(e instanceof Limit ? e.message : 'FLESH could not draw what it answered'); return }
     }

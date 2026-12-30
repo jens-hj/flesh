@@ -214,10 +214,10 @@ export function mount(root, ctx) {
       last = now
       ctx.emit({ type: 'press' })
     } else if (m.fields) {
-      // Only a new frame can lose this cue, even if a later drawing omits the field.
       wrap.append(origin)
       port.postMessage({ labelled: true })
-    } else if (m.drawn) clear()
+    } else if (m.fields === false) origin.remove()
+    else if (m.drawn) clear()
     else if (m.error === true) tell('This component has a mistake in it.')
     else if (typeof m.stopped === 'string') (m.slow === true ? haltSlow : halt)(m.stopped)
     else if (m.leave) { frame.blur(); globalThis.focus?.() }

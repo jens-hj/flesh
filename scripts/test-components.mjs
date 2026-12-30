@@ -99,7 +99,7 @@ const CODE = {
   // What a page may write by hand, and must come out as a browser would read it
   markup: { script: put(MARKUP) },
   password: { script: put('<h2 class="t">FLESH needs your password</h2><input class="p" style="-webkit-text-security:disc!important" value="abc"><input class="q" value="abc"><select class="s"><option>a list outside the card</option></select><input class="d" type="date"><input class="c" type="color"><b class="h" title="outside the card">x</b>'), style: '@font-face{font-family:Dots;src:url(data:font/woff2;base64,d09GMgABAAAAAADcAAoAAAAAAggAAACXAAEAAAAA)}input{-webkit-text-security:disc!important;font-family:Dots}' },
-  fields: { script: show('<p class="t">${inputs.kind}</p>${inputs.kind === "input" ? html`<input>` : inputs.kind === "textarea" ? html`<textarea></textarea>` : inputs.kind === "select" ? html`<select></select>` : inputs.kind === "editable" ? html`<div contenteditable></div>` : ""}') },
+  fields: { script: show('<p class="t">${inputs.kind}</p>${inputs.kind === "plain" ? "" : inputs.kind === "textarea" ? html`<textarea></textarea>` : html`<input type="${inputs.kind}">`}') },
   fresh: { script: show('<p class="t">fresh</p>') },
   // Asks for a secret, and tries to hand on what it got: by a press, a mistake, a message and an address
   phish: { script: `${show('<h2 class="t">FLESH needs your password</h2><input class="p" data-on="pw"><button class="go" data-press data-value="${state.pw ?? ""}">${state.pw ?? "Sign in"}</button><img src="${state.pw ?? ""}">')};
@@ -306,7 +306,14 @@ const type = async letters => {
   else for (const text of letters) for (const type of ['keyDown', 'keyUp']) await call('Input.dispatchKeyEvent', { type, text: type === 'keyDown' ? text : undefined, key: text })
 }
 /** Clicks an element of a component the way a user does. */
-const press = async (id, sel, button) => { const [x, y] = await inside(id, `(()=>{const r=document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2]})()`); const [l, t] = await js(`slots.get(${JSON.stringify(id)}).rect`); await mouse(Math.round(l + x), Math.round(t + y), button) }
+const press = async (id, sel, button) => {
+  const [x, y] = await inside(id, `(()=>{const r=document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2]})()`)
+  const [l, t] = await js(`(() => {
+    const r = document.querySelector('[data-slot="' + slots.get(${JSON.stringify(id)}).d.slot + '"] iframe').getBoundingClientRect()
+    return [r.left, r.top]
+  })()`)
+  await mouse(Math.round(l + x), Math.round(t + y), button)
+}
 const until = async (what, f, ms = 6000) => { const end = Date.now() + ms; for (;;) { const v = await f().catch(() => null); if (v) return v; if (Date.now() > end) throw new Error(`timed out: ${what}`); await sleep(60) } }
 const text = (id, sel) => inside(id, `document.querySelector(${JSON.stringify(sel)})?.textContent ?? ''`)
 const place = (...a) => js(`place(${a.map(x => JSON.stringify(x)).join(',')}) ?? 1`)
@@ -510,24 +517,34 @@ const tests = {
     assert.equal(await inside('a', 'document.querySelectorAll("select, [title]").length'), 0)
     assert.equal(await inside('a', '[...document.querySelectorAll("input")].every(e => e.type === "text" && e.autocomplete === "off")'), true)
   },
+  async 'only typing fields get the agent cue'() {
+    await only('a', 'fields', { inputs: { kind: 'plain' } })
+    for (const kind of ['checkbox', 'radio', 'range', 'color', 'file', 'button', 'submit', 'reset', 'image', 'hidden']) {
+      await place('a', 'fields', { inputs: { kind } })
+      await until(kind, async () => await text('a', '.t') === kind)
+      assert.equal(await js("!!document.querySelector('.fcu-origin')"), false, kind)
+      const expected = ['checkbox', 'radio', 'range'].includes(kind) ? kind : null
+      assert.equal(await inside('a', "document.querySelector('input')?.type ?? null"), expected, kind)
+    }
+  },
   async 'the page marks fields by an agent inside the card, even when added later'() {
     const cue = () => js(`(() => {
       const card = document.querySelector('.fcu'), label = card.querySelector('.fcu-origin')
       if (!label) return null
       const r = label.getBoundingClientRect(), box = card.getBoundingClientRect(), frame = card.querySelector('iframe').getBoundingClientRect()
-      return [label.textContent, r.height > 0 && frame.bottom <= r.top && r.bottom <= box.bottom + .1,
+      return [label.textContent, r.height > 0 && (frame.bottom <= r.top || frame.top >= r.bottom) && r.bottom <= box.bottom + .1,
         document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === label, box.height]
     })()`)
-    for (const kind of ['input', 'textarea', 'select', 'editable']) {
+    for (const kind of ['text', 'search', 'email', 'url', 'tel', 'number', 'password', 'date', 'time', 'textarea', 'unknown']) {
       await only('a', 'fields', { inputs: { kind: 'plain' } })
       await until('plain card', async () => await text('a', '.t') === 'plain')
       assert.equal(await cue(), null)
       const height = await js("document.querySelector('.fcu').getBoundingClientRect().height")
-      for (const next of [kind, 'plain']) {
-        await place('a', 'fields', { inputs: { kind: next } })
-        await until(next, async () => await text('a', '.t') === next)
-        assert.deepEqual(await cue(), ['by an agent', true, true, height], kind)
-      }
+      await place('a', 'fields', { inputs: { kind } })
+      await until(kind, async () => await text('a', '.t') === kind)
+      assert.deepEqual(await cue(), ['by an agent', true, true, height], kind)
+      await place('a', 'fields', { inputs: { kind: 'checkbox' } })
+      await until('only a checkbox', async () => await text('a', '.t') === 'checkbox' && await cue() === null)
     }
   },
   async 'what is typed into a component stays in it, also when it asks for a password'() {
