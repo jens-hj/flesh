@@ -384,7 +384,7 @@ const tests = {
     }
     const actions = () => js('log.events.map(e => e.agent ?? e.type)')
     const results = {}
-    for (const name of ['check', 'external', 'nested', 'stopped', 'delayed', 'swap']) {
+    for (const name of ['check', 'external', 'nested', 'stopped', 'delayed', 'control', 'swap']) {
       await start()
       if (name === 'swap') {
         await button('down', 60, 30)
@@ -393,10 +393,17 @@ const tests = {
         await button('up', 60, 30)
       } else {
         if (name === 'stopped') await inside('a', 'document.querySelector(".check").addEventListener("click", e => e.stopPropagation())')
-        if (name === 'delayed') await inside('a', 'document.querySelector(".check").addEventListener("click", e => { e.preventDefault(); setTimeout(() => e.target.closest("label").click(), 20) })')
-        await press('a', ['stopped', 'delayed'].includes(name) ? '.check' : '.' + name)
+        // Firefox may omit the forwarded click after a cancelled label click.
+        // Exercise both a delayed retry on the label and a click on its control.
+        if (name === 'delayed' || name === 'control') await inside('a', `document.querySelector(".check").addEventListener("click", e => {
+          e.preventDefault()
+          const label = e.target.closest("label"), target = ${name === 'control' ? 'label.control' : 'label'}
+          setTimeout(() => { target.click(); window.retried = true }, 20)
+        })`)
+        await press('a', ['stopped', 'delayed', 'control'].includes(name) ? '.check' : '.' + name)
       }
-      if (['check', 'stopped', 'delayed'].includes(name)) assert.equal(await inside('a', 'document.querySelector("input").checked'), true)
+      if (name === 'delayed' || name === 'control') assert.equal(await inside('a', 'window.retried'), true, name)
+      if (['check', 'stopped', 'control'].includes(name)) assert.equal(await inside('a', 'document.querySelector("input").checked'), true, name)
       const seen = await actions()
       if (await text('a', '#local') === 'clicked') seen.push('data-on')
       if (seen.length) results[name] = seen
