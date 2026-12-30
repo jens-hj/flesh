@@ -18,6 +18,26 @@ try {
   assert.equal((await ids()).length, 2)
   const a = await rig.device(m), b = await rig.device(m)
   assert(await until(() => a.find('Select queued message')))
+  // A lost response must release the rows through the page's own request timeout.
+  await a.js(`(() => {
+    const fetch = window.fetch, later = window.setTimeout
+    window.setTimeout = (fn, ms, ...args) => later(fn, ms === 60000 ? 500 : ms, ...args)
+    window.fetch = (url, opts) => {
+      if (!String(url).includes('/queue/merge')) return fetch(url, opts)
+      window.fetch = fetch
+      window.setTimeout = later
+      return new Promise((_, reject) => opts.signal.addEventListener('abort', () => {
+        window.timedOut = true
+        reject(opts.signal.reason)
+      }))
+    }
+  })()`)
+  await a.press('Select all queued messages')
+  await a.press('Merge .2.')
+  assert(await until(() => a.js('window.timedOut'), 3000))
+  assert(await until(() => a.find('Remove queued message')))
+  await a.press('Select all queued messages')
+  await a.press('Clear$')
   await a.press('Select queued message')
   await b.press('Select queued message')
   await b.press('Cancel .1.')
@@ -30,5 +50,21 @@ try {
   await sleep(600)
   await a.press('Cancel .1.')
   assert(await until(async () => !(await ids()).length), 'pin redirected cancel')
+  // A real 409 on a paused mixed-project queue gives both rows back.
+  const add = prompt => m.api('/api/agent/prompt', { prompt, mode: 'queue', agent: 'claude' })
+  await add('alpha row')
+  await m.api('/api/projects/open', { path: 'beta' })
+  await add('beta row')
+  const paused = await m.api('/api/agent/cancel', {})
+  assert(paused.queue_paused)
+  await a.open()
+  await a.press('Select all queued messages')
+  await a.press('Merge .2.')
+  assert(await until(() => a.find('Remove queued message')))
+  assert.deepEqual((await m.api('/api/workspace')).queue, paused.queue)
+  await a.press('Select all queued messages')
+  await a.press('Cancel .2.')
+  assert(await until(async () => !(await ids()).length), 'refused rows still locked')
+  console.log('ok: timeout and mixed-project refusal release both rows')
   console.log('ok: two windows and pinning another thread')
 } finally { await rig.stop() }

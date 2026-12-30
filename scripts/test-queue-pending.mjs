@@ -2,6 +2,7 @@
 // Delay the answer to a second merge. The page's next local number would be 2, a real row.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { A11Y_FLAG } from '../apps/web/ui-web/abi.js'
 import { openPage } from './page.mjs'
 const p = await openPage(readFileSync(process.argv[2] ?? 'apps/web/surface.wasm'), 1440, 900)
 const fixture = JSON.parse(readFileSync(new URL('fixtures/corners.json', import.meta.url)))
@@ -11,6 +12,7 @@ function tap({rect:[x,y,w,h]}) { p.tap(x+w/2, y+h/2) }
 function merge(index) {
   tap(buttons('Select queued message')[index])
   tap(buttons('Select queued message')[index])
+  assert(!(buttons('Merge (2)')[0].flags & A11Y_FLAG.disabled))
   p.press('Merge (2)')
   const req = JSON.parse(p.read('flesh_pop_outbound'))
   assert.match(req.endpoint, /queue\/merge/)
@@ -23,7 +25,15 @@ const remove = 'Remove queued message'
 if (buttons(remove)[2]) tap(buttons(remove)[2])
 assert.equal(p.read('flesh_pop_outbound'), '', 'unexpected request while merge is pending')
 assert(p.draw().runs.some(r => r.text.includes('Merging')))
+// The other two rows remain selectable, but a second merge cannot start yet.
+tap(buttons('Select queued message')[0])
+tap(buttons('Select queued message')[0])
+assert(buttons('Merge (2)')[0].flags & A11Y_FLAG.disabled, 'second merge must be disabled')
+p.press('Merge (2)')
+assert.equal(p.read('flesh_pop_outbound'), '')
 p.send('flesh_merge_failed', '')
+assert(!(buttons('Merge (2)')[0].flags & A11Y_FLAG.disabled))
+p.press('Clear')
 assert.equal(buttons(remove).length, 4)
 merge(2)
 load([2,7,8])
