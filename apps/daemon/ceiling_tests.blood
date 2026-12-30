@@ -80,3 +80,26 @@ test "MCP schedule keeps the originating chat and ceiling through SQLite restore
         }
     }
 }
+
+test "linked machine thread metadata keeps the owner list without granting message access" {
+    provide { std.sys.Host, flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("chat-list")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        provide { sql.sqlite.Open(flesh.store.database_path(dir.path())?,readers:0,trusted:true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op:"sync" },epoch,1,state)?
+            let chat = db_apply(DbCommand { route:ROUTE_THREAD_CREATE,args:flesh.a2ui.parse_json_val(r#"{"project_id":"demo","title":"Lilies"}"#)? },epoch,2,state)?
+            let owner = db_apply(DbCommand { route:ROUTE_THREADS },epoch,3,state)?.json
+            assert owner.contains("main/demo") && owner.contains(chat.thread)
+            for access in ["Read-only","Supervised","Auto-accept edits","Auto"] {
+                let ceiling = flesh.mesh.mesh_access_to_permission_mode(access)
+                let peer = DbCommand { route:ROUTE_THREADS,op:"redacted",ceiling:ceiling.clone() }
+                assert db_apply(peer,epoch,3,state)?.json==owner
+                assert db_apply(DbCommand { route:ROUTE_THREADS,scope_id:"demo",ceiling:ceiling.clone() },epoch,3,state)?.json!=owner
+                assert db_apply(DbCommand { route:ROUTE_MESSAGES,ceiling:ceiling.clone(),args:flesh.a2ui.json_obj_set(.Obj([]),"thread_id",.Str(chat.thread.clone())) },epoch,3,state)?.status==403
+            }
+        }
+    }
+}
