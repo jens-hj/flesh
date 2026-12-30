@@ -323,6 +323,8 @@ fn acp_push_model(mut models: Vec<ModelOption>, id: str, name: str) {
 
 /// Reads models and modes from a session reply: `configOptions`, or the older `models` / `modes`.
 fn acp_read_session_config(mut t: AcpTurn, res: flesh.a2ui.JsonVal) {
+    // A selector list replaces the old one, including when a model offers no effort control.
+    if acp_sub(res,"configOptions") is .Arr(_) { t.meta.options = [] }
     for opt in acp_items(res, "configOptions") {
         let id = jv_obj_str(opt, "id")
         let category = jv_obj_str(opt, "category")
@@ -397,6 +399,9 @@ fn acp_set_config(mut t: AcpTurn, step: AcpStep, config_id: str, value: str) {
 }
 
 fn acp_choose_model(mut t: AcpTurn) {
+    // Older preferences used the display generation in Helium's id. Prefer exact ids.
+    if t.parser.driver==.AgyCli && t.model=="gemini-4-helium" && !(t.meta.models.any { m => m.id==t.model })
+        && (t.meta.models.any { m => m.id=="gemini-helium" }) { t.model = "gemini-helium" }
     if t.model.is_empty() || t.model == t.meta.current_model {
         acp_choose_mode(mut t)
         return
@@ -438,6 +443,8 @@ fn acp_send_prompt(mut t: AcpTurn) {
         let value = model_option(t.requested,t.meta.options[i].key)
         if value.is_empty() || value==t.meta.options[i].current_value { continue }
         if (t.meta.options[i].choices.filter { c => c.value==value }).is_empty() { continue }
+        // A server can echo an unchanged selector. Never request it twice in a turn.
+        t.requested = t.requested.filter { item => item.key!=t.meta.options[i].key }
         t.meta.options[i].current_value = value.clone()
         acp_set_config(mut t,.SetOption,t.meta.options[i].key,value)
         return
@@ -490,13 +497,17 @@ fn acp_on_result(mut t: AcpTurn, res: flesh.a2ui.JsonVal) {
         AcpStep.Resume | AcpStep.Load | AcpStep.NewSession => acp_on_session(mut t, res)
         AcpStep.SetModel | AcpStep.SetModelLegacy => {
             t.meta.current_model = t.model.clone()
+            acp_read_session_config(mut t,res)
             acp_choose_mode(mut t)
         }
         AcpStep.SetMode => {
             t.meta.current_mode = session_mode(t)
             acp_send_prompt(mut t)
         }
-        AcpStep.SetOption => acp_send_prompt(mut t)
+        AcpStep.SetOption => {
+            acp_read_session_config(mut t,res)
+            acp_send_prompt(mut t)
+        }
         AcpStep.Prompt => acp_on_prompt_done(mut t, res)
         AcpStep.Done | AcpStep.Failed => {}
     }
@@ -570,7 +581,13 @@ fn acp_on_error(mut t: AcpTurn, err: flesh.a2ui.JsonVal) {
                 acp_fail(mut t, "The agent rejected model '${t.model}': $msg")
             }
         }
-        AcpStep.SetOption => acp_fail(mut t,"Agent rejected the model option: $msg")
+        AcpStep.SetOption => {
+            // agy may withdraw a thinking level between selection and acknowledgement.
+            if t.parser.driver==.AgyCli && code == -32602 {
+                t.meta.options = []
+                acp_send_prompt(mut t)
+            } else { acp_fail(mut t,"Agent rejected the model option: $msg") }
+        }
         AcpStep.SetMode => {
             // Never run in a looser mode than the user picked
             if t.parser.driver!=.AgyCli && (t.permission_mode == "auto" || t.permission_mode == "full-access") {
