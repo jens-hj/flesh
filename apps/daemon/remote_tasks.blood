@@ -125,11 +125,14 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
                 .Err(reason) => return db_error(400,reason) }
         }
         let result = std.sync.Shared.with_mutex(state,{ mut o =>
-            if !(o.projects.any { prof => prof.id==project && prof.path==p.path }) { return "" }
+            if !(o.projects.any { prof => prof.id==project && prof.path==p.path }) { return Result.Err("Project changed during setup") }
             let spawn = flesh.agents.SpawnAgentReq { attachments: files.clone(),task: w.task.clone(),project: project.clone(),name: w.name.clone(),
                 harness: if proxy { "" } else { w.harness.clone() },model: w.model.clone(),effort: w.effort.clone(),
                 permission_mode: w.permission_mode.clone(),parent_id: if proxy { c.run.clone() } else { "" } }
-            let .Ok(node) = flesh.agents.orchestrator_spawn_for_provider(mut o,spawn,"",c.thread) else { return "" }
+            let node = match flesh.agents.orchestrator_spawn_for_provider(mut o,spawn,"",c.thread) {
+                .Ok(a) => a
+                .Err(reason) => return Result.Err(reason)
+            }
             if proxy {
                 let i = o.subagents.len()-1
                 o.subagents[i].environment_id = peer.clone()
@@ -147,13 +150,13 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
                 }
             }
             flesh.agents.save_agents_disk(o.home_dir,o.subagents)
-            node.id.clone()
+            Result.Ok(node.id.clone())
         })
-        if result.is_empty() { return db_error(409,"agent unavailable") }
-        let _ = sql"INSERT INTO remote_tasks(id,peer,direction,agent,project,state,updated) VALUES($id,$peer,$dir,$result,$project,'queued',$now)".exec()?
+        let agent_id = match move result { .Ok(agent) => agent, .Err(reason) => return db_error(409,reason) }
+        let _ = sql"INSERT INTO remote_tasks(id,peer,direction,agent,project,state,updated) VALUES($id,$peer,$dir,$agent_id,$project,'queued',$now)".exec()?
         if proxy { enqueue(id,SUBMIT_PATH,std.json.encode(w),now)? }
         let _ = sync_state(DbCommand { op: "sync" },state,now)?
-        return DbReply { json: "{\"task_id\":${std.json.encode(id)},\"agent_id\":${std.json.encode(result)}}" }
+        return DbReply { json: "{\"task_id\":${std.json.encode(id)},\"agent_id\":${std.json.encode(agent_id)}}" }
     }
     if rows.is_empty() { return db_error(404,"unknown task") }
     let row = rows[0]

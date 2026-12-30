@@ -1,0 +1,25 @@
+namespace flesh.daemon
+
+@timeout(ms: 30000)
+test "fair order remote spawn reports the limit on both machines" {
+    provide { std.sys.Host, flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("agent-cap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        provide { sql.sqlite.Open(flesh.store.database_path(dir.path())?,readers:0,trusted:true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op:"sync" },epoch,1,state)?
+            std.sync.Shared.with_mutex(state,{ mut o =>
+                for i in 0..flesh.agents.MAX_ACTIVE_SUBAGENTS {
+                    assert flesh.agents.orchestrator_spawn_agent(mut o,flesh.agents.SpawnAgentReq { task:"work $i" }).is_ok()
+                }
+            })
+            let task = std.json.encode(TaskWire { task_id:TASK,task:"work",project_id:"demo",remote_project_id:"demo" })
+            for op in ["remote_new","remote_submit"] {
+                let r = db_apply(DbCommand { op:op.clone(),scope_id:"peer",payload:task.clone() },epoch,2,state)?
+                assert r.status==409 && r.json.contains("active subagent limit reached (16)")
+            }
+        }
+    }
+}
