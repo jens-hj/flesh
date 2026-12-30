@@ -261,10 +261,10 @@ pub enum Msg {
     SecretPromptToggleReveal
     SecretPromptSubmit(str)
     SecretPromptDecline(str)
-    QuestionToggleOption { prompt_id: str, question_id: str, label: str, multi: bool }
-    QuestionOtherInput(ui.FieldChange)
-    QuestionSubmit(str)
-    QuestionDecline(str)
+    QuestionToggleOption { id: str, index: u64, label: str, multi: bool }
+    QuestionOtherInput { id: str, index: u64, multi: bool, change: ui.FieldChange }
+    QuestionShow(ui.Id)
+    QuestionSubmit { id: str, decline: bool }
     ApprovalRespond { prompt_id: str, decision: str }
     RevokeApprovalRule(str)
     CancelSchedule(str)
@@ -614,8 +614,8 @@ pub struct FleshState {
     // Human-in-the-loop prompt state (secret vault input + blocking/async questionnaire selections)
     pub secret_input_field: ui.TextField = ui.TextField {}
     pub secret_reveal: bool = false
-    pub prompt_q_selections: Vec<str> = []
-    pub prompt_q_other_field: ui.TextField = ui.TextField {}
+    pub question_forms: Vec<QuestionForm> = []
+    pub show_question: ui.Id = ui.Id.none()
     // Smooth 60fps open/close animation progress (0.0 = closed, 1.0 = fully open)
     pub model_picker_t: f32 = 0.0
     pub ac_anim_t: f32 = 0.0
@@ -8186,6 +8186,7 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             queue_edit_check(mut s)
             s.orch.project_goals = snap.goals
             s.orch.user_prompts = snap.user_prompts
+            questions_changed(mut s)
             s.orch.approval_rules = snap.approval_rules
             s.orch.agent_changes = snap.agent_changes
             s.orch.templates = snap.templates
@@ -8665,47 +8666,14 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
             })
             s.status_banner = "Declined secret request"
         }
-        Msg.QuestionToggleOption { prompt_id, question_id, label, multi } => {
-            let key = "$prompt_id|$question_id|$label"
-            let prefix = "$prompt_id|$question_id|"
-            let next: Vec<str> = []
-            let had = false
-            for i in 0..s.prompt_q_selections.len() {
-                let cur = s.prompt_q_selections[i].clone()
-                if cur == key {
-                    had = true
-                } else if !multi && cur.starts_with(prefix) {
-                    // Single-select replaces prior choice for this question
-                } else {
-                    next.push(move cur)
-                }
+        Msg.QuestionToggleOption { id, index, label, multi } => edit_question(mut s, id, index, multi, label, .None)
+        Msg.QuestionOtherInput { id, index, multi, change } => edit_question(mut s, id, index, multi, "", .Some(move change))
+        Msg.QuestionShow(target) => { s.show_question = target }
+        Msg.QuestionSubmit { id, decline } => {
+            if question_request(mut s, id, decline) is .Some(req) {
+                let _ = flesh.agents.orchestrator_resolve_question(mut s.orch, req)
+                questions_changed(mut s)
             }
-            if !had {
-                next.push(key)
-            }
-            s.prompt_q_selections = move next
-        }
-        Msg.QuestionOtherInput(ch) => {
-            let _ = s.prompt_q_other_field.apply_change(ch)
-        }
-        Msg.QuestionSubmit(pid) => {
-            let ans = build_prompt_answers(s, pid)
-            clear_prompt_selections(mut s, pid.clone())
-            let _ = flesh.agents.orchestrator_resolve_question(mut s.orch, flesh.agents.RespondQuestionReq {
-                prompt_id: pid
-                answers: move ans
-                decline: false
-            })
-            s.status_banner = "Submitted answers to agent"
-        }
-        Msg.QuestionDecline(pid) => {
-            clear_prompt_selections(mut s, pid.clone())
-            let _ = flesh.agents.orchestrator_resolve_question(mut s.orch, flesh.agents.RespondQuestionReq {
-                prompt_id: pid
-                answers: []
-                decline: true
-            })
-            s.status_banner = "Dismissed question"
         }
         Msg.ApprovalRespond { prompt_id, decision } => {
             let _ = flesh.agents.orchestrator_resolve_approval(mut s.orch, flesh.agents.RespondApprovalReq {
@@ -9260,42 +9228,6 @@ pub fn handle_msg(mut s: FleshState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) nee
     }
 }
 
-pub fn build_prompt_answers(s: FleshState, prompt_id: str) -> Vec<flesh.agents.QuestionAnswer> {
-    let out: Vec<flesh.agents.QuestionAnswer> = []
-    let .Some(item) = flesh.agents.orchestrator_get_prompt(s.orch, prompt_id) else { return out }
-    let other_txt = s.prompt_q_other_field.value.trim()
-    for qi in 0..item.questions.len() {
-        let q = item.questions[qi].clone()
-        let prefix = "$prompt_id|${q.id}|"
-        let sels: Vec<str> = []
-        for si in 0..s.prompt_q_selections.len() {
-            let cur = s.prompt_q_selections[si]
-            if cur.starts_with(prefix) && cur.len() > prefix.len() {
-                sels.push(cur[prefix.len()..cur.len()].clone())
-            }
-        }
-        let oth = if qi == item.questions.len() - 1u64 { other_txt.clone() } else { "" }
-        out.push(flesh.agents.QuestionAnswer {
-            question_id: q.id
-            selected: move sels
-            other_text: oth
-        })
-    }
-    out
-}
-
-fn clear_prompt_selections(mut s: FleshState, prompt_id: str) {
-    let prefix = "$prompt_id|"
-    let next: Vec<str> = []
-    for i in 0..s.prompt_q_selections.len() {
-        if !s.prompt_q_selections[i].starts_with(prefix) {
-            next.push(s.prompt_q_selections[i].clone())
-        }
-    }
-    s.prompt_q_selections = move next
-    s.prompt_q_other_field = ui.TextField {}
-}
-
 pub struct CardFold {
     pub id: str
     pub closed: bool
@@ -9331,7 +9263,10 @@ fn folding_card(s: FleshState, mut v: ui.View<Msg>, th: Theme, id: str, title: s
             v.on_click(Msg.ToggleCard(id.clone()))
             v.describe(0u8, "$label, $badge, $detail")
         }
-        if !badge.is_empty() { flesh_badge(mut v, th, "kind", badge, "accent") }
+        if !badge.is_empty() {
+            let kind = v.style(ui.Style { color: .Some(th.accent_text), font: ui.Font.sized(11.0, FACE_BODY_MED) })
+            v.text_box("kind", badge, .Fixed(if badge == "ASYNC" { 37.0f32 } else { 51.0f32 }), .Hug, kind)
+        }
         if below && !closed { flesh_cut_line(mut v, "detail", detail, 20.0f32, muted) }
         else { flesh_cut_line(mut v, "title", title, 20.0f32, title_st) }
         if !detail.is_empty() && !below { v.text("detail", detail, muted) }
@@ -9372,7 +9307,7 @@ fn draw_user_prompts_tray(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobi
                 bg: .Some(th.bg_overlay)
                 border: .Some(if is_sec || is_apr || p.blocking { th.border_accent } else { th.border_strong })
                 border_w: 1.0
-                radius: 20.0
+                radius: radius_around(8.0f32, 12.0f32)
                 pad: ui.Insets.all(12.0)
             })
             let badge = if is_sec || is_apr || p.blocking { "WAITING" } else { "ASYNC" }
@@ -9434,13 +9369,14 @@ fn draw_user_prompts_tray(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobi
                     }
                 } else {
                     // Blocking Plan Mode Interview OR Non-Blocking Async Question Card
-                    v.scroll("ask_body", ui.Box { w: .Fill, h: .Hug, gap: 8.0, max_h: body_h }) { mut v =>
+                    v.scroll("ask_body", ui.Box { w: .Fill, h: .Hug, gap: 8.0, max_h: if p.agent_handle.is_empty() { body_h } else { std.f32.max(0.0f32, body_h - 24.0f32) } }) { mut v =>
                         if !p.reason.is_empty() {
                             v.text_box("ask_rsn", p.reason.clone(), .Fill, .Hug, muted_st)
                         }
                         for qi in 0..p.questions.len() {
                             let q = p.questions[qi].clone()
-                            let qid = q.id.clone()
+                            let row = question_row(s, pid, qi)
+                            let answer = question_answer(row, q)
                             v.col_ix(qi, ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
                                 if !q.header.is_empty() {
                                     v.text("qh", q.header.upper(), sec_st)
@@ -9450,8 +9386,7 @@ fn draw_user_prompts_tray(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobi
                                     v.col("qopts", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
                                         for oi in 0..q.options.len() {
                                             let opt = q.options[oi].clone()
-                                            let sel_key = "$pid|$qid|${opt.label}"
-                                            let is_sel = s.prompt_q_selections.contains(sel_key)
+                                            let is_sel = answer.selected.contains(opt.label)
                                             let ost = v.style(ui.Style {
                                                 bg: .Some(if is_sel { th.bg_selected } else { th.bg_track })
                                                 hover_bg: .Some(th.bg_elevated)
@@ -9462,40 +9397,30 @@ fn draw_user_prompts_tray(s: FleshState, mut v: ui.View<Msg>, th: Theme, is_mobi
                                             })
                                             v.row_ix(oi, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0, style: ost }) { mut v =>
                                                 v.on_click(Msg.QuestionToggleOption {
-                                                    prompt_id: pid.clone()
-                                                    question_id: qid.clone()
+                                                    id: pid.clone()
+                                                    index: qi
                                                     label: opt.label.clone()
                                                     multi: q.multi_select
                                                 })
+                                                v.describe(0u8, "${opt.label}${if is_sel { ", chosen" } else { "" }}${if opt.description.is_empty() { "" } else { ". ${opt.description}" }}")
                                                 v.col("ol", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                                                     v.text_box("olbl", opt.label.clone(), .Fill, .Hug, body_st)
                                                     if !opt.description.is_empty() {
                                                         v.text_box("odesc", opt.description.clone(), .Fill, .Hug, muted_st)
                                                     }
                                                 }
-                                                if is_sel {
-                                                    flesh_badge(mut v, th, "osel", "✓", "bone")
+                                                v.row("on", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0) }) { mut v =>
+                                                    if is_sel { flesh_inline_icon(mut v, "ic", "check", th.fg_primary) }
                                                 }
                                             }
                                         }
                                     }
                                 }
+                                draw_answer(mut v, th, pid, qi, q, row)
                             }
                         }
                     }
-                    v.row("ask_foot", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                        flesh_field(
-                            mut v,
-                            th,
-                            "ask_other",
-                            "Other / custom note (optional)...",
-                            s.prompt_q_other_field,
-                            { move ch => Msg.QuestionOtherInput(move ch) },
-                        )
-                        v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.QuestionSubmit(pid.clone()))
-                        flesh_flat_button(mut v, th, "ask_dec", "Dismiss", false, Msg.QuestionDecline(pid.clone()))
-                        flesh_button(mut v, th, "ask_sub", "Submit", "primary", Msg.QuestionSubmit(pid.clone()))
-                    }
+                    draw_question_foot(s, mut v, th, p)
                 }
                 }
             }
