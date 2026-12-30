@@ -1,7 +1,7 @@
 import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE, QUAD, QUAD_KIND, QUAD_OVERLAY, QUAD_CLIP_INDEX, QUAD_FROST, CLIP } from './abi.js'
 import { bindEditor } from './editor.js'
 import { openWindow } from './window.js'
-import { load, renderer, setFontStacks, forgetTextWidths, textAdvances } from './render.js'
+import { load, renderer, decodeHalf, setFontStacks, forgetTextWidths, textAdvances } from './render.js'
 import { createMarkdownPromptOverlay, isPromptControl, isPromptLabel } from './md_editor.js'
 import { createTextSelectionOverlay } from './selection.js'
 import { createBloodFluid } from './blood_fluid.js'
@@ -1070,15 +1070,25 @@ export async function start(opts = {}) {
   const chatStyle = {}
   let lastPath = ''
   function syncShield(frame) {
-    const bar = frame.controls.find(c => c.overlay && c.value === 'Open raw chat')
+    const bar = frame.controls.find(c => c.overlay && (c.value === 'Open raw chat' || c.value === 'Show agent activity'))
     chat.hidden = !bar
     if (bar) applySurfaceStyle(chat, chatStyle, surfaceStyle(bar, uiScale, devicePixelRatio))
-    const path = surface.querySelector('.flesh-embed') ? overlayHitRects.map(([l, t, r, b]) =>
-      `M${l * uiScale} ${t * uiScale}H${r * uiScale}V${b * uiScale}H${l * uiScale}Z`).join('') : ''
+    const path = radialOverlay?.isOpen() ? 'inset(0)' :
+      surface.querySelector('.flesh-embed') && overlayHitRects.length ? `path("${overlayHitRects.map(hitPath).join('')}")` : ''
     if (path === lastPath) return
     lastPath = path
     shield.style.pointerEvents = path ? 'auto' : 'none'
-    shield.style.clipPath = path ? `path("${path}")` : 'none'
+    shield.style.clipPath = path || 'none'
+  }
+
+  // Keep the frame reachable through the gaps and outside rounded corners.
+  function hitPath([x, y, right, bottom, radii]) {
+    const l = x * uiScale, t = y * uiScale, r = right * uiScale, b = bottom * uiScale
+    if (!radii) return `M${l} ${t}H${r}V${b}H${l}Z`
+    const [tl, tr, br, bl] = radii.map(v => Math.min(v * uiScale, (r - l) / 2, (b - t) / 2))
+    const arc = (v, x, y) => `A${v} ${v} 0 0 1 ${x} ${y}`
+    return `M${l + tl} ${t}H${r - tr}${arc(tr, r, t + tr)}V${b - br}${arc(br, r - br, b)}` +
+      `H${l + bl}${arc(bl, l, b - bl)}V${t + tl}${arc(tl, l + tl, t)}Z`
   }
 
   function collectOverlayHitRects(frame) {
@@ -1133,7 +1143,9 @@ export async function start(opts = {}) {
           h = y2 - y
           if (!(w > 0 && h > 0)) continue
         }
-        rects.push([x, y, x + w, y + h])
+        const radii = dv.getUint32(p + QUAD.radii, true) || dv.getUint32(p + QUAD.radii + 4, true)
+          ? [0, 2, 4, 6].map(k => decodeHalf(dv.getUint16(p + QUAD.radii + k, true))) : null
+        rects.push([x, y, x + w, y + h, radii])
       }
     }
     // 2. Interactive overlay controls (leave gaps between painted panels in transparent groups open)
@@ -1380,12 +1392,12 @@ export async function start(opts = {}) {
       paint(frame)
       sync(frame, type === ev.down)
       syncEmbedsAndFleet(frame)
-      syncShield(frame)
       mdPrompt?.sync(frame, uiScale)
       syncCursor()
       syncBloodConfig()
       drainBloodSwells()
       radialOverlay?.sync()
+      syncShield(frame)
       tooltip?.sync(uiScale, width, height)
     } catch (err) {
       failRuntime(err, serial === 0)
