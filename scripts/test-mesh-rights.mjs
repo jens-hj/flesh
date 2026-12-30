@@ -72,9 +72,9 @@ try {
   // A control's legacy wire default is Plan. The worker must use its saved agent
   // ceiling and current project settings instead, even after both daemons restart.
   const mode = async (m,value) => {
-    const settings = (await m.api('/api/workspace')).settings
-    assert.equal((await m.api('/api/settings',{...settings,permission_mode:value,
+    assert.equal((await m.api('/api/settings',{permission_mode:value,
       interaction_mode:value==='plan' ? 'plan' : 'default',runtime_mode:value==='plan' ? 'supervised' : value})).status_code,200)
+    assert.equal((await m.api('/api/workspace')).settings.permission_mode,value)
   }
   await mode(a,'auto')
   await mode(b,'auto')

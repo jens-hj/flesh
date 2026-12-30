@@ -51,8 +51,8 @@ for (const restart of [false,true]) for (const [cut,mode] of [['lower','full-acc
     const to_id = (await b.api('/api/mesh/status')).local.machine_id
     for (const host of [a,b]) {
       await host.api('/api/mesh/link',{from_id,to_id,access:'Full access'})
-      const settings = (await host.api('/api/workspace')).settings
-      await host.api('/api/settings',{...settings,permission_mode:mode,interaction_mode:'default',runtime_mode:mode})
+      assert.equal((await host.api('/api/settings',{permission_mode:mode,interaction_mode:'default',runtime_mode:mode})).status_code,200)
+      assert.equal((await host.api('/api/workspace')).settings.permission_mode,mode)
     }
     await a.api('/api/mesh/check',{machine_id:to_id})
     await b.api('/api/schedules/create',{title:'local fruit',prompt:'local fruit',delay_seconds:3600})
