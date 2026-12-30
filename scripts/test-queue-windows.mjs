@@ -29,12 +29,17 @@ try {
       })
       const res = await fetch(url, opts)
       if (path.pathname === '/api/mesh/status' && window.scoped) {
-        return Response.json({ ...await res.json(), active_machine_id: 'peer' })
+        const m = await res.json()
+        const link = { from_id: m.local.machine_id, to_id: 'peer', transport: 'test',
+          access: window.limited ? 'Read-only' : 'Full access' }
+        window.readOnly = !!window.limited
+        return Response.json({ ...m, active_machine_id: 'peer', links: [link] })
       }
       if (path.pathname !== '/api/bootstrap' || !path.searchParams.get('thread') || path.searchParams.get('thread').startsWith('main/')) return res
       const boot = await res.json()
       delete boot.snapshot.queue_thread_id
-      boot.snapshot.queue = [11,12,13].map(id => ({ ...snap.queue[0], id }))
+      boot.snapshot.queue = window.readOnly ? snap.queue.map(row => ({ ...row, prompt: '' }))
+        : [11, 12, 13].map(id => ({ ...snap.queue[0], id }))
       window.scoped = true
       if (opts.headers.get('X-Flesh-Proxy') === '1') window.polledPeer = true
       return Response.json(boot)
@@ -54,6 +59,11 @@ try {
   assert(await until(() => a.js('window.polledPeer')), 'no scoped request to the selected peer')
   assert(await until(threeRows))
   console.log('ok: late 409 stays silent and a scoped legacy bootstrap shows the extra queue')
+  // A restricted peer echoes the requested thread but redacts the main queue.
+  await a.js('window.limited = true')
+  assert(await until(() => a.js('window.readOnly')))
+  assert(await until(async () => !await a.find('Select queued message'), 4000), 'main rows in a restricted extra chat')
+  console.log('ok: a restricted peer cannot put main rows in an extra chat')
   await a.open()
   // A 0.3.2 peer answers a refused merge with 200 and the original snapshot.
   await a.js(`(async () => {

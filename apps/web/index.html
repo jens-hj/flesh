@@ -1146,6 +1146,7 @@
     }
 
     let lastMeshSnapText = '';
+    let peerScopesThreads = false;
     let updatingMachines = false;
     let lastMeshPollMs = 0;
     function applyMeshSnapshotText(text) {
@@ -1153,8 +1154,12 @@
       lastMeshSnapText = text;
       const previous = updatingMachines;
       try {
-        updatingMachines = JSON.parse(text).peers.some(p => ['queued','waiting','updating','restarting'].includes(p.update?.phase));
-      } catch (_) { updatingMachines = false; }
+        const mesh = JSON.parse(text);
+        // Restricted peers echo the requested thread but return the redacted main queue.
+        peerScopesThreads = mesh.links?.some(link => link.active !== false && link.from_id === mesh.local.machine_id
+          && link.to_id === mesh.active_machine_id && link.access === 'Full access');
+        updatingMachines = mesh.peers.some(p => ['queued','waiting','updating','restarting'].includes(p.update?.phase));
+      } catch (_) { updatingMachines = peerScopesThreads = false; }
       if (!previous && updatingMachines) scheduleMeshSlowPoll();
       const before = queueEpoch();
       pushJsonToWasm('flesh_apply_mesh_snapshot', text);
@@ -1756,7 +1761,7 @@
       const guard = setTimeout(() => ctl.abort(), 12000);
       const epoch = queueEpoch();
       const tid = readActiveThreadIdFromWasm();
-      const extra = remotePeerActive && tid && !tid.startsWith('main/');
+      const extra = remotePeerActive && peerScopesThreads && tid && !tid.startsWith('main/');
       const getText = async (url, headers) => {
         const res = await apiFetch(url, { signal: ctl.signal, headers });
         if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
@@ -1780,7 +1785,7 @@
           return;
         }
         applyMeshSnapshotText(meshText);
-        if (epoch !== queueEpoch()) { overtaken = true; return; }
+        if (epoch !== queueEpoch() || (extra && !peerScopesThreads)) { overtaken = true; return; }
         if (extra) {
           const snap = bootstrapSnapshot(JSON.parse(wsText), tid);
           if (snap) applyWorkspaceSnapshotText(JSON.stringify(snap));
