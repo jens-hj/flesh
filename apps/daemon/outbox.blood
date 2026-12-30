@@ -132,14 +132,15 @@ fn full_outbound(m: flesh.mesh.State,peer: str) -> bool {
 
 // Drop all waiting follow-ups together so that restoring the link cannot replay them.
 // The stop itself remains deliverable even if a different control is backing off.
-fn return_controls(row: RemoteTask,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> bool
-    needs { sql.Db } fails { sql.Error } {
+fn return_controls(row: RemoteTask,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,reason: str = "") -> bool
+    needs { sql.Db,std.sys.Fs } fails { sql.Error } {
     let refused: Vec<Delivery> = []
     for d in waiting_deliveries(row.id)? {
         if d.path!=CONTROL_PATH { continue }
         let action = (std.json.decode<TaskWire>(d.payload) ?? TaskWire {}).action
         if action=="cancel" { continue }
         refused.push(d.clone())
+        if !reason.is_empty() { note_delivery(row,"[$action not applied] $reason",false,state,true) }
         let _ = sql"DELETE FROM mesh_outbox WHERE id=${d.id}".exec()?
     }
     give_back(row,refused,now,state)?
@@ -178,9 +179,9 @@ fn delivery_failed(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<f
         let over = action=="cancel" && (row.state=="archived" || row.state=="settled" || row.state=="failed")
         if (submit || c.route==404) && !over { back = fail_task(row,reason,now,state)? }
         else {
-            back = if c.route==403 { return_controls(row,now,state)? } else { give_back(row,[d.clone()],now,state)? }
+            back = if c.route==403 { return_controls(row,now,state,reason)? } else { give_back(row,[d.clone()],now,state)? }
             let _ = sql"DELETE FROM mesh_outbox WHERE id=${d.id}".exec()?
-            note_delivery(row,"[$action not applied] $reason",false,state)
+            if c.route!=403 || action=="cancel" { note_delivery(row,"[$action not applied] $reason",false,state) }
         }
     } else {
         let due = now+retry_ms(d.attempts)
@@ -195,12 +196,12 @@ fn delivery_failed(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<f
 }
 
 /// Logs a delivery problem on the agent once, and shows it as the summary while the task has not started.
-fn note_delivery(row: RemoteTask,text: str,summary: bool,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) needs { std.sys.Fs } {
+fn note_delivery(row: RemoteTask,text: str,summary: bool,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,per_item: bool = false) needs { std.sys.Fs } {
     if withdrawn(row) { return }
     std.sync.Shared.with_mutex(state,{ mut o =>
         let i = flesh.agents.find_agent_idx(o.subagents,row.agent) ?? return
         let n = o.subagents[i].logs.len()
-        if n==0 || o.subagents[i].logs[n-1]!=text { o.subagents[i].logs.push(text.clone()) }
+        if per_item || n==0 || o.subagents[i].logs[n-1]!=text { o.subagents[i].logs.push(text.clone()) }
         if summary { o.subagents[i].result_summary = text.clone() }
         flesh.agents.save_agents_disk(o.home_dir,o.subagents)
     })

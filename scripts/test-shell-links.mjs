@@ -49,6 +49,20 @@ try {
   assert.equal(markers(),wanted)
   console.log('ok: owner and full-access peer each ran both lines once')
 
+  await ok(a,'/api/agents/spawn',{name:'birch',task:'echo ready',harness:'shell',permission_mode:'full-access'})
+  const sender = (await a.api('/api/agents')).find(n=>n.handle==='birch')
+  await b.stop()
+  for (const label of ['first','second']) {
+    await ok(a,'/api/agents/message',{target:id,from_id:sender.id,message:lines(label),mode:'queue'})
+  }
+  await link(a,'Read-only')
+  await link(a,'Read-only')
+  const notices = (await a.api('/api/agents')).find(n=>n.id===id).logs.filter(l=>l.includes('[message not applied]'))
+  console.log('delivery notices:',notices.length)
+  if (notices.length!==2) failures.push('expected two delivery notices, got '+notices.length)
+  assert.ok(!(await a.api('/api/drafts?thread='+id)).shown?.draft.text)
+  await b.start()
+
   for (const change of ['lower','unlink','revoke']) {
     await setFull()
     const release = join(b.home,change)
@@ -57,8 +71,23 @@ try {
     assert.ok(await reportedFull(target),change+' worker reported full access')
     assert.equal((await say(a,target,lines(change+'-queued'))).status_code,200)
     assert.ok(await until(async()=> (await node(change))?.message_queue.length),change+' queued')
+    const parent = (await node(change)).id, child = 'bud'+change
+    await ok(b,'/api/agents/spawn',{name:child,parent_id:parent,harness:'shell',permission_mode:'full-access',
+      task:"while [ ! -e '"+release+"' ]; do sleep 0.1; done"})
+    assert.ok(await until(async()=> (await node(child))?.status==='running'))
+    const kid = await node(child)
+    assert.equal(kid.parent_id,parent)
+    assert.equal((await say(b,kid.id,lines(change+'-child'))).status_code,200)
+    assert.ok((await node(child)).message_queue.length)
+    const stopped = async name => {
+      const n = await node(name)
+      return n?.status==='failed' && !n.message_queue.length
+    }
     if (change==='lower') await link(b,'Read-only')
     else await ok(b,'/api/mesh/'+change,change==='unlink' ? edge : {machine_id:here})
+    assert.ok(await until(async()=>await stopped(change) && await stopped(child)),change+' stopped both')
+    const refusal = await say(b,parent,lines(change+'-local'))
+    assert.ok(refusal.status_code>=400 && /originating machine lost Full access/i.test(refusal.message || refusal.error),change+' owner explanation')
     writeFileSync(release,'go')
     // A may still think it has full access. Exercise normal delivery in that direction.
     const late = lines(change+'-late')
@@ -80,7 +109,7 @@ try {
     await b.start()
     await say(a,target,lines(change+'-restart'))
     await sleep(2500)
-    if (markers().includes(change) || (await node(change))?.message_queue.length) failures.push(change)
+    if (markers().includes(change) || !await stopped(change) || !await stopped(child)) failures.push(change)
     else console.log('ok: '+change+' refused queued and later commands across restart')
   }
   assert.deepEqual(failures,[])
