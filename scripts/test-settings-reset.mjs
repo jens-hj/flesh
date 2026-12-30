@@ -37,6 +37,7 @@ const pageEdit = async (snapshot, old = false) => {
 
 const fixture = { ...demo, settings_patches: true, settings: seeded(demo.settings) }
 await pageEdit(fixture)
+await pageEdit({ ...demo, settings: { ...fixture.settings, show_event_logs: false } }, true)
 console.log('ok  early Usage change waits for settings and sends only the selected value')
 if (binary) {
   const rig = await openRig({ daemon: resolve(binary), web: resolve('apps/web'), browser: false })
@@ -72,6 +73,14 @@ if (binary) {
       assert.equal((await post(a, bad)).status_code, 400)
       assert.deepEqual(disk(), expected)
     }
+    const project_id = (await workspace(a)).projects[0].id
+    const override = settings => a.api('/api/projects/settings-override', { project_id, settings })
+    assert.equal((await override({ agent_memory_gb: 11 })).status_code, 200)
+    assert.equal((await override({ agent_memory_gb: -1, no_gore: true })).status_code, 400)
+    assert.equal((await override({ usage_show_remaining: true })).status_code, 200)
+    const project = (await workspace(a)).project_configs.find(c => c.project_id === project_id)
+    assert.deepEqual(project.settings_override, { ...saved, agent_memory_gb: 11 })
+    assert.equal((await override(null)).status_code, 200)
     await Promise.all([post(a, { agent_memory_gb: 9 }), post(a, { show_event_logs: true })])
     assert.deepEqual(disk(), { ...expected, agent_memory_gb: 9, show_event_logs: true })
     await post(a, { ...initial, no_gore: true })
