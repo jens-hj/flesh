@@ -79,7 +79,7 @@ try {
   await mode(a,'auto')
   await mode(b,'auto')
   const initial = await a.api('/api/mesh/delegate',{environment_id:away,project_id:'garden',remote_project_id:'grove',
-    name:'pear',task:'first turn',permission_mode:'accept-edits',harness:'claude'})
+    name:'peach',task:'first turn',permission_mode:'accept-edits',harness:'claude'})
   assert.equal(initial.status_code,200)
   const reported = async value => {
     const n = (await a.api('/api/agents')).find(n => n.id===initial.agent_id)
@@ -96,7 +96,7 @@ try {
   const follow = async (message,value) => {
     assert.equal(await say(initial.agent_id,message),200)
     assert.ok(await until(async () => b.turns().some(t => t.includes(message)) &&
-      (await node('pear')).status==='archived' && (await node('pear')).permission_mode===value && await reported(value)),message)
+      (await node('peach')).status==='archived' && (await node('peach')).permission_mode===value && await reported(value)),message)
   }
   await follow('second pear turn','accept-edits')
   await mode(b,'plan')
