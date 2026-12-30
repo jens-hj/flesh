@@ -91,7 +91,35 @@ fn save_agents(s: flesh.agents.WorkspaceSnapshot, now: i64) needs { sql.Db } fai
     }
 }
 
-fn save_requests(s: flesh.agents.WorkspaceSnapshot, now: i64) needs { sql.Db } fails { sql.Error } {
+// A chat must belong to this project and have a worker that can claim it.
+// Check before dispatch, on the store actor, so a change cannot race the tick.
+fn prepare_schedules(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,tick: u64,now: i64)
+    needs { sql.Db,std.sys.Fs } fails { sql.Error } {
+    let (tasks,projects) = std.sync.Shared.with_mutex(state,{ o =>
+        (o.schedules.filter { s => s.status=="active" && !s.thread_id.is_empty() },o.projects.map { p => p.id.clone() })
+    })
+    let missing: Vec<str> = []
+    for task in tasks {
+        if task.thread_id=="main/${task.project_id}" && projects.contains(task.project_id) { continue }
+        if task.thread_id.starts_with("main/") || !sql"SELECT EXISTS(SELECT 1 FROM threads WHERE id=${task.thread_id} AND project_id=${task.project_id} AND kind='main' AND archived_at IS NULL)".scalar<bool>()? {
+            missing.push(task.id.clone())
+        }
+    }
+    if missing.is_empty() && tick==0 { return }
+    std.sync.Shared.with_mutex(state,{ mut o =>
+        for i in 0..o.schedules.len() {
+            if missing.contains(o.schedules[i].id) {
+                flesh.agents.cancel_undeliverable(mut o,i,"The original chat is no longer available.",now.to_u64()/1000)
+            }
+        }
+        if tick>0 && takes_work(o) {
+            let _ = flesh.agents.orchestrator_tick_schedules(mut o,tick)
+            let _ = flesh.agents.tick_goal_waits(mut o,tick)
+        }
+    })
+}
+
+fn save_requests(s: flesh.agents.WorkspaceSnapshot, now: i64, mut out: DbReply, state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) needs { sql.Db } fails { sql.Error } {
     for item in s.user_prompts {
         let thread = flesh.agents.prompt_owner(item)
         if flesh.store.Thread.find(thread)?.is_none() { continue }
@@ -111,10 +139,27 @@ fn save_requests(s: flesh.agents.WorkspaceSnapshot, now: i64) needs { sql.Db } f
         if project is .Some(pid) { thread = .Some("main/$pid") }
         if !task.thread_id.is_empty() { thread = .Some(task.thread_id.clone()) }
         if flesh.agents.find_agent_idx(s.subagents,task.target_agent) is .Some(idx) { thread = .Some(s.subagents[idx].id.clone()) }
+        if thread is .Some(id) { thread = sql"SELECT id FROM threads WHERE id=$id".scalar_opt<str>()? }
+        if task.cancellation is .Some(n) && (sql"SELECT enabled FROM schedules WHERE id=${task.id}".scalar_opt<bool>()? ?? true) {
+            // A deleted chat keeps its id in the spec. Only the warning goes to the project.
+            let chat = "main/${task.project_id}"
+            if !task.thread_id.is_empty() && flesh.store.Thread.find(task.thread_id)? is .Some(t) && t.project_id==task.project_id && t.kind=="main" {
+                chat = task.thread_id.clone()
+            }
+            if flesh.store.Thread.find(chat)? is .Some(t) {
+                if !chat.starts_with("main/") {
+                    let _ = flesh.store.Message.insert(flesh.store.Message { id:"cancel/${task.id}",thread_id:chat.clone(),role:"notice",text:"[FLESH] ${n.title}. ${n.body}",created_at:now })?
+                }
+                if out.thread!=chat || out.event!="thread_update" {
+                    out.deltas.push(flesh.store.RunEvent { thread_id:chat.clone(),r#type:"thread_update",created_at:now,payload:"{\"thread\":${thread_json(t,work_of(t,state)?)}}" })
+                }
+            }
+            out.deltas.push(flesh.store.RunEvent { thread_id:chat,r#type:"notify",created_at:now,payload:"{\"notifications\":[${std.json.encode(n)}]}" })
+        }
         let raw = std.json.encode(task)
         let due = std.num.min(task.next_run_unix,9_223_372_036_854_775u64).to_i64()*1000
         let enabled = task.status=="active"
-        let _ = sql"INSERT INTO schedules(id,project_id,thread_id,enabled,next_run_at,spec_json,created_at) VALUES(${task.id},$project,$thread,$enabled,$due,$raw,$now) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,next_run_at=excluded.next_run_at,spec_json=excluded.spec_json".exec()?
+        let _ = sql"INSERT INTO schedules(id,project_id,thread_id,enabled,next_run_at,spec_json,created_at) VALUES(${task.id},$project,$thread,$enabled,$due,$raw,$now) ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id,enabled=excluded.enabled,next_run_at=excluded.next_run_at,spec_json=excluded.spec_json".exec()?
     }
 }
 
@@ -129,7 +174,6 @@ fn sync_state(c: DbCommand, state: std.sync.Shared<std.sync.Mutex<flesh.agents.O
     let _ = sql"INSERT OR REPLACE INTO kv(key,value) VALUES('open_paths',$raw_paths),('paused',$paused)".exec()?
     let _ = sql.exec("DELETE FROM queue_items WHERE state='queued' AND (thread_id LIKE 'main/%' OR thread_id IN (SELECT id FROM threads WHERE kind='agent'))",[])?
     save_agents(snap,now)?
-    save_requests(snap,now)?
     let _ = sql.exec("DELETE FROM harness_sessions WHERE thread_id LIKE 'main/%'",[])?
     for h in sessions {
         let id = "main/${h.project_id}"
@@ -146,6 +190,7 @@ fn sync_state(c: DbCommand, state: std.sync.Shared<std.sync.Mutex<flesh.agents.O
     }
     let thread = if c.thread.is_empty() { "main/${snap.project_id}" } else { c.thread.clone() }
     let out = DbReply { thread: thread.clone(), event: c.event.clone(), run: c.run.clone(), json: c.payload.clone() }
+    save_requests(snap,now,mut out,state)?
     if !c.event.is_empty() { out.changed = move changed }
     for pair in followups {
         let (target,m) = pair.clone()

@@ -80,3 +80,110 @@ test "MCP schedule keeps the originating chat and ceiling through SQLite restore
         }
     }
 }
+
+test "linked machine thread metadata keeps the owner list without granting message access" {
+    provide { std.sys.Host, flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("chat-list")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        provide { sql.sqlite.Open(flesh.store.database_path(dir.path())?,readers:0,trusted:true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op:"sync" },epoch,1,state)?
+            let chat = db_apply(DbCommand { route:ROUTE_THREAD_CREATE,args:flesh.a2ui.parse_json_val(r#"{"project_id":"demo","title":"Lilies"}"#)? },epoch,2,state)?
+            let owner = db_apply(DbCommand { route:ROUTE_THREADS },epoch,3,state)?.json
+            assert owner.contains("main/demo") && owner.contains(chat.thread)
+            for access in ["Read-only","Supervised","Auto-accept edits","Auto"] {
+                let ceiling = flesh.mesh.mesh_access_to_permission_mode(access)
+                let peer = DbCommand { route:ROUTE_THREADS,op:"redacted",ceiling:ceiling.clone() }
+                assert db_apply(peer,epoch,3,state)?.json==owner
+                assert db_apply(DbCommand { route:ROUTE_THREADS,scope_id:"demo",ceiling:ceiling.clone() },epoch,3,state)?.json!=owner
+                assert db_apply(DbCommand { route:ROUTE_MESSAGES,ceiling:ceiling.clone(),args:flesh.a2ui.json_obj_set(.Obj([]),"thread_id",.Str(chat.thread.clone())) },epoch,3,state)?.status==403
+            }
+        }
+    }
+}
+
+test "missing schedule chat cancels once without blocking a save or moving work" {
+    provide { std.sys.Host, flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("chat-gone")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        provide { sql.sqlite.Open(flesh.store.database_path(dir.path())?,readers:0,trusted:true) } {
+            let epoch = flesh.store.initialize()?
+            std.sync.Shared.with_mutex(state,{ mut o =>
+                o.schedules.push(flesh.agents.ScheduledTask { id:"sch-1",project_id:"demo",thread_id:"missing",title:"Lilies",prompt:"check",next_run_unix:9 })
+            })
+            let out = db_apply(DbCommand { op:"sync" },epoch,1,state)?
+            assert out.status==200
+            assert out.deltas.any({ e => e.r#type=="notify" && e.payload.contains("Lilies") && e.payload.contains("chat") })
+            assert sql.scalar<i64>("SELECT count(*) FROM schedules WHERE enabled=0 AND thread_id IS NULL",[])?==1
+            assert db_apply(DbCommand { op:"restore" },epoch,2,state)?.status==200
+            std.sync.Shared.with_mutex(state,{ mut o =>
+                assert o.schedules[0].thread_id=="missing" && o.schedules[0].status=="cancelled"
+                assert flesh.agents.orchestrator_tick_schedules(mut o,10)==0
+                assert o.message_queue.is_empty() && o.thread_followups.is_empty()
+            })
+            let again = db_apply(DbCommand { op:"sync" },epoch,3,state)?
+            assert !again.deltas.any({ e => e.r#type=="notify" })
+        }
+    }
+}
+
+test "a cancellation alone saves a disabled schedule and alerts its original extra chat once" {
+    provide { std.sys.Host, flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("chat-notice")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        provide { sql.sqlite.Open(flesh.store.database_path(dir.path())?,readers:0,trusted:true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op:"sync" },epoch,1,state)?
+            let chat = db_apply(DbCommand { route:ROUTE_THREAD_CREATE,args:flesh.a2ui.parse_json_val(r#"{"project_id":"demo","title":"Later"}"#)? },epoch,2,state)?
+            std.sync.Shared.with_mutex(state,{ mut o =>
+                o.schedules.push(flesh.agents.ScheduledTask { id:"sch-1",project_id:"demo",thread_id:chat.thread.clone(),target_agent:"ag-9",title:"Orchids",prompt:"check",next_run_unix:9 })
+            })
+            let _ = db_apply(DbCommand { op:"sync" },epoch,3,state)?
+            assert std.sync.Shared.with_mutex(state,{ o => flesh.agents.schedules_due(o,10) })
+            let saved = db_apply(DbCommand { op:"sync",event:"thread_update",tick:10 },epoch,10000,state)?
+            assert saved.deltas.any({ e => e.thread_id==chat.thread && e.r#type=="thread_update" })
+            assert thread_log(chat.thread,state)?.any({ line => line.contains("Orchids") })
+            assert saved.deltas.any({ e => e.thread_id==chat.thread && e.r#type=="notify" && e.payload.contains("Orchids") && e.payload.contains("agent") })
+            assert sql.scalar<i64>("SELECT count(*) FROM schedules WHERE enabled=0",[])?==1
+            let _ = db_apply(DbCommand { op:"sync" },epoch,5,state)?
+            assert sql.scalar<i64>("SELECT count(*) FROM run_events WHERE type='notify'",[])?==1
+        }
+    }
+}
+
+test "the store tick delivers nested schedules to a claimable chat and refuses stale routes" {
+    provide { std.sys.Host, flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("chat-root")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        provide { sql.sqlite.Open(flesh.store.database_path(dir.path())?,readers:0,trusted:true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op:"sync" },epoch,1,state)?
+            let chat = db_apply(DbCommand { route:ROUTE_THREAD_CREATE,args:flesh.a2ui.parse_json_val(r#"{"project_id":"demo","title":"Later"}"#)? },epoch,2,state)?
+            std.sync.Shared.with_mutex(state,{ mut o =>
+                let .Ok(a) = flesh.agents.orchestrator_spawn_for_provider(mut o,flesh.agents.SpawnAgentReq { task:"start",name:"elm" },"claude",chat.thread) else { assert false }
+                let .Ok(b) = flesh.agents.orchestrator_spawn_for_provider(mut o,flesh.agents.SpawnAgentReq { task:"start",name:"oak",parent_id:a.id.clone() },"claude",a.id) else { assert false }
+                let caller = flesh.agents.RunScope { run_id:1,project_id:"demo",agent_id:b.id.clone(),thread_id:b.id.clone(),effective_permission_mode:"plan" }
+                assert flesh.agents.orchestrator_create_schedule(mut o,flesh.agents.CreateScheduleReq { prompt:"check",target_agent:"@MAIN",delay_seconds:1 },100,caller).is_ok()
+                for bad in [a.id.clone(),"main/gone"] {
+                    o.schedules.push(flesh.agents.ScheduledTask { id:"lost-$bad",project_id:"demo",thread_id:bad.clone(),title:"Unavailable",prompt:"wrong",next_run_unix:101 })
+                }
+            })
+            let tick = db_apply(DbCommand { op:"sync",tick:101,event:"thread_update" },epoch,101000,state)?
+            assert tick.delivered==1
+            let .Some(work) = db_apply(DbCommand { op:"claim" },epoch,101001,state)?.work else { assert false }
+            assert work.t.id==chat.thread && work.job.permission_ceiling=="plan" && work.job.prompt.contains("check")
+            std.sync.Shared.with_mutex(state,{ o =>
+                assert o.message_queue.is_empty() && o.schedules[0].run_count==1
+                for i in 1..3 { assert o.schedules[i].status=="cancelled" && o.schedules[i].run_count==0 }
+            })
+        }
+    }
+}
