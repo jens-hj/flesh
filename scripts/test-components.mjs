@@ -214,6 +214,8 @@ async function start() {
   for (let i = 0; i < 200 && !ws; i++) {
     try { ws = await connect(gecko ? `ws://127.0.0.1:${port}/session` : (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find(t => t.type === 'page').webSocketDebuggerUrl) } catch { await sleep(100) }
   }
+  if (!ws) throw new Error(`${browser} did not open its port for tests within 20 seconds`)
+  ws.onclose = () => { for (const [, no] of waiting.values()) no(new Error('the browser closed its connection')); waiting.clear() }
   ws.onmessage = e => {
     const m = JSON.parse(e.data), w = waiting.get(m.id)
     if (m.method === 'Target.attachedToTarget' && m.params.targetInfo.type === 'iframe') sessions.add(m.params.sessionId)
@@ -272,17 +274,14 @@ const inside = async (id, code) => {
     await wd('/frame', { id: await wd('/execute/sync', { script: `return document.querySelectorAll('iframe')[${index}]`, args: [] }) })
     try { const v = await wd('/execute/sync', { script: `return ${text}`, args: [] }); return v == null ? null : JSON.parse(v) } finally { await wd('/frame', { id: null }) }
   }
-  if (gecko) {
-    const kids = (await call('browsingContext.getTree', { root: context })).contexts[0].children
-    const r = await call('script.evaluate', { expression: text, target: { context: kids[index].context }, awaitPromise: false })
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.text)
-    return r.result.value === undefined ? null : JSON.parse(r.result.value)
-  }
+  // The others list frames in the order in which they came, or in none. So each is asked for its number
   const nonce = await js(`document.querySelectorAll('iframe')[${index}].srcdoc.match(/nonce-([0-9a-f]+)/)[1]`)
-  for (const session of sessions) {
-    const r = await call('Runtime.evaluate', { expression: `document.scripts[0]?.nonce === '${nonce}' ? ${text} : 'other'`, returnByValue: true }, session).catch(() => null)
-    if (!r || r.result.value === 'other') continue
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description)
+  const expression = `document.scripts[0]?.nonce === '${nonce}' ? ${text} : 'other'`
+  const frames = gecko ? (await call('browsingContext.getTree', { root: context })).contexts[0].children.map(kid => kid.context) : sessions
+  for (const frame of frames) {
+    const r = await (gecko ? call('script.evaluate', { expression, target: { context: frame }, awaitPromise: false }) : call('Runtime.evaluate', { expression, returnByValue: true }, frame)).catch(() => null)
+    if (!r || r.result?.value === 'other') continue
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text)
     return r.result.value === undefined ? null : JSON.parse(r.result.value)
   }
   return null
