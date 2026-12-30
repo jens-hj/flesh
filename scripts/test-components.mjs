@@ -43,7 +43,7 @@ const png = (w, h) => {
 const CODE = {
   good: { script: show('<h2 class="t">${inputs.title}</h2><p class="l">${live ? live.headline : "none"}</p><i class="m">${theme.mode}/${theme.style}</i><b class="s">${state.q ?? ""}</b><button class="go" data-press>Go</button><button class="on" data-on="pick" data-value="one">Pick</button>', 'flesh.on("pick", (v, c) => { c.state.q = v })') },
   // A list that puts another agent in the first place, and then a much shorter one, whenever its number changes
-  agents: { script: show('<div class="n">${inputs.n}</div>${inputs.list.map(a => html`<button class="a" data-agent="${a}" style="display:block;height:30px">${a}<b class="in-${a}" data-press>!</b></button>`)}<button class="bad" data-agent="../../x">x</button>') },
+  agents: { script: show('<div class="n">${inputs.n}</div>${inputs.list.map(a => html`<button class="a" data-agent="${a}" style="display:block;height:30px">${a}<b class="in-${a}" data-press style="display:inline-block;width:36px">!</b></button>`)}<button class="bad" data-agent="../../x">x</button>') },
   escape: { script: show('<p class="t">${inputs.title}</p>') },
   // Everything a worker might use to talk to someone, also through the prototypes and what is left of the scope
   network: { script: `${show('<pre class="r">${JSON.stringify(state)}</pre>', `
@@ -453,7 +453,9 @@ const tests = {
   async 'a style sheet loads nothing and cannot leave its tag'() {
     await only('a', 'css')
     assert.match(await until('the end', () => js('note("a")')), /has a \\ or a </)
+    await inside('a', '(addEventListener("mousedown", e => window.hitInner = e.target.matches(".in-type-setter"), { once: true }),1)')
     await place('a', 'css2')
+    assert.equal(await inside('a', 'window.hitInner'), true, 'the driver missed the nested action')
     await until('drawing', async () => (await text('a', '.t')) === 'css')
     await sleep(1200)
     assert.doesNotMatch(await inside('a', 'document.getElementById("style").textContent'), /url|image|import|font-face|--/)
