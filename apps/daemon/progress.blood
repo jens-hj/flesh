@@ -78,6 +78,13 @@ fn progress_logs(lines: Vec<str>,values: Vec<str>) -> Vec<str> {
     logs
 }
 
+fn progress_values(o: flesh.agents.Orchestrator) -> Vec<str> {
+    let values: Vec<str> = []
+    for g in o.run_grants { if !g.token.is_empty() { values.push(g.token.clone()) } }
+    for p in o.provider_secrets { if !p.value.is_empty() { values.push(p.value.clone()) } }
+    values
+}
+
 fn progress_reply(o: flesh.agents.Orchestrator,row: RemoteTask,w: TaskWire) -> DbReply {
     let i = flesh.agents.find_agent_idx(o.subagents,row.agent) ?? return db_error(404,"agent gone")
     let a = o.subagents[i]
@@ -87,9 +94,7 @@ fn progress_reply(o: flesh.agents.Orchestrator,row: RemoteTask,w: TaskWire) -> D
     if row.seq!=w.seq || (a.status!="running" && a.status!="waiting" && a.message_queue.is_empty()) {
         return db_error(409,"await task status")
     }
-    let values: Vec<str> = []
-    for g in o.run_grants { if !g.token.is_empty() { values.push(g.token.clone()) } }
-    for p in o.provider_secrets { if !p.value.is_empty() { values.push(p.value.clone()) } }
+    let values = progress_values(o)
     let phase = flesh.agents.progress_text(a.active_phase,values,128)
     let text = if a.harness=="shell" { "" } else { flesh.agents.progress_text(a.live_stream_text,values,4096) }
     let steps = progress_steps(a.live_activities,values,o.task_descriptions.lookup(a.id),false)
@@ -105,16 +110,16 @@ fn progress_reply(o: flesh.agents.Orchestrator,row: RemoteTask,w: TaskWire) -> D
     DbReply { json }
 }
 
-fn apply_progress(mut a: flesh.agents.AgentNode,p: TaskProgress,now: u64) -> bool {
+fn apply_progress(mut a: flesh.agents.AgentNode,p: TaskProgress,now: u64,values: Vec<str> = []) -> bool {
     if !flesh.agents.follows_task(a) || a.remote_id!=p.task_id || a.news_seq!=p.seq { return false }
     let changed = p.phase.is_some() || p.text.is_some() || p.steps.is_some() || p.logs.is_some()
         || !a.news_note.is_empty() || a.news_unix/60!=now/60 || a.finishing!=p.finishing || a.is_thinking!=p.thinking
         || p.started!=0 && p.started<=now && p.started!=a.started_unix
-    if p.phase is .Some(s) { a.active_phase = flesh.agents.progress_text(s,[],128) }
-    if p.text is .Some(s) { a.live_stream_text = flesh.agents.progress_text(s,[],4096) }
-    if p.steps is .Some(items) { a.live_activities = progress_steps(items,[],.None,true) }
+    if p.phase is .Some(s) { a.active_phase = flesh.agents.progress_text(s,values,128) }
+    if p.text is .Some(s) { a.live_stream_text = flesh.agents.progress_text(s,values,4096) }
+    if p.steps is .Some(items) { a.live_activities = progress_steps(items,values,.None,true) }
     if p.logs is .Some(raw) {
-        let lines = progress_logs(raw,[])
+        let lines = progress_logs(raw,values)
         let first = std.num.min(a.news_lines,a.logs.len())
         // Both machines enter the original task at spawn. Keep a single copy.
         if first==0 && !lines.is_empty() && lines[0].starts_with("[spawned @") && !a.logs.is_empty() && a.logs[0].starts_with("[spawned @") { first = 1 }
@@ -168,7 +173,7 @@ fn pull_progress(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator
     let host = peer.clone()
     let update: Option<TaskProgress> = .None
     if found is .Some(sp) {
-        host = sp.peer.hostname.clone()
+        host = flesh.agents.progress_text(sp.peer.hostname,[],80)
         note = "FLESH on $host is too old to show progress"
         if sp.caps.contains(NEWS_CAP) {
             note = ""
@@ -197,7 +202,10 @@ fn pull_progress(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator
             o.subagents[i].news_note = note.clone()
             return true
         }
-        if update is .Some(p) { return apply_progress(mut o.subagents[i],p,now) }
+        if update is .Some(p) {
+            let values = progress_values(o)
+            return apply_progress(mut o.subagents[i],p,now,values)
+        }
         false
     })
     .Some(changed)
