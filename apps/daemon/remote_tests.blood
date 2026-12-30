@@ -489,3 +489,30 @@ test "a local downgrade drops queued approvals and returns retrying messages bef
         }
     }
 }
+
+test "joined review: a draining receiver retries submissions, messages and answers but keeps real refusals final" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("mesh-drain")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        provide { sql.sqlite.Open(flesh.store.database_path(dir.path())?,readers:0,trusted:true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op:"sync" },epoch,1,state)?
+            let task = std.json.encode(TaskWire { task_id:TASK,remote_project_id:"demo",task:"work",harness:"claude" })
+            std.sync.Shared.with_mutex(state,{ mut o => o.stopping = true })
+            assert send("remote_submit",task,epoch,2,state)?==503
+            std.sync.Shared.with_mutex(state,{ mut o => o.stopping = false })
+            assert send("remote_submit",task,epoch,3,state)?==200
+            let message = std.json.encode(TaskWire { task_id:TASK,action:"message",message:"next",control_id:"msg" })
+            let answer = std.json.encode(TaskWire { task_id:TASK,action:"answer",prompt_id:"missing",decision:"deny",control_id:"reply" })
+            std.sync.Shared.with_mutex(state,{ mut o => o.installer = "update" })
+            assert send("remote_control",message,epoch,4,state)?==503
+            assert send("remote_control",answer,epoch,5,state)?==503
+            std.sync.Shared.with_mutex(state,{ mut o => o.installer = "" })
+            assert send("remote_control",answer,epoch,6,state)?==409
+            for _ in 0..2 { assert send("remote_control",message,epoch,7,state)?==200 }
+            assert agent_of(state).message_queue.len()==2
+        }
+    }
+}
