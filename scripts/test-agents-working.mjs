@@ -106,6 +106,10 @@ for (const w of [1300, 400]) {
   for (const word of ['Reading notes','Checking branches','Last update','Editing files','Accept edits']) {
     say(text().includes(word), 'missing ' + word + ' on agent page ' + w)
   }
+  page.send('flesh_set_clock', { now: 1800000000, offset_min: 120 })
+  const future = agent('pear','running',{ environment_id:'orchard',remote_id:'seed',news_unix:1799999998,started_unix:123456 })
+  page.send('flesh_apply_snapshot', JSON.stringify(snap({subagents:[future]})).replace('"started_unix":123456','"started_unix":9223372036854775807'))
+  say(text().includes('Last update') && !text().includes('· started'), 'future start ignored ' + w)
   show('FLESH on orchard is too old to show progress')
   say(text().includes('FLESH on orchard is too old'), 'older worker on agent page ' + w)
   say(text().includes('Permissions unconfirmed') && !text().includes('Accept edits'), 'legacy rights on agent page ' + w)
