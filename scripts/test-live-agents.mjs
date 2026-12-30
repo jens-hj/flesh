@@ -86,6 +86,46 @@ for (const [what, more] of [
   check(p.row('type-setter') && p.row('ink-maker'), 'an agent that is gone leaves the card or opens another one')
   p.close()
 }
+// The same card can survive a change of workspace. The press cannot.
+const beta = { ...base.projects[0], id: 'beta', name: 'beta', path: '/home/me/beta' }
+const switchProject = { projects: [...base.projects, beta], project_id: 'beta', project_name: 'beta', project_path: beta.path }
+const foreign = agent('elsewhere', 'running', { project_id: 'beta', workspace_thread_id: 'main/beta' })
+for (const [what, more] of [
+  ['different project', { ...switchProject, subagents: [...crew, foreign] }],
+  ['different thread', null],
+  ['foreign id', { subagents: [crew[0], { ...foreign, id: crew[1].id }] }],
+  ['foreign handle', { subagents: [crew[0], { ...foreign, handle: crew[1].id }] }],
+  ['local handle', { subagents: [crew[0], agent(crew[1].id, 'running')] }],
+]) {
+  const p = await open(1300, 860), at = p.at('proof-reader')
+  const before = p.row('proof-reader').id
+  p.event(EV.move, 0, ...at); p.event(EV.down, 0, ...at)
+  if (more) p.send('flesh_apply_snapshot', snapshot(more))
+  else p.send('flesh_resume', { project_id: 'alpha', thread_id: 't1' })
+  const during = p.draw()
+  if (!more || more.project_id) check(!during.controls.some(c => c.id === before), `${what}: stale control is still active`)
+  p.event(EV.up, 0, ...at)
+  const here = JSON.parse(p.read('flesh_resume_point') || 'null')
+  check(here?.thread_id === (more ? 'main/' + (more.project_id ?? 'alpha') : 't1') && !here.raw_chat, `${what}: opened a page on release`)
+  p.close()
+}
+// An intervening switch cancels the gesture even if the original snapshot returns before Up.
+{
+  const p = await open(1300, 860), at = p.at('proof-reader')
+  p.event(EV.move, 0, ...at); p.event(EV.down, 0, ...at)
+  p.send('flesh_apply_snapshot', snapshot(switchProject))
+  p.send('flesh_apply_snapshot', snapshot())
+  p.event(EV.up, 0, ...at)
+  check(p.row('proof-reader'), 'a cancelled press revived on returning to the project')
+  p.close()
+}
+{
+  const p = await open(390, 820, { subagents: crew.slice(0, 2).map(a => ({ ...a, title: 'Paper', status: 'idle' })) })
+  for (const a of crew.slice(0, 2)) {
+    check(p.draw().controls.some(c => c.role === ROLE.button && (c.value || c.name).startsWith(`Open Paper @${a.handle},`)), `duplicate title lacks @${a.handle}`)
+  }
+  p.close()
+}
 // Down here and up somewhere else is no press
 {
   const p = await open(1300, 860), a = p.at('proof-reader') ?? [0, 0], b = p.at('ink-maker') ?? [0, 0]
