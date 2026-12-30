@@ -183,6 +183,10 @@ try {
     say(y + th < field[1] - 8, `${where}: the toast ends at ${y + th}, the message field begins at ${field[1]}`)
     for (const [k, b] of [['Undo', t.action], ['×', t.close]]) say(b[0] >= x && b[0] + b[2] <= x + tw && b[1] >= y && b[1] + b[3] <= y + th && (!phone || b[3] >= 36), `${where}: ${k} at ${b} in ${t.box}`)
     if (process.env.FLESH_SHOT) writeFileSync(join(process.env.FLESH_SHOT, `${name}-${scale}-${theme}.png`), Buffer.from((await call('Page.captureScreenshot', { format: 'png' })).data, 'base64'))
+    if (name === 'desktop' || (name === 'phone' && scale === 100)) {
+      change('reset')
+      say(await says(RESET) && (await toasts())[0].box[3] < 60 * scale / 100, `${where}: the button of a short text is not beside it, in ${(await toasts())[0]?.box}`)
+    }
   }
 } catch (e) { bad.push(e.stack) } finally {
   await end()
