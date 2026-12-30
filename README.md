@@ -48,7 +48,7 @@ Windows (PowerShell):
 irm https://flesh.sh/install.ps1 | iex
 ```
 
-Run `flesh update` on any platform to move to the latest release, then close the FLESH window and open it again. Machines paired with **Full access** can be updated from **Settings → Environments**.
+Before updating from 0.3.0 through 0.3.2, let agents finish and close the FLESH windows. Run `flesh update` once and wait for it to finish before reopening FLESH. Machines paired with **Full access** can be updated from **Settings → Environments**.
 
 | Platform | Delivered artifact | Runtime |
 |---|---|---|
