@@ -313,6 +313,45 @@ const place = (...a) => js(`place(${a.map(x => JSON.stringify(x)).join(',')}) ??
 const only = async (...a) => { for (const id of await js('[...slots.keys()]')) await js(`drop(${JSON.stringify(id)}) ?? 1`); await sleep(160); await js('(log.events.length=log.heard.length=0)'); return place(...a) }
 
 const tests = {
+  async 'HTML previews keep their viewport and scroll when their own height would grow them'() {
+    const test = async () => {
+      const { mount } = await import('/ui-web/embeds/html.js')
+      const host = document.createElement('div'), results = []
+      document.body.prepend(host)
+      const wait = () => new Promise(ok => setTimeout(ok, 450))
+      for (const css of ['', 'body{padding:0;border-bottom:1px solid}']) {
+        host.style.width = '400px'
+        const html = `<style>${css} @media(max-width:350px){#part{height:190px!important}}</style>
+          <div id="part" style="height:100vh"></div><script>
+          onmessage = e => {
+            if (e.data === 'scroll') { scrollTo(0, 1); parent.postMessage({ scrolled: scrollY }, '*') }
+            if (e.data === 'grow') document.getElementById('part').style.height = '401px'
+          }
+          </script>`
+        const view = mount(host, { descriptor: { props: { html, height: 240 } } })
+        const frame = host.querySelector('iframe'), heights = []
+        const watch = new ResizeObserver(() => heights.push(host.offsetHeight))
+        watch.observe(host)
+        log.heard.length = 0
+        await wait()
+        frame.contentWindow.postMessage('scroll', '*')
+        await wait()
+        results.push([frame.offsetHeight, Math.max(...heights), log.heard.includes('{"scrolled":1}')])
+        watch.disconnect()
+        frame.contentWindow.postMessage('grow', '*')
+        await wait()
+        results.push(frame.offsetHeight)
+        host.style.width = '300px'
+        await wait()
+        results.push(frame.offsetHeight)
+        view.destroy()
+        host.replaceChildren()
+      }
+      host.remove()
+      return results
+    }
+    assert.deepEqual(await js(`(${test})()`), [[240, 240, true], 425, 214, [240, 240, true], 402, 191])
+  },
   async 'a component draws its inputs, live data and theme, and follows changes'() {
     await only('a', 'good', { inputs: { title: '<b>One</b>' }, live: { headline: '7' }, action: true })
     await place('b', 'good', { inputs: { title: 'Two' } }, [320, 0, 300, 200])
