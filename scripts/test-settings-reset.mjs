@@ -1,0 +1,123 @@
+// node scripts/test-settings-reset.mjs <surface.wasm> [new-daemon [0.3.2-daemon]]
+// The same headless WASM page runs against fixtures or private, loopback-only homes.
+import assert from 'node:assert/strict'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { openPage } from './page.mjs'
+import { openRig } from './drafts-rig.mjs'
+
+const [surface, binary, legacy] = process.argv.slice(2)
+const wasm = readFileSync(surface)
+const demo = JSON.parse(readFileSync(new URL('fixtures/corners.json', import.meta.url)))
+const chosen = { permission_mode: 'full-access', interaction_mode: 'default', runtime_mode: 'full-access',
+  agent_memory_gb: 12, ui_scale_pct: 145, blood_seep_speed_pct: 78, usage_show_remaining: true }
+const extra = { id: 'example', label: 'Example', enabled: false, custom: true }
+const seeded = s => ({ ...s, ...chosen, claude_models: [...s.claude_models, extra] })
+const pageEdit = async (snapshot, old = false) => {
+  const page = await openPage(wasm, 1250, 900)
+  const pop = () => JSON.parse(page.read('flesh_pop_outbound') || 'null')
+  try {
+    page.press('Usage')
+    assert.equal(pop()?.endpoint, '/api/usage/refresh')
+    page.press('% used')
+    page.draw()
+    assert.equal(pop()?.endpoint, undefined, 'cannot save placeholder settings')
+    assert.equal(page.send('flesh_apply_snapshot', '{'), 0)
+    assert.equal(page.send('flesh_apply_snapshot', { ...snapshot, settings: {} }), 0)
+    assert.equal(pop(), null)
+    assert.equal(page.send('flesh_apply_snapshot', snapshot), 1)
+    const rpc = pop()
+    assert.equal(rpc?.endpoint, '/api/settings')
+    const patch = JSON.parse(rpc.body_json)
+    assert.deepEqual(patch, old ? { ...snapshot.settings, usage_show_remaining: false } : { usage_show_remaining: false })
+    assert.equal(pop(), null)
+    return patch
+  } finally { page.close() }
+}
+
+const fixture = { ...demo, settings_patches: true, settings: seeded(demo.settings) }
+await pageEdit(fixture)
+console.log('ok  early Usage change waits for settings and sends only the selected value')
+if (binary) {
+  const rig = await openRig({ daemon: resolve(binary), web: resolve('apps/web'), browser: false })
+  try {
+    const port = 35000 + process.pid % 16000
+    const a = await rig.machine('desk', port)
+    const workspace = m => m.api('/api/workspace')
+    const settings = async m => (await workspace(m)).settings
+    const post = (m, patch) => m.api('/api/settings', patch)
+    const path = join(a.home, '.config/flesh/settings.json')
+    const disk = () => JSON.parse(readFileSync(path))
+    const initial = await settings(a)
+    const saved = seeded(initial)
+    assert.equal((await post(a, { ...chosen, claude_models: saved.claude_models })).status_code, 200)
+    assert.deepEqual(disk(), saved)
+    const change = await pageEdit(await workspace(a))
+    const expected = { ...saved, usage_show_remaining: false }
+    assert.equal((await post(a, change)).status_code, 200)
+    assert.deepEqual(disk(), expected)
+    assert.deepEqual(await settings(a), expected)
+    const again = await openPage(wasm, 1250, 900)
+    try {
+      assert.equal(again.send('flesh_apply_snapshot', await workspace(a)), 1)
+      again.press('Usage')
+      again.read('flesh_pop_outbound')
+      again.press('% left')
+      again.draw()
+      const edit = JSON.parse(again.read('flesh_pop_outbound'))
+      assert.deepEqual(JSON.parse(edit.body_json), { usage_show_remaining: true })
+    } finally { again.close() }
+    console.log('ok  real daemon preserves all other settings on disk and page reload')
+    for (const bad of [{}, { runtime_mode: 'invalid', agent_memory_gb: 3 }, { no_gore: 'true' }]) {
+      assert.equal((await post(a, bad)).status_code, 400)
+      assert.deepEqual(disk(), expected)
+    }
+    await Promise.all([post(a, { agent_memory_gb: 9 }), post(a, { show_event_logs: true })])
+    assert.deepEqual(disk(), { ...expected, agent_memory_gb: 9, show_event_logs: true })
+    await post(a, { ...initial, no_gore: true })
+    assert.equal(disk().permission_mode, 'full-access')
+    assert.equal(disk().agent_memory_gb, 9)
+    assert.equal(disk().no_gore, true)
+    await post(a, { permission_mode: 'plan' })
+    await post(a, saved)
+    assert.equal(disk().permission_mode, 'plan')
+    const history = JSON.parse(readFileSync(join(a.home, '.config/flesh/agent-changes.json'))).changes
+    assert.deepEqual(history.filter(c => c.action === 'settings.access').map(c => c.detail),
+      ['Plan (supervised) -> full-access', 'full-access -> Plan (full-access)'])
+    console.log('ok  invalid edits, concurrent updates, old window writes and access history')
+    if (legacy) {
+      const b = await rig.machine('older', port + 1, 'beta', '', { binary: resolve(legacy) })
+      const before = seeded(await settings(b))
+      await post(b, before)
+      await pageEdit(await workspace(b), true)
+      const invite = await b.api('/api/mesh/invite', {})
+      assert.equal((await a.api('/api/mesh/join', { uri: invite.active_invite_uri })).status_code, 200)
+      const from_id = (await a.api('/api/mesh/status')).local.machine_id
+      const to_id = (await b.api('/api/mesh/status')).local.machine_id
+      for (const m of [a, b]) for (const link of [{ from_id, to_id }, { from_id: to_id, to_id: from_id }]) {
+        await m.api('/api/mesh/link', { ...link, access: 'Full access' })
+      }
+      await a.api('/api/mesh/check', { machine_id: to_id })
+      await b.api('/api/mesh/check', { machine_id: from_id })
+      const prior = await settings(b)
+      await post(a, { blood_fade_reach_pct: 37 })
+      assert.deepEqual(await settings(b), { ...prior, blood_fade_reach_pct: 37 })
+      const local = await settings(a)
+      await post(b, { ...await settings(b), blood_fade_reach_pct: 51, agent_memory_gb: 19, permission_mode: 'full-access', runtime_mode: 'full-access', interaction_mode: 'default' })
+      const after = await settings(a)
+      assert.equal(after.blood_fade_reach_pct, 51)
+      for (const k of ['permission_mode','interaction_mode','runtime_mode','agent_memory_gb','ui_scale_pct']) assert.equal(after[k], local[k])
+      console.log('ok  settings between current and v0.3.2 in both directions')
+      await b.stop()
+    }
+    await a.stop()
+    writeFileSync(path, '{"bad":')
+    await a.start()
+    assert.equal((await workspace(a)).settings_blocked, true)
+    assert.equal((await settings(a)).permission_mode, 'plan')
+    assert.equal((await post(a, chosen)).status_code, 400)
+    await a.api('/api/models/refresh', {})
+    assert.equal(readFileSync(path, 'utf8'), '{"bad":')
+    console.log('ok  damaged settings survive startup, rejected save and model refresh')
+  } finally { await rig.stop() }
+}

@@ -1,0 +1,38 @@
+namespace flesh.ui
+
+test "early Usage waits for a complete snapshot and changes one key once" {
+    let s = state_empty()
+    let cmds = ui.Cmds.new<Msg>()
+    let .Some(held) = settings_edit(mut s,.ToggleUsageDirection,mut cmds) else { assert false }
+    assert held.is_empty()
+    assert take_early_usage(mut s).is_none()
+    let snap = flesh.agents.orchestrator_snapshot(s.orch)
+    snap.settings.usage_show_remaining = true
+    snap.settings.agent_memory_gb = 12
+    snap.settings.permission_mode = "full-access"
+    let raw = std.json.encode(snap)
+    assert !remote_apply_snapshot(mut s,raw.replace(std.json.encode(snap.settings),"{}"))
+    assert remote_apply_snapshot(mut s,raw)
+    let .Some(rpc) = take_early_usage(mut s) else { assert false }
+    assert rpc.endpoint=="/api/settings" && rpc.body_json==r#"{"usage_show_remaining":false}"#
+    assert take_early_usage(mut s).is_none()
+    assert s.orch.settings.agent_memory_gb==12 && s.orch.settings.permission_mode=="full-access"
+}
+
+test "unloaded machine shows refusal and edits never cross a switch" {
+    let s = state_empty()
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = settings_edit(mut s,.ToggleUsageDirection,mut cmds)
+    settings_switch_machine(mut s)
+    assert s.pending_usage.is_none() && !s.settings_notice.is_empty()
+    s.settings_target_machine = "another"
+    s.settings_ready = true
+    s.settings_patches = true
+    let .Some(held) = settings_edit(mut s,.SetAgentMemory(16),mut cmds) else { assert false }
+    assert held.is_empty() && !s.remote_settings_loaded && !s.settings_notice.is_empty()
+    s.remote_settings_loaded = true
+    let .Some(send) = settings_edit(mut s,.SetAgentMemory(16),mut cmds) else { assert false }
+    assert send[0].endpoint=="/api/mesh/settings/push"
+    let push = try { std.json.decode<flesh.mesh.SettingsPushReq>(send[0].body_json)? } catch { std.json.Bad { .. } => assert false }
+    assert push.target_machine_id=="another" && push.settings_json==r#"{"agent_memory_gb":16}"#
+}
