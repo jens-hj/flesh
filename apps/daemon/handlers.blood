@@ -398,7 +398,15 @@ fn dispatch(
         let thread_id = if rid==ROUTE_PROMPT || rid==ROUTE_CANCEL {
             let raw = std.json.Cursor.new(req.body_bytes())
             try { raw.field("thread_id")?.as_str()? } catch { _ => arg(query_args(req),"thread") }
-        } else if rid==ROUTE_ACTION || rid==ROUTE_MUTATE || changes_queue(rid) { arg(query_args(req),"thread") } else { "" }
+        } else if rid==ROUTE_ACTION {
+            let query = arg(query_args(req),"thread")
+            let raw = std.json.Cursor.new(req.body_bytes())
+            let named = try { raw.field("thread_id")?.as_str()? } catch { _ => "" }
+            if !named.is_empty() && !query.is_empty() && query!=named {
+                return db_response(db_error(409,"The card names two different chats"))
+            }
+            if named.is_empty() { query } else { named }
+        } else if rid==ROUTE_MUTATE || changes_queue(rid) { arg(query_args(req),"thread") } else { "" }
         let typed_by = if caller.run_id!=0 { "" } else if is_peer { peer_id.clone() } else { "owner" }
         if rid>=ROUTE_REGISTRY && rid<=ROUTE_SERVERS_TEST {
             return manager_route(state,req,rid,base_env)
@@ -1235,13 +1243,16 @@ fn legacy(
                 return db_response(queued)
             }
             let action = std.sync.Shared.with_mutex(state, { mut o =>
-                if body.action == "run_command" && !flesh.agents.shell_action_allowed(o) { return Option.None }
+                if !thread_id.is_empty() && thread_id!="main/${flesh.agents.orchestrator_active_profile(o).id}" {
+                    return Result.Err(db_error(409,"select this project before answering its card"))
+                }
+                if body.action == "run_command" && !flesh.agents.shell_action_allowed(o) {
+                    return Result.Err(db_error(403,"run_command requires full-access"))
+                }
                 let out = flesh.agents.orchestrator_submit_message(mut o, preq.clone())
-                Option.Some((flesh.agents.orchestrator_snapshot(o), out.wake_worker))
+                Result.Ok((flesh.agents.orchestrator_snapshot(o), out.wake_worker))
             })
-            let .Some((snap, should_wake)) = move action else {
-                return protected_response(http.Response.error_json(403u16, "access_denied", "run_command requires full-access"))
-            }
+            let (snap,should_wake) = match move action { .Ok(v) => v, .Err(e) => return db_response(e) }
             if should_wake {
                 let _ = wakeup.try_send(1u64)
             }

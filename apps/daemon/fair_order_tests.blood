@@ -107,3 +107,42 @@ test "fair order review only the registering run can change or release a build" 
         assert build_request(mut o,owner,r,4096,103,"",paused)=="gone"
     }
 }
+
+test "fair order review a card answer stays with the named main chat" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a","box",1700000000u64),
+    } {
+        let o = flesh.agents.orchestrator_new_with_home(["/first","/second"],"/h")
+        flesh.agents.orchestrator_select_project(mut o,1)
+        let state = std.sync.Shared.new_mutex(move o)
+        defer std.sync.Shared.release_mutex(move state)
+        let auth = test_auth()
+        auth.port = 9881
+        let mesh = std.sync.Shared.new_mutex(flesh.mesh.mesh_init("",auth.endpoint,auth.port))
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(16)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        provide { std.sys.SystemProcess, DaemonApp(state,mesh,cancel,sink,"/web",auth), http.Call.Loopback } {
+            let path = "http://127.0.0.1:9881/api/a2ui/action"
+            for (project,name) in [("second","elm"),("first","ash")] {
+                let body = flesh.agents.ActionReq { surface_id:"workspace",component_id:name.clone(),action:"choose" }
+                let reply = http.Call.execute(http.ClientRequest.post("$path?thread=main/$project").with_header("Authorization","Bearer ${auth.token}")?.with_json(body))?
+                if project=="first" { assert reply.status==409 && reply.text()?.contains("select this project") }
+                else { assert reply.status==200 }
+            }
+            let raw = r#"{"surface_id":"workspace","component_id":"ash","action":"choose","thread_id":"main/first"}"#
+            for suffix in ["","?thread=main/second"] {
+                let reply = http.Call.execute(http.ClientRequest.post("$path$suffix").with_header("Authorization","Bearer ${auth.token}")?.with_text_body(raw))?
+                assert reply.status==409
+            }
+            std.sync.Shared.with_mutex(state,{ s =>
+                assert s.message_queue.len()==1 && s.message_queue[0].project_id=="second" && s.message_queue[0].prompt.contains("component 'elm'")
+            })
+        }
+    }
+}
