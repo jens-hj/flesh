@@ -69,6 +69,42 @@ try {
   const returned = async (target,message) => (await a.api('/api/drafts?thread='+target)).shown?.draft.text===message
   const cancel = async target => assert.equal((await a.api('/api/agents/cancel',{target})).status_code,200)
   await full()
+  // A control's legacy wire default is Plan. The worker must use its saved agent
+  // ceiling and current project settings instead, even after both daemons restart.
+  const mode = async (m,value) => {
+    const settings = (await m.api('/api/workspace')).settings
+    assert.equal((await m.api('/api/settings',{...settings,permission_mode:value,
+      interaction_mode:value==='plan' ? 'plan' : 'default',runtime_mode:value==='plan' ? 'supervised' : value})).status_code,200)
+  }
+  await mode(a,'auto')
+  await mode(b,'auto')
+  const initial = await a.api('/api/mesh/delegate',{environment_id:away,project_id:'garden',remote_project_id:'grove',
+    name:'pear',task:'first turn',permission_mode:'accept-edits',harness:'claude'})
+  assert.equal(initial.status_code,200)
+  const reported = async value => {
+    const n = (await a.api('/api/agents')).find(n => n.id===initial.agent_id)
+    return n?.status==='archived' && n.permission_mode===value
+  }
+  assert.ok(await until(() => reported('accept-edits')),'initial ceiling')
+  await a.stop()
+  await b.stop()
+  await b.start()
+  await a.start()
+  await full()
+  await mode(a,'plan')
+  await mode(b,'full-access')
+  const follow = async (message,value) => {
+    assert.equal(await say(initial.agent_id,message),200)
+    assert.ok(await until(async () => b.turns().some(t => t.includes(message)) &&
+      (await node('pear')).status==='archived' && (await node('pear')).permission_mode===value && await reported(value)),message)
+  }
+  await follow('second pear turn','accept-edits')
+  await mode(b,'plan')
+  await follow('third pear turn','plan')
+  await mode(b,'full-access')
+  await follow('fourth pear turn','plan')
+  console.log('ok: follow-ups retain the saved ceiling across both restarts and respect a worker Plan limit')
+  await mode(b,'plan')
   await local('independent')
   const target = await start('orchard')
   const child = await local('apple',(await node('orchard')).id)
