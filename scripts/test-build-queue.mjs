@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// node scripts/test-build-queue.mjs <daemon> [web root] [--scopes | --review | --failures]
+// node scripts/test-build-queue.mjs <daemon> [web root] [--fair | --review | --failures]
 // Only the stand-in CLI sees its own run credential. All commands are tiny.
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -46,7 +46,7 @@ setInterval(() => {
   fs.unlinkSync(next)
   const env = { ...process.env }
   if (bad) env.FLESH_RUN_TOKEN = '0'.repeat(64)
-  const p = spawn(args[0], args.slice(1), { env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const p = spawn(args[0], args.slice(1), { env, detached: tag.startsWith('separate-'), stdio: ['ignore', 'pipe', 'pipe'] })
   put('pid-' + tag, p.pid)
   p.stdout.on('data', data => fs.appendFileSync(HOME + '/out-' + tag, data))
   p.stderr.on('data', data => fs.appendFileSync(HOME + '/err-' + tag, data))
@@ -350,7 +350,9 @@ PATH=\${PATH#*"$HOME/bin:"} exec curl "$@"
   const settings = (await api('/api/workspace')).settings
   await api('/api/settings', { ...settings, permission_mode: 'full-access', runtime_mode: 'full-access', interaction_mode: 'default' })
   const a = await agent('hammer'), b = await agent('reader', 'beta'), c = await agent('tester')
-  if (process.argv.includes('--failures')) {
+  if (process.argv.includes('--fair')) {
+    await fair(a, b)
+  } else if (process.argv.includes('--failures')) {
     await failures(a, b, c)
   } else if (process.argv.includes('--review')) {
     await review(a, b, c)
@@ -360,6 +362,39 @@ PATH=\${PATH#*"$HOME/bin:"} exec curl "$@"
 } finally {
   if (proc?.exitCode === null && !proc.signalCode) proc.kill('SIGKILL')
   await end()
+}
+
+// Separate process groups survive the provider's ordinary group stop.
+async function fair(a, b) {
+  const d = await agent('leaf')
+  const spawnWaiting = async name => (await api('/api/agents/spawn', { name, project: 'alpha', task: 'wait', harness: 'claude' })).subagents.find(x => x.handle === name).id
+  const older = await spawnWaiting('birch'), promoted = await spawnWaiting('fern')
+  const failures = []
+  try {
+    await api('/api/agents/front', { target: promoted })
+    assert.ok(!seen('ready-' + promoted))
+    await api('/api/agents/cancel', { target: d })
+    await until('promoted agent', () => seen('ready-' + promoted))
+    assert.ok(!seen('ready-' + older))
+    console.log('ok  a promoted agent gets the next free slot without interrupting anyone')
+  } catch (e) { failures.push(e.message) }
+  const live = await hold(a, 'separate-live', 65536)
+  await running('separate-live')
+  const pending = await hold(a, 'separate-pending', 65536)
+  await waiting('separate-pending')
+  await hold(b, 'other-owner', 65536)
+  await waiting('other-owner')
+  await api('/api/agents/cancel', { target: a })
+  const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
+  try {
+    await until('both builds stopped', async () => !alive(live) && !alive(pending) &&
+      !(await queue()).some(j => j.thread === a), 9000)
+    await running('other-owner')
+    assert.ok(!seen('on-separate-pending'))
+    console.log('ok  stop ends only the cancelled agent’s running and waiting builds')
+  } catch (e) { failures.push(e.message) }
+  finally { for (const tag of ['separate-live', 'separate-pending', 'other-owner']) release(tag) }
+  assert.deepEqual(failures, [])
 }
 
 async function scenarios(a, b, c) {
