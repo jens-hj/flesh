@@ -42,6 +42,7 @@ const png = (w, h) => {
 }
 const CODE = {
   change: { script: show('${inputs.kind === "press" ? html`<button class="swap" style="width:160px;height:60px" data-press>press</button>` : html`<button class="swap" style="width:160px;height:60px" data-agent="${inputs.kind}">${inputs.kind}</button>`}') },
+  labelled: { script: show('<label><input type="checkbox" data-on="tick"><span class="words">Print copies</span></label><p class="value">${state.checked ? "yes" : "no"}</p>', 'flesh.on("tick", (v, c) => { c.state.checked = v })') },
   good: { script: show('<h2 class="t">${inputs.title}</h2><p class="l">${live ? live.headline : "none"}</p><i class="m">${theme.mode}/${theme.style}</i><b class="s">${state.q ?? ""}</b><button class="go" data-press>Go</button><button class="on" data-on="pick" data-value="one">Pick</button>', 'flesh.on("pick", (v, c) => { c.state.q = v })') },
   // A list that puts another agent in the first place, and then a much shorter one, whenever its number changes
   agents: { script: show('<div class="n">${inputs.n}</div>${inputs.list.map(a => html`<button class="a" data-agent="${a}" style="display:block;height:30px">${a}<b class="in-${a}" data-press style="display:inline-block;width:36px">!</b></button>`)}<button class="bad" data-agent="../../x">x</button>') },
@@ -315,6 +316,16 @@ const button = async (half, x, y) => {
 const only = async (...a) => { for (const id of await js('[...slots.keys()]')) await js(`drop(${JSON.stringify(id)}) ?? 1`); await sleep(160); await js('(log.events.length=log.heard.length=0)'); return place(...a) }
 
 const tests = {
+  async 'clicking the words of a label toggles its checkbox'() {
+    await only('a', 'labelled')
+    await until('label', () => text('a', '.words'))
+    for (const checked of [true, false]) {
+      await press('a', '.words')
+      assert.equal(await inside('a', 'document.querySelector("input").checked'), checked)
+      await until('checkbox input event', async () => await text('a', '.value') === (checked ? 'yes' : 'no'))
+    }
+    assert.deepEqual(await js('log.events'), [])
+  },
   async 'a pointer cannot exchange an agent for a workspace action or the reverse'() {
     const data = kind => ({ action: true, inputs: { kind } })
     await only('a', 'change', data('paper'))

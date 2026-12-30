@@ -342,6 +342,8 @@ export function bridge(nonce, L, rulebook) {
     setTimeout(() => { if (held === was) held = null }, 400)
   })
   function activate(e, start) {
+    // A label forwards a second click to its control without another pointerdown.
+    if (!start) return
     const now = action(e)
     if (!same(start, now) || start.cancelled) { e.preventDefault(); return }
     const on = near(e, 'data-on')
