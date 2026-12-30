@@ -156,13 +156,13 @@ fn progress_notice(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>) needs {
 }
 
 fn pull_progress(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,id: str)
-    -> bool needs { http.Client,flesh.mesh.Crypto } {
+    -> Option<bool> needs { http.Client,flesh.mesh.Crypto } {
     let (peer,w) = std.sync.Shared.with_mutex(state,{ o =>
         let i = flesh.agents.find_agent_idx(o.subagents,id) ?? return ("",TaskWire {})
         if !flesh.agents.follows_task(o.subagents[i]) || o.subagents[i].news_seq==0 { return ("",TaskWire {}) }
         (o.subagents[i].environment_id.clone(),news_request(o.subagents[i]))
     })
-    if peer.is_empty() { return false }
+    if peer.is_empty() { return .Some(false) }
     let (local,found) = std.sync.Shared.with_mutex(mesh,{ m => (m.local.machine_id.clone(),progress_access(m,peer)) })
     let note = "Full access required to see progress"
     let host = peer.clone()
@@ -179,12 +179,12 @@ fn pull_progress(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator
                     let raw = resp.text() ?? ""
                     if raw.len()<=NEWS_LIMIT { update = (try std.json.decode<TaskProgress>(raw)).ok() }
                 }
-            }
-            if std.sync.Shared.with_mutex(mesh,{ m => progress_access(m,peer).is_none() }) { return false }
+            } else { return .None }
+            if std.sync.Shared.with_mutex(mesh,{ m => progress_access(m,peer).is_none() }) { return .Some(false) }
         }
     }
     let now = flesh.mesh.Crypto.now_unix_sec()
-    std.sync.Shared.with_mutex(state,{ mut o =>
+    let changed = std.sync.Shared.with_mutex(state,{ mut o =>
         let i = flesh.agents.find_agent_idx(o.subagents,id) ?? return false
         if !flesh.agents.follows_task(o.subagents[i]) || o.subagents[i].remote_id!=w.task_id || o.subagents[i].news_seq!=w.seq { return false }
         o.subagents[i].news_host = host.clone()
@@ -200,23 +200,61 @@ fn pull_progress(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator
         if update is .Some(p) { return apply_progress(mut o.subagents[i],p,now) }
         false
     })
+    .Some(changed)
 }
 
-/// At most one outstanding request. Slow peers cannot hold up durable task events.
-fn progress_loop(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
-    cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,stop: std.sync.Channel<u64>) needs { http.Client,flesh.mesh.Crypto,http.SseHub } {
-    loop {
-        if stop.recv_timeout(3000000000) is .Err(.Closed) { break }
-        let ids = std.sync.Shared.with_mutex(state,{ o =>
-            let active: Vec<str> = []
-            for a in o.subagents { if flesh.agents.follows_task(a) { active.push(a.id.clone()) } }
-            active
-        })
+struct ProgressGroup {
+    peer: str
+    ids: Vec<str> = []
+}
+
+fn progress_worker(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
+    cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,stop: std.sync.Channel<u64>,jobs: std.sync.Channel<ProgressGroup>)
+    needs { http.Client,flesh.mesh.Crypto,http.SseHub } {
+    while jobs.try_recv() is .Ok(group) {
         let changed = false
-        for id in ids {
-            if stop.recv_timeout(1000000) is .Err(.Closed) { return }
-            if pull_progress(state,mesh,id) { changed = true }
+        for id in group.ids {
+            if stop.try_recv() is .Err(.Closed) { return }
+            // No transport response: don't spend another deadline on the same machine.
+            let .Some(update) = pull_progress(state,mesh,id) else { break }
+            if update { changed = true }
         }
         if changed { progress_notice(cursor) }
+    }
+}
+
+/// A worker takes a whole machine at a time. Publish each machine's updates independently.
+fn progress_loop(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
+    cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,stop: std.sync.Channel<u64>) needs { http.Client,flesh.mesh.Crypto,http.SseHub,std.tasks.Tasks } {
+    loop {
+        if stop.recv_timeout(3000000000) is .Err(.Closed) { break }
+        let groups = std.sync.Shared.with_mutex(state,{ o =>
+            let active: Vec<ProgressGroup> = []
+            for a in o.subagents {
+                if !flesh.agents.follows_task(a) || a.news_seq==0 { continue }
+                let i = 0u64
+                while i<active.len() && active[i].peer!=a.environment_id { i += 1 }
+                if i==active.len() { active.push(ProgressGroup { peer: a.environment_id.clone() }) }
+                active[i].ids.push(a.id.clone())
+            }
+            active
+        })
+        if groups.is_empty() { continue }
+        let jobs = std.sync.Channel.new<ProgressGroup>(groups.len())
+        defer std.sync.Channel.release(move jobs)
+        for group in groups { let _ = jobs.try_send(group.clone()) }
+        if groups.len()==1 {
+            progress_worker(state,mesh,cursor,stop,jobs)
+        } else {
+            scope {
+                let a = fork { progress_worker(state,mesh,cursor,stop,jobs) }
+                let b = fork { progress_worker(state,mesh,cursor,stop,jobs) }
+                let c = fork { progress_worker(state,mesh,cursor,stop,jobs) }
+                progress_worker(state,mesh,cursor,stop,jobs)
+                a.join_ok()
+                b.join_ok()
+                c.join_ok()
+            }
+        }
     }
 }
