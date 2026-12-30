@@ -34,14 +34,20 @@ export function bootstrapSnapshot(boot, thread) {
 
 // The page can change destination while an action waits in the outbox or
 // while its reply is being read. The epoch covers machine, project, chat and agent.
-export function queueRequest(rpc, epoch, release, notify) {
-  const action = rpc.endpoint.match(/^\/api\/agents?\/queue\/(merge|cancel|force-send|remove|promote|reorder)(?:\?|$)/)?.[1]
+export function queueRequest(rpc, epoch, release, notify, restoreEdit) {
+  const action = rpc.endpoint.match(/^\/api\/agents?\/queue\/(edit|merge|cancel|force-send|remove|promote|reorder)(?:\?|$)/)?.[1]
   if (!action) return null
   const current = () => rpc.queue_epoch === epoch()
   const merge = action === 'merge' && JSON.parse(rpc.body_json)
   return {
     current,
     finish(ok, text) {
+      if (action === 'edit' && !ok) {
+        restoreEdit(rpc.edit)
+        if (!current()) return 'stale'
+        notify(text || 'FLESH did not answer', 'Your changes are in the input box.')
+        return 'failed'
+      }
       if (!current()) return 'stale'
       const result = !ok ? 'failed' : merge ? mergeOutcome(merge, text) : 'done'
       if (merge && result !== 'merged') {
