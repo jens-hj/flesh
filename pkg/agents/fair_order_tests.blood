@@ -104,3 +104,60 @@ test "fair order stop keeps pending messages without restarting the agent" {
     }
 }
 fn ended_run(ok: bool) -> AgentRunResult { AgentRunResult { ok, exit_code: 0, stdout: if ok { "all handled" } else { "" }, stderr: "", extracted_a2ui: [], summary: "x", interrupted: !ok } }
+
+test "fair order review schedules append without resuming a paused queue" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = waiting_pair()
+        for name in ["elm","ash"] { assert orchestrator_cancel_subagent(mut o,name).is_ok() }
+        assert orchestrator_create_schedule(mut o,CreateScheduleReq { prompt:"check later",target_agent:"elm",delay_seconds:10 },100).is_ok()
+        assert orchestrator_tick_schedules(mut o,110)==1
+        let a = o.subagents[0]
+        assert a.message_queue.len()==2 && a.message_queue[0].body=="elm" && a.message_queue[1].body.contains("check later")
+        assert agent_state(o.user_prompts,a)=="paused"
+        assert orchestrator_begin_next_subagent_job(mut o,"").is_none()
+    }
+}
+
+test "fair order review steering or adding a message keeps the original place" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = waiting_pair()
+        assert orchestrator_spawn_agent(mut o,SpawnAgentReq { task:"third" }).is_ok()
+        for target in ["ash","elm"] {
+            for mode in ["queue","steer"] {
+                assert orchestrator_message_agent(mut o,MessageAgentReq { target:target.clone(),message:"extra",mode:mode.clone() }).is_ok()
+                for i in 0..3 { assert agent_place(o.subagents,o.subagents[i].id)==i+1 }
+            }
+        }
+    }
+}
+
+test "fair order review repeated merges keep the original place after restore" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = waiting_pair()
+        assert orchestrator_spawn_agent(mut o,SpawnAgentReq { task:"third" }).is_ok()
+        for text in ["extra","more"] {
+            assert orchestrator_message_agent(mut o,MessageAgentReq { target:"ash",message:text.clone(),mode:"queue" }).is_ok()
+            let ids: Vec<u64> = [o.subagents[1].message_queue[1].id,o.subagents[1].message_queue[0].id]
+            let .Ok(m) = orchestrator_merge_agent_queue(mut o,"ash",ids,"") else { assert false }
+            assert !ids.contains(m.id)
+            o.subagents = std.json.decode<Vec<AgentNode>>(std.json.encode(o.subagents)) ?? []
+            for i in 0..3 { assert agent_place(o.subagents,o.subagents[i].id)==i+1 }
+        }
+    }
+}
+
+test "fair order review an agent asking the user still counts toward the limit" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = waiting_pair()
+        let req = SpawnAgentReq { task:"more" }
+        for i in 2u64..MAX_ACTIVE_SUBAGENTS { assert orchestrator_spawn_agent(mut o,req).is_ok() }
+        let .Some((id,_,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        orchestrator_finish_subagent_job(mut o,id,ended_run(true))
+        o.subagents[0].status = "idle"
+        o.user_prompts.push(UserPromptItem { id:"q",kind:"question",title:"Which?",agent_id:id.clone(),project_id:"demo",status:"pending" })
+        assert agent_state(o.user_prompts,o.subagents[0])=="waiting"
+        assert orchestrator_spawn_agent(mut o,req).is_err()
+        o.user_prompts[0].status = "answered"
+        assert orchestrator_spawn_agent(mut o,req).is_ok()
+    }
+}
