@@ -109,6 +109,7 @@ nix run --override-input nixpkgs nixpkgs .#fhs -- -c '<cmd>'
   - `node scripts/test-live-step.mjs [surface.wasm]` checks this without a browser.
   - The words are painted in a small canvas (`activity_pulse.js`), which gets a new element whenever its size changes. WebKitGTK, the engine of the Linux app, otherwise shows the last long line squeezed behind the next short one. `node scripts/test-live-row.mjs [webkit|firefox|brave] [surface.wasm]` looks at real pictures of it.
 - **Settings switches:** A switch always sits in a visible row with its label, and the whole row switches (`flesh_switch`, `draw_provider_rows`). Wide windows use columns instead of longer rows. Icon, pill and switch share one centre line.
+  - Controls at the right end of a card share one right edge, and a badge stands right after the label it belongs to without making its line taller. `node scripts/test-settings.mjs [surface.wasm]` measures this in every tab after a web build.
 - **Usage bars bleed (`usage_bleed` in `pkg/ui/usage.blood`, `ui-web/usage_bleed.js`):** Usage is flesh. A bar that has passed the bone bleeds into the fluid from under its lower edge: with "% used" the part past the bone, with "% left" all that is left, until 0 %.
   - `usage_ahead` is the one rule for the blood, the red rim and the words "above pace".
   - Bars and running marks share one budget (`leakShare`). The page finds the bleeding part through a slot (`BLEED_SLOT_BASE` plus the strength). A box with only `v.describe` never reaches the page.

@@ -222,7 +222,7 @@ for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`agents that work 
 for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`a message on its way, ${w} px`, w, h, p => {
   p.send('flesh_apply_snapshot', { ...busy, queue: [{ ...snapshot.queue[0], mode: 'steer', project_id: snapshot.project_id }, ...snapshot.queue.slice(1)] }); p.send('flesh_radial_commit', 'glob_raw')
 }])
-for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`the settings for looks, ${w} px`, w, h, p => { p.press('Settings'); p.press(w < 780 ? 'Style' : 'Appearance & Layout') }])
+for (const [w, h] of [[1300, 860], [400, 820], [267, 1800]]) screens.push([`the settings for looks, ${w} px`, w, h, p => { p.press('Settings'); p.press(w < 780 ? 'Style' : 'Appearance & Layout') }])
 let bad = 0, checked = 0
 for (const [name, w, h, act, only = () => true] of screens) {
   const page = await openPage(wasm, w, h)
