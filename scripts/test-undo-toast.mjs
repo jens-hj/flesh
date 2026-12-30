@@ -102,8 +102,8 @@ try {
     say(await js(`getComputedStyle(document.documentElement).getPropertyValue('--ui-scale').trim() == ${scale / 100} && document.documentElement.dataset.theme === '${theme}'`), `the page does not have ${scale} % and ${theme}`)
   }
   /** Everything the page draws that has a name, with its place */
-  const layout = () => js(`[...document.querySelectorAll('#access > *, #access-overlay > *, .flesh-md-area')].map(e => { const r = e.getBoundingClientRect(); return [e.getAttribute('aria-label') || e.textContent, ...[r.x, r.y, r.width, r.height].map(Math.round)].join(' ') })`)
-  const control = name => js(`(() => { const r = [...document.querySelectorAll('#access *, #access-overlay *')].find(e => ${name}.test(e.getAttribute('aria-label') || e.textContent))?.getBoundingClientRect(); return r && [r.x, r.y, r.width, r.height] })()`)
+  const layout = () => js(`[...document.querySelectorAll('#access > *, #access-overlay > *, .flesh-md-area')].map(e => { const r = e.getBoundingClientRect(); return [e.getAttribute('aria-label') || e.getAttribute('aria-description') || e.textContent, ...[r.x, r.y, r.width, r.height].map(Math.round)].join(' ') })`)
+  const control = name => js(`(() => { const r = [...document.querySelectorAll('#access *, #access-overlay *')].find(e => ${name}.test(e.getAttribute('aria-label') || e.getAttribute('aria-description') || e.textContent))?.getBoundingClientRect(); return r && [r.x, r.y, r.width, r.height] })()`)
   const RESET = 'This workspace was reset||Undo', BACK = 'The earlier workspace is back||Redo', USED = 'This workspace now uses the template Minimal|Your other tabs were left alone|Undo'
 
   // Once per change
@@ -172,9 +172,11 @@ try {
   for (const [name, w, h, phone] of [['desktop', 1300, 850], ['phone', 390, 844, true], ['small', 320, 568, true], ['keyboard', 390, 480, true]]) for (scale of [100, 150]) for (theme of ['dark', 'light']) {
     const where = `${name} ${scale} % ${theme}`
     await load(w, h, phone)
+    const before = String(await layout())
     change('template Minimal')
     if (!await says(USED)) { say(false, `${where}: "${await texts()}"`); continue }
     await sleep(250)
+    say(String(await layout()) === before, `${where}: something in the page moved for the toast`)
     const [t] = await toasts(), [x, y, tw, th] = t.box
     const field = await js(`(() => { const r = document.querySelector('.flesh-md-area').getBoundingClientRect(); return [r.x, r.y, r.width, r.height] })()`)
     say(x >= 0 && y >= 0 && x + tw <= w && y + th <= h, `${where}: the toast at ${t.box} leaves the window`)
