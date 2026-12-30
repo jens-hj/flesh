@@ -1605,6 +1605,11 @@ export async function start(opts = {}) {
       }
       return hit
     }
+    // The queue header id includes its waiting ids and current selection.
+    // Reflow may move a row, but a different batch invalidates a held pick.
+    const queueBatch = button => /^(Select queued message|Deselect message #)/.test(button?.name || button?.value)
+      ? lastFrame?.controls.find(c => c.value === 'Select all queued messages')?.id
+      : undefined
     const finishButton = (start, e, touch) => {
       const { button, pt, x, y } = start
       const now = buttonAt(pt)
@@ -1617,7 +1622,7 @@ export async function start(opts = {}) {
         return true
       }
       const current = button && lastFrame?.controls.find(c => c.id === button.id)
-      if (!current || current.role !== button.role || current.name !== button.name ||
+      if (!current || start.batch !== queueBatch(current) || current.role !== button.role || current.name !== button.name ||
           current.value !== button.value || current.flags !== button.flags ||
           (current.flags & A11Y_FLAG.disabled) || current.rect[2] <= 0 || current.rect[3] <= 0) {
         if (!touch) send(ev.cancel)
@@ -1832,7 +1837,7 @@ export async function start(opts = {}) {
       // subsequent Cancel arrives. Defer touch Down until tap or drag intent.
       const pressTarget = fromOverlayCapture ? surface : e.target
       const hit = buttonAt(pt)
-      held = { button: hit, pt, x: e.clientX, y: e.clientY }
+      held = { button: hit, batch: queueBatch(hit), pt, x: e.clientX, y: e.clientY }
       touchScroll = e.pointerType === 'touch'
         ? { x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, target: pressTarget, pt }
         : null
