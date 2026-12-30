@@ -649,6 +649,32 @@ pub fn orchestrator_list_schedules(o: Orchestrator, include_inactive: bool) -> V
     out
 }
 
+/// Keep the reason with the disabled timer. The store publishes it once,
+/// in the same transaction that disables the schedule.
+pub fn cancel_undeliverable(mut o: Orchestrator, idx: u64, reason: str, now: u64) needs { std.sys.Fs } {
+    let sc = o.schedules[idx].clone()
+    if sc.status!="active" { return }
+    let notice = orchestrator_notify_user(mut o,NotifyUserReq {
+        title: "Cancelled schedule: ${sc.title}"
+        body: reason.clone()
+        level: "warning"
+        agent_id: "scheduler"
+    },now,.Some(sc.project_id.clone()))
+    if (sc.thread_id.is_empty() || sc.thread_id.starts_with("main/")) && !sc.project_id.is_empty() && project_index(o,sc.project_id) is .Some(pi) {
+        let prev = enter_project(mut o,pi)
+        o.logs.push("[FLESH] ${notice.title}. ${notice.body}")
+        sync_console_logs(mut o,if o.is_running { "Running" } else { "Ready" })
+        leave_project(mut o,move prev)
+    }
+    o.schedules[idx].status = "cancelled"
+    o.schedules[idx].next_run_unix = 0
+    o.schedules[idx].cancellation = .Some(move notice)
+}
+
+pub fn schedules_due(o: Orchestrator, now: u64) -> bool {
+    o.schedules.any({ s => s.status=="active" && s.next_run_unix>0 && s.next_run_unix<=now })
+}
+
 /// Checks all active schedules against `now_unix` and dispatches any due tasks
 /// into their target agent or project workspace queue. Returns the number fired.
 pub fn orchestrator_tick_schedules(mut o: Orchestrator, now_unix: u64) -> u64 needs { std.sys.Fs } {
@@ -676,18 +702,39 @@ pub fn orchestrator_tick_schedules(mut o: Orchestrator, now_unix: u64) -> u64 ne
         sc.permission_ceiling = lower_ceiling("full-access",sc.permission_ceiling)
         sc.target_agent = schedule_target(sc.target_agent)
         let to_agent = !is_workspace_target(sc.target_agent)
-        let valid = if to_agent {
+        let reason = ""
+        if sc.project_id.is_empty() || project_index(o,sc.project_id).is_none() {
+            reason = "The original project is no longer available."
+        } else if sc.thread_id.starts_with("main/") && sc.thread_id!="main/${sc.project_id}" {
+            reason = "The original chat is no longer available."
+        } else if to_agent {
             if find_agent_idx(o.subagents,sc.target_agent) is .Some(i) {
-                (sc.permission_ceiling=="full-access" || o.subagents[i].project_id==sc.project_id) && permission_rank(o.subagents[i].permission_mode)<=permission_rank(sc.permission_ceiling)
-            } else { false }
-        } else { !sc.project_id.is_empty() && project_index(o,sc.project_id).is_some() }
-        if !valid {
-            o.schedules[idx].status = "cancelled"
-            o.schedules[idx].next_run_unix = 0
-            o.logs.push("Cancelled schedule ${sc.id}: target unavailable or outside its saved access")
+                if (sc.permission_ceiling!="full-access" && o.subagents[i].project_id!=sc.project_id)
+                    || permission_rank(o.subagents[i].permission_mode)>permission_rank(sc.permission_ceiling) {
+                    reason = "This schedule no longer has permission to message the agent."
+                }
+            } else { reason = "The scheduled agent is no longer available." }
+        }
+        if !reason.is_empty() {
+            cancel_undeliverable(mut o,idx,reason,now_unix)
             continue
         }
         let next_count = sc.run_count + 1u64
+        let body = "[Scheduled task '${sc.title}' (${sc.id}, run #${next_count})]: ${sc.prompt}"
+        if to_agent {
+            if orchestrator_message_agent(mut o, MessageAgentReq {
+                target: sc.target_agent.clone()
+                message: body
+                from_id: "scheduler"
+                from_handle: "scheduler"
+                mode: "queue"
+            }, "", sc.permission_ceiling) is .Err(reason) {
+                cancel_undeliverable(mut o,idx,reason,now_unix)
+                continue
+            }
+        } else {
+            enqueue_followup(mut o, sc.project_id, sc.provider_id, sc.permission_ceiling, body,false,sc.thread_id)
+        }
         o.schedules[idx].run_count = next_count
         o.schedules[idx].last_run_unix = now_unix
 
@@ -709,18 +756,6 @@ pub fn orchestrator_tick_schedules(mut o: Orchestrator, now_unix: u64) -> u64 ne
             o.schedules[idx].next_run_unix = 0u64
         }
 
-        let body = "[Scheduled task '${sc.title}' (${sc.id}, run #${next_count})]: ${sc.prompt}"
-        if to_agent {
-            let _ = orchestrator_message_agent(mut o, MessageAgentReq {
-                target: sc.target_agent.clone()
-                message: body
-                from_id: "scheduler"
-                from_handle: "scheduler"
-                mode: "queue"
-            }, "", sc.permission_ceiling)
-        } else {
-            enqueue_followup(mut o, sc.project_id, sc.provider_id, sc.permission_ceiling, body,false,sc.thread_id)
-        }
         let _ = orchestrator_notify_user(mut o, NotifyUserReq {
             title: "Scheduled: ${sc.title}"
             body: "Dispatched run #${next_count} to ${sc.target_agent}"
@@ -743,8 +778,14 @@ pub fn orchestrator_notify_user(
     mut o: Orchestrator,
     req: NotifyUserReq,
     now_unix: u64,
+    project: Option<str> = .None,
 ) -> UserNotification {
     let prof = orchestrator_active_profile(o)
+    if project is .Some(id) {
+        prof.id = id.clone()
+        prof.name = ""
+        for p in o.projects { if p.id==id { prof.name = p.name.clone() } }
+    }
     let seq = o.next_notify_seq
     o.next_notify_seq += 1u64
     let id = "ntf-$seq"
@@ -787,7 +828,7 @@ pub fn orchestrator_notify_user(
         o.notifications = move kept
     }
     let b_note = if item.body.is_empty() { "" } else { " — ${item.body}" }
-    o.logs.push("🔔 [$level] $eff_title$b_note")
+    if project.is_none() { o.logs.push("🔔 [$level] $eff_title$b_note") }
     o.store.revision += 1u64
     item
 }
