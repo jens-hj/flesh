@@ -202,3 +202,34 @@ test "shell review: implicit chat and parent Shell spawns leave no agent" {
         assert o.subagents.len()==1
     }
 }
+
+test "shell review: owner followups and unarchive run once as raw commands" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = shell_chat()
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "pwd",harness: "shell",name: "worker" }) else { assert false }
+        let _ = orchestrator_archive_agent(mut o,a.id)
+        let script = "  echo first\necho last\n"
+        assert orchestrator_message_agent(mut o,MessageAgentReq { target: a.id.clone(),message: script.clone() },"owner").is_ok()
+        let .Some((_,req,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        assert req.prompt==script && req.system_prompt.is_empty() && o.subagents[0].message_queue.is_empty()
+        let _ = orchestrator_archive_agent(mut o,a.id)
+        assert orchestrator_unarchive_agent(mut o,UnarchiveAgentReq { target: a.id.clone(),message: script.clone() }).is_ok()
+        assert o.subagents[0].message_queue[0].body==script && o.subagents[0].message_queue[0].shell_command
+        let _ = orchestrator_submit_capped(mut o,PromptReq { prompt: "@worker pwd" },"full-access","owner")
+        assert o.subagents[0].message_queue.len()==2 && o.subagents[0].message_queue[1].body=="pwd"
+    }
+}
+
+test "shell review: private and generated messages are labelled and never steer" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = shell_chat()
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "pwd",harness: "shell" }) else { assert false }
+        let _ = orchestrator_begin_next_subagent_job(mut o,"")
+        let _ = orchestrator_message_agent(mut o,MessageAgentReq { target: a.id.clone(),message: "private data",private_delivery: true },"owner")
+        let _ = orchestrator_message_agent(mut o,MessageAgentReq { target: a.id.clone(),message: "generated",from_id: "user" })
+        let n = o.subagents[0]
+        assert n.message_queue.is_empty() && n.cancel_gen==a.cancel_gen
+        assert n.logs.any { l => l.contains("Shell skipped") && l.contains("generated") }
+        assert !std.text.join(n.logs," ").contains("private data")
+    }
+}

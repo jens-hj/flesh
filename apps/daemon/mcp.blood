@@ -273,6 +273,12 @@ pub fn handle_mcp_request(
         let reply = MeshTools.call(tool_name,args,caller)
         return mcp_tool_text_result(id_json,reply.json,reply.status>=400)
     }
+    if scoped && caller.effective_permission_mode!="full-access" &&
+        (tool_name=="flesh_message_agent" || tool_name=="flesh_unarchive_agent") &&
+        std.sync.Shared.with_mutex(state,{ o =>
+            let i = flesh.agents.find_agent_idx(o.subagents,arg(args,"target")) ?? return false
+            o.subagents[i].project_id==caller.project_id && flesh.agents.shell_selected(o.subagents[i].harness)
+        }) { return mcp_tool_text_result(id_json,flesh.agents.SHELL_RIGHTS,true) }
     if tool_name=="flesh_message_agent" || tool_name=="flesh_cancel_agent" {
         let target = arg(args,"target")
         let task = std.sync.Shared.with_mutex(state,{ o =>
@@ -456,8 +462,9 @@ fn dispatch_mcp_tool(
             attachments: files.clone()
         }
         let res = {
-            let sent = flesh.agents.orchestrator_message_agent(mut o, req)
-            if scoped && sent.is_ok() && flesh.agents.is_workspace_target(req.target) {
+            let before = o.message_queue.len()
+            let sent = flesh.agents.orchestrator_message_agent(mut o, req,"",if scoped { caller.effective_permission_mode.clone() } else { "full-access" })
+            if scoped && o.message_queue.len()>before && sent.is_ok() && flesh.agents.is_workspace_target(req.target) {
                 let idx = if req.mode == "queue" { o.message_queue.len() - 1u64 } else { 0u64 }
                 // The caller limits permissions. The receiving workspace chooses its own harness and model.
                 o.message_queue[idx].permission_ceiling = caller.effective_permission_mode.clone()
@@ -495,7 +502,7 @@ fn dispatch_mcp_tool(
     }
 
     if tool_name == "flesh_unarchive_agent" {
-        let message = mcp_str_arg(args, "message").trim()
+        let message = mcp_str_arg(args, "message")
         let req = flesh.agents.UnarchiveAgentReq {
             target: mcp_str_arg(args, "target")
             message: if scoped { "" } else { message.clone() }
@@ -508,7 +515,7 @@ fn dispatch_mcp_tool(
             if scoped {
                 node = match flesh.agents.orchestrator_message_agent(mut o, flesh.agents.MessageAgentReq {
                     target: node.id.clone(), message, from_id: actor.clone()
-                }) {
+                },"",caller.effective_permission_mode) {
                     .Ok((n, _)) => n
                     .Err(err) => return mcp_tool_text_result(id_json, err, true)
                 }

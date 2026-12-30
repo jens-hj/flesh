@@ -121,3 +121,29 @@ test "shell review: remote reports follow the owning thread in both directions" 
         }
     }
 }
+
+test "shell review: deliberate main and parent tool calls require full access" {
+    provide { std.sys.MemFs,flesh.agents.AgentRunner.Stub,flesh.mesh.Crypto.Stub("a","box",1700000000u64) } {
+        let o = flesh.agents.orchestrator_new_with_home(["/demo"],"/home")
+        o.settings.permission_mode = "full-access"
+        let .Ok(parent) = flesh.agents.orchestrator_spawn_agent(mut o,flesh.agents.SpawnAgentReq { task: "check",harness: "claude" }) else { assert false }
+        let .Ok(child) = flesh.agents.orchestrator_spawn_agent(mut o,flesh.agents.SpawnAgentReq { task: "pwd",harness: "shell",parent_id: parent.id.clone() }) else { assert false }
+        let cancel = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(8u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let args = flesh.a2ui.parse_json_val(r#"{"target":"ag-2","message":"echo hello","mode":"queue"}"#)?
+        for sender in ["workspace",parent.id.clone()] {
+            for mode in ["plan","auto","full-access"] {
+                let caller = flesh.agents.RunScope { run_id: 1,agent_id: sender.clone(),project_id: child.project_id.clone(),effective_permission_mode: mode.clone() }
+                let before = o.subagents[1].message_queue.len()
+                let _ = dispatch_mcp_tool(mut o,caller,"flesh_message_agent",args,"1",cancel,sink)
+                if mode=="full-access" {
+                    assert o.subagents[1].message_queue.len()==before+1 && o.subagents[1].message_queue[before].body=="echo hello"
+                } else { assert o.subagents[1].message_queue.len()==before }
+            }
+        }
+    }
+}
