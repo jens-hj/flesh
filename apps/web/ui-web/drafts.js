@@ -63,6 +63,7 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
     return c
   }
   const machineOf = key => key.slice(0, key.indexOf('|'))
+  const draftMachine = c => machineOf(c.key) || local
   const threadOf = key => key.slice(key.indexOf('|') + 1)
   const copyOf = c => ({ n: c.n, base: c.base, at: c.at, draft: c.draft })
 
@@ -145,7 +146,7 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
       throw err
     } finally { env.clearTimeout(timer) }
   }
-  const reachable = c => c.key && machineOf(c.key) === active && (active || local)
+  const reachable = c => c.key && machineOf(c.key) === active && draftMachine(c)
   const failed = (c, err) => {
     c.fails++
     c.retry = env.now() + (err.wait ? 60000 : Math.min(60000, 2000 * 2 ** Math.min(c.fails, 5)))
@@ -163,9 +164,10 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
     if (c.busy) { c.again = true; return }
     c.busy = true
     try {
-      const v = await ask(`/api/drafts?${new URLSearchParams({ thread: threadOf(c.key), machine: active || local })}`)
+      const machine = draftMachine(c)
+      const v = await ask(`/api/drafts?${new URLSearchParams({ thread: threadOf(c.key), machine })}`, { machine })
       c.fails = c.retry = 0
-      marks = v.marks
+      if (reachable(c)) marks = v.marks
       // A save or a message that began meanwhile brings a newer answer
       if (!c.view || v.rev >= c.view.rev) c.view = v
       if (c.key === open) collect()
@@ -180,9 +182,10 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
   const again = c => { if (c.again && !c.busy) { c.again = false; load(c) } }
 
   const save = (c, more, last) => {
-    const body = JSON.stringify({ thread_id: threadOf(c.key), machine: active || local, ...more })
+    const machine = draftMachine(c)
+    const body = JSON.stringify({ thread_id: threadOf(c.key), machine, ...more })
     // A page that closes may only send 64 KB. A longer text stays in the browser until the next visit
-    return ask('/api/drafts/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: last && body.length < 20000, body })
+    return ask('/api/drafts/save', { machine, method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: last && body.length < 20000, body })
   }
   const asSave = e => ({ line: e.line, n: e.n, base: e.base, age: Math.max(0, env.now() - e.at), draft: e.draft })
 
@@ -192,7 +195,8 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
     if (!c.dirty && !c.extras.length) return
     c.busy = true
     try {
-      while (c.extras.length || c.dirty) {
+      // Each reply can outlive a machine switch. Leave the next edit in browser storage until we return.
+      while (reachable(c) && (c.extras.length || c.dirty)) {
         const extra = c.extras[0], e = extra ?? { ...copyOf(c), line: c.line }
         const v = await save(c, asSave(e), last)
         c.fails = c.retry = 0
@@ -240,7 +244,7 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
     }
     if (want && same(c.draft, want)) return // it came by itself in the meantime
     other = hidden(c).find(e => same(e.draft, want)) ?? hidden(c)[0]
-    if (!other || !c.view || c.busy || c.dirty) return
+    if (!other || !c.view || c.busy || c.dirty || !reachable(c)) return
     c.busy = true
     const n = c.n
     try {
@@ -361,7 +365,7 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
       Object.assign(c, { line: '', draft: after?.draft ?? EMPTY, dirty: false })
       c.sending++
       if (c.key === open) typed = false
-      const ref = { thread_id: threadOf(c.key), machine: machineOf(c.key) || local, line: e.line, n: e.n, base: e.base }
+      const ref = { thread_id: threadOf(c.key), machine: draftMachine(c), line: e.line, n: e.n, base: e.base }
       return {
         body: JSON.stringify({ ...JSON.parse(body), draft: ref }),
         done(ok) {
