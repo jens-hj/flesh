@@ -1,14 +1,14 @@
 import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE, QUAD, QUAD_KIND, QUAD_OVERLAY, QUAD_CLIP_INDEX, QUAD_FROST, CLIP } from './abi.js'
 import { bindEditor } from './editor.js'
 import { openWindow } from './window.js'
-import { load, renderer, setFontStacks, forgetTextWidths, textAdvances } from './render.js'
+import { load, renderer, decodeHalf, setFontStacks, forgetTextWidths, textAdvances } from './render.js'
 import { createMarkdownPromptOverlay, isPromptControl, isPromptLabel } from './md_editor.js'
 import { createTextSelectionOverlay } from './selection.js'
 import { createBloodFluid } from './blood_fluid.js'
 import { createRadialOverlay } from './radial_overlay.js'
 import { createTooltip } from './tooltip.js'
 import { createModifierTracker } from './modifiers.js'
-import { createEmbedHost, isEmbedTarget, surfaceStyle } from './embeds.js'
+import { createEmbedHost, isEmbedTarget, surfaceStyle, applySurfaceStyle } from './embeds.js'
 import { createFleetView } from './fleet.js'
 import { createFeedbackView } from './feedback.js'
 import { createAttachmentImages } from './attachments.js'
@@ -1060,6 +1060,37 @@ export async function start(opts = {}) {
   }
 
   let overlayHitRects = []
+  // Events inside a frame cannot bubble to the surface. Keep its exposed
+  // area interactive, but hit the surface first over the painted overlays.
+  const shield = document.createElement('div')
+  shield.style.cssText = 'position:absolute;inset:0;pointer-events:none'
+  const chat = document.createElement('div')
+  chat.style.cssText = 'position:absolute;cursor:pointer'
+  accessOverlay.before(shield, chat)
+  cleanups.push(() => { shield.remove(); chat.remove() })
+  const chatStyle = {}
+  let lastPath = ''
+  function syncShield(frame) {
+    const bar = frame.controls.find(c => c.overlay && (c.value === 'Open raw chat' || c.value === 'Show agent activity'))
+    chat.hidden = !bar
+    if (bar) applySurfaceStyle(chat, chatStyle, surfaceStyle(bar, uiScale, devicePixelRatio))
+    const path = radialOverlay?.isOpen() ? 'inset(0)' :
+      surface.querySelector('.flesh-embed') && overlayHitRects.length ? `path("${overlayHitRects.map(hitPath).join('')}")` : ''
+    if (path === lastPath) return
+    lastPath = path
+    shield.style.pointerEvents = path ? 'auto' : 'none'
+    shield.style.clipPath = path || 'none'
+  }
+
+  // Keep the frame reachable through the gaps and outside rounded corners.
+  function hitPath([x, y, right, bottom, radii]) {
+    const l = x * uiScale, t = y * uiScale, r = right * uiScale, b = bottom * uiScale
+    if (!radii) return `M${l} ${t}H${r}V${b}H${l}Z`
+    const [tl, tr, br, bl] = radii.map(v => Math.min(v * uiScale, (r - l) / 2, (b - t) / 2))
+    const arc = (v, x, y) => `A${v} ${v} 0 0 1 ${x} ${y}`
+    return `M${l + tl} ${t}H${r - tr}${arc(tr, r, t + tr)}V${b - br}${arc(br, r - br, b)}` +
+      `H${l + bl}${arc(bl, l, b - bl)}V${t + tl}${arc(tl, l + tl, t)}Z`
+  }
 
   function collectOverlayHitRects(frame) {
     const rects = []
@@ -1113,16 +1144,18 @@ export async function start(opts = {}) {
           h = y2 - y
           if (!(w > 0 && h > 0)) continue
         }
-        rects.push([x, y, x + w, y + h])
+        const radii = dv.getUint32(p + QUAD.radii, true) || dv.getUint32(p + QUAD.radii + 4, true)
+          ? [0, 2, 4, 6].map(k => decodeHalf(dv.getUint16(p + QUAD.radii + k, true))) : null
+        rects.push([x, y, x + w, y + h, radii])
       }
     }
-    // 2. Interactive overlay controls (excluding full-height non-blocking `footer` wrapper groups)
+    // 2. Interactive overlay controls (leave gaps between painted panels in transparent groups open)
     if (Array.isArray(frame.controls)) {
       for (const c of frame.controls) {
         if (!(c.overlay || (c.flags & CTRL_OVERLAY))) continue
         const [x, y, w, h] = c.rect
         if (!(w > 0 && h > 0)) continue
-        if (c.role === ROLE.group && w >= vw * 0.55 && h >= vh * 0.65) continue
+        if (c.role === ROLE.group) continue
         rects.push([x, y, x + w, y + h])
       }
     }
@@ -1374,6 +1407,7 @@ export async function start(opts = {}) {
       syncBloodConfig()
       drainBloodSwells()
       radialOverlay?.sync()
+      syncShield(frame)
       tooltip?.sync(uiScale, width, height)
     } catch (err) {
       failRuntime(err, serial === 0)

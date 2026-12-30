@@ -53,7 +53,7 @@ export async function openRealPage({ browser, wasm: from, setUp, data, routes = 
       if (!wayland) throw Error('The hidden Wayland screen did not start. This needs sway')
     } else run(nix('*-xorg-server-*/bin/Xvfb') ?? nix('*-xvfb-*/bin/Xvfb') ?? 'Xvfb', [display, '-screen', '0', '1700x2800x24', '-nolisten', 'tcp'])
     await sleep(800)
-    run(`${kit}/bin/WebKitWebDriver`, [`--port=${port}`], { XDG_RUNTIME_DIR: home, XDG_DATA_HOME: undefined, XDG_CONFIG_HOME: undefined, XDG_CACHE_HOME: undefined, DISPLAY: wayland ? undefined : display, WAYLAND_DISPLAY: wayland, GDK_BACKEND: wayland ? 'wayland' : 'x11', DBUS_SESSION_BUS_ADDRESS: `unix:path=${home}/none`, LIBGL_ALWAYS_SOFTWARE: '1', WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: '1' })
+    run(`${kit}/bin/WebKitWebDriver`, [`--port=${port}`], { XDG_RUNTIME_DIR: home, XDG_DATA_HOME: undefined, XDG_CONFIG_HOME: undefined, XDG_CACHE_HOME: undefined, DISPLAY: wayland ? undefined : display, WAYLAND_DISPLAY: wayland, GDK_BACKEND: wayland ? 'wayland' : 'x11', DBUS_SESSION_BUS_ADDRESS: `unix:path=${home}/none`, GSK_RENDERER: 'cairo', WEBKIT_DISABLE_DMABUF_RENDERER: '1', LIBGL_ALWAYS_SOFTWARE: '1', WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: '1' })
     let session = ''
     const wd = async (to, data) => {
       const r = await fetch(`http://127.0.0.1:${port}${session}${to}`, { method: data ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json' }, body: data && JSON.stringify(data) }), { value } = await r.json()
@@ -102,7 +102,7 @@ export async function openRealPage({ browser, wasm: from, setUp, data, routes = 
       const resize = (width, height) => call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 0, mobile: false })
       await resize(W, H)
       await call('Page.navigate', { url })
-      return { resize,
+      return { resize, call,
         js: async code => { const r = await call('Runtime.evaluate', { expression: wrap(code), awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description); return JSON.parse(r.result.value) },
         async typeAt(x, y, text, button = 0) {
           await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y })
