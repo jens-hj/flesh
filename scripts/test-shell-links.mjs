@@ -31,6 +31,9 @@ try {
   const start = async (name,task) => (await ok(a,'/api/mesh/delegate',{environment_id:away,project_id:'garden',
     remote_project_id:'grove',task,name,harness:'shell',permission_mode:'full-access'})).agent_id
   const node = async name => (await b.api('/api/agents')).find(n=>n.handle===name)
+  // The worker can write a marker before its first access report reaches the sender.
+  const reportedFull = id => until(async () =>
+    (await a.api('/api/agents')).find(n=>n.id===id)?.permission_mode==='full-access')
   const mark = join(b.home,'markers')
   const markers = () => existsSync(mark) ? readFileSync(mark,'utf8') : ''
   const lines = label => "echo "+label+"1 >> '"+mark+"'\necho "+label+"2 >> '"+mark+"'"
@@ -39,6 +42,7 @@ try {
   assert.ok(await until(()=>markers().includes('start2')),'initial command')
   assert.equal((await say(b,(await node('elm')).id,lines('owner'))).status_code,200)
   assert.ok(await until(()=>markers().includes('owner2')),'owner follow-up')
+  assert.ok(await reportedFull(id),'worker reported full access')
   assert.equal((await say(a,id,lines('peer'))).status_code,200)
   assert.ok(await until(()=>markers().includes('peer2')),'peer follow-up')
   const wanted = 'start1\nstart2\nowner1\nowner2\npeer1\npeer2\n'
@@ -50,6 +54,7 @@ try {
     const release = join(b.home,change)
     const target = await start(change,"while [ ! -e '"+release+"' ]; do sleep 0.1; done")
     assert.ok(await until(async()=> (await node(change))?.status==='running'),change+' running')
+    assert.ok(await reportedFull(target),change+' worker reported full access')
     assert.equal((await say(a,target,lines(change+'-queued'))).status_code,200)
     assert.ok(await until(async()=> (await node(change))?.message_queue.length),change+' queued')
     if (change==='lower') await link(b,'Read-only')
