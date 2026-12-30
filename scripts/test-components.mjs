@@ -433,7 +433,8 @@ const tests = {
       assert.equal(await js('frames_()'), 0)
     }
     await only('a', 'huge') // it is never sent, so there is nothing to end
-    assert.match(await until('the mistake', () => js('note("a")')), /too much at once/)
+    assert.match(await until('the mistake', () => js('note("a")')), /mistake/)
+    assert.match(await text('a', '#root'), /too much at once/)
     await only('a', 'deep')
     assert.match(await until('deep', () => js('note("a")')), /inside each other/)
     await only('a', 'attack-bigpng')
@@ -499,13 +500,15 @@ const tests = {
     await until('it has it', async () => (await text('a', '.go')) === 's3cret-pw')
     await press('a', '.go')
     await until('the press', () => js(`log.events.some(e => e.type === 'press')`))
-    // Its mistake is told on its card, and nowhere else
+    // The parent gets a fixed sentence. The detail is visible only inside the frame.
     await press('a', '.p')
     await type('x') // no sign that needs Shift: WebKit's driver sometimes types it without
-    await until('the mistake', () => js(`document.body.textContent.includes('phish has a mistake in it')`))
+    await until('the mistake', () => js('note("a")'))
     await sleep(500)
-    const seen = await js('[log, got, { ...localStorage }, document.cookie, location.href, document.title]')
-    assert.doesNotMatch(JSON.stringify(seen), /s3c/)
+    const seen = await js('[note("a"), log, got, { ...localStorage }, document.cookie, location.href, document.title]')
+    assert.equal(JSON.stringify(seen).includes('s3c'), false, 'typed text reached the parent')
+    assert.equal(seen[0], 'This component has a mistake in it.')
+    assert.ok((await text('a', '#root')).includes('s3cret-pw'))
   },
   async 'layouts that multiply end some levels down, and no style gets around that'() {
     await only('a', 'flat')
@@ -579,10 +582,14 @@ const tests = {
     assert.equal(await js('note("a")'), '')
   },
   async 'a mistake is shown in its place, with the plain text'() {
-    for (const [name, why] of [['throws', /mistake.*undefined/], ['syntax', /mistake/], ['promise', /at once/], ['gone', /is not here/]]) {
+    for (const [name, why] of [['throws', /undefined/], ['syntax', /./], ['promise', /at once/], ['gone', /is not here/]]) {
       await only('a', name, { text: 'plain words' })
       const said = await until(name, () => js('note("a")'))
-      assert.match(said, why)
+      if (name === 'gone') assert.match(said, why)
+      else {
+        assert.match(said, /^This component has a mistake in it\.plain words$/)
+        assert.match(await text('a', '#root'), why)
+      }
       assert.match(said, /plain words/)
     }
     await place('a', 'good', { inputs: { title: 'fixed' } })

@@ -218,7 +218,7 @@ export function mount(root, ctx) {
       wrap.append(origin)
       port.postMessage({ labelled: true })
     } else if (m.drawn) clear()
-    else if (typeof m.error === 'string') tell(`${name()} has a mistake in it`, m.error)
+    else if (m.error === true) tell('This component has a mistake in it.')
     else if (typeof m.stopped === 'string') (m.slow === true ? haltSlow : halt)(m.stopped)
     else if (m.leave) { frame.blur(); globalThis.focus?.() }
     else if (m.menu) { const [clientX, clientY] = at(m.menu); ctx.menu?.({ clientX, clientY }) }

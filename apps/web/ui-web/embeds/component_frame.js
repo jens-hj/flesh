@@ -48,7 +48,7 @@ export function bridge(nonce, L, rulebook) {
   const top = parent, HTML = root.namespaceURI, SVG = 'http://www.w3.org/2000/svg'
   const rules = rulebook(L)
   let port = null, worker = null, latest = null, drawn = '', drawing = 0, cost = 0, slow = 0, wanted = null
-  let count = 0, since = 0, waiting = 0, ticker = 0, failed = '', shown = false, lines = 0
+  let count = 0, since = 0, waiting = 0, ticker = 0, failed = false, shown = false, lines = 0
 
   let labelled = false
   const say = message => port?.postMessage(message)
@@ -66,8 +66,12 @@ export function bridge(nonce, L, rulebook) {
     stop('Drawing it takes too long', true)
   }
   function fail(why) {
-    why = String(why).slice(0, 400)
-    if (failed !== why) say({ error: failed = why })
+    // A worker can put field values in its exception. Only the fact of failure leaves the frame.
+    wanted = null
+    drawn = ''
+    root.textContent = String(why).slice(0, 400) || 'The component did not finish.'
+    if (!failed) say({ error: true })
+    failed = true
   }
 
   // ---- Drawing. A tree is a list of texts and of [tag, attributes, ...children]
@@ -224,7 +228,7 @@ export function bridge(nonce, L, rulebook) {
   const measure = () => {
     if (!worker) return
     const at = performance.now()
-    try { spread() } catch (e) { stop(e.message); return }
+    try { spread() } catch (e) { stop(e instanceof Limit ? e.message : 'FLESH could not draw what it answered'); return }
     if (performance.now() - at > L.stuckMs) stopSlow()
   }
   addEventListener('resize', measure)
@@ -256,7 +260,7 @@ export function bridge(nonce, L, rulebook) {
     requestAnimationFrame(from => requestAnimationFrame(to => { cost += Math.max(0, to - from - 34) }))
     slow = cost > L.slowMs ? slow + 1 : 0
     if (slow >= L.slowTimes || cost > L.stuckMs) { stopSlow(); return }
-    if (failed || !shown) { failed = ''; shown = true; say({ drawn: true }) }
+    if (failed || !shown) { failed = false; shown = true; say({ drawn: true }) }
   }
 
   // ---- The worker
