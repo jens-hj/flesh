@@ -1,0 +1,173 @@
+namespace flesh.ui
+
+// One editor per position on a card. Labels, and even agent-supplied question ids,
+// can repeat. The id on the wire is always the one the agent supplied.
+pub struct QuestionRow {
+    field: ui.TextField = ui.TextField {}
+    picked: Vec<str> = []
+}
+
+pub struct QuestionForm {
+    id: str
+    rows: Vec<QuestionRow> = []
+    sending: bool = false
+    failed: bool = false
+}
+
+fn form_at(mut s: FleshState, id: str) -> u64 {
+    for i in 0..s.question_forms.len() {
+        if s.question_forms[i].id == id { return i }
+    }
+    s.question_forms.push(QuestionForm { id: id.clone() })
+    s.question_forms.len() - 1
+}
+
+fn question_row(s: FleshState, id: str, i: u64) -> QuestionRow {
+    for f in s.question_forms {
+        if f.id == id && i < f.rows.len() { return f.rows[i].clone() }
+    }
+    QuestionRow {}
+}
+
+fn edit_question(mut s: FleshState, id: str, i: u64, multi: bool, label: str, change: Option<ui.FieldChange>) {
+    let at = form_at(mut s, id)
+    if s.question_forms[at].sending { return }
+    s.question_forms[at].failed = false
+    while s.question_forms[at].rows.len() <= i { s.question_forms[at].rows.push(QuestionRow {}) }
+    let row = std.mem.replace(mut s.question_forms[at].rows[i], QuestionRow {})
+    if change is .Some(ch) {
+        let _ = row.field.apply_change(ch)
+        if !multi && !row.field.value.trim().is_empty() { row.picked.clear() }
+    } else if !multi {
+        row.field.set("")
+        row.picked = [label.clone()]
+    } else if row.picked.contains(label) || row.field.value.trim() == label {
+        row.picked = row.picked.filter { x => x != label }
+        if row.field.value.trim() == label { row.field.set("") }
+    } else {
+        row.picked.push(label.clone())
+    }
+    s.question_forms[at].rows[i] = move row
+}
+
+// The tick, the open-question link and the request all read the same answer.
+fn question_answer(row: QuestionRow, q: flesh.agents.QuestionItem) -> flesh.agents.QuestionAnswer {
+    let text = row.field.value.trim()
+    let selected = row.picked.clone()
+    if !text.is_empty() && q.options.any({ o => o.label == text }) {
+        if !selected.contains(text) { selected.push(text.clone()) }
+        text = ""
+    }
+    flesh.agents.QuestionAnswer { question_id: q.id.clone(), selected: move selected, other_text: move text }
+}
+
+fn first_open(s: FleshState, p: flesh.agents.UserPromptItem) -> Option<u64> {
+    for i in 0..p.questions.len() {
+        let a = question_answer(question_row(s, p.id, i), p.questions[i])
+        if a.selected.is_empty() && a.other_text.is_empty() { return .Some(i) }
+    }
+    .None
+}
+
+pub fn question_request(mut s: FleshState, id: str, decline: bool) -> Option<flesh.agents.RespondQuestionReq> {
+    let .Some(p) = flesh.agents.orchestrator_get_prompt(s.orch, id) else { return .None }
+    if p.status != "pending" || (!decline && (p.questions.is_empty() || first_open(s, p).is_some())) { return .None }
+    let at = form_at(mut s, id)
+    if s.question_forms[at].sending { return .None }
+    s.question_forms[at].sending = true
+    s.question_forms[at].failed = false
+    let answers: Vec<flesh.agents.QuestionAnswer> = []
+    if !decline {
+        for i in 0..p.questions.len() {
+            answers.push(question_answer(question_row(s, id, i), p.questions[i]))
+        }
+    }
+    .Some(flesh.agents.RespondQuestionReq { prompt_id: id.clone(), answers: move answers, decline })
+}
+
+pub fn question_failed(mut s: FleshState, id: str) {
+    for f in mut s.question_forms {
+        if f.id == id { f.sending = false; f.failed = true }
+    }
+}
+
+pub fn questions_changed(mut s: FleshState) {
+    if s.question_forms.is_empty() { return }
+    s.question_forms = s.question_forms.filter { f =>
+        s.orch.user_prompts.any { p => p.id == f.id && p.status == "pending" }
+    }
+}
+
+fn draw_answer(mut v: ui.View<Msg>, th: Theme, pid: str, i: u64, q: flesh.agents.QuestionItem, row: QuestionRow) {
+    if !q.allow_other && !q.options.is_empty() { return }
+    let h = if is_phone(mut v) { phone_touch(mut v) } else { 34.0f32 }
+    flesh_field(mut v, th, "ask_other", "Answer ${i + 1u64}", row.field, { move ch =>
+        Msg.QuestionOtherInput { id: pid.clone(), index: i, multi: q.multi_select, change: move ch }
+    }, h)
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.QuestionSubmit { id: pid.clone(), decline: false })
+}
+
+fn draw_question_foot(s: FleshState, mut v: ui.View<Msg>, th: Theme, p: flesh.agents.UserPromptItem) {
+    let open = first_open(s, p)
+    let sending = s.question_forms.any { f => f.id == p.id && f.sending }
+    let failed = s.question_forms.any { f => f.id == p.id && f.failed }
+    let ready = !sending && open.is_none() && !p.questions.is_empty()
+    let h = if is_phone(mut v) { phone_touch(mut v) } else { 34.0f32 }
+    let body = v.scope_id().child("ask_body")
+    let small = v.width() < 300.0f32
+    let tiny = v.width() < 252.0f32
+    let st = v.style(ui.Style { color: .Some(if failed { th.danger } else { th.fg_muted }), font: ui.Font.sized(12.0, FACE_BODY_MED) })
+    v.row("ask_foot", ui.Box { w: .Fill, align: .Center, gap: if tiny { 4.0f32 } else { 8.0f32 } }) { mut v =>
+        v.col("status", ui.Box { w: .Fill, h: .Fixed(h), justify: .Center }) { mut v =>
+            if sending || failed {
+                v.text_box("wait", if failed { "Send failed" } else { "Sending" }, .Fill, .Hug, st)
+            } else if open is .Some(i) {
+                let name = "Question ${i + 1u64} is open"
+                v.on_click(Msg.QuestionShow(body.index(i)))
+                v.describe(0u8, name.clone())
+                flesh_cut_line(mut v, "open", if small { "Q${i + 1u64} open" } else { name }, 16.0f32, st)
+            }
+        }
+        if tiny {
+            flesh_icon_button(mut v, th, "ask_dec", "close", "Dismiss", false, "ghost", h, Msg.QuestionSubmit { id: p.id.clone(), decline: true })
+        } else {
+            flesh_button_tall(mut v, th, "ask_dec", "Dismiss", "ghost", h, Msg.QuestionSubmit { id: p.id.clone(), decline: true })
+        }
+        if sending { v.describe(ui.DISABLED, "") }
+        flesh_button_tall(mut v, th, "ask_sub", "Submit", if ready { "primary" } else { "ghost" }, h, Msg.QuestionSubmit { id: p.id.clone(), decline: false })
+        if !ready { v.describe(ui.DISABLED, "") }
+    }
+}
+
+// Ask once after layout. Several cards share a scrolling tray, while a lone card
+// scrolls only its body. Both have the question column as a descendant.
+pub fn reveal_question(mut s: FleshState, mut w: ui.Scene<Msg>, shrinking: bool = false) -> bool {
+    // When the keyboard opens, keep just the focused answer in view.
+    let editor = s.show_question.is_none()
+    if editor && !shrinking { return false }
+    let id = if editor { w.focused() } else { s.show_question }
+    if id.is_none() { return false }
+    s.show_question = ui.Id.none()
+    let .Some(node) = w.slab.v.decl.find(id) else { return false }
+    let rect = w.slab.laid.target[node.to_u64()]
+    let cur = w.slab.v.decl.parent[node.to_u64()]
+    if editor && (cur == ui.NO_NODE || w.slab.v.decl.id[cur.to_u64()].child("ask_other") != id) { return false }
+    while cur != ui.NO_NODE {
+        let i = cur.to_u64()
+        if w.slab.v.decl.kind[i] is .Scroll {
+            let view = w.slab.laid.target[i]
+            let limit = ui.engine.content_h_laid(w.slab.v.decl, i, w.slab.laid.target) - view.h
+            if limit > 0.0f32 {
+                let scroll = w.slab.v.decl.id[i]
+                let dy = rect.y - view.y - w.scroll_of(scroll)
+                if editor && dy >= 0.0f32 {
+                    dy += rect.h - view.h
+                    if dy <= 0.0f32 { return false }
+                }
+                return w.eph.scroll_by(scroll, dy, limit, w.now_ns)
+            }
+        }
+        cur = w.slab.v.decl.parent[i]
+    }
+    false
+}
