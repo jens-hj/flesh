@@ -72,6 +72,8 @@ export async function openPage(wasm, width, height) {
     },
     /** One event in window points, and the frame it leads to. */
     event: (kind, mods, ...at) => ui.step(now += 16, kind, mods, ...at.map(v => Math.round(v * 16))),
+    /** One event as it is, without a place. */
+    raw: (kind, ...rest) => ui.step(now += 16, kind, ...rest),
     exports: e,
     handle,
     /** Reads what an export writes into a buffer. */
