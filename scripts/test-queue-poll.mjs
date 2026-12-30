@@ -34,37 +34,49 @@ try {
   await a.press('Second chat')
   assert(await shows(4), 'extra queue missing')
   await a.js(`(async () => {
-    const send = window.fetch
+    const send = window.fetch, full = await window.__fleshApiFetch('/api/mesh/status')
     window.fetch = async (url, opts) => {
       const path = new URL(url).pathname
+      if (path === '/api/mesh/status') return full.clone()
       if (path === '/api/workspace' || path === '/api/bootstrap') {
         if (window.delay) await new Promise(resolve => setTimeout(resolve, 450))
         const res = await send(url, opts)
+        if (path === '/api/bootstrap' && res.ok) {
+          const rows = (await res.clone().json()).snapshot.queue
+          if (rows.length === 2 && rows.every(q => !q.prompt)) window.redacted = true
+        }
         return res
       }
       return send(url, opts)
     }
   })()`)
-  for (const [first, second, n] of [['^Main', 'Second chat', 4], ['Second chat', '^Main', 2]]) {
-    if (n === 2) { await a.press('^Main'); assert(await shows(2)) }
-    for (let i = 0; i < 6; i++) {
-      await a.js('window.delay = true')
-      await a.press(first); await a.press(second)
-      await a.js('window.delay = false')
-      assert(await shows(n), 'missing rows after return to ' + second)
+  if (process.argv[4] !== 'access') {
+    for (const [first, second, n] of [['^Main', 'Second chat', 4], ['Second chat', '^Main', 2]]) {
+      if (n === 2) { await a.press('^Main'); assert(await shows(2)) }
+      for (let i = 0; i < 6; i++) {
+        await a.js('window.delay = true')
+        await a.press(first); await a.press(second)
+        await a.js('window.delay = false')
+        assert(await shows(n), 'missing rows after return to ' + second)
+      }
     }
+    console.log('ok: 12 fast returns preserve main and extra queues on v0.3.2')
+    // Refuse the first delivery to WASM. The next identical poll still needs to apply.
+    await a.js(`(() => {
+      const original = window.__fleshWasm
+      window.__fleshWasm = { ...original, exports: { ...original.exports, flesh_apply_snapshot() {
+        window.__fleshWasm = original
+        window.dropped = true
+        return 0
+      } } }
+    })()`)
+    await a.press('Second chat')
+    assert(await until(() => a.js('window.dropped')))
+    assert(await shows(4), 'a rejected snapshot was remembered as applied')
   }
-  console.log('ok: 12 fast returns preserve main and extra queues on v0.3.2')
-  // Refuse the first delivery to WASM. The next identical poll still needs to apply.
-  await a.js(`(() => {
-    const original = window.__fleshWasm
-    window.__fleshWasm = { ...original, exports: { ...original.exports, flesh_apply_snapshot() {
-      window.__fleshWasm = original
-      window.dropped = true
-      return 0
-    } } }
-  })()`)
-  await a.press('Second chat')
-  assert(await until(() => a.js('window.dropped')))
-  assert(await shows(4), 'a rejected snapshot was remembered as applied')
+  await link('Read-only')
+  assert(await until(() => a.js('window.redacted')), 'did not receive redacted main rows')
+  await sleep(400)
+  assert.equal(await rows(), 0, 'redacted main IDs appeared in extra chat')
+  console.log('ok: a stale Full link cannot expose redacted main rows in an extra chat')
 } finally { await rig.stop() }

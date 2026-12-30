@@ -23,11 +23,17 @@ const BUFFER_MAX = 4096
 
 // Before 0.3.3 only the bootstrap envelope identified the queue. A proxy
 // can drop the query, so require confirmation before attributing extra rows.
-export function bootstrapSnapshot(boot, thread) {
+export function bootstrapSnapshot(boot, thread, peer = false) {
   const snap = boot?.snapshot
   if (!snap || !thread) return snap
   if (boot.thread_id && boot.thread_id !== thread) return null
-  if (snap.queue_thread_id) return snap.queue_thread_id === thread ? snap : null
+  if (snap.queue_thread_id && snap.queue_thread_id !== thread) return null
+  // A restricted peer echoes even the queue ID, but blanks every main prompt.
+  // The relay can still report full access during a downgrade.
+  if (peer && !thread.startsWith('main/') && !snap.queue?.some(row => row.prompt)) {
+    return { ...snap, queue: [], queue_thread_id: thread }
+  }
+  if (snap.queue_thread_id) return snap
   if (!boot.thread_id && !thread.startsWith('main/')) return null
   return { ...snap, queue_thread_id: thread }
 }
