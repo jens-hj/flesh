@@ -522,7 +522,9 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
     return b
   }
 
+  let buttonKey = null
   const onFocusOut = e => {
+    if (buttonKey?.target === e.target) buttonKey = null
     const target = e.target
     const dropId = target ? clearBlurDrop(target) : undefined
     if (!syncing && !inAccess(e.relatedTarget) && e.relatedTarget !== access.parentNode) {
@@ -561,12 +563,24 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
       return
     }
     e.preventDefault()
+    // A redraw can retire the focused row before the key comes up.
+    if ((code === 13 || code === 32) && e.target.localName === 'button') {
+      if (!e.repeat) buttonKey = { target: e.target, code }
+      return
+    }
     if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, code)
     else if (wasPointer) send(ev.key, 0, 0)
   }
   for (const c of containers) {
     c.addEventListener('focusout', onFocusOut)
     c.onkeydown = onKeyDown
+    c.onkeyup = e => {
+      if (buttonKey?.code !== keyCode(e.key)) return
+      e.preventDefault()
+      const { target, code } = buttonKey
+      buttonKey = null
+      if (target === e.target && target === document.activeElement && !target.disabled) send(ev.key, e.shiftKey ? 2 : 0, code)
+    }
   }
 
   const sync = (frame, pointerDown) => {
@@ -632,7 +646,8 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
             b.removeAttribute('aria-hidden')
           }
         }
-        if (b.ariaLabel !== c.name) b.ariaLabel = c.name
+        const label = c.name || (c.role === ROLE.button ? c.value : '')
+        if (b.ariaLabel !== label) b.ariaLabel = label
         // The canvas leaves an empty field blank. The composer shows its own hint (md_editor.js)
         const hint = input && !isPromptControl(c) ? c.name : ''
         if (input && b.placeholder !== hint) b.placeholder = hint
@@ -657,7 +672,7 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
           b.removeAttribute('role')
           b.removeAttribute('aria-checked')
         }
-        const desc = !input && c.value && c.value !== c.name && !isMixedSwitch ? c.value : ''
+        const desc = !input && c.value && c.value !== label && !isMixedSwitch ? c.value : ''
         if (desc) b.setAttribute('aria-description', desc)
         else b.removeAttribute('aria-description')
         const ref = host.children[idx] ?? null
@@ -830,6 +845,7 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
     for (const c of containers) {
       c.removeEventListener('focusout', onFocusOut)
       c.onkeydown = null
+      c.onkeyup = null
     }
     for (const b of [...pendingBlurDrops.keys()]) clearBlurDrop(b)
     for (const id of [...parked]) nodes.get(id)?.remove()
@@ -912,6 +928,11 @@ export async function start(opts = {}) {
     smoothPt = null
   }
   let lastInputWasPointer = false, lastFrame = null, lastStepNow = 0
+  let touchScroll = null
+  // Touch Down is deferred to distinguish taps from scrolling. Keep the
+  // identity at the original point even if the list redraws in the meantime.
+  const buttonAt = (frame, [px, py]) => frame?.controls.findLast(({ role, rect: [x, y, w, h] }) =>
+    role === ROLE.button && px >= x * 16 && px < (x + w) * 16 && py >= y * 16 && py < (y + h) * 16)?.id
   let showShapes = el('back-toggle')?.checked !== false, showLabels = el('labels-toggle')?.checked !== false, lastInterleaved = false
   function applyShapesVis() {
     const vis = showShapes ? 'visible' : 'hidden'
@@ -1311,6 +1332,7 @@ export async function start(opts = {}) {
         return null
       }
       lastFrame = frame
+      if (touchScroll && touchScroll.button !== buttonAt(frame, touchScroll.pt)) touchScroll.changed = true
       frame.pointerFocus = lastInputWasPointer
       overlayHitRects = collectOverlayHitRects(frame)
       statusMarks?.follow(frame)
@@ -1582,7 +1604,6 @@ export async function start(opts = {}) {
     )
     setText('status', `Blood / Wasm / ${kind}`)
     setText('renderer', kind === 'WebGPU' ? 'WebGPU uses the shared WGSL shader' : 'Canvas 2D draws the shapes here')
-    let touchScroll = null
     let rightDragId = null
     let rightDragCaptured = false
     let rightDragWindowCleanup = null
@@ -1668,7 +1689,11 @@ export async function start(opts = {}) {
       touchScroll = null
       releasePointer()
       if (touch?.scrolling) return
-      if (touch && !touch.dragging) press(touch.pt, touch.target)
+      if (touch && !touch.dragging) {
+        const up = readPoint(e)
+        if (touch.changed || !up || touch.button !== buttonAt(lastFrame, up)) return
+        press(touch.pt, touch.target)
+      }
       if (!point(ev.up, e)) send(ev.cancel)
     }
     const onPointerCancel = e => {
@@ -1778,7 +1803,7 @@ export async function start(opts = {}) {
       // subsequent Cancel arrives. Defer touch Down until tap or drag intent.
       const pressTarget = fromOverlayCapture ? surface : e.target
       touchScroll = e.pointerType === 'touch'
-        ? { x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, target: pressTarget, pt }
+        ? { x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, target: pressTarget, pt, button: buttonAt(lastFrame, pt) }
         : null
       let captured = false
       if (typeof surface.setPointerCapture === 'function') {
@@ -1865,7 +1890,7 @@ export async function start(opts = {}) {
           // The current ABI exposes flesh_slider's 28px input row as a
           // group. Only lock to it for an unambiguous horizontal gesture.
           const [px, py] = touchScroll.pt
-          const slider = Math.abs(dxTotal) > Math.abs(dyTotal) * 1.5 &&
+          const slider = !touchScroll.changed && touchScroll.button == null && Math.abs(dxTotal) > Math.abs(dyTotal) * 1.5 &&
             lastFrame?.controls.some(({ role, rect: [x, y, w, h] }) =>
               role === ROLE.group && h === 28 && w >= 150 &&
               px >= x * 16 && px <= (x + w) * 16 && py >= y * 16 && py <= (y + h) * 16)
