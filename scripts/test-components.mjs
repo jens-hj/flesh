@@ -203,7 +203,9 @@ async function start() {
     if (!WK) throw new Error('No WebKitGTK found. Set FLESH_WEBKITGTK to its folder')
     if (!screen) {
       const xvfb = nix('*-xorg-server-*/bin/Xvfb') ?? 'Xvfb', number = 90 + process.pid % 900
-      screen = Object.assign(spawn(xvfb, [`:${number}`, '-screen', '0', '1600x1100x24', '-nolisten', 'tcp'], { stdio: 'ignore' }), { number })
+      // WebDriver moves in display pixels. Match the CSS reference DPI so
+      // the distance from the origin does not magnify rounding errors.
+      screen = Object.assign(spawn(xvfb, [`:${number}`, '-screen', '0', '1600x1100x24', '-dpi', '96', '-nolisten', 'tcp'], { stdio: 'ignore' }), { number })
       await sleep(800)
     }
     child = run(`${WK}/bin/WebKitWebDriver`, [`--port=${port}`], { HOME: profile, XDG_DATA_HOME: undefined, XDG_CONFIG_HOME: undefined, XDG_CACHE_HOME: undefined, DISPLAY: `:${screen.number}`, WAYLAND_DISPLAY: undefined, GDK_BACKEND: 'x11', GSK_RENDERER: 'cairo', WEBKIT_DISABLE_DMABUF_RENDERER: '1', LIBGL_ALWAYS_SOFTWARE: '1' })
@@ -405,9 +407,10 @@ const tests = {
     await until('drawing', () => text('a', '.t'))
     const look = () => inside('a', '(() => { const r = document.getElementById("root").getBoundingClientRect(); return [document.querySelector(".t").getBoundingClientRect().height, r.right - innerWidth, r.bottom - innerHeight].map(Math.round).join() })()')
     assert.equal(await look(), '21,0,0')
-    await js('(zoomTo(1.5), 1)')
-    await until('the larger size', async () => (await look()) === '32,0,0' || (await look()) === '31,0,0')
-    await js('(zoomTo(1), 1)')
+    try {
+      await js('(zoomTo(1.5), 1)')
+      await until('the larger size', async () => (await look()) === '32,0,0' || (await look()) === '31,0,0')
+    } finally { await js('(zoomTo(1), 1)') }
     await until('the normal size', async () => (await look()) === '21,0,0')
   },
   async 'code cannot press, or speak for the frame'() {
