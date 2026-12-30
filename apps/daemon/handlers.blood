@@ -272,6 +272,7 @@ fn dispatch(
     web_root: str,
     auth: OwnerAuth,
     req: http.Request,
+    as_agent: flesh.agents.RunScope = flesh.agents.RunScope {},
 ) -> http.Response needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, flesh.agents.AgentRunner, flesh.mesh.Crypto, http.Client, Store, http.SseHub, flesh.terminal.Sessions, flesh.agents.Browser, flesh.gitops.ForgeRunner } {
         let rid = req.route_id()
         if !trusted_origin(req, auth) {
@@ -462,9 +463,9 @@ fn dispatch(
         let local = pending.sink()
         defer std.sync.Sink.release(move local)
         let response = if keyed {
-            legacy(base_env,cursor,state,mesh,cancel_gen,local,web_root,auth,req,rid,access,is_peer,peer_id,caller,thread_id,typed_by)
+            legacy(base_env,cursor,state,mesh,cancel_gen,local,web_root,auth,req,rid,access,is_peer,peer_id,caller,thread_id,typed_by,as_agent)
         } else {
-            legacy(base_env,cursor,state,mesh,cancel_gen,wakeup,web_root,auth,req,rid,access,is_peer,peer_id,caller,thread_id,typed_by)
+            legacy(base_env,cursor,state,mesh,cancel_gen,wakeup,web_root,auth,req,rid,access,is_peer,peer_id,caller,thread_id,typed_by,as_agent)
         }
         if response.status<300 && (rid==ROUTE_SETTINGS || rid==ROUTE_PROJECT_SETTINGS_OVERRIDE || rid==ROUTE_MESH_SETTINGS_SYNC ||
             rid==ROUTE_MESH_SETTINGS_SYNC_FIELD_PEER || rid==ROUTE_WORKSPACE_RESET || rid==ROUTE_ARCHIVE_PROJECT || rid==ROUTE_REMOVE_PROJECT ||
@@ -512,7 +513,7 @@ fn legacy(
     wakeup: std.sync.Sink<u64>,
     web_root: str,
     auth: OwnerAuth,
-    req: http.Request, rid: u32, access: str, is_peer: bool, peer_id: str, caller: flesh.agents.RunScope, thread_id: str, typed_by: str,
+    req: http.Request, rid: u32, access: str, is_peer: bool, peer_id: str, caller: flesh.agents.RunScope, thread_id: str, typed_by: str, as_agent: flesh.agents.RunScope,
 ) -> http.Response needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, flesh.agents.AgentRunner, flesh.mesh.Crypto, http.Client, Store, http.SseHub, flesh.agents.Browser, flesh.gitops.ForgeRunner } {
         if rid == ROUTE_GOAL_SET {
             let body = try { req.json<flesh.agents.SetGoalReq>()? } catch {
@@ -1005,8 +1006,9 @@ fn legacy(
                 let patch = flesh.a2ui.json_get_path(body,"/settings") ?? return settings_error("Missing settings. Use null to clear")
                 raw = flesh.a2ui.json_encode_val(patch)
             }
+            let actor = settings_actor(req,peer_id,as_agent)
             let saved = std.sync.Shared.with_mutex(state, { mut o =>
-                change_settings(mut o,raw,project,is_peer)
+                change_settings(mut o,raw,project,is_peer,false,"",actor)
             })
             if saved is .Err(reason) { return settings_error(reason) }
             if !is_peer && project.is_empty() { let _ = fanout_cluster_settings(state, mesh, false, raw) }
@@ -1507,8 +1509,9 @@ fn legacy(
             let sync_req = try { std.json.decode<flesh.mesh.SettingsSyncReq>(body_s)? } catch {
                 std.json.Bad { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid settings sync payload"))
             }
+            let actor = settings_actor(req,peer_id,as_agent)
             let saved = std.sync.Shared.with_mutex(state, { mut o =>
-                change_settings(mut o,sync_req.settings_json,"",true,sync_req.scope=="cluster")
+                change_settings(mut o,sync_req.settings_json,"",true,sync_req.scope=="cluster","",actor)
             })
             if saved is .Err(reason) { return settings_error(reason) }
             std.sync.Shared.with_mutex(mesh, { mut m =>
@@ -1535,7 +1538,7 @@ fn legacy(
             let body = try { req.json<flesh.mesh.SettingsPushReq>()? } catch {
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"target_machine_id\", \"settings_json\"}"))
             }
-            let resp = push_peer_settings(state, mesh, body)
+            let resp = push_peer_settings(state, mesh, body, settings_actor(req,peer_id,as_agent))
             return json_ok(resp)
         }
         if rid == ROUTE_MESH_SETTINGS_ALL {
@@ -1546,7 +1549,7 @@ fn legacy(
             let body = try { req.json<flesh.mesh.SyncFieldReq>()? } catch {
                 http.Answered { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "expected {\"field\", \"settings_json\"}"))
             }
-            let resp = sync_single_setting_across_cluster(state, mesh, body)
+            let resp = sync_single_setting_across_cluster(state, mesh, body, settings_actor(req,peer_id,as_agent))
             return json_ok(resp)
         }
         if rid == ROUTE_MESH_SETTINGS_SYNC_FIELD_PEER {
@@ -1555,8 +1558,9 @@ fn legacy(
                 std.json.Bad { .. } => return protected_response(http.Response.error_json(400u16, "bad_json", "invalid sync-field payload"))
             }
             if sf_req.field.is_empty() { return settings_error("Missing sync field") }
+            let actor = settings_actor(req,peer_id,as_agent)
             let saved = std.sync.Shared.with_mutex(state, { mut o =>
-                change_settings(mut o,sf_req.settings_json,"",true,false,sf_req.field)
+                change_settings(mut o,sf_req.settings_json,"",true,false,sf_req.field,actor)
             })
             if saved is .Err(reason) { return settings_error(reason) }
             let pv = fetch_peer_settings(state, mesh, "")

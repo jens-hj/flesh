@@ -33,14 +33,35 @@ fn settings_patch(raw: str, field: str) -> Result<flesh.a2ui.JsonVal,str> {
     .Ok(.Obj(move selected))
 }
 
+struct SettingsActor {
+    who: str = "Owner window"
+    at: u64 = 0
+}
+
+// The dispatch path supplies the authenticated peer or run. A window label is
+// only a short numeric hint, never a copy of a request header.
+fn settings_actor(req: http.Request, peer: str, run: flesh.agents.RunScope) -> SettingsActor needs { flesh.mesh.Crypto } {
+    let who = "Owner window"
+    if !peer.is_empty() { who = "Machine $peer" }
+    else if run.run_id!=0 {
+        let id = if run.agent_id.is_empty() { "workspace" } else { run.agent_id.clone() }
+        who = "Agent $id (run ${run.run_id})"
+    } else if req.header("X-Flesh-Window") is .Some(label) {
+        if (try std.num.parse_u64(label)).ok() is .Some(n) { who = "Window $n" }
+    }
+    SettingsActor { who, at: flesh.mesh.Crypto.now_unix_sec() }
+}
+
 // Called only inside the orchestrator lock. Never publish an edit which failed to save.
 fn change_settings(mut o: flesh.agents.Orchestrator, raw: str, project: str = "", peer: bool = false,
-    cluster: bool = false, field: str = "") -> Result<flesh.agents.HarnessSettings,str> needs { std.sys.Fs } {
+    cluster: bool = false, field: str = "", actor: SettingsActor = SettingsActor {}) -> Result<flesh.agents.HarnessSettings,str> needs { std.sys.Fs } {
     if o.settings_blocked { return .Err("Repair settings.json and restart FLESH before changing settings") }
     let base = if project.is_empty() { o.settings.clone() } else { flesh.agents.orchestrator_effective_settings(o,project) }
     if !project.is_empty() && raw=="null" {
         if !flesh.agents.orchestrator_set_project_settings(mut o,project,.None) { return .Err("Cannot clear project settings") }
-        return .Ok(o.settings.clone())
+        let global = o.settings.clone()
+        flesh.agents.record_access_change(mut o,actor.who,project,base,global,actor.at)
+        return .Ok(global)
     }
     let legacy = legacy_settings(flesh.a2ui.parse_json_val(raw) ?? return .Err("Invalid settings"))
     let patch = match settings_patch(raw,field) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -51,6 +72,7 @@ fn change_settings(mut o: flesh.agents.Orchestrator, raw: str, project: str = ""
     let ok = if project.is_empty() { flesh.agents.commit_settings(mut o,next.clone()) }
         else { flesh.agents.orchestrator_set_project_settings(mut o,project,.Some(next.clone())) }
     if !ok { return .Err("Could not save settings. Check the target and file permissions.") }
+    flesh.agents.record_access_change(mut o,actor.who,project,base,next,actor.at)
     if legacy { o.logs.push(KEPT_ACCESS) }
     .Ok(move next)
 }
