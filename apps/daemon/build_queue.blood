@@ -22,7 +22,12 @@ fn build_request(mut o: flesh.agents.Orchestrator, scope: flesh.agents.RunScope,
     let pos = o.build_queue.len()
     for i in 0..o.build_queue.len() {
         let q = o.build_queue[i]
-        if q.run!=scope.run_id { continue }
+        // The launcher names its files by process and key. A second run
+        // must never get a queue entry that can signal the same launcher.
+        if q.run!=scope.run_id {
+            if q.pid==r.pid { return "different process" }
+            continue
+        }
         if q.pid==r.pid && q.key==r.key { pos = i
             break }
         if r.op=="ask" && q.job.since>0 && (r.pid==q.pid || r.ancestors.contains(q.pid)) { return "nested" }
@@ -34,11 +39,10 @@ fn build_request(mut o: flesh.agents.Orchestrator, scope: flesh.agents.RunScope,
         return "nested"
     }
     if r.op=="done" {
-        if pos<o.build_queue.len() {
-            let kept: Vec<flesh.agents.BuildRequest> = []
-            for i in 0..o.build_queue.len() { if i!=pos { kept.push(o.build_queue[i].clone()) } }
-            o.build_queue = move kept
-        }
+        if pos==o.build_queue.len() { return "gone" }
+        let kept: Vec<flesh.agents.BuildRequest> = []
+        for i in 0..o.build_queue.len() { if i!=pos { kept.push(o.build_queue[i].clone()) } }
+        o.build_queue = move kept
         return "done"
     }
     if pos==o.build_queue.len() {
@@ -105,13 +109,15 @@ fn heavy_route(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
         let cap = if limited && o.settings.agent_memory_gb>0 { std.num.min(free,o.settings.agent_memory_gb*1024) } else { free }
         let before = flesh.agents.builds(o.build_queue)
         let answer = build_request(mut o,caller,r,cap,now,born,paused)
+        // Finish cleanup before another run can claim the same pair.
+        if answer=="done" {
+            let _ = try std.sys.Fs.remove(ticket)
+            let _ = try std.sys.Fs.remove("$dir/stop-${r.pid}-${r.key}")
+        }
         (move answer,before!=flesh.agents.builds(o.build_queue))
     })
     if r.op=="ask" && (reply.starts_with("Waiting") || reply=="go") && !(std.sys.Fs.exists(ticket) ?? false) {
         let _ = try save_waiter(dir,ticket,token,born)
-    } else if reply=="done" {
-        let _ = try std.sys.Fs.remove(ticket)
-        let _ = try std.sys.Fs.remove("$dir/stop-${r.pid}-${r.key}")
     }
     if changed { build_changed(cursor) }
     protected_response(http.Response.text(200,reply))
