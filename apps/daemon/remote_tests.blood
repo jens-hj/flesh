@@ -413,3 +413,27 @@ test "remote shell tasks keep the exact script while AI agents get the project n
         }
     }
 }
+
+test "cancel overtakes a retry and returns queued user text" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("stop-first")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let w = TaskWire { task_id: TASK,task: "work",project_id: "demo",remote_project_id: "demo" }
+            assert send("remote_new",std.json.encode(w),epoch,1,state)?==200
+            let _ = sql.exec("DELETE FROM mesh_outbox",[])?
+            let id = say_to("still mine","user",[],epoch,2,state)?
+            let _ = db_apply(DbCommand { op: "remote_retry",revision: id,route: 403 },epoch,3,state)?
+            enqueue(TASK,CONTROL_PATH,std.json.encode(TaskWire { task_id: TASK,action: "answer",decision: "approve_once" }),4)?
+            let _ = db_apply(cancel_of(TASK),epoch,5,state)?
+            let due = std.json.decode<Vec<Delivery>>(db_apply(DbCommand { op: "remote_due" },epoch,6,state)?.json)?
+            assert due.len()==1 && std.json.decode<TaskWire>(due[0].payload)?.action=="cancel"
+            assert waiting_deliveries(TASK)?.len()==1 && draft_of(state)?.shown.draft.text=="still mine"
+        }
+    }
+}

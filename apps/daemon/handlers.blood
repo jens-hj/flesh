@@ -343,7 +343,7 @@ fn dispatch(
             // A task can outlive a full-access grant. Cancellation must still
             // get through, but a follow-up or approval can start more work.
             if rid==174 && flesh.mesh.mesh_access_rank(access)<5 && arg(args,"action")!="cancel" && arg(args,"action")!="status" {
-                return db_response(db_error(403,"Full access required to control a remote agent"))
+                return db_response(link_refusal())
             }
             return db_response(distributed(state,mesh,wakeup,base_env,web_root,rid,peer_id,args))
         }
@@ -583,10 +583,17 @@ fn legacy(
             if body.prompt_id.starts_with("remote/") {
                 if is_peer { return db_response(db_error(403,"owner approval required")) }
                 let parts = body.prompt_id.split("/")
-                if parts.len()!=3 || !std.sync.Shared.with_mutex(state,{ o =>
-                    for p in o.user_prompts { if p.id==body.prompt_id && p.source=="remote" && p.status=="pending" { return true } }
-                    false
-                }) { return db_response(db_error(404,"unknown remote approval")) }
+                if parts.len()!=3 { return db_response(db_error(404,"unknown remote approval")) }
+                let target = std.sync.Shared.with_mutex(state,{ o =>
+                    for p in o.user_prompts {
+                        if p.id!=body.prompt_id || p.source!="remote" || p.status!="pending" { continue }
+                        let i = flesh.agents.find_agent_idx(o.subagents,p.agent_id) ?? continue
+                        if o.subagents[i].remote_id==parts[1] { return o.subagents[i].environment_id.clone() }
+                    }
+                    ""
+                })
+                if target.is_empty() { return db_response(db_error(404,"unknown remote approval")) }
+                if !std.sync.Shared.with_mutex(mesh,{ m => full_outbound(m,target) }) { return db_response(link_refusal()) }
                 let wire = TaskWire { action: "answer",task_id: parts[1].clone(),prompt_id: parts[2].clone(),decision: body.decision.clone() }
                 let response = Store.call(DbCommand { op: "remote_send",payload: std.json.encode(wire) })
                 if response.status!=200 { return db_response(response) }

@@ -188,6 +188,8 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         if row.seq==0 && (row.state=="canceled" || row.state=="failed") { return db_error(409,"This task never started on the peer. ${row.detail}".trim()) }
         w.control_id = db_uuid()?
         let unsent = sql"SELECT count(*) FROM mesh_outbox WHERE task=$id AND path=$SUBMIT_PATH".scalar_opt<i64>()? ?? 0
+        let out = DbReply {}
+        if w.action=="cancel" && return_controls(row,now,state)? { out.drafts.push(row.agent.clone()) }
         if w.action=="cancel" && row.seq==0 && unsent>0 {
             let reason = "Cancelled before it was delivered"
             let _ = sql"DELETE FROM mesh_outbox WHERE task=$id".exec()?
@@ -199,11 +201,11 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
             // The peer may have accepted the task even though its reply was lost
             enqueue(id,CONTROL_PATH,std.json.encode(w),now)?
             let _ = sync_state(DbCommand { op: "sync" },state,now)?
-            return DbReply {}
+            return out
         }
         enqueue(id,CONTROL_PATH,std.json.encode(w),now)?
         if w.action=="message" { std.sync.Shared.with_mutex(state,{ mut o => log_sent(mut o,row.agent,w) }) }
-        return DbReply {}
+        return out
     }
     if row.peer!=c.scope_id { return db_error(403,"task owner mismatch") }
     if op=="remote_event" {
@@ -386,7 +388,8 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
         let (rank,found) = std.sync.Shared.with_mutex(mesh,{ m =>
             (flesh.mesh.mesh_access_rank(flesh.mesh.mesh_link_access(m,local,target)),flesh.mesh.mesh_find_stored_peer(m,target)) })
         let .Some(sp) = found else { return db_error(404,"unknown environment") }
-        if rank<5 { return db_error(403,"${sp.peer.hostname} requires Full access to start agents or set up projects") }
+        let stop = rid==172 && arg(args,"action")=="cancel" && !arg(args,"task_id").is_empty()
+        if rank<5 && !stop { return db_error(403,"${sp.peer.hostname} requires Full access to start agents or set up projects") }
         if rid==176 { return send_handoff(state,local,sp,args,env,home,caller) }
         if sp.peer.status=="offline" && arg(args,"remote_project_id").is_empty() && arg(args,"action").is_empty() { return db_error(502,"${sp.peer.hostname} is offline") }
         if arg(args,"remote_project_id").is_empty() && arg(args,"action").is_empty() && !sp.caps.contains("projects1") { return db_error(409,"Update FLESH on ${sp.peer.hostname} first") }
