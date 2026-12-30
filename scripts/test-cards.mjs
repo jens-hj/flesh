@@ -180,7 +180,11 @@ for (const width of [320, 375, 393, 430]) for (const scale of [1, 1.5]) for (con
       const first = control(frame, 'Remove queued message'), row = text.find(r => /^Waiting 1/.test(r.text))
       check(card?.y >= under[1] + under[3] && first && row, `the queue does not show (${card?.y})`)
       check(!row || row.text.length > 16 || row.w > w * 0.55, `the message has no room: "${row?.text}"`)
-      check(text.some(r => r.text === '@builder' || /^@bui.*…$/.test(r.text)), 'the sender does not show')
+      if (w < 260) check(text.some(r => r.text === '#1 · @builder'), 'the compact sender does not show')
+      else {
+        const number = text.find(r => r.text === '#1')
+        check(number && text.some(r => r.text === '@builder' && r.y === number.y && r.x > number.x), 'the sender does not show beside #1')
+      }
     }
     if (state.goals && h > 480) {
       check(frame.runs.some(r => /^Pursuing goal · #12$|^Goal stopped by an error$/.test(r.text)), 'the state of the goal is cut')
