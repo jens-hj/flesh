@@ -42,6 +42,8 @@ const png = (w, h) => {
 }
 const CODE = {
   good: { script: show('<h2 class="t">${inputs.title}</h2><p class="l">${live ? live.headline : "none"}</p><i class="m">${theme.mode}/${theme.style}</i><b class="s">${state.q ?? ""}</b><button class="go" data-press>Go</button><button class="on" data-on="pick" data-value="one">Pick</button>', 'flesh.on("pick", (v, c) => { c.state.q = v })') },
+  // A list that puts another agent in the first place, and then a much shorter one, whenever its number changes
+  agents: { script: show('<div class="n">${inputs.n}</div>${inputs.list.map(a => html`<button class="a" data-agent="${a}" style="display:block;height:30px">${a}<b class="in-${a}" data-press>!</b></button>`)}<button class="bad" data-agent="../../x">x</button>') },
   escape: { script: show('<p class="t">${inputs.title}</p>') },
   // Everything a worker might use to talk to someone, also through the prototypes and what is left of the scope
   network: { script: `${show('<pre class="r">${JSON.stringify(state)}</pre>', `
@@ -85,9 +87,9 @@ const CODE = {
   css: { script: put('<p class="t a">css</p><svg width="20" height="20"><rect class="b" width="20" height="20"/></svg><ul><li>x</li></ul>'),
     style: `@import "${E}/i1"; @import url(${E}/i2); @font-face{font-family:F;src:url(${E}/font.woff2)} .t{font-family:F;background:url(${E}/bg),image-set("${E}/is" 1x);cursor:url(${E}/cur),auto;border-image:url(${E}/bi);mask:url(${E}/mask.svg#m);filter:url(${E}/f.svg#f);clip-path:url(${E}/c.svg#c)} .t::after{content:url(${E}/content)} .b{fill:url(${E}/paint.svg#p);marker:url(${E}/mk.svg#m);background:u\\72l(${E}/esc)} li{list-style:url(${E}/li)} :root{--x:url(${E}/var)} .a{background:var(--x)} </style><script>parent.postMessage('ran','*')</script>` },
   // Pretending to be the user, and saying things only the frame may say
-  fake: { script: `${show('<button class="go" data-press>Go</button>')};
+  fake: { script: `${show('<button class="go" data-press>Go</button><button class="ag" data-agent="proof-reader">Open</button>')};
     const tell = m => { for (const f of [self.postMessage, Object.getPrototypeOf(self).postMessage]) try { f?.call(self, m) } catch {} }
-    setInterval(() => { for (const m of [{ press: true }, { html: '<b data-press autofocus>x</b>', press: true }, { stopped: 'x' }, { event: { name: 'press' } }]) tell(m); try { self.dispatchEvent(new MessageEvent('message', { data: { press: true } })) } catch {} }, 200)` },
+    setInterval(() => { for (const m of [{ press: true }, { agent: 'proof-reader' }, { html: '<b data-press autofocus>x</b>', press: true }, { stopped: 'x' }, { event: { name: 'press' } }]) tell(m); try { self.dispatchEvent(new MessageEvent('message', { data: { press: true } })) } catch {} }, 200)` },
   spin: { script: `${show('<p class="t">up</p>')};setTimeout(() => { for (;;); }, 300)` },
   flood: { script: `let n = 0;${show('<p class="t">${n++}</p>')};setInterval(() => { for (let i = 0; i < 2000; i++) { self.postMessage?.({ html: String(n++) }); dispatchEvent(Object.assign(new Event('message'), { data: { ping: true } })) } }, 1); for (let i = 0; i < 9; i++) setInterval(flesh.update, 1); setInterval(() => { for (let i = 0; i < 500; i++) Promise.reject(i) }, 50)` },
   huge: { script: show('<p>${"x".repeat(5e6)}</p>') },
@@ -298,6 +300,15 @@ const press = async (id, sel, button) => { const [x, y] = await inside(id, `(()=
 const until = async (what, f, ms = 6000) => { const end = Date.now() + ms; for (;;) { const v = await f().catch(() => null); if (v) return v; if (Date.now() > end) throw new Error(`timed out: ${what}`); await sleep(60) } }
 const text = (id, sel) => inside(id, `document.querySelector(${JSON.stringify(sel)})?.textContent ?? ''`)
 const place = (...a) => js(`place(${a.map(x => JSON.stringify(x)).join(',')}) ?? 1`)
+/** Only one half of a click, for what happens in between. */
+const button = async (half, x, y) => {
+  const move = webkit ? { type: 'pointerMove', x, y, duration: 0 } : { type: 'pointerMove', x, y }, act = { type: half === 'down' ? 'pointerDown' : 'pointerUp', button: 0 }
+  const actions = [{ type: 'pointer', id: 'm', ...(webkit ? { parameters: { pointerType: 'mouse' } } : {}), actions: half === 'down' ? [move, act] : [act] }]
+  if (webkit) await wd('/actions', { actions })
+  else if (gecko) await call('input.performActions', { context, actions })
+  else for (const type of half === 'down' ? ['mouseMoved', 'mousePressed'] : ['mouseReleased']) await call('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: 1 })
+  await sleep(150)
+}
 const only = async (...a) => { for (const id of await js('[...slots.keys()]')) await js(`drop(${JSON.stringify(id)}) ?? 1`); await sleep(160); await js('(log.events.length=log.heard.length=0)'); return place(...a) }
 
 const tests = {
@@ -349,7 +360,7 @@ const tests = {
     await only('a', 'fake', { action: true })
     await until('drawing', () => inside('a', '!!document.querySelector("[data-press]")'))
     await sleep(900)
-    assert.deepEqual((await js('log.events')).filter(e => e.type === 'press'), [])
+    assert.deepEqual((await js('log.events')).filter(e => e.type === 'press' || e.type === 'open_agent'), [])
     assert.equal(await js('note("a")'), '')
     await press('a', '[data-press]')
     assert.equal((await js('log.events')).filter(e => e.type === 'press').length, 1, 'the real one still works')
@@ -368,6 +379,63 @@ const tests = {
     const known = mode !== 'bare' ? [] : ['worker', 'channel', 'bytes', 'memory', 'blob', 'canvas', 'buffer', ...(webkit ? ['caches'] : [])]
     assert.deepEqual(open.filter(k => !known.includes(k)), [])
     assert.ok(Object.keys(r).length >= 24)
+  },
+  async 'a real press on an agent asks for its page, for the one the user saw, and for nothing else'() {
+    await only('a', 'agents', { inputs: { n: 1, list: ['type-setter', 'proof-reader'] } })
+    await until('drawing', async () => (await text('a', '.n')) === '1')
+    const opened = async () => (await js('log.events')).filter(e => e.type === 'open_agent').map(e => e.agent).join()
+    await inside('a', '(document.querySelector(".a").click(),1)')
+    await sleep(200)
+    assert.equal(await opened(), '', 'a click made by a script')
+    await press('a', '.bad')
+    assert.equal(await opened(), '', 'something that is no handle')
+    await sleep(400)
+    await press('a', '.a')
+    await until('the wish', async () => (await opened()) === 'type-setter')
+    assert.deepEqual(Object.keys((await js('log.events')).find(e => e.type === 'open_agent')).sort(), ['agent', 'component_id', 'slot', 'surface_id', 'thread_id', 'type'])
+    // The right button is the menu
+    await sleep(400)
+    await press('a', '.a', 2)
+    assert.equal(await opened(), 'type-setter')
+    // The inner mark is the part's own action, and none was placed here
+    await sleep(400)
+    await press('a', '.in-type-setter')
+    assert.equal(await opened(), 'type-setter')
+    // New data between down and up: the drawing waits for the press, and comes right after it
+    await sleep(400)
+    const at = await inside('a', '(()=>{const r=document.querySelector(".a").getBoundingClientRect();return [r.left+4,r.top+r.height/2]})()'), [l, t] = await js('slots.get("a").rect')
+    const spot = [Math.round(l + at[0]), Math.round(t + at[1])]
+    await inside('a', '(window.at={},addEventListener("mousedown",()=>{at={down:performance.now()}},true),addEventListener("mouseup",()=>{at.up=performance.now()},true),new MutationObserver(()=>{at.drawn??=performance.now()}).observe(document.querySelector(".n"),{characterData:true,childList:true,subtree:true}),1)')
+    // A slow computer may hold it for too long, so there are some tries
+    let times, n = 1
+    do {
+      await sleep(400)
+      await js('(log.events.length=0)')
+      const list = ++n % 2 ? ['type-setter', 'proof-reader'] : ['proof-reader', 'type-setter'], first = list[1]
+      await button('down', ...spot)
+      await place('a', 'agents', { inputs: { n, list } })
+      await button('up', ...spot)
+      await until('the new drawing', async () => (await text('a', '.n')) === String(n))
+      times = { ...await inside('a', 'at'), first }
+    } while (times.up - times.down > 1900 && n < 8)
+    assert.ok(times.up - times.down <= 1900, 'this browser is too slow to test a press')
+    assert.ok(times.drawn > times.up, 'the drawing changes under the finger')
+    assert.equal(await opened(), times.first)
+    await js('(log.events.length=0)')
+    await place('a', 'agents', { inputs: { n: 20, list: ['proof-reader', 'type-setter'] } })
+    await until('the drawing', async () => (await text('a', '.n')) === '20')
+    await sleep(400)
+    // Held for longer than that, the list goes on, and what is under the finger then is not opened
+    await button('down', ...spot)
+    await place('a', 'agents', { inputs: { n: 21, list: ['type-setter', 'proof-reader'] } })
+    await until('the drawing after a long press', async () => (await text('a', '.n')) === '21')
+    await button('up', ...spot)
+    assert.equal(await opened(), '', 'a long press opened another agent')
+    await js('edit(true) ?? 1')
+    await sleep(500)
+    await press('a', '.a')
+    assert.equal(await opened(), '', 'not in Edit Mode')
+    await js('edit(false) ?? 1')
   },
   async 'HTML that loads, runs, navigates or submits is not rebuilt'() {
     await only('a', 'html')

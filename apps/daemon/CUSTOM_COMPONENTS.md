@@ -24,7 +24,7 @@ The script draws, it does not build a page:
     flesh.on('filter', (value, ctx) => { ctx.state.q = value })      // from an element with data-on="filter"
 
 `html` escapes every value. FLESH draws again when an input, the live data or the theme changes, after every `flesh.on`
-handler, and on `flesh.update()`. HTML and inline SVG are allowed, within the limits below; colours come from CSS variables
+handler, and on `flesh.update()`. `data-agent="proof-reader"` on an element opens the page of that agent when it is pressed. HTML and inline SVG are allowed, within the limits below; colours come from CSS variables
 such as `var(--fg)`.
 It is drawn inside `#root`, which has 16 px of space around it. All of it follows the interface size, so a component
 need not think of that. `components.list` returns this whole guide to an agent
@@ -71,7 +71,7 @@ newer one, nor other code under the same version. The machine that sent it shows
 
     page  ->  frame   one message on load, checked by source and a random number, hands over a MessagePort
     page  ->  frame   {start: {runtime, script, style}} | {theme, data: {inputs, live, theme}} | {fonts}
-    frame ->  page    {press: true} | {alive} | {drawn} | {error} | {stopped} | {leave} | {wheel} | {pan} | {menu}
+    frame ->  page    {press: true} | {agent: "handle"} | {alive} | {drawn} | {error} | {stopped} | {leave} | {wheel} | {pan} | {menu}
     frame ->  worker  {data} | {event: {name, value}} | {ping}
     worker -> frame   {tree} | {error} | {pong}
 
@@ -87,6 +87,18 @@ an agent's turn runs and whichever thread is on screen.
 A press is a trusted click on an element with `data-press`, which only the frame's own code can see. The message carries no
 action and no values: the page looks up the action that the workspace placed on that component, as it does for a `Button`.
 
+A press on an element with `data-agent` asks the page to show one agent. This is the only wish that names something, so it is
+kept small:
+
+- It takes the same trusted click, and the frame's own code reads the handle. The worker has no message for it.
+- The page takes a plain handle and nothing beside it, from a visible component, at most once in 0.4 s (`openAllowed`).
+- FLESH looks the handle up among the agents of the project on screen, those on other machines included, and does what a press in
+  the sidebar does (`component_opens`): it shows a page. Nothing is sent, started or changed, and the way back is the usual one.
+  Not in Edit Mode or in a preview.
+- The component gets no answer, so it cannot find out which agents exist. If there is none, the user stays where they are.
+- The frame keeps the handle that was there when the press began, and draws nothing new until it ends, two seconds at most.
+  So new data never puts another agent under the finger.
+
 ## Threats
 
 The code is untrusted: the agent that wrote it may have followed instructions from a web page.
@@ -97,6 +109,7 @@ The code is untrusted: the agent that wrote it may have followed instructions fr
 | Network by navigating, WebRTC, preconnect, nested frames | A worker has none of these, and such tags are not rebuilt. The page's own policy (`frame-src about:`) also stops any frame from leaving |
 | Token, cookies, storage, page, other frames, API | `sandbox="allow-scripts"` without `allow-same-origin`; a worker has no `parent` |
 | Pretending a press, or another action | The worker has no message for it; see above |
+| Opening something else than the user pressed | Only the page of an agent of the project can be opened. The label may still mislead, see "Known limits" |
 | Endless loop | It runs in the worker. No answer to a ping for some seconds ends it |
 | Flood of messages, huge or slow drawings | Counted, capped and drawn at most ten times a second, and less often when drawing is slow. Too much ends it |
 | A small drawing that costs the browser a lot | Only what is on a list, and limits before anything is painted, see "Work for the browser" |
@@ -219,7 +232,7 @@ second argument picks tests by name. `FLESH_MEASURE=all` prints the numbers of t
 
 ## Known limits
 
-- A component decides what a click on it means, so it can draw a misleading label on its button.
+- A component decides what a click on it means, so it can draw a misleading label on its button, and open another agent than it says.
 - It can draw something that looks like a password field over an ordinary one. What is typed stays in the component, which
   has no way to send it anywhere. That is why the card says who made it.
 - In WebKitGTK the policy alone does not close Cache storage in a worker. FLESH's code takes it away before the component
