@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs'
 import { resolve, join } from 'node:path'
 import { openRig, until, sleep } from './drafts-rig.mjs'
 
-const agent = String.raw`#!/usr/bin/env node
+const fixture = interval => String.raw`#!/usr/bin/env node
 if (process.argv.includes('--version')) { console.log('2.1.0 (Claude Code)'); process.exit() }
 const out = m => console.log(JSON.stringify({...m, session_id:'fixture'}))
 const call = async (name,args) => {
@@ -44,7 +44,7 @@ require('readline').createInterface({input:process.stdin}).on('line',async line=
   }
   if (text.includes('resume-orchard')) return
   if (text.includes('start-orchard')) {
-    await call('flesh_schedule_task',{title:'remote fruit',prompt:'fire-orchard',interval_seconds:10})
+    await call('flesh_schedule_task',{title:'remote fruit',prompt:'fire-orchard',interval_seconds:${interval}})
     await call('flesh_message_agent',{target:'@local',message:'wait-orchard',mode:'queue'})
     await call('flesh_message_agent',{target:'@workspace',message:'run-orchard',mode:'queue'})
     await call('flesh_message_agent',{target:'@workspace',message:'queue-orchard',mode:'queue'})
@@ -53,11 +53,11 @@ require('readline').createInterface({input:process.stdin}).on('line',async line=
     await call('flesh_spawn_agent',{name:'branch',task:'grow-branch'})
   }
   if (text.includes('grow-branch')) {
-    await call('flesh_schedule_task',{title:'branch fruit',prompt:'fire-orchard',interval_seconds:10})
+    await call('flesh_schedule_task',{title:'branch fruit',prompt:'fire-orchard',interval_seconds:${interval}})
     await call('flesh_spawn_agent',{name:'bud',task:'grow-bud'})
   }
   if (text.includes('grow-bud')) {
-    await call('flesh_schedule_task',{title:'bud fruit',prompt:'fire-orchard',interval_seconds:10})
+    await call('flesh_schedule_task',{title:'bud fruit',prompt:'fire-orchard',interval_seconds:${interval}})
     require('node:fs').writeFileSync(process.env.HOME+'/bud-ready','yes')
   }
   if (text.includes('fire-orchard')) require('node:fs').writeFileSync(process.env.HOME+'/fired','yes')
@@ -68,6 +68,8 @@ const cases = []
 for (const cut of ['unlink','revoke']) for (const result of ['run','wait']) cases.push({cut,result,mode:'full-access'})
 for (const restart of [false,true]) for (const [cut,mode] of [['lower','full-access'],['unlink','accept-edits'],['revoke','full-access']]) cases.push({cut,mode,restart})
 for (const {cut,mode,restart,result} of cases) {
+  // Restarting the daemon and starting both workers can take longer than ten seconds.
+  const agent = fixture(restart ? 30 : 10)
   const {machine,stop} = await openRig({daemon:resolve(process.argv[2]),web:resolve('apps/web'),agent,browser:false})
   try {
     const a = await machine('here',port,'garden'), b = await machine('there',port+1,'grove')
@@ -140,6 +142,10 @@ for (const {cut,mode,restart,result} of cases) {
         return spawned.every(name => s.subagents.some(n=>n.handle===name && n.status==='running'))
       }),'spawned agents running after restart')
     }
+    const pending = (await state()).schedules.filter(t => spawned.some(name => t.title===name+' fruit'))
+    assert.equal(pending.length,2)
+    assert.ok(pending.every(t=>!t.run_count && t.next_run_unix*1000>Date.now()),'child schedule due before withdrawal')
+    const lastDue = Math.max(...pending.map(t=>t.next_run_unix*1000))
     await withdraw()
     await sleep(1800)
     const s = await state()
@@ -152,7 +158,8 @@ for (const {cut,mode,restart,result} of cases) {
     assert.ok(s.a2ui_jsonl.includes('originating machine lost Full access. Cancelled work'),'owner sees cancellation reason')
     await b.stop()
     await b.start()
-    await sleep(11000)
+    // Check past both original deadlines even when the restart was fast.
+    await sleep(Math.max(11000,lastDue+2000-Date.now()))
     const after = await state()
     assert.ok(stopped(after),'spawned work stayed stopped after restart')
     assert.ok(active(after,'local fruit'),'owner schedule restored')
