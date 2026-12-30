@@ -24,6 +24,26 @@ const thread = (id, project_id, title, more) => ({ id, project_id, title, status
 const LONG = 'A project whose name is far too long to fit beside the button'
 const threads = [thread('p1', 'alpha', 'Pinned', { pinned: true }), thread('main/alpha', 'alpha', 'Main'), thread('t1', 'alpha', 'Deploy')]
 
+// A closed project still owns its sidebar tree. The menu and the row open the same exact id.
+for (const how of ['press', 'menu']) {
+  const page = await openPage(wasm, 1300, 860), list = projects('alpha')
+  const agent = { id: 'ag-print', handle: 'printer', title: 'Book printing', project_id: 'beta', project_path: list[1].path,
+    parent_id: '', workspace_thread_id: 'main/beta', status: 'running', task: 'Print the book' }
+  page.send('flesh_apply_snapshot', { ...snapshot, projects: list, project_configs: configs(list), subagents: [agent], is_running: false })
+  page.press('Expand agents')
+  const row = /^@printer,/
+  if (how === 'press') page.press(row)
+  else {
+    const [x, y, w, h] = control(page.draw(), row).rect
+    const menu = page.menuAt(x + w / 2, y + h / 2, 'sub_open')
+    say(JSON.stringify(menu).includes('sub_open'), 'no Open action for the closed project’s agent')
+  }
+  const f = page.draw()
+  say(!page.read('flesh_resume_point') && f.runs.some(r => r.text === '@printer' && r.x > 260),
+    `beta’s agent did not open via ${how} while alpha was open`)
+  page.close()
+}
+
 for (const [w, h] of [[1300, 860], [400, 820]]) for (const name of ['alpha', LONG]) {
   const page = await openPage(wasm, w, h), what = `${w}×${h}, ${name.slice(0, 9)}`, phone = w < 780
   const show = status => {
