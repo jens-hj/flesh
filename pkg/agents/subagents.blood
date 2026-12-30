@@ -767,6 +767,7 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
         o.next_queue_id += 1u64
         let is_q = mode == "queue"
         let ws_item = QueuedMessage {
+            from_id: if req.from_id.starts_with("ag-") { req.from_id.clone() } else { "" }
             project_id: prof.id.clone()
             permission_ceiling: ceiling
             id: qid
@@ -1053,6 +1054,9 @@ pub fn orchestrator_merge_agent_queue(
     }
     let merged_id = o.next_queue_id
     o.next_queue_id += 1u64
+    if (picked.any { m => m.from_id!=base.from_id }) && (picked.any { m => m.from_id.starts_with("ag-") }) {
+        return .Err("Keep messages from different agents separate")
+    }
     let merged = AgentMessage {
         id: merged_id
         from_id: base.from_id
@@ -1409,6 +1413,15 @@ pub fn orchestrator_begin_next_subagent_job(
 ) -> Option<(str, AgentRequest, u64)> needs { std.sys.Fs } {
     if o.command_pending { return .None }
     for i in 0..o.subagents.len() {
+        while !o.subagents[i].worker_busy && !o.subagents[i].message_queue.is_empty() && agent_authorized(o,i) {
+            let msg = o.subagents[i].message_queue[0].clone()
+            let bound = sender_ceiling(o,msg.from_id,"full-access")
+            if bound.is_some() && (msg.from_handle!="scheduler" ||
+                permission_rank(o.subagents[i].permission_mode)<=permission_rank(bound ?? "plan")) { break }
+            let _ = remove_waiting(mut o.subagents[i],[msg.from_id])
+            o.logs.push("Cancelled queued work because its sender no longer has the required access.")
+            record_save(mut o.logs,"agents",try_save_agents_disk(o.home_dir,o.subagents))
+        }
         let has_q = !o.subagents[i].message_queue.is_empty()
         let has_legacy = !o.subagents[i].pending_prompt.is_empty()
         if o.subagents[i].environment_id.is_empty() && o.subagents[i].status != "running" && !o.subagents[i].worker_busy && (has_q || has_legacy) {

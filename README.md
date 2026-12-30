@@ -69,6 +69,8 @@ For a remote native desktop, place that server’s header file in `~/.config/fle
 
 The upgrade preserves existing links and creates missing v0.1.1 directions as **Read-only**. Grant higher access in **Environments** on the machine being accessed. Settings, shell, OpenCode, subagent management, and scheduling require **Full access**. Use trusted HTTPS for remote pairing. Fingerprint checks do not encrypt a plain HTTP handshake.
 
+Lowering a link below **Full access**, removing it or revoking the machine stops its agents and their descendants. FLESH cancels their schedules, waiting messages and main chat turns, except turns joined with the owner’s own message. Schedules and main chat messages saved without a sender by v0.3.2 stay in place because they could be the owner’s. Review these after upgrading. FLESH cannot undo actions or stop independent work that an agent with Full access started outside FLESH.
+
 ## Features
 
 <table>

@@ -593,3 +593,83 @@ test "scheduled workspace turns have a permission deadline and owner chat does n
         assert approval_budget(turn.req).is_none()
     }
 }
+
+test "remote schedules and waiting messages belong to the originating tree" {
+    provide { std.sys.MemFs,AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/project"],"")
+        o.task_origins = ["north","south"]
+        o.settings.runtime_mode = "full-access"
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "root" }) else { assert false }
+        o.subagents[0].remote_origin = "north"
+        let .Ok(b) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "child",parent_id: a.id.clone() }) else { assert false }
+        let .Ok(c) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "leaf",parent_id: b.id.clone() }) else { assert false }
+        let .Ok(d) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "other" }) else { assert false }
+        o.subagents[3].remote_origin = "south"
+        let .Ok(local) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "local" }) else { assert false }
+        for id in ["",local.id.clone(),d.id.clone(),c.id.clone()] {
+            let caller = RunScope { agent_id: id.clone(),run_id: 1,effective_permission_mode: "full-access" }
+            let _ = orchestrator_create_schedule(mut o,CreateScheduleReq { prompt: "visit $id",interval_seconds: 10 },1,caller)
+            for target in ["workspace",local.id.clone()] {
+                assert orchestrator_message_agent(mut o,MessageAgentReq { target: target.clone(),from_id: id.clone(),mode: "queue",message: "work $id" }).is_ok()
+            }
+        }
+        let restored = o.clone()
+        restored.schedules = std.json.decode<Vec<ScheduledTask>>(std.json.encode(o.schedules))?
+        restored.message_queue = std.json.decode<Vec<QueuedMessage>>(std.json.encode(o.message_queue))?
+        restored.subagents = std.json.decode<Vec<AgentNode>>(std.json.encode(o.subagents))?
+        restored.task_origins = ["south"]
+        assert orchestrator_tick_schedules(mut restored,11)==3
+        assert restored.schedules[3].status=="cancelled"
+        o.task_origins = ["south"]
+        let _ = stop_unlinked_agents(mut o)
+        assert o.schedules[3].status=="cancelled" && o.message_queue.len()==3 && o.subagents[4].message_queue.len()==4
+        for i in 0u64..3u64 { assert o.schedules[i].status=="active" }
+        assert !o.subagents[4].pending_prompt.contains(c.id)
+    }
+}
+
+test "a schedule cannot lend its author more access at dispatch" {
+    provide { std.sys.MemFs,AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/project"],"")
+        o.settings.runtime_mode = "full-access"
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "root" }) else { assert false }
+        let caller = RunScope { agent_id: a.id.clone(),run_id: 1,effective_permission_mode: "full-access" }
+        let _ = orchestrator_create_schedule(mut o,CreateScheduleReq { prompt: "work",delay_seconds: 10 },1,caller)
+        o.subagents[0].permission_mode = "accept-edits"
+        assert orchestrator_tick_schedules(mut o,11)==1
+        assert o.message_queue[0].permission_ceiling=="accept-edits"
+        o.subagents[0].permission_mode = "plan"
+        let .Some(job) = orchestrator_begin_next_job(mut o) else { assert false }
+        assert job.req.permission_mode=="plan"
+    }
+}
+
+test "only a main turn owned by the stopped agent is interrupted" {
+    provide { std.sys.MemFs,AgentRunner.Stub } {
+        for kind in ["owner","joined","remote","stale"] {
+            let o = orchestrator_new_with_home(["/project"],"")
+            o.task_origins = ["north"]
+            let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "root" }) else { assert false }
+            o.subagents[0].remote_origin = "north"
+            if kind!="owner" {
+                assert orchestrator_message_agent(mut o,MessageAgentReq { target: "workspace",from_id: a.id.clone(),mode: "queue",message: "remote" }).is_ok()
+            }
+            if kind=="owner" || kind=="joined" {
+                let _ = orchestrator_submit_capped(mut o,asked("my own","queue"),"full-access","owner")
+            }
+            if kind=="joined" {
+                let ids = [o.message_queue[0].id,o.message_queue[1].id]
+                assert orchestrator_merge_queued(mut o,ids," ").is_some()
+            }
+            if kind=="stale" {
+                o.task_origins = []
+                assert orchestrator_begin_next_job(mut o).is_none()
+                continue
+            }
+            assert orchestrator_begin_next_job(mut o).is_some()
+            o.task_origins = []
+            let _ = stop_unlinked_agents(mut o)
+            assert o.origin_cancelled==(kind=="remote")
+        }
+    }
+}
