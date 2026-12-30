@@ -2008,3 +2008,105 @@ test('fleet: idle placeholders from older peers never create a provider or infla
   assert.ok(g.rows.has('w|a|busy') && g.rows.has('w|a|idle'))
   assert.equal(g.machines[0].total, 2)
 })
+
+test('embeds: modal option makes custom embeds inert and blocks frame menu while open', async () => {
+  let menuCtx = null
+  const menus = []
+  const container = new Element('div')
+  const host = em.createEmbedHost({
+    container,
+    onFrameMenu: at => menus.push(at),
+    renderers: { component: async () => ({ fill: true, mount: (root, ctx) => { menuCtx = ctx; return {} } }) },
+  })
+  const d = [desc(S1, 'component', { name: 'progress' })]
+  const f = { modal: false, surfaces: [surface(S1, [100, 100, 400, 470])] }
+  host.sync(f, 1, { descriptors: d })
+  await settle()
+  const el = container.children[0]
+  assert.equal(el.hasAttribute('inert'), false)
+  menuCtx.menu({ clientX: 200, clientY: 200 })
+  assert.equal(menus.length, 1)
+
+  // Opening the radial menu passes modal: true even when frame.modal is false
+  host.sync(f, 1, { modal: true, descriptors: d })
+  assert.equal(el.hasAttribute('inert'), true)
+  assert.equal(el.style.getPropertyValue('pointer-events'), 'none')
+  menuCtx.menu({ clientX: 150, clientY: 200 })
+  assert.equal(menus.length, 1, 'frame menu must not re-fire while embed is inert')
+
+  // Closing the radial menu restores interactivity
+  host.sync(f, 1, { modal: false, descriptors: d })
+  assert.equal(el.hasAttribute('inert'), false)
+  assert.equal(el.style.getPropertyValue('pointer-events'), 'auto')
+  host.destroy()
+})
+
+for (const timing of ['mesh before paint', 'paint before collection', 'editing a queued message'])
+test('drafts: trap during ' + timing + ' restores only the last collected draft', async () => {
+  const { createDrafts } = await import(new URL('drafts.js', DIR))
+  const store = new Map(), released = [], saved = []
+  const env = {
+    now: () => 1000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    id: () => 'line-1',
+    store: {
+      get length() { return store.size },
+      key: i => [...store.keys()][i] ?? null,
+      getItem: k => store.get(k) ?? null,
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: k => store.delete(k),
+    },
+    locks: {
+      request: (name, _opts, fn) => {
+        const p = fn({})
+        if (p && typeof p.then === 'function') p.then(() => released.push(name))
+        return Promise.resolve()
+      },
+    },
+  }
+  let wasmDead = false, active = '', changed = [], restored
+  const make = () => createDrafts({
+    env,
+    apiFetch: async (path, opts) => {
+      if (path === '/api/drafts/save') { saved.push(JSON.parse(opts.body)); return { ok: false, status: 503 } }
+      return { ok: true, status: 200, json: async () => ({ rev: 0, shown: { line: '', n: 0, at: 0, draft: { text: '', attachments: [], citations: [] } }, others: [], missing: [], marks: [] }) }
+    },
+    read: () => {
+      if (wasmDead) throw Error('WASM is dead')
+      return JSON.stringify({ local: 'm1', active, open: active + '|main/alpha', changed: changed.splice(0), swap: false })
+    },
+    push(name, json) {
+      if (wasmDead) throw Error('WASM is dead')
+      if (name === 'flesh_draft_arrived' && JSON.parse(json).draft) restored = JSON.parse(json)
+    },
+    settled: () => 0,
+    field: () => null,
+  })
+  const drafts = make()
+  await drafts.start()
+  const draft = { text: 'Original draft', attachments: [], citations: [] }
+  changed.push({ key: '|main/alpha', draft })
+  drafts.refresh()
+  await settle()
+  if (timing === 'mesh before paint') {
+    active = 'm2'
+    drafts.refresh()
+  }
+  const copies = [...store], requests = saved.length
+  wasmDead = true
+  // The field may already belong to another chat or contain a queue edit.
+  drafts.preserve(timing === 'mesh before paint' ? draft.text : timing === 'paint before collection' ? 'Other machine' : 'Waiting 2')
+  await settle()
+  assert.deepEqual([...store], copies)
+  assert.equal(saved.length, requests)
+  assert.equal(released.length, 1)
+  active = ''
+  wasmDead = false
+  const reload = make()
+  await reload.start()
+  reload.preserve()
+  assert.equal(restored.key, '|main/alpha')
+  assert.deepEqual(restored.draft, draft)
+  assert.ok(saved.every(s => s.machine === 'm1' && s.draft.text === draft.text))
+})

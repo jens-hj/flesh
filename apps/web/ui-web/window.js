@@ -37,7 +37,7 @@ function toBasisU64(basis, fallback) {
 // The control names, ordering, values and clipped positions all come from Blood.
 // Every plane buffer grows lazily on demand via `blood_alloc` / `blood_free` so no
 // fixed item cap exists and unused planes allocate nothing.
-export async function openWindow(bytes, width, height, reduced) {
+export async function openWindow(bytes, width, height, reduced, onTrap) {
   const { module, instance: { exports: e } } = await WebAssembly.instantiate(bytes, {})
   if (WebAssembly.Module.imports(module).length) throw Error('Unexpected imports')
   let dead = false
@@ -53,7 +53,11 @@ export async function openWindow(bytes, width, height, reduced) {
     } catch (err) {
       if (err instanceof WebAssembly.RuntimeError) {
         dead = true
-        throw formatTrap(e, err)
+        const failure = new WebAssembly.RuntimeError(formatTrap(e, err).message)
+        // Let the caller unwind before tearing down the surface. This also
+        // covers direct calls from event handlers that catch their own errors.
+        if (onTrap) queueMicrotask(() => onTrap(failure))
+        throw failure
       }
       throw err
     }
@@ -115,11 +119,6 @@ export async function openWindow(bytes, width, height, reduced) {
   if (typeof e.__wasm_call_ctors === 'function') guard(() => e.__wasm_call_ctors())
   const handle = guard(() => e.open_surface(width, height, reduced ? 1 : 0))
   if (!handle) throw Error('Failed to open window')
-  if (typeof window !== 'undefined') {
-    window.__fleshWasm = { exports: e, handle }
-    if (typeof window.__fleshOnReady === 'function') queueMicrotask(() => window.__fleshOnReady())
-  }
-
   let headerPtr
   try {
     headerPtr = guard(() => alloc(HEADER_BYTES))
@@ -128,6 +127,19 @@ export async function openWindow(bytes, width, height, reduced) {
       try { e.close_surface(handle) } catch {}
     }
     throw err
+  }
+  if (typeof window !== 'undefined') {
+    // All page code shares the same trap boundary as step() and edit().
+    const bridge = { ...e }
+    for (const [name, fn] of Object.entries(e)) {
+      if (typeof fn !== 'function') continue
+      bridge[name] = (...args) => {
+        if (dead && name === 'blood_free') return // finally after a trap
+        return guard(() => fn(...args))
+      }
+    }
+    window.__fleshWasm = { exports: bridge, handle }
+    if (typeof window.__fleshOnReady === 'function') queueMicrotask(() => window.__fleshOnReady())
   }
   const planes = {
     quads: makePlane(STRIDE.quad, e.read_surface_quads),

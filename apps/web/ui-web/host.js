@@ -977,7 +977,8 @@ export async function start(opts = {}) {
   }
   let ui
   try {
-    ui = await openWindow(bytes, posFinite(surface.clientWidth), height, matchMedia('(prefers-reduced-motion: reduce)').matches)
+    ui = await openWindow(bytes, posFinite(surface.clientWidth), height, matchMedia('(prefers-reduced-motion: reduce)').matches,
+      err => { if (ui && !tornDown) failRuntime(err) })
   } catch (err) {
     destroyRenderer()
     removeCreatedOverlays()
@@ -1163,7 +1164,11 @@ export async function start(opts = {}) {
       }
       const editMode = !!(br && typeof br.exports?.flesh_is_edit_mode === 'function'
         && (br.exports.flesh_is_edit_mode(br.handle) >>> 0) === 1)
-      embedHost.sync(frame, uiScale, { editMode, descriptors: cachedEmbedDescriptors })
+      // The overlay still holds the previous frame until sync() below.
+      const radialOpen = br?.exports.flesh_is_radial_open?.(br.handle) === 1
+      // WebKit can leave the keyboard in an inert iframe, swallowing Escape.
+      if (radialOpen && document.activeElement?.tagName === 'IFRAME') surface.focus({ preventScroll: true })
+      embedHost.sync(frame, uiScale, { editMode, modal: radialOpen, descriptors: cachedEmbedDescriptors })
     }
     if (fleetView) {
       if (br && typeof br.exports?.flesh_get_fleet_rev === 'function') {
@@ -1297,6 +1302,7 @@ export async function start(opts = {}) {
     while (cleanups.length) cleanups.pop()()
     if (typeof window !== 'undefined') {
       if (window.__fleshBlood) window.__fleshBlood = null
+      window.__fleshWasm = null
       window.__fleshSetFonts = null
       window.__fleshCheckFx = null
       window.__fleshNav = null
@@ -1327,11 +1333,15 @@ export async function start(opts = {}) {
   }
 
   function failRuntime(err, forceTeardown = false) {
+    const isTrap = err instanceof WebAssembly.RuntimeError || !!ui?.dead
+    if (isTrap && typeof window !== 'undefined') {
+      try { window.__fleshDrafts?.preserve?.() } catch {}
+    }
     lastFrame = null
     lastInterleaved = false
-    if (forceTeardown || ui?.dead) teardown()
+    if (forceTeardown || isTrap) teardown()
     else clearAllSchedules()
-    fail(err)
+    fail(err, { isTrap })
   }
 
   function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now()) {
@@ -1534,7 +1544,8 @@ export async function start(opts = {}) {
           if (sx !== 0 || sy !== 0) dispatchScroll(pt, sx, sy)
         },
         onFrameMenu: at => {
-          const pt = tornDown || ui.dead ? null : readPoint(at)
+          if (tornDown || ui.dead || radialOverlay?.isOpen()) return
+          const pt = readPoint(at)
           if (!pt) return
           for (const type of ['move', 'down', 'up']) send(EV[type], rightMod, pt[0], pt[1])
         },
@@ -1712,6 +1723,17 @@ export async function start(opts = {}) {
       }
       return true
     }
+    const dismissMenu = () => {
+      releaseRightDrag()
+      radialOverlay.cancel()
+      commitRadialToWasm('')
+    }
+    listen(window, 'keydown', e => {
+      if (e.key !== 'Escape' || !radialOverlay?.isOpen()) return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      dismissMenu()
+    }, true)
     const onRightPointerUp = e => {
       if (rightDragId === null || e.pointerId !== rightDragId) return
       releaseRightDrag()
@@ -1763,12 +1785,8 @@ export async function start(opts = {}) {
     }
     const onPointerCancel = e => {
       if (rightDragId !== null && e.pointerId === rightDragId) {
+        if (radialOverlay?.isOpen()) return dismissMenu()
         releaseRightDrag()
-        if (radialOverlay?.isOpen()) {
-          radialOverlay.cancel()
-          commitRadialToWasm('')
-          return
-        }
         send(ev.cancel)
         return
       }
@@ -1808,9 +1826,10 @@ export async function start(opts = {}) {
       access.classList.add('pointer-focus')
       accessOverlay.classList.add('pointer-focus')
       // Double-confirmation radial click handler (when waiting for explicit Confirm / Cancel click)
-      if (radialOverlay?.isOpen() && rightDragId === null) {
+      if (e.button !== 2 && radialOverlay?.isOpen() && rightDragId === null) {
         e.preventDefault()
         const act = radialOverlay.commit(e.clientX, e.clientY)
+        if (radialOverlay.isOpen()) return
         commitRadialToWasm(act)
         return
       }
@@ -1849,6 +1868,9 @@ export async function start(opts = {}) {
             window.removeEventListener('pointercancel', onPointerCancel, capture)
           }
         }
+        // Keep the frame inert through the native contextmenu. WebKit otherwise
+        // sends that same press to the iframe after the menu has disappeared.
+        if (radialOverlay?.isOpen()) return
         send(ev.move, 0, pt[0], pt[1])
         send(ev.down, rightMod, pt[0], pt[1])
         return
@@ -2320,12 +2342,6 @@ export async function start(opts = {}) {
       if (!ownsKeys) { syncKeyMode(); return }
       if (e.key === 'Escape') {
         e.preventDefault()
-        if (radialOverlay?.isOpen()) {
-          releaseRightDrag()
-          radialOverlay.cancel()
-          commitRadialToWasm('')
-          return
-        }
         if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, 27)
         else syncKeyMode()
       } else if (typeof e.key === 'string' && e.key.length === 1) {
@@ -2475,6 +2491,7 @@ export async function start(opts = {}) {
     }
     listen(document, 'visibilitychange', () => {
       if (document.hidden) {
+        if (radialOverlay?.isOpen()) dismissMenu()
         clearSchedule()
         cancelAnimationFrame(fxRaf)
         fxRaf = fxLastMs = 0
@@ -2493,15 +2510,28 @@ export async function start(opts = {}) {
   }
 }
 
-function fail(err) {
+function fail(err, { isTrap = false } = {}) {
+  console.error('[flesh]', err)
   setText('status', 'Preview unavailable')
   const errEl = el('error')
-  if (errEl) {
-    errEl.hidden = false
+  if (!errEl || errEl.classList?.contains('is-trap')) return
+  errEl.hidden = false
+  errEl.classList?.toggle?.('is-trap', isTrap)
+  if (!isTrap) {
     errEl.textContent = err?.message ?? String(err)
+    return
   }
+  const msg = document.createElement('span')
+  msg.className = 'flesh-error-msg'
+  msg.textContent = 'This page stopped working. Recent typing may be lost.'
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.className = 'flesh-error-reload'
+  btn.textContent = 'Reload'
+  btn.addEventListener('click', () => location.reload())
+  errEl.replaceChildren(msg, btn)
 }
 
 if (typeof document !== 'undefined' && document.getElementById('surface')) {
-  start().catch(fail)
+  start().catch(err => fail(err, { isTrap: err instanceof WebAssembly.RuntimeError }))
 }

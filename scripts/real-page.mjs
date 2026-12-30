@@ -33,8 +33,8 @@ export async function openRealPage({ browser, wasm: from, setUp, data, routes = 
   const port = 20000 + Math.floor(Math.random() * 20000)
 
   // A real click and keystrokes can reach the locked frame even though page scripts cannot.
-  const actions = (x, y, text) => [
-    { type: 'pointer', id: 'm', actions: [{ type: 'pointerMove', x, y, duration: 0 }, { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 }] },
+  const actions = (x, y, text, button = 0) => [
+    { type: 'pointer', id: 'm', actions: [{ type: 'pointerMove', x, y, duration: 0 }, { type: 'pointerDown', button }, { type: 'pointerUp', button }] },
     { type: 'key', id: 'k', actions: [...text].flatMap(value => [{ type: 'keyDown', value }, { type: 'keyUp', value }]) },
   ]
 
@@ -104,10 +104,10 @@ export async function openRealPage({ browser, wasm: from, setUp, data, routes = 
       await call('Page.navigate', { url })
       return { resize,
         js: async code => { const r = await call('Runtime.evaluate', { expression: wrap(code), awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description); return JSON.parse(r.result.value) },
-        async typeAt(x, y, text) {
+        async typeAt(x, y, text, button = 0) {
           await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y })
           await sleep(100)
-          for (const type of ['mousePressed', 'mouseReleased']) await call('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 })
+          for (const type of ['mousePressed', 'mouseReleased']) await call('Input.dispatchMouseEvent', { type, x, y, button: button === 2 ? 'right' : 'left', clickCount: 1 })
           await sleep(200)
           for (const letter of text) for (const type of ['keyDown', 'keyUp']) {
             await call('Input.dispatchKeyEvent', { type, key: letter, text: type === 'keyDown' ? letter : '' })
