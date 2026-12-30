@@ -30,6 +30,8 @@ struct TaskWire {
     // Older events always carried the default "plan", even for writable agents.
     @std.Json(omit_empty)
     effective_permission_mode: str = ""
+    @std.Json(omit_empty)
+    known: Vec<str> = []
     action: str = ""
     message: str = ""
     prompt_id: str = ""
@@ -60,6 +62,9 @@ fn task_snapshot(o: flesh.agents.Orchestrator,row: RemoteTask) -> Option<TaskWir
     w.effective_permission_mode = n.permission_mode.clone()
     if n.status!="running" && !n.message_queue.is_empty() { w.status = "queued" }
     w.below = flesh.agents.work_below_agent(o.subagents,o.user_prompts,n.id)
+    // An older origin must still wait for outstanding work below this agent.
+    w.below.queued += w.below.unknown ?? 0
+    w.below.unknown = .None
     for p in o.user_prompts {
         if p.agent_id==n.id && p.status=="pending" && p.kind=="approval" && p.source!="mcp_update" {
             w.status = "waiting"
@@ -145,6 +150,7 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
                 o.subagents[i].message_queue = []
                 o.subagents[i].pending_prompt = ""
                 o.subagents[i].status = "queued"
+                flesh.agents.reset_progress(mut o.subagents[i])
                 o.subagents[i].harness = w.harness.clone()
             } else {
                 let i = o.subagents.len()-1
@@ -205,6 +211,14 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         std.sync.Shared.with_mutex(state,{ mut o =>
             if flesh.agents.find_agent_idx(o.subagents,row.agent) is .Some(i) {
                 if w.status!="running" { o.subagents[i].started_unix = 0 } else if o.subagents[i].started_unix==0 { o.subagents[i].started_unix = (now/1000).to_u64() }
+                let changed = o.subagents[i].status!=w.status
+                o.subagents[i].news_seq = w.seq
+                o.subagents[i].news_unix = (now/1000).to_u64()
+                if o.subagents[i].news_host.is_empty() { o.subagents[i].news_host = row.peer.clone() }
+                if changed {
+                    o.subagents[i].status = w.status.clone()
+                    flesh.agents.reset_progress(mut o.subagents[i])
+                }
                 o.subagents[i].below = w.below
                 if !w.effective_permission_mode.is_empty() {
                     let mode = flesh.agents.clamp_permission_mode(w.effective_permission_mode,o.subagents[i].permission_mode)
@@ -234,6 +248,10 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         })
     } else {
         if row.direction!="in" { return db_error(403,"wrong direction") }
+        if w.action=="progress" {
+            if op!="remote_progress" { return db_error(403,"progress not authorized") }
+            return std.sync.Shared.with_mutex(state,{ o => progress_reply(o,row,w) })
+        }
         if w.action=="status" { return DbReply { json: std.json.encode(row) } }
         let receipt = "control/$id/${w.control_id}"
         if !w.control_id.is_empty() && sql"SELECT value FROM kv WHERE key=$receipt".scalar_opt<str>()?.is_some() { return DbReply {} }
@@ -387,6 +405,12 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
         for f in sent.files { if !is_whole(f) { return db_error(400,"${f.attachment.name} was damaged on the way") } }
     }
     let op = if rid==173 { "remote_submit" } else if rid==174 { "remote_control" } else { "remote_event" }
+    if rid==174 && arg(args,"action")=="progress" {
+        if peer.is_empty() || !std.sync.Shared.with_mutex(mesh,{ m => flesh.mesh.mesh_access_rank(flesh.mesh.mesh_peer_access_to_local(m,peer))>=5 }) {
+            return db_error(403,"Full access required to see progress")
+        }
+        op = "remote_progress"
+    }
     let returned = ""
     let event = ""
     if rid==175 {
@@ -415,6 +439,7 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
     }
     let out = Store.call(DbCommand { op,event,scope_id: peer.clone(),payload: raw })
     if out.status==200 && !returned.is_empty() { out.json = "{\"returned_head\":${std.json.encode(returned)}}" }
+    if rid==174 && arg(args,"action")=="progress" { return out }
     if out.status==200 { let _ = wakeup.try_send(if rid==175 { 1u64 } else { 2u64 }) }
     out
 }
