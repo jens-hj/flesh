@@ -355,9 +355,10 @@ export function bridge(nonce, L, rulebook) {
     }
   }
   const same = (a, b) => a?.kind === b.kind && a.target === b.target && a.name === b.name && a.value === b.value
-  let held = null, keyPress = null
+  let held = null, keyPress = null, forwarding = false
   function hold(e) {
     if (!e.isTrusted || e.button !== 0 || e.isPrimary === false || (held && e.type === 'mousedown')) return
+    forwarding = false
     const start = action(e)
     held = { ...start, until: start.kind === 'none' ? 0 : performance.now() + L.holdMs }
   }
@@ -381,8 +382,17 @@ export function bridge(nonce, L, rulebook) {
     if (now.kind === 'press') say({ press: true })
     if (now.kind === 'agent') say({ agent: now.target })
   }
+  // The label's default action can send a second trusted click with detail 0
+  // (WebKit). Notice the words before propagation can stop. Leave both clicks
+  // to the browser, including focus and the control's normal input event.
   root.addEventListener('click', e => {
-    if (!e.isTrusted) return
+    if (e.target.closest('button,input,textarea,label')?.localName !== 'label') return
+    held = null
+    forwarding = true
+    setTimeout(() => { forwarding = false }, 0)
+  }, true)
+  root.addEventListener('click', e => {
+    if (!e.isTrusted || forwarding) return
     // Assistive clicks have no preceding pointer or key event.
     const start = held ?? (e.detail === 0 ? keyPress?.start ?? action(e) : null)
     held = null

@@ -41,7 +41,14 @@ const png = (w, h) => {
   return `data:image/png;base64,${Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', head), chunk('IDAT', deflateSync(Buffer.alloc((Math.ceil(w / 8) + 1) * h), { level: 9 })), chunk('IEND', Buffer.alloc(0))]).toString('base64')}`
 }
 const CODE = {
+  focusLabel: { script: show('<label for="name" data-press><span class="words">Name</span></label><input id="name">') },
   flower: { script: show('<button class="go ${inputs.slow ? "slow" : ""}" style="width:160px;height:60px" data-press>${inputs.title}</button>') },
+  labels: { script: show(
+    '<label for="agent"><span style="display:inline-block;width:120px;height:40px">Open agent</span></label><button id="agent" data-agent="${inputs.agent}">${inputs.agent}</button><br>' +
+    '<label><input type="checkbox" data-press><span class="check">Check</span></label><br>' +
+    '<label for="go"><span class="external">Run</span></label><button id="go" data-press>Go</button><br>' +
+    '<label><span class="nested">Pick</span><button id="local" data-on="pick">${state.picked ? "clicked" : "Choose"}</button></label>',
+    'flesh.on("pick", (v, c) => { c.state.picked = true })') },
   change: { script: show('${inputs.kind === "press" ? html`<button class="swap" style="width:160px;height:60px" data-press>press</button>` : html`<button class="swap" style="width:160px;height:60px" data-agent="${inputs.kind}">${inputs.kind}</button>`}') },
   labelled: { script: show('<label><input type="checkbox" data-on="tick"><span class="words">Print copies</span></label><p class="value">${state.checked ? "yes" : "no"}</p>', 'flesh.on("tick", (v, c) => { c.state.checked = v })') },
   good: { script: show('<h2 class="t">${inputs.title}</h2><p class="l">${live ? live.headline : "none"}</p><i class="m">${theme.mode}/${theme.style}</i><b class="s">${state.q ?? ""}</b><button class="go" data-press>Go</button><button class="on" data-on="pick" data-value="one">Pick</button>', 'flesh.on("pick", (v, c) => { c.state.q = v })') },
@@ -368,6 +375,58 @@ const tests = {
     await press('a', '.go')
     assert.equal(await js('log.events.filter(e => e.type === "press").length'), 1)
     assert.deepEqual(misses, [])
+  },
+  async 'label words only trigger native control behavior'() {
+    const data = agent => ({ action: true, inputs: { agent } })
+    const start = async () => {
+      await only('a', 'labels', data('paper'))
+      await until('buttons', async () => await text('a', '#agent') === 'paper')
+    }
+    const actions = () => js('log.events.map(e => e.agent ?? e.type)')
+    const results = {}
+    for (const name of ['check', 'external', 'nested', 'stopped', 'delayed', 'swap']) {
+      await start()
+      if (name === 'swap') {
+        await button('down', 60, 30)
+        await place('a', 'labels', data('other'))
+        await until('agent changed', async () => await text('a', '#agent') === 'other')
+        await button('up', 60, 30)
+      } else {
+        if (name === 'stopped') await inside('a', 'document.querySelector(".check").addEventListener("click", e => e.stopPropagation())')
+        if (name === 'delayed') await inside('a', 'document.querySelector(".check").addEventListener("click", e => { e.preventDefault(); setTimeout(() => e.target.closest("label").click(), 20) })')
+        await press('a', ['stopped', 'delayed'].includes(name) ? '.check' : '.' + name)
+      }
+      if (['check', 'stopped', 'delayed'].includes(name)) assert.equal(await inside('a', 'document.querySelector("input").checked'), true)
+      const seen = await actions()
+      if (await text('a', '#local') === 'clicked') seen.push('data-on')
+      if (seen.length) results[name] = seen
+    }
+    await start()
+    await press('a', '#go')
+    assert.deepEqual(await actions(), ['press'])
+    await press('a', '#local')
+    await until('direct local action', async () => await text('a', '#local') === 'clicked')
+    assert.deepEqual(results, {})
+  },
+  async 'label words focus a field even when the label has its own action'() {
+    await only('a', 'focusLabel', { action: true })
+    await until('field label', () => text('a', '.words'))
+    await press('a', '.words')
+    assert.equal(await inside('a', 'document.activeElement.id'), 'name')
+    assert.deepEqual(await js('log.events'), [])
+  },
+  async 'Space and Enter still press a focused button inside a label'() {
+    for (const key of [' ', gecko || webkit ? '\uE007' : 'Enter']) {
+      await only('a', 'labels')
+      await until('button', () => text('a', '#local'))
+      await press('a', 'input')
+      if (gecko) await type('\uE004\uE004') // Tab past Go
+      else await inside('a', 'document.querySelector("#local").focus()')
+      assert.equal(await inside('a', 'document.activeElement.id'), 'local')
+      if (gecko || webkit) await type(key)
+      else for (const type of ['keyDown', 'keyUp']) await call('Input.dispatchKeyEvent', { type, key })
+      await until('keyboard action ' + JSON.stringify(key), async () => await text('a', '#local') === 'clicked')
+    }
   },
   async 'clicking the words of a label toggles its checkbox'() {
     await only('a', 'labelled')
