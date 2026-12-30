@@ -24,7 +24,7 @@ async function drawn(m, ...texts) {
   page.send('flesh_radial_commit', 'glob_raw'); page.draw()
   const { runs } = page.draw()
   page.close()
-  return JSON.stringify([...texts.map(t => runs.filter(r => r.text.includes(t)).length), runs.some(r => /^QUEUED/.test(r.text))])
+  return JSON.stringify([...texts.map(t => runs.filter(r => r.text.includes(t)).length), runs.some(r => /^\d+ queued\b/.test(r.text))])
 }
 
 const parts = {

@@ -12,6 +12,13 @@ import { guard } from './guard.mjs'
 const root = new URL('../apps/web/', import.meta.url)
 const wasm = readFileSync(process.argv[2] ?? new URL('surface.wasm', root))
 const fixture = JSON.parse(readFileSync(new URL('fixtures/corners.json', import.meta.url)))
+// Leave enough chat to scroll the live card away and see the divider above the queue.
+fixture.a2ui_jsonl = fixture.a2ui_jsonl.split('\n').map(line => {
+  const part = JSON.parse(line)
+  const agent = part.updateDataModel?.value?.agent
+  if (agent) agent.logs = Array.from({ length: 60 }, (_, i) => (i % 2 ? '< ' : '> ') + 'Sample line ' + i)
+  return JSON.stringify(part)
+}).join('\n')
 async function setup(fixture) {
   await import('/ui-web/host.js')
   while (!window.__fleshRedraw) await new Promise(r => setTimeout(r, 20))
@@ -152,6 +159,15 @@ try {
         // The transcript is pinned to its end. Scroll back to the queue after shrinking the viewport.
         await call('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 120, y: 280, deltaX: 0, deltaY: -1200 })
         await sleep(600)
+      }
+      if (view === 'main') {
+        await call('Input.dispatchMouseEvent', { type: 'mouseWheel', x: width / 2, y: 180, deltaX: 0, deltaY: -1200 })
+        await sleep(600)
+        for (const count of [1, 12]) {
+          await load(Array.from({ length: count }, (_, i) => i + 1))
+          assert((await buttons()).some(b => b.name === `Fold queue, ${count} queued`))
+          await shot(`heading-${count}-${width}-${pct}-${light}`)
+        }
       }
       const box = await check('false')
       if (width === 390) assert(box.width >= 44 && box.height >= 44)

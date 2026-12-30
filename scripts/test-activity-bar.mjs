@@ -33,7 +33,7 @@ function look(f, h) {
   // The bar is the only place that has both the totals and what comes next in one line
   const bar = f.runs.find(r => /ran 2 commands · |^@helper · |^Main · /i.test(r.text) && r.y < composer.y)
   const tray = boxes(f).filter(b => Math.abs(b.w - composer.w) < 1 && Math.abs(b.y + b.h + 8 - composer.y) < .1).at(-1)
-  return { f, bar, stops, composer, tray, queued: f.runs.some(r => /^QUEUED/.test(r.text)), dividers: 0 }
+  return { f, bar, stops, composer, tray, queued: f.runs.some(r => /^\d+ queued\b/.test(r.text)), dividers: 0 }
 }
 const settle = page => { page.draw(); page.draw(); return page.draw() }
 const wheel = (page, [x, y], by) => { page.event(EV.move, 0, x, y); page.event(EV.scroll, 0, 0, by); page.event(EV.move, 0, 5, 5) }
@@ -58,8 +58,12 @@ for (const [name, view] of Object.entries(views)) for (const waiting of [0, 2]) 
     say(got.queued === waiting > 0, `${what}, ${when}: the queue is ${got.queued ? 'there' : 'gone'}`)
     if (seen && !waiting) say(!got.tray, `${what}, ${when}: an empty box of ${got.tray?.h} px stands above the composer`)
     if (waiting && got.tray) {
-      const first = got.f.runs.find(r => /^QUEUED/.test(r.text))
-      if (seen) say(first.y - got.tray.y < 20, `${what}, ${when}: ${Math.round(first.y - got.tray.y)} px of nothing above the queue`)
+      const first = got.f.runs.find(r => /^\d+ queued\b/.test(r.text))
+      const pick = control(got.f, 'Select all queued messages')
+      const [x, y, width, height] = pick.rect
+      say(Math.abs(first.y + first.h / 2 - y - height / 2) < 3, `${what}, ${when}: count and checkbox are off centre`)
+      say(Math.abs(first.x - x - (w < 780 ? 36 : width)) < 1, `${what}, ${when}: extra indent before the count`)
+      if (seen) say(Math.abs(y - got.tray.y - 6) < 1, `${what}, ${when}: ${y - got.tray.y} px above the queue header`)
     }
     if (got.stops[0]) say(got.stops[0].rect[2] === 28 && got.stops[0].rect[3] === 28, `${what}, ${when}: Stop is ${got.stops[0].rect.slice(2)}`)
     return got
