@@ -1163,7 +1163,10 @@ export async function start(opts = {}) {
       }
       const editMode = !!(br && typeof br.exports?.flesh_is_edit_mode === 'function'
         && (br.exports.flesh_is_edit_mode(br.handle) >>> 0) === 1)
-      embedHost.sync(frame, uiScale, { editMode, descriptors: cachedEmbedDescriptors })
+      const radialOpen = !!(radialOverlay?.isOpen()
+        || (br && typeof br.exports?.flesh_is_radial_open === 'function'
+          && (br.exports.flesh_is_radial_open(br.handle) >>> 0) === 1))
+      embedHost.sync(frame, uiScale, { editMode, modal: radialOpen, descriptors: cachedEmbedDescriptors })
     }
     if (fleetView) {
       if (br && typeof br.exports?.flesh_get_fleet_rev === 'function') {
@@ -1534,7 +1537,13 @@ export async function start(opts = {}) {
           if (sx !== 0 || sy !== 0) dispatchScroll(pt, sx, sy)
         },
         onFrameMenu: at => {
-          const pt = tornDown || ui.dead ? null : readPoint(at)
+          if (tornDown || ui.dead) return
+          if (radialOverlay?.isOpen()) {
+            const act = radialOverlay.commit(at.clientX, at.clientY)
+            if (radialOverlay.isOpen()) return
+            if (commitRadialToWasm(act)) return
+          }
+          const pt = readPoint(at)
           if (!pt) return
           for (const type of ['move', 'down', 'up']) send(EV[type], rightMod, pt[0], pt[1])
         },
@@ -1811,6 +1820,7 @@ export async function start(opts = {}) {
       if (radialOverlay?.isOpen() && rightDragId === null) {
         e.preventDefault()
         const act = radialOverlay.commit(e.clientX, e.clientY)
+        if (radialOverlay.isOpen()) return
         commitRadialToWasm(act)
         return
       }

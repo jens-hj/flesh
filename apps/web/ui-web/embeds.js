@@ -260,12 +260,12 @@ export function createEmbedHost({
   }
 
   /** Call in the same task as canvas paint, right after host.js `sync(frame, ...)`. */
-  function sync(frame, scale = 1, { editMode: edit = false, descriptors } = {}) {
+  function sync(frame, scale = 1, { editMode: edit = false, modal: isModal = false, descriptors } = {}) {
     if (destroyed) return
     const rescaled = uiScale !== (scale || 1)
     uiScale = scale || 1
     editMode = !!edit
-    modal = !!frame.modal
+    modal = !!frame.modal || !!isModal
     const dpr = globalThis.devicePixelRatio || 1
     const known = index(descriptors)
     const footer = frame.surfaces?.find(s => s.slotId === FOOTER_TOP_SLOT)
