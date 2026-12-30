@@ -951,15 +951,15 @@ layer Shutdown(asked: std.sync.Shared<std.sync.Atomic<u64>>): http.Ticker {
     }
 }
 
-/// How long the daemon has to end its agents and to save what they did. systemd (30 s) and launchd (20 s) wait longer.
-// Keep two seconds for signal delivery and scheduling under load.
+// A managed service can spend longer saving. Older CLIs give a direct
+// listener only five seconds and a launchd job ten.
 const STOP_LIMIT_NS: u64 = 13_000_000_000
 const SAVE_LIMIT_NS: u64 = 7_000_000_000
 
 /// Waits for the signal to stop, and ends the daemon if that takes too long: an update must never wait for a request, a
 /// program or a lock that does not come back. Everything a turn has saved until then is in the database.
 fn watch_stop(watching: std.sync.Channel<std.sys.SignalWatcher>,asked: std.sync.Shared<std.sync.Atomic<u64>>,ended: std.sync.Channel<u64>,
-    cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,env: Vec<(str,str)>) needs { std.sys.Signals,std.sys.Process,std.sys.Stdio,std.os.Libc,std.tasks.Tasks } {
+    cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,env: Vec<(str,str)>) needs { std.sys.Signals,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.os.Libc,std.tasks.Tasks } {
     let signals = watching.recv() ?? return
     defer { let _ = try signals.close() }
     loop {
@@ -971,21 +971,39 @@ fn watch_stop(watching: std.sync.Channel<std.sys.SignalWatcher>,asked: std.sync.
         if signal.is_some() { break }
     }
     std.sync.Shared.with(asked,{ a => a.store(1,std.sync.Ordering.Release) })
-    if ended.recv_timeout(SAVE_LIMIT_NS) is .Err(.Closed) { return }
+    let pid_text = "${std.sys.Process.pid()}"
+    let managed = env.any { entry => entry.0=="SYSTEMD_EXEC_PID" && entry.1==pid_text }
+    let save = if managed { SAVE_LIMIT_NS } else { 3_000_000_000u64 }
+    let limit = if managed { STOP_LIMIT_NS } else { 4_500_000_000u64 }
+    if ended.recv_timeout(save) is .Err(.Closed) { return }
     // Never let an unresponsive service manager or a busy cursor extend
     // the deadline. The timer does no I/O and waits on no shared mutex.
     let cleaned = std.sync.Channel.new<u64>(1)
     defer std.sync.Channel.release(move cleaned)
     scope {
         let timer = fork {
-            if cleaned.recv_timeout(STOP_LIMIT_NS - SAVE_LIMIT_NS) is .Err(.Timeout) { std.os.exit(0) }
+            if cleaned.recv_timeout(limit - save) is .Err(.Timeout) { std.os.exit(0) }
         }
         std.sys.Stdio.eprintln("flesh-daemon is still stopping, ending remaining agents")
         let found = std.sync.Shared.with_mutex(cursor,{ h => h.pids.clone() })
+        let killed: Vec<u32> = []
         for run in found.keys_view() {
             if found.lookup(run) is .Some(pid) {
-                if !flesh.agents.kill_agent_group(pid) { std.sys.Stdio.eprintln("Could not end agent group $pid") }
+                if flesh.agents.kill_agent_group(pid) { killed.push(pid) }
+                else { std.sys.Stdio.eprintln("Could not end agent group $pid") }
             }
+        }
+        // Signal delivery is asynchronous. Let the runner reap its own
+        // child, sharing one short grace period across all killed groups.
+        let until = std.sys.Clock.now() + 200_000_000
+        while std.sys.Clock.now()<until {
+            let alive = false
+            for pid in killed {
+                let (born,_) = build_process(pid.to_u64())
+                if !born.is_empty() { alive = true; break }
+            }
+            if !alive { break }
+            std.sys.Clock.sleep(std.time.millis(5))
         }
         flesh.agents.stop_agent_slice(env)
         std.sync.Channel.close(cleaned)

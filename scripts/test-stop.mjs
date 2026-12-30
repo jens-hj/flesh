@@ -80,7 +80,7 @@ const saved = {
 const parts = {
   'claude saved': ['claude', talk, { ...saved, kind: 'claude' }],
   'codex saved': ['codex', talk, { ...saved, kind: 'codex' }],
-  'saved before blocked checkpoint': ['codex', talk, { ...saved, kind: 'codex', limit: 15,
+  'saved before blocked checkpoint': ['codex', talk, { ...saved, kind: 'codex',
     git: '#!/bin/sh\n[ -e "$HOME/hang" ] || exit 1\ntouch "$HOME/checkpoint"\nexec sleep 90\n',
     async before(ctx) {
       await saved.before.call(this, ctx)
@@ -88,7 +88,6 @@ const parts = {
     },
   }],
   'codex closes output': ['codex', `${started}; fs.closeSync(1); fs.closeSync(2); ${HOLD}`, {
-    limit: 15,
     async inspect(home) {
       const pid = readFileSync(join(home, 'on'), 'utf8')
       try {
@@ -99,8 +98,8 @@ const parts = {
     },
   }],
   idle: [],
-  // A program that never comes back holds the daemon until its limit of 15 s, and the agent ends all the same
-  'git hangs': ['codex', `${started}; ${HOLD}`, { limit: 15, git: '#!/bin/sh\n[ -e "$HOME/hang" ] || exit 1\ntrap "" TERM INT\ntouch "$HOME/git"\nwhile :; do sleep 1; done\n', async before({ api, home }) {
+  // Even with Git blocked, a direct start must release the port within the old CLI's five seconds.
+  'git hangs': ['codex', `${started}; ${HOLD}`, { git: '#!/bin/sh\n[ -e "$HOME/hang" ] || exit 1\ntrap "" TERM INT\ntouch "$HOME/git"\nwhile :; do sleep 1; done\n', async before({ api, home }) {
     if (!await until(() => existsSync(join(home, 'on')))) throw Error('the agent did not start')
     writeFileSync(join(home, 'hang'), '')
     api('/api/git/status?project_id=alpha').catch(() => {})
@@ -155,7 +154,7 @@ async function part(name, [kind, does, more = {}]) {
   const gone = new Promise(r => proc.once('exit', (code, signal) => r(signal ?? code)))
   const from = Date.now()
   proc.kill('SIGTERM')
-  const how = await Promise.race([gone, sleep(Math.max(LIMIT, 1000 * (more.limit ?? 0))).then(() => 'hangs')])
+  const how = await Promise.race([gone, sleep(LIMIT).then(() => 'hangs')])
   const ms = Date.now() - from
   if (how === 'hangs' && process.env.KEEP) { console.log(`${name}: pid ${proc.pid} hangs, home ${home}`); await sleep(1e9) }
   if (how === 'hangs') { proc.kill('SIGKILL'); await gone }
