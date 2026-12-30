@@ -1,11 +1,29 @@
 namespace flesh.daemon
 
+// A v0.3.2 snapshot has no base revision. It is never proof of a permission or
+// budget edit, even when forwarded with the device-only fields stripped.
+fn protected_setting(key: str) -> bool {
+    key=="permission_mode" || key=="runtime_mode" || key=="interaction_mode" || key=="agent_memory_gb"
+}
+
+fn legacy_settings(val: flesh.a2ui.JsonVal) -> bool {
+    let .Obj(fields) = val else { return false }
+    fields.any { f => f.key=="claude_models" } && fields.any { f => f.key=="codex_models" }
+        && fields.any { f => f.key=="body_font" }
+}
+
+const KEPT_ACCESS: str = "Older settings snapshot received. Kept saved access, work mode and agent memory."
+
 // Single-field requests used to decode a missing source field as its default.
 // Old senders include unrelated fields. Only the named group may take effect.
 fn settings_patch(raw: str, field: str) -> Result<flesh.a2ui.JsonVal,str> {
     let _ = std.json.decode<flesh.agents.HarnessSettings>(raw) ?? return .Err("Invalid settings JSON or wrong type")
     let val = flesh.a2ui.parse_json_val(raw) ?? return .Err("Invalid settings JSON")
     let .Obj(fields) = val else { return .Err("Expected settings object") }
+    if legacy_settings(val) {
+        if protected_setting(field) { return .Err(KEPT_ACCESS) }
+        if field.is_empty() { return .Ok(.Obj(fields.filter { f => !protected_setting(f.key) })) }
+    }
     if field.is_empty() { return .Ok(val) }
     let probe = flesh.agents.HarnessSettings {}
     if !apply_single_setting_field(mut probe, flesh.agents.HarnessSettings {}, field) { return .Err("Unknown setting group") }
@@ -24,6 +42,7 @@ fn change_settings(mut o: flesh.agents.Orchestrator, raw: str, project: str = ""
         if !flesh.agents.orchestrator_set_project_settings(mut o,project,.None) { return .Err("Cannot clear project settings") }
         return .Ok(o.settings.clone())
     }
+    let legacy = legacy_settings(flesh.a2ui.parse_json_val(raw) ?? return .Err("Invalid settings"))
     let patch = match settings_patch(raw,field) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let next = match flesh.agents.patch_settings(base,patch) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if peer { flesh.agents.preserve_device(mut next,base) }
@@ -32,6 +51,7 @@ fn change_settings(mut o: flesh.agents.Orchestrator, raw: str, project: str = ""
     let ok = if project.is_empty() { flesh.agents.commit_settings(mut o,next.clone()) }
         else { flesh.agents.orchestrator_set_project_settings(mut o,project,.Some(next.clone())) }
     if !ok { return .Err("Could not save settings. Check the target and file permissions.") }
+    if legacy { o.logs.push(KEPT_ACCESS) }
     .Ok(move next)
 }
 

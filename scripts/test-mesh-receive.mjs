@@ -52,7 +52,7 @@ try {
   const delegate = () => a.api('/api/mesh/delegate',{environment_id:there,project_id:'alpha',task:'stay busy',harness:'claude'})
   const projects = async () => (await b.api('/api/workspace')).projects.filter(p => p.id==='alpha')
   const folders = () => readdirSync(join(b.home,'.flesh/projects')).filter(p=>p.startsWith('mesh-')).length
-  const settings = async permission_mode => b.api('/api/settings',{...(await b.api('/api/workspace')).settings,permission_mode})
+  const settings = async permission_mode => b.api('/api/settings',{permission_mode})
   await settings('full-access')
   assert.equal((await a.api('/api/projects/settings-override',{project_id:'alpha',settings:{claude_model:'demo',claude_models:[{id:'demo',label:'Demo',enabled:true}],effort_level:'medium'}})).status_code,200)
   const pair = await Promise.all([delegate(),delegate()])
