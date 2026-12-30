@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify .github/workflows/release.yml gating, test coverage, and invariants.
 
-Proves against a baseline release workflow (default: git HEAD or release/v0.3.2):
+Proves against a baseline release workflow (default: v0.3.2):
   - publish-release waits for every build and test job and refuses to publish
     when any job fails, is cancelled, or is skipped, or on default manual runs.
   - Every Blood and Cargo test that ran in the baseline runs exactly once on
@@ -784,7 +784,7 @@ def run_self_test(before_doc: dict[str, Any], after_doc: dict[str, Any]) -> None
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--workflow", type=Path, default=DEFAULT_WORKFLOW)
-    ap.add_argument("--baseline-ref", default="release/v0.3.2")
+    ap.add_argument("--baseline-ref", default="v0.3.2")
     ap.add_argument("--list", action="store_true", help="Print full before/after test listing")
     ap.add_argument("--self-test", action="store_true", help="Break copies of the workflow and assert detection")
     args = ap.parse_args()
