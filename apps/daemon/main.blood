@@ -317,6 +317,7 @@ fn fanout_cluster_settings(
     state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
     mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
     reset_to_cluster: bool,
+    raw: str,
 ) -> (u64, Vec<str>) needs { std.sys.Fs, flesh.mesh.Crypto, http.Client } {
     let (local_id, peers, rev) = std.sync.Shared.with_mutex(mesh, { mut m =>
         m.settings_rev += 1u64
@@ -326,7 +327,6 @@ fn fanout_cluster_settings(
     let failed: Vec<str> = []
     for i in 0..peers.len() {
         let sp = peers[i].clone()
-        let raw = std.sync.Shared.with_mutex(state, { o => std.json.encode(o.settings.clone()) })
         let .Some(settings_json) = settings_for_peer(state, mesh, sp, raw) else {
             failed.push(sp.peer.hostname.clone())
             continue
@@ -389,6 +389,7 @@ fn fetch_peer_settings(
             os_arch: local_os
             available_agents: move avail
             settings_json: move s_json
+            accepts_patch: true
             settings_override: local_ov
             rev
         }
@@ -439,15 +440,10 @@ fn push_peer_settings(
         (m.local.machine_id.clone(), flesh.mesh.mesh_find_stored_peer(m, target.clone()), m.settings_rev)
     })
     if target.is_empty() || target == "all" {
-        let parsed = try { std.json.decode<flesh.agents.HarnessSettings>(req.settings_json)? } catch {
-            std.json.Bad { .. } => return flesh.mesh.SettingsPushResp { ok: false, error: "Invalid HarnessSettings JSON" }
-        }
-        std.sync.Shared.with_mutex(state, { mut o =>
-            flesh.agents.preserve_device(mut parsed, o.settings)
-            flesh.agents.orchestrator_update_settings(mut o, parsed)
-        })
+        let saved = std.sync.Shared.with_mutex(state, { mut o => change_settings(mut o,req.settings_json,"",true) })
+        if saved is .Err(reason) { return flesh.mesh.SettingsPushResp { ok: false, error: reason } }
         std.sync.Shared.with_mutex(mesh, { mut m => m.local_settings_override = false })
-        let (ok_cnt, failed) = fanout_cluster_settings(state, mesh, req.reset_to_cluster)
+        let (ok_cnt, failed) = fanout_cluster_settings(state, mesh, req.reset_to_cluster, req.settings_json)
         return flesh.mesh.SettingsPushResp {
             ok: true
             target_machine_id: "all"
@@ -456,13 +452,8 @@ fn push_peer_settings(
         }
     }
     if target == local_id {
-        let parsed = try { std.json.decode<flesh.agents.HarnessSettings>(req.settings_json)? } catch {
-            std.json.Bad { .. } => return flesh.mesh.SettingsPushResp { ok: false, error: "Invalid HarnessSettings JSON" }
-        }
-        std.sync.Shared.with_mutex(state, { mut o =>
-            flesh.agents.preserve_device(mut parsed, o.settings)
-            flesh.agents.orchestrator_update_settings(mut o, parsed)
-        })
+        let saved = std.sync.Shared.with_mutex(state, { mut o => change_settings(mut o,req.settings_json,"",true) })
+        if saved is .Err(reason) { return flesh.mesh.SettingsPushResp { ok: false, error: reason } }
         std.sync.Shared.with_mutex(mesh, { mut m => m.local_settings_override = !req.reset_to_cluster })
         let pv = fetch_peer_settings(state, mesh, local_id.clone())
         return flesh.mesh.SettingsPushResp {
@@ -628,28 +619,21 @@ fn sync_single_setting_across_cluster(
     mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
     req: flesh.mesh.SyncFieldReq,
 ) -> flesh.mesh.SyncFieldResp needs { std.sys.Fs, flesh.mesh.Crypto, http.Client } {
-    let parsed = try { std.json.decode<flesh.agents.HarnessSettings>(req.settings_json)? } catch {
-        std.json.Bad { .. } => return flesh.mesh.SyncFieldResp { ok: false, error: "Invalid HarnessSettings JSON", field: req.field.clone() }
-    }
-    let applied_local = std.sync.Shared.with_mutex(state, { mut o =>
-        let next = o.settings.clone()
-        let ok = apply_single_setting_field(mut next, parsed.clone(), req.field)
-        if ok {
-            flesh.agents.orchestrator_update_settings(mut o, move next)
-        }
-        ok
+    if req.field.is_empty() { return flesh.mesh.SyncFieldResp { ok: false, error: "Missing sync field" } }
+    let saved = std.sync.Shared.with_mutex(state, { mut o =>
+        change_settings(mut o,req.settings_json,"",true,false,req.field)
     })
-    if !applied_local {
-        return flesh.mesh.SyncFieldResp { ok: false, error: "Unknown setting field: ${req.field}", field: req.field.clone() }
+    let parsed = match saved {
+        .Ok(v) => v
+        .Err(reason) => return flesh.mesh.SyncFieldResp { ok: false, error: reason, field: req.field.clone() }
     }
-
     let (local_id, peers, rev) = std.sync.Shared.with_mutex(mesh, { mut m =>
         m.settings_rev += 1u64
         (m.local.machine_id.clone(), m.stored_peers.clone(), m.settings_rev)
     })
     let body_s = std.json.encode(flesh.mesh.SyncFieldReq {
         field: req.field.clone()
-        settings_json: flesh.agents.shared_settings_json(req.settings_json)
+        settings_json: flesh.agents.setting_group_json(parsed,req.field)
     })
     let ok_cnt: u64 = 0u64
     let failed: Vec<str> = []
