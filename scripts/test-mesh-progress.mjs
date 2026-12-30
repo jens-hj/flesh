@@ -69,7 +69,7 @@ try {
     await a.api('/api/mesh/check',{machine_id:away})
   }
   await link('Full access')
-  const started = await a.api('/api/mesh/delegate',{environment_id:away,project_id:'garden',remote_project_id:'grove',
+  let started = await a.api('/api/mesh/delegate',{environment_id:away,project_id:'garden',remote_project_id:'grove',
     task:'check a tree',harness:'claude',name:'gardener'})
   assert.equal(started.status_code,200,'delegate')
   const snapshot = async () => (await a.api('/api/bootstrap')).snapshot.subagents.find(n => n.id===started.agent_id)
@@ -98,13 +98,16 @@ try {
   assert.ok(await until(async () => live(await snapshot())), 'upgraded')
   // First revoke only at the worker, even if the origin still believes it has access.
   await b.api('/api/mesh/link',{from_id:here,to_id:away,access:'Read-only'})
-  assert.ok(await until(async () => (await snapshot()).news_note.includes('Full access')), 'worker refuses')
+  assert.ok(await until(async () => (await snapshot()).status==='failed'), 'worker stops the task')
   await link('Read-only')
-  assert.ok(await until(async () => (await snapshot()).news_note.includes('Full access')), 'downgrade')
   const count = frames.length
   await sleep(3500)
   assert.equal(frames.length,count,'no deliveries after downgrade')
   await link('Full access')
+  assert.equal((await snapshot()).status,'failed','restoring access does not restart the task')
+  started = await a.api('/api/mesh/delegate',{environment_id:away,project_id:'garden',remote_project_id:'grove',
+    task:'check a second tree',harness:'claude',name:'second'})
+  assert.equal(started.status_code,200,'second delegate')
   assert.ok(await until(async () => live(await snapshot())), 'restored access')
   console.log('ok: quiet link, reconnect, old capabilities and downgrade')
   await a.stop()
