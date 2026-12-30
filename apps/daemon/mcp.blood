@@ -398,6 +398,30 @@ fn mcp_node_json(move node: flesh.agents.AgentNode, scoped: bool) -> str {
     std.json.encode(node)
 }
 
+/// Keep the usual queue, prompt and session exclusions. Only the assigning chat or parent
+/// gets the bounded, already cleaned projection of an outbound task.
+fn mcp_progress(o: flesh.agents.Orchestrator,caller: flesh.agents.RunScope,mut a: flesh.agents.AgentNode) {
+    if caller.run_id!=0 {
+        let main = caller.agent_id.is_empty() || caller.agent_id=="workspace"
+        let allowed = !a.remote_id.is_empty() && allowed_agent_target(o,caller,a.id)
+            && (if main { a.workspace_thread_id.is_empty() || a.workspace_thread_id==caller.thread_id } else { a.parent_id==caller.agent_id })
+        if !allowed { flesh.agents.redact_agent(mut a); return }
+        a.logs = peer_lines(a)
+        a.inbox = []
+        a.message_queue = []
+        a.active_prompt = ""
+        a.active_quotes = []
+        a.pending_prompt = ""
+        a.session_id = ""
+    }
+    if flesh.agents.follows_task(a) && !a.news_note.is_empty() {
+        a.status = "unknown"
+        a.active_phase = a.news_note.clone()
+        a.is_thinking = false
+        a.finishing = false
+    }
+}
+
 fn allowed_agent_target(o: flesh.agents.Orchestrator, caller: flesh.agents.RunScope, target: str) -> bool {
     let .Some(idx) = flesh.agents.find_agent_idx(o.subagents, target) else { return false }
     o.subagents[idx].project_id == caller.project_id &&
@@ -526,7 +550,7 @@ fn dispatch_mcp_tool(
             for i in 0..o.subagents.len() {
                 let a = o.subagents[i].clone()
                 if scoped && a.project_id != caller.project_id { continue }
-                if scoped { flesh.agents.redact_agent(mut a) }
+                mcp_progress(o,caller,mut a)
                 if !inc_arch && a.status == "archived" { continue }
                 if !proj_filter.is_empty()
                     && !a.project_id.lower().contains(proj_filter)
@@ -550,7 +574,11 @@ fn dispatch_mcp_tool(
             }
         }
         return match move found {
-            .Some(node) => mcp_tool_text_result(id_json, mcp_node_json(move node, scoped), false)
+            .Some(node) => {
+                let a = node.clone()
+                mcp_progress(o,caller,mut a)
+                mcp_tool_text_result(id_json,std.json.encode(a),false)
+            }
             .None => mcp_tool_text_result(id_json, "agent not found: $target", true)
         }
     }
