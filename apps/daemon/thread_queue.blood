@@ -19,23 +19,22 @@ fn next_thread_number() -> u64 needs { sql.Db } fails { sql.Error } {
     high+1
 }
 
-// Replace every copy of a duplicate, so a stale client cannot address even the first one.
-// Reserve each new number before updating its row, making an interrupted repair repeatable.
+// A legacy daemon can reuse SQLite row numbers and leave no trace of a deleted ID.
+// Start a new range on each boot and renumber surviving rows in the same transaction.
+// The generation travels in the ID itself, including on requests from older clients.
 fn repair_thread_numbers() needs { sql.Db } fails { sql.Error } {
     let rows = sql.query_as<flesh.store.QueueItem>("SELECT q.* FROM queue_items q JOIN threads t ON t.id=q.thread_id WHERE t.kind='main' AND t.id NOT LIKE 'main/%' ORDER BY q.rowid",[])?
     let high = queue_high()?
-    let seen: Set<u64> = Set.new()
-    let duplicate: Set<u64> = Set.new()
     for row in rows {
         let msg = std.json.decode<flesh.agents.QueuedMessage>(row.message_json) ?? fail sql.Error.Decode
         high = std.num.max(high,msg.id)
-        if !seen.insert(msg.id) || msg.id==0 { let _ = duplicate.insert(msg.id) }
     }
-    save_queue_high(high)?
-    if duplicate.len()==0 { return }
+    // Leave room for a full 32-bit run of legacy allocations after the last saved ID.
+    let gap = 4294967296u64
+    if high >= 9007199254740991u64-gap { fail sql.Error.Decode }
+    save_queue_high(high+gap)?
     for row in rows {
         let msg = std.json.decode<flesh.agents.QueuedMessage>(row.message_json) ?? fail sql.Error.Decode
-        if !duplicate.contains(msg.id) { continue }
         msg.id = next_thread_number()?
         let raw = std.json.encode(msg)
         let _ = sql"UPDATE queue_items SET message_json=$raw WHERE id=${row.id}".exec()?
