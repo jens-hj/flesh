@@ -360,22 +360,6 @@ const tests = {
     await press('a', '.swap')
     assert.deepEqual(await events(), ['paper'])
   },
-  async 'a bound action value cancels a held press without losing component state'() {
-    const data = actionKey => ({ action: true, actionKey, bindingKey: 'print /flower', inputs: { title: actionKey } })
-    await only('a', 'good', data('daisy'))
-    await until('first value', async () => await text('a', '.t') === 'daisy')
-    await press('a', '.on')
-    await until('local choice', async () => await text('a', '.s') === 'one')
-    const [x, y] = await inside('a', '(() => { const r = document.querySelector(".go").getBoundingClientRect(); return [Math.round(r.left + 5), Math.round(r.top + 5)] })()')
-    await button('down', x, y)
-    await place('a', 'good', data('rose'))
-    await button('up', x, y)
-    await until('next value', async () => await text('a', '.t') === 'rose')
-    assert.deepEqual(await js('log.events.filter(e => e.type === "press")'), [])
-    assert.equal(await text('a', '.s'), 'one')
-    await press('a', '.go')
-    assert.equal(await js('log.events.filter(e => e.type === "press").length'), 1)
-  },
   async 'a workspace action cannot be replaced under a held button'() {
     const data = actionKey => ({ action: true, actionKey, inputs: { kind: 'press' } })
     await only('a', 'change', data('first'))

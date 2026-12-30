@@ -333,11 +333,6 @@ export function bridge(nonce, L, rulebook) {
     port.onmessage = ({ data: m }) => {
       if (typeof m.theme === 'string') themeTag.textContent = m.theme
       if (m.data) { latest = m.data; worker?.postMessage({ data: m.data }) }
-      if (m.cancelPress) {
-        if (held?.kind === 'press') held.cancelled = true
-        if (keyPress?.start.kind === 'press') keyPress.start.cancelled = true
-        say({ cancelledPress: true })
-      }
       if (m.start) start(m.start)
       if (m.labelled && !labelled) { labelled = true; if (!drawing) draw() }
       if (m.fonts) addFonts(m.fonts)

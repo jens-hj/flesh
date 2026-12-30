@@ -70,8 +70,8 @@ newer one, nor other code under the same version. The machine that sent it shows
 ## Protocol
 
     page  ->  frame   one message on load, checked by source and a random number, hands over a MessagePort
-    page  ->  frame   {start: {runtime, script, style}} | {theme, data: {inputs, live, theme}} | {fonts} | {labelled: true} | {cancelPress: true}
-    frame ->  page    {press: true} | {agent: "handle"} | {alive} | {drawn} | {fields: boolean} | {error: true} | {stopped} | {leave} | {wheel} | {pan} | {menu} | {cancelledPress: true}
+    page  ->  frame   {start: {runtime, script, style}} | {theme, data: {inputs, live, theme}} | {fonts} | {labelled: true}
+    frame ->  page    {press: true} | {agent: "handle"} | {alive} | {drawn} | {fields: boolean} | {error: true} | {stopped} | {leave} | {wheel} | {pan} | {menu}
     frame ->  worker  {data} | {event: {name, value}} | {ping}
     worker -> frame   {tree} | {error} | {pong}
 
@@ -103,9 +103,8 @@ kept small:
 - The component gets no answer, so it cannot find out which agents exist. If there is none, the user stays where they are.
 - The frame records the innermost action and target on pointer down or key down. It compares both on release.
   The pointer can pause drawing for two seconds. The check still applies when drawing resumes.
-- Replacing the action or its binding discards the old frame. A change to a bound value keeps local state.
-  The host ignores queued presses until the frame confirms it cancelled any held action. Only the host sees the
-  fingerprints of the binding and the resolved action.
+- When the resolved workspace action changes, the host discards the old frame. Its action fingerprint stays in the host
+  and never goes to the worker or frame. Updating ordinary live data leaves the frame in place.
 
 ## Threats
 
