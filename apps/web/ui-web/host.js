@@ -977,7 +977,8 @@ export async function start(opts = {}) {
   }
   let ui
   try {
-    ui = await openWindow(bytes, posFinite(surface.clientWidth), height, matchMedia('(prefers-reduced-motion: reduce)').matches)
+    ui = await openWindow(bytes, posFinite(surface.clientWidth), height, matchMedia('(prefers-reduced-motion: reduce)').matches,
+      err => { if (ui && !tornDown) failRuntime(err) })
   } catch (err) {
     destroyRenderer()
     removeCreatedOverlays()
@@ -1332,7 +1333,7 @@ export async function start(opts = {}) {
   }
 
   function failRuntime(err, forceTeardown = false) {
-    const isTrap = !!ui?.dead
+    const isTrap = err instanceof WebAssembly.RuntimeError || !!ui?.dead
     if (isTrap && typeof window !== 'undefined') {
       try { window.__fleshDrafts?.preserve?.() } catch {}
     }
@@ -2513,7 +2514,7 @@ function fail(err, { isTrap = false } = {}) {
   console.error('[flesh]', err)
   setText('status', 'Preview unavailable')
   const errEl = el('error')
-  if (!errEl) return
+  if (!errEl || errEl.classList?.contains('is-trap')) return
   errEl.hidden = false
   errEl.classList?.toggle?.('is-trap', isTrap)
   if (!isTrap) {
@@ -2532,5 +2533,5 @@ function fail(err, { isTrap = false } = {}) {
 }
 
 if (typeof document !== 'undefined' && document.getElementById('surface')) {
-  start().catch(fail)
+  start().catch(err => fail(err, { isTrap: err instanceof WebAssembly.RuntimeError }))
 }
