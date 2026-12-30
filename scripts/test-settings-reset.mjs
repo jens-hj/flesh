@@ -39,6 +39,35 @@ const fixture = { ...demo, settings_patches: true, settings: seeded(demo.setting
 await pageEdit(fixture)
 await pageEdit({ ...demo, settings: { ...fixture.settings, show_event_logs: false } }, true)
 console.log('ok  early Usage change waits for settings and sends only the selected value')
+const notices = []
+const compact = text => text.replace(/\s/g, '')
+const bad = '/home/example/.config/flesh/project-configs.json'
+for (const w of [1250, 390, 260]) {
+  const page = await openPage(wasm, w, 900)
+  const snap = extra => assert.equal(page.send('flesh_apply_snapshot', { ...fixture, ...extra }), 1)
+  const check = (view, words) => {
+    const runs = page.draw().runs.filter(r => r.x >= -1 && r.x + r.w <= w + 1 && r.y >= 0 && r.y + r.h <= 900)
+    const text = compact(runs.map(r => r.text).join(''))
+    for (const word of words) if (!text.includes(compact(word))) notices.push([w, view, word])
+  }
+  try {
+    snap({ settings_failed_peers: ['laptop'] })
+    snap({}) // a later successful response must not erase the missed change
+    check('workspace', ['laptop', 'access level'])
+    page.send('flesh_apply_settings_push', { ok: true, failed_peers: ['tablet'], synced_peers: 1 })
+    page.send('flesh_apply_sync_field', { ok: true, field: 'permission_mode', failed_peers: ['studio'] })
+    page.send('flesh_apply_settings_push', { ok: true, target_machine_id: 'desk', synced_peers: 1 })
+    check('combined', ['laptop', 'tablet', 'studio'])
+    snap({ settings_blocked: true, settings_bad_files: [bad] })
+    for (const view of ['workspace', 'glob_settings', 'glob_usage']) {
+      if (view !== 'workspace') page.send('flesh_radial_commit', view)
+      check(view, [bad, 'move', 'defaults', 'good copy', 'flesh daemon restart'])
+    }
+  } finally { page.close() }
+}
+assert.deepEqual(notices, [])
+console.log('ok  settings warnings in workspace, Settings and Usage at 1250, 390 and 260 px')
+
 if (binary) {
   const rig = await openRig({ daemon: resolve(binary), web: resolve('apps/web'), browser: false })
   try {
