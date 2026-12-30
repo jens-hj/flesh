@@ -948,9 +948,9 @@ pub fn main() -> u8 {
     }
 }
 
-layer Shutdown(asked: std.sync.Shared<std.sync.Atomic<u64>>): http.Ticker {
+layer Shutdown(asked: std.sync.Channel<u64>): http.Ticker {
     fn on_tick(_now: u64) -> http.TickAction {
-        if std.sync.Shared.with(asked,{ a => a.load(std.sync.Ordering.Acquire) })!=0 { .Stop } else { .Continue }
+        if asked.is_closed() { .Stop } else { .Continue }
     }
 }
 
@@ -961,7 +961,7 @@ const SAVE_LIMIT_NS: u64 = 7_000_000_000
 
 /// Waits for the signal to stop, and ends the daemon if that takes too long: an update must never wait for a request, a
 /// program or a lock that does not come back. Everything a turn has saved until then is in the database.
-fn watch_stop(watching: std.sync.Channel<std.sys.SignalWatcher>,asked: std.sync.Shared<std.sync.Atomic<u64>>,ended: std.sync.Channel<u64>,
+fn watch_stop(watching: std.sync.Channel<std.sys.SignalWatcher>,asked: std.sync.Channel<u64>,ended: std.sync.Channel<u64>,
     cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,env: Vec<(str,str)>) needs { std.sys.Signals,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.os.Libc,std.tasks.Tasks } {
     let signals = watching.recv() ?? return
     defer { let _ = try signals.close() }
@@ -973,7 +973,7 @@ fn watch_stop(watching: std.sync.Channel<std.sys.SignalWatcher>,asked: std.sync.
         }}
         if signal.is_some() { break }
     }
-    std.sync.Shared.with(asked,{ a => a.store(1,std.sync.Ordering.Release) })
+    std.sync.Channel.close(asked)
     let pid_text = "${std.sys.Process.pid()}"
     let managed = env.any { entry => entry.0=="SYSTEMD_EXEC_PID" && entry.1==pid_text }
     let save = if managed { SAVE_LIMIT_NS } else { 3_000_000_000u64 }
@@ -989,11 +989,13 @@ fn watch_stop(watching: std.sync.Channel<std.sys.SignalWatcher>,asked: std.sync.
         }
         std.sys.Stdio.eprintln("flesh-daemon is still stopping, ending remaining agents")
         let found = std.sync.Shared.with_mutex(cursor,{ h => h.pids.clone() })
-        let killed: Vec<u32> = []
+        let killed: Vec<RunProcess> = []
         for run in found.keys_view() {
-            if found.lookup(run) is .Some(pid) {
-                if flesh.agents.kill_agent_group(pid) { killed.push(pid) }
-                else { std.sys.Stdio.eprintln("Could not end agent group $pid") }
+            if found.lookup(run) is .Some(child) {
+                let (born,_) = build_process(child.pid.to_u64())
+                if !same_process(child,born) { continue }
+                if flesh.agents.kill_agent_group(child.pid) { killed.push(child.clone()) }
+                else { std.sys.Stdio.eprintln("Could not end agent group ${child.pid}") }
             }
         }
         // Signal delivery is asynchronous. Let the runner reap its own
@@ -1001,12 +1003,13 @@ fn watch_stop(watching: std.sync.Channel<std.sys.SignalWatcher>,asked: std.sync.
         let until = std.sys.Clock.now() + 200_000_000
         while std.sys.Clock.now()<until {
             let alive = false
-            for pid in killed {
-                let (born,_) = build_process(pid.to_u64())
-                if !born.is_empty() { alive = true; break }
+            for child in killed {
+                let (born,_) = build_process(child.pid.to_u64())
+                if same_process(child,born) { alive = true; break }
             }
             if !alive { break }
-            std.sys.Clock.sleep(std.time.millis(5))
+            // Outside Linux a sample launches /bin/ps.
+            std.sys.Clock.sleep(std.time.millis(if std.os.linux() { 5i64 } else { 50i64 }))
         }
         flesh.agents.stop_agent_slice(env)
         std.sync.Channel.close(cleaned)
@@ -1084,8 +1087,8 @@ fn serve() -> u8 needs { pty.PtySys, std.os.Libc, std.tasks.Tasks, std.sys.Signa
         } else if move watching.send(std.sys.Signals.open([.Term,.Int])?) is .Err(refused) {
             match move refused { .Closed { item } | .Full { item } => { let _ = try item.close() } }
         }
-        let asked = std.sync.Shared.new_atomic<u64>(0)
-        defer std.sync.Shared.release_atomic(move asked)
+        let asked = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move asked)
         let ended = std.sync.Channel.new<u64>(1)
         defer std.sync.Channel.release(move ended)
         let env = if export_dir.is_empty() { flesh.agents.with_agent_slice(build_environment(base_env,home_dir),port) } else { base_env.clone() }
@@ -1124,7 +1127,7 @@ fn serve() -> u8 needs { pty.PtySys, std.os.Libc, std.tasks.Tasks, std.sys.Signa
                 let sessions = std.sync.Shared.new_mutex(flesh.agents.WarmSessionPool {})
                 defer { std.sync.Shared.release_mutex_with(move sessions,{ move pool => flesh.agents.close_session_pool(move pool) }) }
                 provide { StoreClient(inbox), RunEvents(cursor), flesh.agents.SessionCache.Live(sessions,shared), flesh.agents.AgentRunner.Live(env), Shutdown(asked) } {
-                    serve_live(port,listener,home_dir,mesh_dir,project_paths,endpoint_override,pair_uri,env,shared,cursor,web_root)
+                    serve_live(port,listener,home_dir,mesh_dir,project_paths,endpoint_override,pair_uri,env,shared,cursor,web_root,asked)
                 }
             }
             std.sync.Channel.close(inbox)
@@ -1140,6 +1143,7 @@ fn serve() -> u8 needs { pty.PtySys, std.os.Libc, std.tasks.Tasks, std.sys.Signa
 
 fn serve_live(port: u16,listener: std.os.Fd,home_dir: str,mesh_dir: str,project_paths: Vec<str>,endpoint_override: Option<str>,pair_uri: str,
     base_env: Vec<(str,str)>,shared: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,web_root: str,
+    asked: std.sync.Channel<u64>,
 ) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, http.Client, http.SseHub, http.Ticker, flesh.agents.AgentRunner, flesh.mesh.Crypto, Store, pty.PtySys, std.os.Libc, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
         let now_boot = flesh.mesh.Crypto.now_unix_sec()
         let _ = flesh.agents.sweep_claude_configs(base_env, now_boot)
@@ -1202,6 +1206,7 @@ fn serve_live(port: u16,listener: std.os.Fd,home_dir: str,mesh_dir: str,project_
         let local_info = std.sync.Shared.with_mutex(shared_mesh, { m => m.local.clone() })
         let _ = try_write_stdout("flesh-daemon listening on http://127.0.0.1:$port (mesh: ${local_info.hostname} · fp:${local_info.fingerprint} · ${local_info.endpoint})\n")
 
+        if asked.is_closed() { return 0 }
         let gate = std.sync.Channel.new<u64>(1)
         defer std.sync.Channel.release(move gate)
         let threads = std.sync.Channel.new<u64>(16)
@@ -1227,6 +1232,16 @@ fn serve_live(port: u16,listener: std.os.Fd,home_dir: str,mesh_dir: str,project_
         provide { TerminalFrames, flesh.terminal.Sessions.Live(terminals), flesh.agents.Browser.Live(browser,sidecar,shots,base_env),
             flesh.gitops.ForgeRunner.Live(base_env), DaemonWorker(fleet,shared,shared_mesh,cancel_gen,wakeup_sink,web_root,auth,cursor,base_env,gate), DaemonExchange(auth,cursor,shared_mesh), http.WorkerLane.FromPool(pool), http.PipeLane.Live(http.PipeConfig { client: mesh_client_config() }) } {
         scope {
+            // The signal wakes this task independently of HTTP draining. Only this
+            // task takes the application locks, never the watchdog's timer.
+            let stopping = fork {
+                let _ = try asked.recv()
+                std.sync.Channel.close(threads)
+                std.sync.Shared.with_mutex(shared,{ mut o => o.stopping = true
+                    o.stop_requested = true })
+                std.sync.Shared.with_mutex(cursor,{ mut h => h.stopping = true })
+                std.sync.Channel.close(stop)
+            }
             let readers = fork { terminals.run(shell) }
             defer { terminals.shutdown()
                 readers.join_ok() }
@@ -1321,7 +1336,7 @@ fn serve_live(port: u16,listener: std.os.Fd,home_dir: str,mesh_dir: str,project_
                 let served = {
                     try {
                         // An 8 MiB attachment expands to nearly 11 MiB as base64 JSON.
-                        let options = http.ServeOptions { tick_ms: .Some(250), config: http.Config { max_body: 12582912u64 } }
+                        let options = http.ServeOptions { tick_ms: .Some(250), drain_ms: 500, config: http.Config { max_body: 12582912u64 } }
                         http.serve_exchange_on(listener,options)?
                         0u8
                     } catch {
@@ -1336,11 +1351,9 @@ fn serve_live(port: u16,listener: std.os.Fd,home_dir: str,mesh_dir: str,project_
                     }
                 }
 
-                std.sync.Channel.close(threads)
-                std.sync.Shared.with_mutex(shared,{ mut o => o.stopping = true
-                    o.stop_requested = true })
-                std.sync.Shared.with_mutex(cursor,{ mut h => h.stopping = true })
-                std.sync.Channel.close(stop)
+                // Also stop the workers on a server error without a signal.
+                if !asked.is_closed() { std.sync.Channel.close(asked) }
+                stopping.join_ok()
                 // Ends every wait for the network in this scope
                 std.tasks.Task.cancel(move relay)
                 inhibit.join_ok()

@@ -116,6 +116,77 @@ const parts = {
   'codex chatty': ['codex', `${started}; let i = 0; setInterval(() => { for (let k = 0; k < 40; k++) out({ type: 'item.started', item: { id: 'c' + i, type: 'command_execution', command: 'x'.repeat(2000), aggregated_output: '' } }), i++ }, 1); ${HOLD}`],
 }
 
+// Hold a real HTTP worker in Git, independently of any checkpoint.
+const blockedStatus = '#!/bin/sh\n[ -e "$HOME/block-status" ] && [ ! -e "$HOME/status" ] || exit 1\ntouch "$HOME/status"\nexec sleep 90\n'
+async function hangStatus(api, home) {
+  writeFileSync(join(home, 'block-status'), '')
+  api('/api/git/status?project_id=alpha').catch(() => {})
+  if (!await until(() => existsSync(join(home, 'status')))) throw Error('status did not reach Git')
+}
+const turns = home => existsSync(join(home, 'turns')) ? readFileSync(join(home, 'turns'), 'utf8').length : 0
+async function helper(api, name) {
+  const w = await api('/api/agents/spawn', { name, project: 'alpha', task: 'wait here', harness: 'codex' })
+  const id = w.subagents?.find(a => a.handle === name)?.id
+  if (!id) throw Error('helper did not start')
+  return id
+}
+for (const managed of [false, true]) for (const count of [2, 8]) {
+  parts[`status ${count} ${managed ? 'systemd' : 'direct'}`] = ['codex', `
+    out({ type: 'item.updated', item: { id: 'draft', type: 'agent_message', text: 'Partial reply from ' + process.pid } })
+    ${HOLD}`, {
+    managed, git: blockedStatus, wait: 150,
+    async before({ api, home }) {
+      for (let i = 1; i < Math.min(4, count); i++) {
+        const made = await api('/api/threads/create', { project_id: 'alpha', title: 'Chat ' + i })
+        const thread_id = made.thread?.id ?? made.id
+        if (!thread_id) throw Error('missing thread')
+        await api('/api/agent/prompt', { thread_id, prompt: 'wait here', agent: 'codex', mode: 'queue' })
+      }
+      for (let i = 4; i < count; i++) await helper(api, 'tree' + i)
+      if (!await until(() => turns(home) === count)) throw Error(`only ${turns(home)} turns started`)
+      await hangStatus(api, home)
+    },
+    inspect(home) {
+      // Read before recovery can change a running row to interrupted.
+      const rows = spawnSync('python3', ['-c', `import sqlite3,sys,json
+db = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+print(json.dumps(db.execute("SELECT status,final_text FROM runs").fetchall()))`, join(home, '.config/flesh/db/flesh.db')], { encoding: 'utf8' })
+      if (rows.status) throw Error('could not read fixture runs')
+      const replies = new Set(JSON.parse(rows.stdout).filter(([status]) => status === 'canceled').map(([, text]) => text.match(/Partial reply from \d+/)?.[0]).filter(Boolean))
+      return replies.size === count ? [] : [`saved ${replies.size}/${count} partial replies`]
+    },
+  }]
+}
+
+parts['queued during status'] = ['codex', `
+  if (n === 1) {
+    // Let the runner reach waitpid. This child will exit on its own schedule.
+    answer('Finished'); finish('Finished')
+    fs.closeSync(1); fs.closeSync(2)
+    fs.writeFileSync(home + '/waiting', '')
+    while (!fs.existsSync(home + '/terminate')) await new Promise(r => setTimeout(r, 10))
+    await new Promise(r => setTimeout(r, 1200))
+    fs.writeFileSync(home + '/finished', '')
+  } else { ${HOLD} }`, {
+  git: blockedStatus, helperOnly: true, wait: 150,
+  async before({ api, home }) {
+    this.id = await helper(api, 'spruce')
+    if (!await until(() => existsSync(join(home, 'waiting')))) throw Error('first turn missing')
+    await api('/api/agents/message', { target: this.id, mode: 'queue', message: 'follow up once' })
+    await hangStatus(api, home)
+  },
+  inspect(home) {
+    if (!existsSync(join(home, 'finished'))) return ['first turn did not exit on schedule']
+    return turns(home) === 1 ? [] : ['follow-up started during stop']
+  },
+  async after({ api, home }) {
+    await until(() => turns(home) >= 2)
+    await sleep(500)
+    const { messages } = await api('/api/threads/messages?thread_id=' + this.id)
+    return turns(home) === 2 && messages.filter(m => m.role === 'user' && m.text.includes('follow up once')).length === 1 ? [] : ['follow-up did not resume exactly once']
+  },
+}]
+
 async function part(name, [kind, does, more = {}]) {
   const home = join(root, name.replaceAll(' ', '-')), port = await freePort(), url = `http://127.0.0.1:${port}`
   for (const d of ['alpha', 'bin']) mkdirSync(join(home, d), { recursive: true })
@@ -134,7 +205,8 @@ async function part(name, [kind, does, more = {}]) {
   const log = openSync(join(home, 'log'), 'a')
   const env = { HOME: home, PATH: `${join(home, 'bin')}:${process.env.PATH}`, FLESH_TEST_DIR: root, XDG_RUNTIME_DIR: process.env.SLICE ? process.env.XDG_RUNTIME_DIR : home }
   const start = async () => {
-    const proc = spawn(resolve(daemon), ['--port', String(port), '--web-root', resolve(web), '--endpoint', url, join(home, 'alpha')], { cwd: home, detached: true, stdio: ['ignore', log, log], env })
+    const command = more.managed ? ['sh', '-c', 'export SYSTEMD_EXEC_PID=$$; exec "$@"', 'managed', resolve(daemon)] : [resolve(daemon)]
+    const proc = spawn(command[0], [...command.slice(1), '--port', String(port), '--web-root', resolve(web), '--endpoint', url, join(home, 'alpha')], { cwd: home, detached: true, stdio: ['ignore', log, log], env })
     if (!await until(() => fetch(`${url}/api/health`).then(r => r.ok, () => false), 20000)) throw Error(`${name}: did not start\n${readFileSync(join(home, 'log'), 'utf8')}`)
     return proc
   }
@@ -146,7 +218,7 @@ async function part(name, [kind, does, more = {}]) {
   const stream = http.get(`${url}/api/events`, { headers: { Authorization: auth } }, r => { r.on('data', d => { bytes += d.length }); r.on('error', () => {}) })
   stream.on('error', () => {})
   if (kind) {
-    const sent = await api('/api/agent/prompt', { prompt: 'work on this', agent: kind, mode: 'queue' })
+    const sent = more.helperOnly ? null : await api('/api/agent/prompt', { prompt: 'work on this', agent: kind, mode: 'queue' })
     if (more.before) await more.before({ api, home })
     else if (!await until(() => existsSync(join(home, 'on')), 25000)) throw Error(`${name}: the agent did not start: ${JSON.stringify(sent).slice(0, 300)}\n${readFileSync(join(home, 'log'), 'utf8')}`)
     await sleep(more.wait ?? 1200)
@@ -154,18 +226,23 @@ async function part(name, [kind, does, more = {}]) {
   const gone = new Promise(r => proc.once('exit', (code, signal) => r(signal ?? code)))
   const from = Date.now()
   proc.kill('SIGTERM')
-  const how = await Promise.race([gone, sleep(LIMIT).then(() => 'hangs')])
+  if (more.helperOnly) writeFileSync(join(home, 'terminate'), '')
+  // A managed stop has more time to exit, but must save without waiting
+  // out an HTTP drain. Check the database while the request is still stuck.
+  const early = more.managed && more.inspect ? Promise.race([gone, sleep(2500)]).then(() => more.inspect(home)) : []
+  const how = await Promise.race([gone, sleep(more.managed ? 14000 : LIMIT).then(() => 'hangs')])
   const ms = Date.now() - from
   if (how === 'hangs' && process.env.KEEP) { console.log(`${name}: pid ${proc.pid} hangs, home ${home}`); await sleep(1e9) }
   if (how === 'hangs') { proc.kill('SIGKILL'); await gone }
   stream.destroy()
-  const lost = more.inspect ? await more.inspect(home) : []
+  const lost = more.managed ? await early : more.inspect ? await more.inspect(home) : []
   if (name === 'saved before blocked checkpoint' && !existsSync(join(home, 'checkpoint'))) lost.push('Git never blocked')
   if (more.after) {
     writeFileSync(join(home, 'act.cjs'), `module.exports = async () => { ${HOLD} }`)
     // Both fake Git and the fake slice manager consult this flag. Only
     // the shutdown being measured should encounter the injected delays.
     if (existsSync(join(home, 'hang'))) unlinkSync(join(home, 'hang'))
+    if (existsSync(join(home, 'block-status'))) unlinkSync(join(home, 'block-status'))
     proc = await start()
     lost.push(...await more.after({ api, home }))
     const exited = new Promise(r => proc.once('exit', r))
