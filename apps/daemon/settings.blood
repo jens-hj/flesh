@@ -16,7 +16,7 @@ const KEPT_ACCESS: str = "Older settings snapshot received. Kept saved access, w
 
 // Single-field requests used to decode a missing source field as its default.
 // Old senders include unrelated fields. Only the named group may take effect.
-fn settings_patch(raw: str, field: str) -> Result<flesh.a2ui.JsonVal,str> {
+fn settings_patch(raw: str, field: str, is_patch: bool = false) -> Result<flesh.a2ui.JsonVal,str> {
     let input = std.json.decode<flesh.agents.HarnessSettings>(raw) ?? return .Err("Invalid settings JSON or wrong type")
     // JsonVal uses signed integers. Reject larger values before conversion can turn them into zero.
     if input.agent_memory_gb>1024 || input.agent_timeout_sec>9223372036854775807u64 {
@@ -24,7 +24,7 @@ fn settings_patch(raw: str, field: str) -> Result<flesh.a2ui.JsonVal,str> {
     }
     let val = flesh.a2ui.parse_json_val(raw) ?? return .Err("Invalid settings JSON")
     let .Obj(fields) = val else { return .Err("Expected settings object") }
-    if legacy_settings(val) {
+    if !is_patch && legacy_settings(val) {
         // Validate even the values we will discard. Old daemons used an empty
         // runtime to mean that permission_mode still carried both choices.
         if (input.permission_mode!="plan" && flesh.agents.permission_rank(input.permission_mode)==0)
@@ -65,7 +65,7 @@ fn settings_actor(req: http.Request, peer: str, run: flesh.agents.RunScope) -> S
 
 // Called only inside the orchestrator lock. Never publish an edit which failed to save.
 fn change_settings(mut o: flesh.agents.Orchestrator, raw: str, project: str = "", peer: bool = false,
-    cluster: bool = false, field: str = "", actor: SettingsActor = SettingsActor {}) -> Result<flesh.agents.HarnessSettings,str> needs { std.sys.Fs } {
+    cluster: bool = false, field: str = "", actor: SettingsActor = SettingsActor {}, is_patch: bool = false) -> Result<flesh.agents.HarnessSettings,str> needs { std.sys.Fs } {
     if o.settings_blocked { return .Err("Repair the settings files and restart FLESH before changing settings") }
     if !project.is_empty() && !(o.projects.any { p => p.id==project }) { return .Err("Unknown project_id") }
     let base = if project.is_empty() { o.settings.clone() } else { flesh.agents.orchestrator_effective_settings(o,project) }
@@ -75,8 +75,8 @@ fn change_settings(mut o: flesh.agents.Orchestrator, raw: str, project: str = ""
         flesh.agents.record_access_change(mut o,actor.who,project,base,global,actor.at)
         return .Ok(global)
     }
-    let legacy = legacy_settings(flesh.a2ui.parse_json_val(raw) ?? return .Err("Invalid settings"))
-    let patch = match settings_patch(raw,field) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let legacy = !is_patch && legacy_settings(flesh.a2ui.parse_json_val(raw) ?? return .Err("Invalid settings"))
+    let patch = match settings_patch(raw,field,is_patch) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let next = match flesh.agents.patch_settings(base,patch) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if peer { flesh.agents.preserve_device(mut next,base) }
     if cluster { next.projects_base_dir = base.projects_base_dir.clone() }
