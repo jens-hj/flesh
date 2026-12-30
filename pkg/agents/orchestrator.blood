@@ -1558,20 +1558,21 @@ fn project_configs_disk_path(home_dir: str) -> str {
     if home_dir.is_empty() { "" } else { std.path.join(home_dir, ".config/flesh/project-configs.json") }
 }
 
-fn load_project_configs(home_dir: str) -> Vec<ProjectConfig> needs { std.sys.Fs } {
+fn load_project_configs(home_dir: str) -> Result<Vec<ProjectConfig>,str> needs { std.sys.Fs } {
     let p = project_configs_disk_path(home_dir)
-    if p.is_empty() { return [] }
-    let .Some(raw) = try_read_text(p) else { return [] }
-    try { std.json.decode<Vec<ProjectConfig>>(raw)? } catch { std.json.Bad { .. } => [] }
+    if p.is_empty() || !(std.sys.Fs.exists(p) ?? return .Err("Cannot inspect project-configs.json")) { return .Ok([]) }
+    let raw = try_read_text(p) ?? return .Err("Cannot read project-configs.json")
+    .Ok(std.json.decode<Vec<ProjectConfig>>(raw) ?? return .Err("Cannot parse project-configs.json"))
 }
 
 fn save_project_configs_disk(home_dir: str, cfgs: Vec<ProjectConfig>) -> bool needs { std.sys.Fs } {
     let p = project_configs_disk_path(home_dir)
     if p.is_empty() { return true }
+    if load_project_configs(home_dir).is_err() { return false }
     let dir = std.path.join(home_dir, ".config/flesh")
     if !try_make_dir_all(dir) { return false }
-    let body = std.json.encode(cfgs)
-    try_write_text(p, body)
+    let buf = std.bytes.Bytes.from_vec(std.bytes.of_str(std.json.encode(cfgs)))
+    try_write_atomic(p, buf.view_of())
 }
 
 pub fn slugify_project_name(raw: str) -> str {
@@ -1972,9 +1973,11 @@ fn next_file_seq(dir: str, prefix: str) -> u64 needs { std.sys.Fs } {
 
 pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str, stored_paths: Option<Vec<str>> = .None, stored_ids: Map<str,str> = Map.new()) -> Orchestrator needs { std.sys.Fs, AgentRunner } {
     let loaded = load_saved_settings(home_dir)
-    let settings_blocked = loaded.is_err()
+    let configs = load_project_configs(home_dir)
+    // An unreadable per-project Plan override must not fall through to full global access.
+    let settings_blocked = loaded.is_err() || configs.is_err()
     let settings = match move loaded {
-        .Ok(.Some(saved)) => move saved
+        .Ok(.Some(saved)) if !settings_blocked => move saved
         _ => settings_default()
     }
     discover_and_merge_models(mut settings, home_dir)
@@ -2017,7 +2020,7 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str, stored
         }
     }
     let migration_saved = !migrated_projects || projects.is_empty() || save_projects_disk(home_dir, projects)
-    let project_configs = load_project_configs(home_dir)
+    let project_configs = configs.ok() ?? []
     let identified: Vec<flesh.project.Profile> = []
     let reserved: Set<str> = Set.new()
     for path in stored_ids.keys_view() {
