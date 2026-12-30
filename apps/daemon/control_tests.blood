@@ -368,3 +368,56 @@ test "live cards show what git, GitHub and a command say" {
     assert runs.headline=="Failing" && runs.rows[0].tone=="bad" && runs.rows[1].value=="running"
     assert live_ci("[]").headline=="No runs yet"
 }
+
+test "joined review: control sends have no owner identity and linked agents cannot start chat work" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a","box",1700000000u64),
+    } {
+        std.sys.Fs.make_dir_all("/first")?
+        let o = flesh.agents.orchestrator_new_with_home(["/first"],"/h")
+        o.settings.permission_mode = "full-access"
+        let .Ok(parent) = flesh.agents.orchestrator_spawn_agent(mut o,flesh.agents.SpawnAgentReq { task:"start",permission_mode:"full-access" }) else { assert false }
+        let .Ok(child) = flesh.agents.orchestrator_spawn_for_provider(mut o,flesh.agents.SpawnAgentReq {
+            parent_id:parent.id.clone(),task:"nested",permission_mode:"full-access"
+        },"claude",parent.id) else { assert false }
+        o.subagents[0].remote_origin = "peer"
+        o.task_origins = ["peer"]
+        o.active_agent = .Shell
+        for (agent,key) in [("workspace","a"),(parent.id.clone(),"b"),(child.id.clone(),"c")] {
+            let r = flesh.agents.AgentRequest {
+                kind:.Claude,provider_id:"claude",agent_id:agent.clone(),project_id:"first",prompt:"x",cwd:"/first",permission_mode:"full-access"
+            }
+            assert register_run(mut o,mut r,key.repeat(64),1700000000)
+        }
+        let state = std.sync.Shared.new_mutex(move o)
+        defer std.sync.Shared.release_mutex(move state)
+        let mesh = std.sync.Shared.new_mutex(flesh.mesh.mesh_init("",test_auth().endpoint,9881u16))
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(16)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let auth = test_auth()
+        auth.port = 9881
+        provide { std.sys.SystemProcess, DaemonApp(state,mesh,cancel,sink,"/web",auth), http.Call.Loopback } {
+            let local = "a".repeat(64)
+            let prompt = r#"{"prompt":"sample","mode":"queue"}"#
+            assert http.Call.execute(control(local,"threads.send",prompt)?)?.text()?.contains("explicitly")
+            let explicit = r#"{"prompt":"  sample  ","mode":"queue","agent":"shell"}"#
+            let _ = http.Call.execute(control(local,"threads.send",explicit)?)?
+            for key in ["b","c"] {
+                for action in ["threads.send","goal.set","ui.press"] {
+                    assert http.Call.execute(control(key.repeat(64),action,explicit)?)?.text()?.contains("another machine")
+                }
+            }
+            std.sync.Shared.with_mutex(state,{ s =>
+                assert s.message_queue.len()==1
+                let msg = s.message_queue[0]
+                assert msg.typed_by.is_empty() && msg.shell_command && msg.prompt=="  sample  "
+            })
+        }
+    }
+}

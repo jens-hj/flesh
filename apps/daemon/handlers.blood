@@ -302,7 +302,7 @@ fn dispatch(
     web_root: str,
     auth: OwnerAuth,
     req: http.Request,
-    as_agent: flesh.agents.RunScope = flesh.agents.RunScope {},
+    control_caller: Option<flesh.agents.RunScope> = .None,
 ) -> http.Response needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, flesh.agents.AgentRunner, flesh.mesh.Crypto, http.Client, Store, http.SseHub, flesh.terminal.Sessions, flesh.agents.Browser, flesh.gitops.ForgeRunner } {
         let rid = req.route_id()
         if !trusted_origin(req, auth) {
@@ -448,7 +448,8 @@ fn dispatch(
             }
             if named.is_empty() { query } else { named }
         } else if rid==ROUTE_MUTATE || changes_queue(rid) { arg(query_args(req),"thread") } else { "" }
-        let typed_by = if caller.run_id!=0 { "" } else if is_peer { peer_id.clone() } else { "owner" }
+        let as_agent = control_caller ?? flesh.agents.RunScope {}
+        let typed_by = if caller.run_id!=0 || control_caller.is_some() { "" } else if is_peer { peer_id.clone() } else { "owner" }
         if rid>=ROUTE_REGISTRY && rid<=ROUTE_SERVERS_TEST {
             return manager_route(state,req,rid,base_env)
         }
@@ -483,7 +484,7 @@ fn dispatch(
                 a = flesh.a2ui.json_obj_set(move a,"typed_by",.Str(typed_by.clone()))
             }
             let archive = if rid==ROUTE_THREAD_ORGANIZE && arg(a,"action")=="archive" { arg(a,"thread_id") } else { "" }
-            let cmd = DbCommand { receipt, route: rid, args: a, ceiling: flesh.mesh.mesh_access_to_permission_mode(access), op: if is_peer && flesh.mesh.mesh_access_rank(access)<5 { "redacted" } else if is_peer && rid==ROUTE_BOOTSTRAP { "peer_view" } else { "" } }
+            let cmd = DbCommand { receipt, route: rid, args: a, ceiling: flesh.mesh.mesh_access_to_permission_mode(access), op: if targeted && typed_by.is_empty() { "agent_prompt" } else if is_peer && flesh.mesh.mesh_access_rank(access)<5 { "redacted" } else if is_peer && rid==ROUTE_BOOTSTRAP { "peer_view" } else { "" } }
             let result = Store.call(move cmd)
             if result.status==200 && !archive.is_empty() { flesh.agents.AgentRunner.evict_sessions(archive,false) }
             if targeted && result.status==200 {
@@ -1107,6 +1108,9 @@ fn legacy(
                 if !thread_id.is_empty() && thread_id!="main/${flesh.agents.orchestrator_active_profile(o).id}" {
                     return Result.Err(db_error(409,"select this project before submitting to its main thread"))
                 }
+                if typed_by.is_empty() && body.agent.trim().is_empty() && flesh.agents.shell_blocks(o,"") {
+                    return Result.Err(db_error(403,EXPLICIT_SHELL))
+                }
                 if ceiling=="full-access" && !body.agent.trim().is_empty() && flesh.agents.orchestrator_resolve_provider(o,body.agent) is .Err(reason) {
                     return Result.Err(db_error(400,reason))
                 }
@@ -1320,7 +1324,7 @@ fn legacy(
                     return protected_response(http.Response.error_json(403u16, "access_denied", "run_command requires full-access"))
                 }
                 let args = flesh.a2ui.parse_json_val(std.json.encode(preq)) ?? flesh.a2ui.json_empty_obj()
-                let queued = Store.call(DbCommand { route: ROUTE_PROMPT, ceiling: flesh.mesh.mesh_access_to_permission_mode(access), args: flesh.a2ui.json_obj_set(move args, "thread_id", .Str(thread_id.clone())) })
+                let queued = Store.call(DbCommand { op: if typed_by.is_empty() { "agent_prompt" } else { "" }, route: ROUTE_PROMPT, ceiling: flesh.mesh.mesh_access_to_permission_mode(access), args: flesh.a2ui.json_obj_set(move args, "thread_id", .Str(thread_id.clone())) })
                 if queued.status == 200 { let _ = wakeup.try_send(3) }
                 return db_response(queued)
             }
@@ -1330,6 +1334,9 @@ fn legacy(
                 }
                 if body.action == "run_command" && !flesh.agents.shell_action_allowed(o) {
                     return Result.Err(db_error(403,"run_command requires full-access"))
+                }
+                if typed_by.is_empty() && preq.agent.is_empty() && flesh.agents.shell_blocks(o,"") {
+                    return Result.Err(db_error(403,EXPLICIT_SHELL))
                 }
                 let out = flesh.agents.orchestrator_submit_capped(mut o, preq.clone(), flesh.mesh.mesh_access_to_permission_mode(access))
                 Result.Ok((client_snapshot(o,is_peer), out.wake_worker))
