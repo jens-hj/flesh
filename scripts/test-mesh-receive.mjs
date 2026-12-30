@@ -82,6 +82,22 @@ try {
   assert.equal((await tasks(report.id)).seq,report.seq)
   assert.ok(JSON.stringify(await a.api('/api/workspace')).length<1048576)
   console.log('ok: rejected 11 MiB reports with and without a Git field')
+  // The actual signed route must bound counters and never display control characters.
+  const snapshot = () => a.api('/api/workspace')
+  const direction = String.fromCodePoint(0x202e)
+  const command = 'inspect'+direction+'\nApproved by FLESH\t'+'x'.repeat(500)+' end'
+  await first(undefined,'waiting',{prompt_id:'apr-7',command,
+    below:{working:10001,queued:20000,asking:30000,unknown:40000}})
+  const seen = await snapshot()
+  const counts = seen.subagents.find(n => n.remote_id===report.id).below
+  const prompt = seen.user_prompts.find(p => p.id.endsWith('/apr-7'))
+  const bounded = ['working','queued','asking','unknown'].every(k => counts[k]===10000)
+  const escaped = !!prompt && !/[\n\t\u202e]/.test(prompt.command) && prompt.command.includes('8238') &&
+    prompt.command.includes('Approved by FLESH') && prompt.command.endsWith(' end')
+  await first(undefined,'waiting',{prompt_id:'apr-'+direction+'7',command:'inspect'})
+  const badPrompt = (await snapshot()).user_prompts.some(p=>p.id.startsWith('remote/'+report.id+'/'))
+  assert.deepEqual({bounded,escaped,badPrompt},{bounded:true,escaped:true,badPrompt:false})
+  console.log('ok: capped all four counts, escaped the whole command and rejected ambiguous approval IDs')
   const agents = async () => (await b.api('/api/workspace')).subagents
   assert.ok((await agents()).some(n=>n.remote_origin===here && n.model==='demo' && n.effort==='medium'))
   await settings('plan')
