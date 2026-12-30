@@ -111,6 +111,14 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         let project = if proxy { w.project_id.clone() } else { w.remote_project_id.clone() }
         let .Some(p) = flesh.store.Project.find(project)? else { return db_error(404,"unknown project") }
         if p.archived_at.is_some() || w.task.is_empty() || w.task.len()>262144 { return db_error(400,"invalid project or task") }
+        let owner = if proxy && !c.thread.is_empty() && !c.thread.starts_with("main/") {
+            let .Some(t) = flesh.store.Thread.find(c.thread)? else { return db_error(404,"Unknown owning thread") }
+            t.harness
+        } else { "" }
+        if w.harness.trim().is_empty() {
+            w.harness = std.sync.Shared.with_mutex(state,{ o => flesh.agents.orchestrator_active_provider_id(o) })
+            if flesh.agents.shell_selected(w.harness) { return db_error(400,"Choose a chat provider or explicitly set harness to shell.") }
+        }
         if !proxy && w.isolated_copy && flesh.agents.shell_selected(w.harness) && !w.shell_command {
             return db_error(409,"Send the Shell task again from an updated machine")
         }
@@ -131,10 +139,12 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         }
         let result = std.sync.Shared.with_mutex(state,{ mut o =>
             if !(o.projects.any { prof => prof.id==project && prof.path==p.path }) { return "" }
+            // The stand-in never runs locally. Resolve it against its owner's local provider.
+            let local = if owner.is_empty() { flesh.agents.orchestrator_active_provider_id(o) } else { owner.clone() }
             let spawn = flesh.agents.SpawnAgentReq { attachments: files.clone(),task: w.task.clone(),project: project.clone(),name: w.name.clone(),
-                harness: if proxy { "" } else { w.harness.clone() },model: w.model.clone(),effort: w.effort.clone(),
+                harness: if proxy { local.clone() } else { w.harness.clone() },model: w.model.clone(),effort: w.effort.clone(),
                 permission_mode: w.permission_mode.clone(),parent_id: if proxy { c.run.clone() } else { "" } }
-            let .Ok(node) = flesh.agents.orchestrator_spawn_for_provider(mut o,spawn,"",c.thread) else { return "" }
+            let .Ok(node) = flesh.agents.orchestrator_spawn_for_provider(mut o,spawn,local,c.thread) else { return "" }
             if proxy {
                 let i = o.subagents.len()-1
                 o.subagents[i].environment_id = peer.clone()
@@ -348,15 +358,17 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
             w.permission_mode = flesh.agents.clamp_permission_mode(w.permission_mode,caller.effective_permission_mode)
         }
         if w.project_id.is_empty() { w.project_id = std.sync.Shared.with_mutex(state,{ o => flesh.agents.orchestrator_active_profile(o).id }) }
+        w.harness = w.harness.trim()
+        w.shell_command = flesh.agents.shell_selected(w.harness)
+        if w.harness.is_empty() { w.harness = caller.provider_id.clone() }
+        let (provider,model,effort) = project_defaults(state,w.project_id,w.harness)
+        if !w.shell_command && flesh.agents.shell_selected(provider) { return db_error(400,"Choose a chat provider or explicitly set harness to shell.") }
+        w.harness = provider
         if w.remote_project_id.is_empty() {
             if caller.run_id!=0 && caller.effective_permission_mode!="full-access" { return db_error(403,"Sharing a project requires full access") }
             if w.task.trim().is_empty() || w.task.len()>262144 { return db_error(400,"Invalid agent task") }
-            let (provider,model,effort) = project_defaults(state,w.project_id,w.harness)
-            w.shell_command = flesh.agents.shell_selected(w.harness)
-            if !w.shell_command && flesh.agents.shell_selected(provider) { return db_error(400,"Select Shell explicitly to send a command") }
             let ready = prepare_project(state,local,sp,env,ProjectPacket { action: "",id: w.task_id.clone(),project_id: w.project_id.clone() })
             if ready.status!=200 { return ready }
-            w.harness = provider
             if w.model.is_empty() { w.model = model }
             if w.effort.is_empty() { w.effort = effort }
             w.remote_project_id = w.project_id.clone()

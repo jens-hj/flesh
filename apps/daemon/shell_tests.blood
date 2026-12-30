@@ -71,3 +71,53 @@ test "shell review: main reports survive restore without saving private answers"
         }
     }
 }
+
+test "shell review: sender names its provider and implicit Shell on receipt leaves no agent" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("shell-default")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        std.sync.Shared.with_mutex(state,{ mut o => o.active_agent = .Shell })
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let task = TaskWire { task_id: TASK,task: "review",remote_project_id: "demo" }
+            assert send("remote_submit",std.json.encode(task),epoch,2,state)?==400
+            assert std.sync.Shared.with_mutex(state,{ o => o.subagents.is_empty() })
+            let (provider,_,_) = project_defaults(state,"demo","")
+            assert provider=="shell"
+        }
+    }
+}
+
+test "shell review: remote reports follow the owning thread in both directions" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        for harness in ["claude","shell"] {
+            let dir = std.r#test.TempDir.with_prefix("shell-routing")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let state = machine(dir.path())?
+            defer std.sync.Shared.release_mutex(move state)
+            std.sync.Shared.with_mutex(state,{ mut o => o.active_agent = if harness=="shell" { .Claude } else { .Shell } })
+            let db = flesh.store.database_path(dir.path())?
+            provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+                let epoch = flesh.store.initialize()?
+                let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+                let _ = flesh.store.Thread.insert(flesh.store.Thread { id: "extra",project_id: "demo",title: "Other",harness: harness.clone(),created_at: 1,last_activity_at: 1 })?
+                let task = TaskWire { task_id: TASK,task: "review",project_id: "demo",remote_project_id: "demo",harness: "claude" }
+                assert db_apply(DbCommand { op: "remote_new",scope_id: "peer",thread: "extra",payload: std.json.encode(task) },epoch,2,state)?.status==200
+                assert agent_of(state).workspace_provider_id==harness
+                let result = TaskWire { task_id: TASK,status: "archived",seq: 1,summary: "remote report" }
+                assert send("remote_event",std.json.encode(result),epoch,3,state)?==200
+                let q = flesh.store.queue("extra")?
+                if harness=="shell" {
+                    assert q.is_empty() && thread_log("extra",state)?.any { line => line.contains("remote report") }
+                } else {
+                    assert q.len()==1 && q[0].message_json.contains("remote report")
+                    assert std.json.decode<flesh.agents.QueuedMessage>(q[0].message_json)?.agent=="claude"
+                }
+            }
+        }
+    }
+}
