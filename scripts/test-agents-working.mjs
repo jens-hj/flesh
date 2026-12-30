@@ -83,6 +83,32 @@ for (const [w, h] of [[1300, 860], [400, 820]]) {
   page.close()
 }
 
+// A remote task stays outstanding through a link outage. Only fresh news gets a running mark.
+for (const w of [1300, 400]) {
+  const page = await openPage(wasm, w, 860)
+  const show = news_note => page.send('flesh_apply_snapshot', snap({ subagents: [agent('pear', 'running', {
+    environment_id: 'orchard', remote_id: 'seed', news_note, news_unix: 1799999998, started_unix: 1799999000,
+    active_phase: 'Editing files', live_stream_text: 'Checking branches', logs: ['Reading notes'],
+  })] }))
+  page.send('flesh_set_clock', { now: 1800000000, offset_min: 0 })
+  show('No news from orchard for 3 min')
+  page.send('flesh_radial_commit', 'glob_raw')
+  say(control(page.draw(), /No news from orchard for 3 min, show who$/), 'quiet task in chat ' + w)
+  show('')
+  page.press(/show who$/)
+  page.frame(200)
+  const row = /^@pear, .*Editing files · updated .*16 min, open its chat$/
+  say(control(page.draw(),row), 'remote phase and times ' + w)
+  page.press(row)
+  const text = () => page.draw().runs.map(r => r.text).join(' ')
+  for (const word of ['Reading notes','Checking branches','Last update','Editing files']) {
+    say(text().includes(word), 'missing ' + word + ' on agent page ' + w)
+  }
+  show('FLESH on orchard is too old to show progress')
+  say(text().includes('FLESH on orchard is too old'), 'older worker on agent page ' + w)
+  page.close()
+}
+
 // Between the end of a turn and the next one nothing flashes up, and an agent's result that starts a turn leaves no gap
 {
   const page = await openPage(wasm, 1300, 860), team = [agent('a', 'running')]
