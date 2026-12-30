@@ -102,7 +102,7 @@ The code is untrusted: the agent that wrote it may have followed instructions fr
 | A small drawing that costs the browser a lot | Only what is on a list, and limits before anything is painted, see "Work for the browser" |
 | Freezing or ending FLESH all the same | It waits for a start afterwards, see "After an end without a goodbye" |
 | Names and ids that stand in for what the frame calls | The frame takes all it calls before the first drawing. No forms |
-| Asking for a password | No password field, no style that hides letters, no fonts of its own. The card says "made by an agent" under it |
+| Asking for a password | What is typed stays in the component: its code has no network and no storage, and a press carries no values and only starts the action that the workspace placed there. No password field, so the browser fills in no saved password |
 | Drawing outside its card | No `select`, date or colour fields and no `title`: the browser shows those in windows of their own |
 | Names and paths | One name check before any path is made; files are read without following links and with a size limit |
 | Paired machine | Signed request, full access needed, same checks as for an agent; it can only write `all/`, see "Who may do what" |
@@ -221,7 +221,7 @@ second argument picks tests by name. `FLESH_MEASURE=all` prints the numbers of t
 
 - A component decides what a click on it means, so it can draw a misleading label on its button.
 - It can draw something that looks like a password field over an ordinary one. What is typed stays in the component, which
-  has no way to send it anywhere. That is why the card says who made it.
+  has no way to send it anywhere. The card does not say who made it; the menu on a right-click does, and the list in the settings.
 - In WebKitGTK the policy alone does not close Cache storage in a worker. FLESH's code takes it away before the component
   starts; there is no second lock. The frame has an origin of its own that no other page shares, so what would be kept there reaches nobody.
 - **A worker that fills the memory quickly ends the page the first time** (measured: 3 GB within a few seconds, in Firefox and
