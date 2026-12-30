@@ -44,6 +44,9 @@ struct TaskWire {
     /// What the agents it started there are doing
     below: flesh.agents.WorkBelow = flesh.agents.WorkBelow {}
     isolated_copy: bool = false
+    // An omitted harness is chosen by the receiver. Keep prose out of a possible script.
+    @std.Json(omit_empty)
+    project_note: str = ""
     commits: Option<flesh.gitops.Transfer> = .None
     files: Vec<TransferFile> = []
     citations: Vec<flesh.agents.CitationRef> = []
@@ -140,6 +143,11 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
             let spawn = flesh.agents.SpawnAgentReq { attachments: files.clone(),task: w.task.clone(),project: project.clone(),name: w.name.clone(),
                 harness: if proxy { "" } else { w.harness.clone() },model: w.model.clone(),effort: w.effort.clone(),
                 permission_mode: w.permission_mode.clone(),parent_id: if proxy { c.run.clone() } else { "" } }
+            if !proxy && w.isolated_copy && !w.project_note.is_empty() {
+                let .Ok(def) = flesh.agents.orchestrator_resolve_provider(o,w.harness) else { return "" }
+                if def.driver!="shell" { spawn.task.push(w.project_note) }
+                if spawn.task.len()>262144 { return "" }
+            }
             let .Ok(node) = flesh.agents.orchestrator_spawn_for_provider(mut o,spawn,"",c.thread) else { return "" }
             if proxy {
                 // Spawn also applies the local parent and project ceilings.
@@ -320,6 +328,18 @@ fn outgoing_permission(args: flesh.a2ui.JsonVal,caller: flesh.agents.RunScope) -
     flesh.agents.clamp_permission_mode(requested,caller.effective_permission_mode)
 }
 
+fn set_project_copy(mut w: TaskWire,note: str) {
+    w.remote_project_id = w.project_id.clone()
+    w.isolated_copy = true
+    if w.harness.trim().is_empty() {
+        w.project_note = note.clone()
+        return
+    }
+    // Explicit AI tasks still carry their note to older receivers. Resolve shell aliases too.
+    if flesh.agents.resolve_provider(w.harness,[]) is .Some(def) && def.driver=="shell" { return }
+    w.task.push(note)
+}
+
 fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
     wakeup: std.sync.Sink<u64>,env: Vec<(str,str)>,web: str,rid: u32,peer: str,args: flesh.a2ui.JsonVal,
     caller: flesh.agents.RunScope = flesh.agents.RunScope {}) -> DbReply
@@ -387,9 +407,7 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
             w.harness = provider
             if w.model.is_empty() { w.model = model }
             if w.effort.is_empty() { w.effort = effort }
-            w.remote_project_id = w.project_id.clone()
-            w.isolated_copy = true
-            w.task.push(ready.data)
+            set_project_copy(mut w,ready.data)
             let started = Store.call(DbCommand { op: "remote_new",scope_id: target,payload: std.json.encode(w),run: caller.agent_id.clone(),
                 thread: caller.thread_id.clone(),session: ready.root.clone(),event: ready.run.clone() })
             return local_files(started,flesh.gitops.Repo { root: ready.root.clone(),env: env.clone() })

@@ -365,3 +365,36 @@ test "remote spawn sends the project ceiling, respects legacy submits and report
         }
     }
 }
+
+@timeout(ms: 30000)
+test "remote shell tasks keep the exact script while AI agents get the project note" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("remote-script")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let script = "set -eu\nprintf done"
+            let note = "\nOnly the main Git checkout is here."
+            let i = 0u64
+            for (harness,active,shell) in [("shell",flesh.agents.AgentKind.Claude,true),(" Shell Task ",flesh.agents.AgentKind.Claude,true),
+                ("claude",flesh.agents.AgentKind.Shell,false),("",flesh.agents.AgentKind.Shell,true),("",flesh.agents.AgentKind.Claude,false)] {
+                std.sync.Shared.with_mutex(state,{ mut o => o.active_agent = active })
+                let id = "$i".repeat(32)
+                let w = TaskWire { task_id: id.clone(),project_id: "demo",harness: harness.clone(),task: script.clone() }
+                set_project_copy(mut w,note)
+                assert w.isolated_copy && w.remote_project_id=="demo"
+                keep_copy("peer",id,ProjectCopy { project: "demo",root: "${dir.path()}/demo",path: "${dir.path()}/work",top: "" })?
+                assert send("remote_submit",std.json.encode(w),epoch,2,state)?==200
+                let a = std.sync.Shared.with_mutex(state,{ o => o.subagents[i].clone() })
+                assert (a.harness=="shell")==shell
+                if shell { assert a.message_queue[0].body==script }
+                else { assert a.message_queue[0].body=="$script$note" }
+                i += 1
+            }
+        }
+    }
+}
