@@ -2648,6 +2648,13 @@ pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override:
         .Ok(d) => d
         .Err(e) => return failed_directive(mut o, e)
     }
+    if shell_blocks(o,def.id,shell_selected(agent_override)) {
+        match directive {
+            PromptDirective.Plain { .. } | PromptDirective.HarnessSlash { .. } | PromptDirective.InvokeSkill { .. } | PromptDirective.Adapt =>
+                return failed_directive(mut o,"Choose a chat provider for this message")
+            _ => {}
+        }
+    }
     let kind = provider_legacy_kind(def.id)
     let vessel = provider_label(def)
     set_active_provider(mut o, def.id)
@@ -2663,6 +2670,12 @@ pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override:
     let model = orchestrator_provider_model(o, o.settings, def.id)
     let model_lbl = provider_model_label(o, def.id, model)
 
+    if kind == .Shell {
+        match directive {
+            PromptDirective.InvokeSkill { .. } | PromptDirective.Adapt => return failed_directive(mut o,"Choose a chat provider for this action")
+            _ => {}
+        }
+    }
     match move directive {
         PromptDirective.Model { arg } => {
             if arg.is_empty() {
@@ -2773,7 +2786,7 @@ pub fn orchestrator_run_prompt(mut o: Orchestrator, prompt: str, agent_override:
             let req = with_provider(o, def, AgentRequest {
                 kind
                 cwd: prof.path.clone()
-                prompt: expand_bare_ui_ref_prompt(text)
+                prompt: if kind==.Shell { prompt.clone() } else { expand_bare_ui_ref_prompt(text) }
                 system_prompt: sys
                 model
                 permission_mode: mode.clone()
@@ -2934,15 +2947,19 @@ fn xml_escape(s: str) -> str {
     s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&apos;")
 }
 
-/// Internal delivery never reinterprets an answer as a directive or logs its contents.
-fn route_followup(mut o: Orchestrator, thread: str, move job: QueuedMessage) {
-    if thread.is_empty() || thread.starts_with("main/") { o.message_queue.push(move job) }
+/// Extra threads save their own log in the database. Private answers stay out of both logs.
+fn route_followup(mut o: Orchestrator, thread: str, move job: QueuedMessage) needs { std.sys.Fs } {
+    if thread.is_empty() || thread.starts_with("main/") {
+        if shell_blocks(o,job.agent) { keep_shell_note(mut o,job) }
+        else { o.message_queue.push(move job) }
+    }
     else { o.thread_followups.push((thread.clone(),move job)) }
 }
 
-priv fn enqueue_followup(mut o: Orchestrator, project_id: str, provider_id: str, ceiling: str, body: str, private_delivery: bool = false, thread: str = "") {
+priv fn enqueue_followup(mut o: Orchestrator, project_id: str, provider_id: str, ceiling: str, body: str, private_delivery: bool = false, thread: str = "") needs { std.sys.Fs } {
     let pid = if project_id.is_empty() { orchestrator_active_profile(o).id } else { project_id.clone() }
     let provider = if provider_id.is_empty() { orchestrator_active_provider_id(o) } else { provider_id.clone() }
+    let blocked = shell_blocks(o,provider)
     route_followup(mut o,thread,QueuedMessage {
         id: o.next_queue_id
         project_id: pid
@@ -2953,7 +2970,7 @@ priv fn enqueue_followup(mut o: Orchestrator, project_id: str, provider_id: str,
         mode: "queue"
     })
     o.next_queue_id += 1u64
-    if !o.is_running { o.queue_paused = false }
+    if !blocked && !o.is_running { o.queue_paused = false }
 }
 
 /// What a message without words asks for.
@@ -3073,11 +3090,16 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
         model: model.clone()
         mode: if is_queue { "queue" } else { "steer" }
         typed_by: typed_by.clone()
+        shell_command: def.driver=="shell" && !trimmed.is_empty() && (!typed_by.is_empty() || shell_selected(req.agent))
         prev_prompt: if !is_queue && o.is_running && project_id == o.active_job_project_id { o.active_prompt.clone() } else { "" }
         attachments: req.attachments.clone()
         citations: req.citations.clone()
     }
 
+    if shell_blocks(o,item.agent,item.shell_command) {
+        keep_shell_note(mut o,item)
+        return SubmitOutcome { handled_sync: true }
+    }
     if is_queue {
         o.message_queue.push(move item)
         let pos = o.message_queue.len()
@@ -3261,6 +3283,7 @@ pub fn orchestrator_edit_queued(mut o: Orchestrator, req: QueueEditReq, who: str
         let old = o.message_queue[i].clone()
         if old.id != req.id { continue }
         if who.is_empty() || old.typed_by != who { return .Err("Only the person who wrote this message can change it") }
+        if old.shell_command && text.is_empty() { return .Err("Write a shell command") }
         let prompt = text_or_default(text, req.citations)
         // The new text must pass the same check as a new message with this access
         if old.permission_ceiling != "full-access" && !restricted_prompt_allowed(o, PromptReq { prompt: prompt.clone(), agent: old.agent.clone(), model: old.model.clone() }) {
@@ -3307,7 +3330,7 @@ pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: 
     let ceiling = "full-access"
     for pi in 0..picked.len() {
         if picked[pi].typed_by != typed_by { typed_by = "" }
-        if picked[pi].private_delivery || picked[pi].project_id != base.project_id { return .None }
+        if picked[pi].shell_command || picked[pi].private_delivery || picked[pi].project_id != base.project_id { return .None }
         ceiling = clamp_permission_mode(ceiling, picked[pi].permission_ceiling)
         let m = picked[pi].clone()
         if m.from_handle != base.from_handle {
@@ -3454,6 +3477,10 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
             reject_provider(mut o, "Dropped message #${head.id}: project no longer exists")
             continue
         }
+        if shell_blocks(o,head.agent,head.shell_command && !head.private_delivery) {
+            keep_shell_note(mut o,head)
+            continue
+        }
         let mode = effective_mode(o, head.project_id, head.permission_ceiling)
         // The provider may have been deleted or disabled while this message waited
         match orchestrator_resolve_provider(o, head.agent) {
@@ -3504,7 +3531,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
     let is_raw_slash = false
     let tag = ""
 
-    match move directive {
+    if kind != AgentKind.Shell { match move directive {
         PromptDirective.Adapt => {
             let files = std.text.join(prof.key_files, ", ")
             eff_prompt = "Project '${prof.name}' (${flesh.project.project_kind_label(prof.kind)}, files: $files). Inspect the Current Workspace UI above and make ONLY targeted, relevant incremental improvements (preserving existing structure plus all LOCKED and LIKED elements) via an ```a2ui block."
@@ -3541,7 +3568,7 @@ pub fn orchestrator_begin_next_job(mut o: Orchestrator) -> Option<PreparedJob> n
             tag = if loaded.is_empty() { "" } else { "+skills:${std.text.join(loaded, ",")}" }
         }
         _ => {}
-    }
+    } }
 
     let cit_block = format_citations_block(job.citations, eff_prompt)
 
