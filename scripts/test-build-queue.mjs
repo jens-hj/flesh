@@ -35,12 +35,25 @@ if (process.argv.includes('--version')) { console.log('2.1.0 (Claude Code)'); pr
 const out = m => console.log(JSON.stringify({ ...m, session_id: 's-' + id }))
 out({ type: 'system', subtype: 'init', model: 'x', tools: [] })
 require('readline').createInterface({ input: process.stdin }).on('line', line => {
-  try { const m = JSON.parse(line); if (m.type === 'user') out({ ...m, isReplay: true }) } catch {}
+  let m
+  try { m = JSON.parse(line) } catch { return }
+  if (m.type !== 'user') return
+  out({ ...m, isReplay: true })
+  if (id === 'workspace') {
+    const text = JSON.stringify(m.message.content)
+    const buttons = [...text.matchAll(/component '(oak|ash|elm)'/g)].map(hit => hit[1])
+    fs.appendFileSync(HOME + '/turns', JSON.stringify(buttons) + '\n')
+  }
 })
 const put = (name, value) => fs.writeFileSync(HOME + '/' + name, String(value))
 put('ready-' + id, process.pid)
 const next = HOME + '/do-' + id
 setInterval(() => {
+  if (id === 'workspace' && fs.existsSync(HOME + '/finish')) {
+    fs.unlinkSync(HOME + '/finish')
+    out({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Handled.' }] } })
+    out({ type: 'result', subtype: 'success', is_error: false, result: 'Handled.' })
+  }
   if (!fs.existsSync(next)) return
   const { tag, args, bad } = JSON.parse(fs.readFileSync(next, 'utf8'))
   fs.unlinkSync(next)
@@ -351,6 +364,7 @@ PATH=\${PATH#*"$HOME/bin:"} exec curl "$@"
   await api('/api/settings', { ...settings, permission_mode: 'full-access', runtime_mode: 'full-access', interaction_mode: 'default' })
   const a = await agent('hammer'), b = await agent('reader', 'beta'), c = await agent('tester')
   if (process.argv.includes('--fair')) {
+    await panelAnswers()
     await fair(a, b)
   } else if (process.argv.includes('--failures')) {
     await failures(a, b, c)
@@ -362,6 +376,24 @@ PATH=\${PATH#*"$HOME/bin:"} exec curl "$@"
 } finally {
   if (proc?.exitCode === null && !proc.signalCode) proc.kill('SIGKILL')
   await end()
+}
+
+async function panelAnswers() {
+  const turns = () => seen('turns') ? read('turns').trim().split('\n').map(line => JSON.parse(line)) : []
+  await api('/api/agent/prompt', { prompt: 'wait for answers', agent: 'claude', mode: 'steer' })
+  await until('workspace turn', () => turns().length === 1)
+  for (const component_id of ['oak', 'ash', 'elm']) {
+    await api('/api/a2ui/action', { surface_id: 'workspace', component_id, action: 'choose' })
+  }
+  assert.deepEqual((await api('/api/workspace')).queue.map(m => m.mode), ['queue', 'queue', 'queue'])
+  assert.deepEqual(turns(), [[]])
+  save('finish', 'go')
+  await until('next workspace turn', () => turns().length >= 2)
+  assert.deepEqual(turns(), [[], ['oak', 'ash', 'elm']])
+  save('finish', 'go')
+  await until('workspace done', async () => !(await api('/api/workspace')).is_running)
+  assert.equal((await api('/api/workspace')).queue.length, 0)
+  console.log('ok  three card answers waited and started one turn in order')
 }
 
 // Separate process groups survive the provider's ordinary group stop.
