@@ -1,0 +1,42 @@
+namespace flesh.daemon
+
+test "workspace messages bind the caller ceiling before queue insertion" {
+    provide { std.sys.Host, std.tasks.PoolTasks, flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a","box",1) } {
+        let ch = std.sync.Channel.new<u64>(64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let cancel = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move cancel)
+        for mode in ["steer","queue"] {
+            let args = flesh.a2ui.parse_json_val(r#"{"target":"@workspace","message":"note","mode":"MODE"}"#.replace("MODE",mode))?
+            for level in ["supervised","plan","","unknown"] {
+                let caller = flesh.agents.RunScope { run_id: 1, agent_id: "workspace", project_id: "demo", effective_permission_mode: level.clone() }
+                let o = flesh.agents.Orchestrator { projects: [] }
+                o.settings.permission_mode = "full-access"
+                let state = std.sync.Shared.new_mutex(move o)
+                defer std.sync.Shared.release_mutex(move state)
+                scope {
+                    let first = fork { std.sync.Shared.with_mutex(state,{ mut current =>
+                        let _ = dispatch_mcp_tool(mut current,caller,"flesh_message_agent",args,"1",cancel,sink)
+                    }) }
+                    std.sync.Shared.with_mutex(state,{ mut current =>
+                        let _ = dispatch_mcp_tool(mut current,caller,"flesh_message_agent",args,"2",cancel,sink)
+                    })
+                    first.join_ok()
+                }
+                std.sync.Shared.with_mutex(state,{ mut current =>
+                    let expected = if level=="supervised" { "supervised" } else { "plan" }
+                    assert current.message_queue.len()==2
+                    for m in current.message_queue { assert m.permission_ceiling==expected }
+                    current.message_queue.clear()
+                    let _ = flesh.agents.orchestrator_submit_message(mut current,flesh.agents.PromptReq { prompt:"owner",agent:"claude",mode:mode.clone() })
+                    let _ = dispatch_mcp_tool(mut current,caller,"flesh_message_agent",args,"3",cancel,sink)
+                    assert current.message_queue.len()==2
+                    assert current.message_queue[0].permission_ceiling=="full-access"
+                    assert current.message_queue[1].permission_ceiling==expected
+                })
+            }
+        }
+    }
+}
