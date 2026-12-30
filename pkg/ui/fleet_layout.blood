@@ -92,64 +92,157 @@ fn env_local(s: FleshState, mut v: ui.View<Msg>, th: Theme, room: f32) {
     }
 }
 
-fn env_list_actions(s: FleshState, mut v: ui.View<Msg>, th: Theme, p: flesh.mesh.Peer, i: u64, stacked: bool) {
+/// Widths of the columns in the list of machines. Every row uses the same ones, so what one row has more than another
+/// never moves the rest. A width of 0 means that no row needs the column.
+struct ListCols {
+    act: f32 = 0.0
+    ver: f32 = 0.0
+    conn: f32 = 0.0
+    status: f32 = 0.0
+    revoke: f32 = 0.0
+    ping: f32 = 0.0
+    pick: f32 = 0.0
+    conf: f32 = 0.0
+}
+
+const LIST_GAP: f32 = 6.0
+
+fn columns_width(widths: Vec<f32>) -> f32 {
+    let sum = 0.0f32
+    for w in widths { if w > 0.0f32 { sum += w + (if sum > 0.0f32 { LIST_GAP } else { 0.0f32 }) } }
+    sum
+}
+
+fn list_status(p: flesh.mesh.Peer) -> (str, str) {
+    if p.status == "in_use" { ("In use", "ok") } else if p.status == "offline" { ("Offline", "muted") } else { ("Standby", "accent") }
+}
+
+fn list_version(s: FleshState, p: flesh.mesh.Peer) -> str {
+    machine_label(peer_display_version(s, p.machine_id, p.version, p.is_local), p.install)
+}
+
+fn list_cols(s: FleshState, mut v: ui.View<Msg>, th: Theme, peers: Vec<flesh.mesh.Peer>) -> ListCols {
+    let touch = env_touch(s, v.width())
+    let c = ListCols { conf: list_button_w(mut v, th, "Configure", touch) }
+    for p in peers {
+        c.ver = std.f32.max(c.ver, list_badge_w(mut v, th, list_version(s, p)))
+        if !p.transport.is_empty() { c.conn = std.f32.max(c.conn, list_badge_w(mut v, th, p.transport)) }
+        c.status = std.f32.max(c.status, list_badge_w(mut v, th, list_status(p).0))
+        if p.status != "in_use" { c.pick = list_button_w(mut v, th, "Use", touch) }
+        if !p.is_local { c.ping = list_button_w(mut v, th, "Ping", touch); c.revoke = list_button_w(mut v, th, "Revoke", touch) }
+        let act = if p.update.phase == "waiting" || p.update.phase == "queued" { list_button_w(mut v, th, "Cancel", touch) }
+            else if !p.update.available { 0.0f32 }
+            else if p.update.phase == "failed" { list_button_w(mut v, th, "Try again", touch) }
+            else if v.width() < 780.0f32 { 44.0f32 } else { 26.0f32 }
+        c.act = std.f32.max(c.act, act)
+    }
+    c
+}
+
+fn list_badge_w(mut v: ui.View<Msg>, th: Theme, label: str) -> f32 {
+    std.f32.ceil(text_room(mut v, th, label, FACE_BODY_MED, 11.0f32)) + 18.0f32
+}
+
+fn list_button_w(mut v: ui.View<Msg>, th: Theme, label: str, touch: bool) -> f32 {
+    std.f32.max(if touch { 44.0f32 } else { 0.0f32 }, std.f32.ceil(text_room(mut v, th, label, FACE_BODY_SEMI, 12.5f32)) + 24.0f32)
+}
+
+/// Enough for a text however it is measured: by the toolkit for the layout and by the page for the picture.
+fn text_room(mut v: ui.View<Msg>, th: Theme, text: str, face: u8, size: f32) -> f32 {
+    std.f32.max(md_text_width(th, text, face, size), v.measure_text(text.clone(), ui.Font.sized(size, face)))
+}
+
+/// One place in a row. It keeps its width when this machine has nothing to show there.
+fn list_slot(mut v: ui.View<Msg>, key: str, w: f32, body: |mut ui.View<Msg>| -> ()) {
+    if w > 0.0f32 { v.row(key, ui.Box { w: .Fixed(w), h: .Hug, align: .Center, justify: .End }) { mut v => body(mut v) } }
+}
+
+fn list_button(s: FleshState, mut v: ui.View<Msg>, th: Theme, key: str, label: str, variant: str, w: ui.Sizing, move msg: Msg) {
+    let st = style_button(mut v, th, variant)
+    v.button_box(key, label, w, .Fixed { pt: if env_touch(s, v.width()) { 44.0f32 } else { 30.0f32 } }, st, move msg)
+}
+
+/// "Configure" comes last because every machine has it: the rows then end alike, and what is missing leaves no hole.
+fn list_buttons(s: FleshState, mut v: ui.View<Msg>, th: Theme, p: flesh.mesh.Peer, i: u64, c: ListCols) {
     let pid = p.machine_id.clone()
-    env_group(mut v, "actions", stacked) { mut v =>
-        v.row("target", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-            if p.status != "in_use" {
-                env_button(s, mut v, th, "lu_${i}", "Use", "secondary", Msg.MeshSelectPeer(pid.clone()))
-            }
-            env_button(s, mut v, th, "lcfg_${i}", "Configure", "ghost", Msg.ConfigurePeerSettings(pid.clone()))
+    list_slot(mut v, "rv", c.revoke) { mut v => if !p.is_local { list_button(s, mut v, th, "lrv_$i", "Revoke", "danger", .Fill, Msg.MeshRevokePeer(pid.clone())) } }
+    list_slot(mut v, "pg", c.ping) { mut v => if !p.is_local { list_button(s, mut v, th, "lp_$i", "Ping", "ghost", .Fill, Msg.MeshPingPeer(pid.clone())) } }
+    list_slot(mut v, "us", c.pick) { mut v => if p.status != "in_use" { list_button(s, mut v, th, "lu_$i", "Use", "secondary", .Fill, Msg.MeshSelectPeer(pid.clone())) } }
+    list_slot(mut v, "cf", c.conf) { mut v => list_button(s, mut v, th, "lcfg_$i", "Configure", "ghost", .Fill, Msg.ConfigurePeerSettings(pid.clone())) }
+}
+
+/// The same buttons two by two, where four do not fit beside each other.
+fn list_button_pairs(s: FleshState, mut v: ui.View<Msg>, th: Theme, p: flesh.mesh.Peer, i: u64) {
+    let pid = p.machine_id.clone()
+    if !p.is_local {
+        v.row("b1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            list_button(s, mut v, th, "lrv_$i", "Revoke", "danger", .Fill, Msg.MeshRevokePeer(pid.clone()))
+            list_button(s, mut v, th, "lp_$i", "Ping", "ghost", .Fill, Msg.MeshPingPeer(pid.clone()))
         }
-        if !p.is_local {
-            v.row("manage", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                env_button(s, mut v, th, "lp_${i}", "Ping", "ghost", Msg.MeshPingPeer(pid.clone()))
-                env_button(s, mut v, th, "lrv_${i}", "Revoke", "danger", Msg.MeshRevokePeer(pid.clone()))
-            }
-        }
+    }
+    v.row("b2", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        if p.status != "in_use" { list_button(s, mut v, th, "lu_$i", "Use", "secondary", .Fill, Msg.MeshSelectPeer(pid.clone())) }
+        list_button(s, mut v, th, "lcfg_$i", "Configure", "ghost", .Fill, Msg.ConfigurePeerSettings(pid.clone()))
     }
 }
 
+/// The machines as rows. With enough room the name, the badges and the buttons share one line. With less, the connection
+/// moves into the text, then the buttons get a line of their own, and on a phone the version too.
 fn env_list(s: FleshState, mut v: ui.View<Msg>, th: Theme, filtered: Vec<flesh.mesh.Peer>, room: f32) {
     let body = style_body(mut v, th)
-    let muted = style_muted(mut v, th)
-    let inline = room >= 780.0f32
-    let narrow = room < 356.0f32
+    let c = list_cols(s, mut v, th, filtered)
+    let inner = room - 20.0f32
+    let name_w = 80.0f32
+    for p in filtered { name_w = std.f32.min(160.0f32, std.f32.max(name_w, text_room(mut v, th, p.hostname, FACE_BODY_REG, 13.0f32) + 4.0f32)) }
+    let buttons = columns_width([c.revoke, c.ping, c.pick, c.conf])
+    let badges = name_w + LIST_GAP + columns_width([c.act, c.ver, c.status])
+    let with_conn = badges + LIST_GAP + c.conn
+    let one_line = badges + 14.0f32 + buttons <= inner
+    let columns = badges <= inner && !(v.width() < 460.0f32)
+    let conn_col = if one_line { with_conn + 14.0f32 + buttons <= inner } else { columns && with_conn <= inner }
     v.col("list_box", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
         for i in 0..filtered.len() {
             let p = filtered[i].clone()
-            let active = p.status == "in_use"
-            let item_st = style_nav_item(mut v, th, active)
-            let ver = machine_label(peer_display_version(s,p.machine_id,p.version,p.is_local),p.install)
-            v.col_ix(i, ui.Box { w: .Fill, gap: 6.0, style: item_st }) { mut v =>
-                env_group(mut v, "summary", !inline) { mut v =>
-                    v.col("ll", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                        v.row("lt", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-                            flesh_cut_line(mut v, "lh", p.hostname.clone(), 18.0f32, body)
-                            if !narrow && room>=580.0f32 && p.update.phase.is_empty() && p.install!="source" {
-                                machine_version(s,mut v,th,p.machine_id,p.hostname,ver,p.update)
-                                flesh_badge(mut v, th, "ltr", settings_truncate_label(p.transport, 12), "muted")
-                            }
-                            flesh_badge(mut v, th, "lst", if active { "In use" } else if p.status == "offline" { "Offline" } else { "Standby" },
-                                if active { "ok" } else if p.status == "offline" { "muted" } else { "accent" })
+            let ver = list_version(s, p)
+            let (status, tone) = list_status(p)
+            let item_st = style_nav_item(mut v, th, p.status == "in_use")
+            v.col_ix(i, ui.Box { w: .Fill, gap: 4.0, style: item_st }) { mut v =>
+                v.row("top", ui.Box { w: .Fill, align: .Center, gap: 14.0 }) { mut v =>
+                    v.row("lt", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: LIST_GAP }) { mut v =>
+                        flesh_cut_line(mut v, "lh", p.hostname.clone(), 18.0f32, body)
+                        if columns {
+                            list_slot(mut v, "act", c.act) { mut v => machine_action(s, mut v, th, p.machine_id, p.hostname, p.update) }
+                            flesh_badge(mut v, th, "ver", ver, if p.update.available { "warn" } else { "muted" }, c.ver)
+                            if conn_col { list_slot(mut v, "ltr", c.conn) { mut v => if !p.transport.is_empty() { flesh_badge(mut v, th, "b", p.transport, "muted", c.conn) } } }
                         }
-                        if narrow || room<580.0f32 || !p.update.phase.is_empty() || p.install=="source" {
-                            v.row("version",ui.Box { w: .Fill,align: .Center,gap: 5.0 }) { mut v =>
-                                machine_version(s,mut v,th,p.machine_id,p.hostname,ver,p.update)
-                                flesh_cut_line(mut v,"connection",p.transport,16.0f32,muted)
-                            }
-                        }
-                        if p.projects_ready { flesh_cut_line(mut v, "ready", "Ready for any project", 16.0f32, muted) }
-                        update_detail(mut v,th,p.update)
-                        let agents = if p.available_agents.is_empty() { "" } else { " · ${std.text.join(p.available_agents.clone(), ", ")}" }
-                        let os = if p.os_arch.is_empty() { "" } else { "${p.os_arch} · " }
-                        flesh_cut_line(mut v, "lep", "$os${p.endpoint} · fp:${p.fingerprint}$agents", 16.0f32, muted)
+                        flesh_badge(mut v, th, "lst", status, tone, c.status)
                     }
-                    if inline {
-                        v.col("lr", ui.Box { w: .Fixed(330.0) }) { mut v => env_list_actions(s, mut v, th, p, i, false) }
+                    if one_line { v.row("lb", ui.Box { w: .Hug, align: .Center, gap: LIST_GAP }) { mut v => list_buttons(s, mut v, th, p, i, c) } }
+                }
+                let about: Vec<str> = []
+                if !columns {
+                    let ver_w = list_badge_w(mut v, th, ver)
+                    let beside = ver_w + c.act + 2.0f32 * LIST_GAP + text_room(mut v, th, p.transport, FACE_BODY_REG, 12.0f32) <= inner
+                    v.row("version", ui.Box { w: .Fill, align: .Center, gap: LIST_GAP }) { mut v =>
+                        flesh_badge(mut v, th, "ver", ver, if p.update.available { "warn" } else { "muted" }, ver_w)
+                        if beside { flesh_cut_line(mut v, "connection", p.transport, 16.0f32, style_muted(mut v, th)) }
+                        else { v.row("gap", ui.Box { w: .Fill, h: .Hug }) { _v => } }
+                        machine_action(s, mut v, th, p.machine_id, p.hostname, p.update)
+                    }
+                    if !beside && !p.transport.is_empty() { about.push(p.transport.clone()) }
+                } else if !conn_col && !p.transport.is_empty() { about.push(p.transport.clone()) }
+                if p.projects_ready { about.push("Ready for any project") }
+                if !about.is_empty() { measured_text(mut v, th, "ready", std.text.join(about, " · "), inner, FACE_BODY_REG, 12.0f32, th.fg_muted) }
+                update_detail(mut v, th, p.update)
+                let agents = if p.available_agents.is_empty() { "" } else { " · ${std.text.join(p.available_agents.clone(), ", ")}" }
+                let os = if p.os_arch.is_empty() { "" } else { "${p.os_arch} · " }
+                measured_text(mut v, th, "lep", "$os${p.endpoint} · fp:${p.fingerprint}$agents", inner, FACE_BODY_REG, 12.0f32, th.fg_muted)
+                if !one_line {
+                    v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+                        if buttons <= inner { v.row("lb", ui.Box { w: .Fill, align: .Center, justify: .End, gap: LIST_GAP }) { mut v => list_buttons(s, mut v, th, p, i, c) } }
+                        else { list_button_pairs(s, mut v, th, p, i) }
                     }
                 }
-                if !inline { env_list_actions(s, mut v, th, p, i, narrow) }
             }
         }
     }

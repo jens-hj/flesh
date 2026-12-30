@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Draws every tab of the settings without a browser and measures its cards: controls at the right end share one edge,
 // badges are centred on their label, labels and descriptions keep one distance, and no text runs under a control.
+// In the list of machines each kind of badge and button has its own column, on the line of the name.
 //   node scripts/test-settings.mjs [surface.wasm]
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -90,6 +91,54 @@ for (const [w, h] of SIZES) for (const [look, set] of Object.entries(LOOKS)) for
       if (Math.abs(off) > NEAR) wrong(`the badge is ${off.toFixed(1)} px off the centre of its label`)
       if (space < 0 || space > 40) wrong(`the badge stands ${space.toFixed(1)} px after its label`)
     }
+  }
+  page.close()
+}
+
+// The list of machines: this device, one in standby, one that updates, one offline, one built from source
+const machine = (i, hostname, more) => ({ machine_id: 'node-' + i, hostname, endpoint: `https://${hostname}.example.test:8787`, fingerprint: '0123456789abcdef', pubkey_b64: '', os_arch: 'linux / x86_64',
+  transport: 'Tailscale / WG', status: 'standby', version: '0.3.1', install: 'managed', available_agents: ['Claude Code', 'Codex'], projects_ready: true, is_local: false, links_out: 0, ...more })
+const update = (phase, note, available = false) => ({ update: { target: '0.3.3', phase, note, available } })
+const plain = [machine(0, 'desk', { transport: 'This device', status: 'in_use', is_local: true }), machine(1, 'attic'), machine(2, 'studio', update('updating', 'Updating to v0.3.3…')), machine(3, 'basement', { status: 'offline', version: '', available_agents: [] })]
+const mixed = [...plain, machine(4, 'workshop', { transport: 'HTTPS Mesh', install: 'source' }), machine(5, 'library', update('waiting', 'Updates when its agents are done')), machine(6, 'cellar', update('failed', 'Restarted with v0.3.1', true)), machine(7, 'loft', update('ready', '', true))]
+const KINDS = { version: /^(v0\.3\.1.*|unknown)$/, connection: /^(Tailscale \/.*|This device|HTTPS Mesh)$/, status: /^(In use|Standby|Offline)$/, Revoke: /^Revoke$/, Ping: /^Ping$/, Use: /^Use$/, Configure: /^Configure$/ }
+for (const [w, h] of [[1920, 2400], ...SIZES]) for (const [look, set] of Object.entries(LOOKS)) for (const [what, peers] of Object.entries({ plain, mixed })) {
+  const page = await openPage(wasm, w, h), where = `machines, ${what}, ${w} px, ${look}`
+  const wrong = text => { console.log(`✖ ${where}: ${text}`); bad++ }
+  page.send('flesh_apply_snapshot', { ...snapshot, settings: { ...snapshot.settings, ...set } })
+  const { machine_id, hostname, endpoint, fingerprint, pubkey_b64 } = plain[0]
+  page.send('flesh_apply_mesh_snapshot', { local: { machine_id, hostname, endpoint, fingerprint, pubkey_b64 }, local_enabled: true, active_machine_id: machine_id, peers, links: [], active_invite_uri: '', active_invite_expires_in_s: 0 })
+  page.send('flesh_radial_commit', 'glob_settings')
+  const tab = page.draw().runs.find(r => r.text === (w < 780 ? 'Mesh' : 'Environments'))
+  if (!tab) { wrong('no tab for the machines'); continue }
+  page.tap(tab.x + tab.w / 2, tab.y + tab.h / 2)
+  const list = page.draw().runs.find(r => r.text === 'List')
+  if (list) page.tap(list.x + list.w / 2, list.y + list.h / 2)
+  const frame = page.draw(), all = boxes(frame), places = {}
+  for (const p of peers) {
+    const name = frame.runs.filter(r => r.text === p.hostname).at(-1)
+    const row = name && all.filter(b => b.w > 150 && b.x <= name.x && right(b) >= name.x + name.w && b.y <= name.y && b.y + b.h >= name.y + name.h).at(-1)
+    if (!row) { wrong(`no row for ${p.hostname}`); continue }
+    const own = frame.runs.filter(r => r.x >= row.x && r.y >= row.y && r.y + r.h <= row.y + row.h)
+    if (!own.some(r => r.text.split(' · ').includes(p.transport))) wrong(`"${p.transport}" of ${p.hostname} is cut off`)
+    if (w >= 780 && !own.some(r => r.text.includes('0123456789abcdef'))) wrong(`the address of ${p.hostname} is cut off`)
+    const boxed = []
+    for (const [kind, like] of Object.entries(KINDS)) {
+      const text = own.find(r => like.test(r.text)), b = text && all.filter(b => b !== row && b.h < 50 && b.x <= text.x + 1 && right(b) >= text.x + text.w - 1 && b.y <= text.y + 1 && b.y + b.h >= text.y + text.h - 1 && inside(b, row)).at(-1)
+      if (!b) continue // text without a box, or nothing of the kind
+      boxed.push([kind, b]); measured++
+      ;(places[kind] ??= []).push([p.hostname, b])
+      // All on the line of the name while there is room for it
+      if (w >= 1267 && what === 'plain' && Math.abs(middle(b) - name.y - name.h / 2) > 1.5) wrong(`${kind} of ${p.hostname} is ${(middle(b) - name.y - name.h / 2).toFixed(1)} px off the line of the name`)
+    }
+    if (!boxed.some(([kind]) => kind === 'Configure')) wrong(`${p.hostname} has no "Configure"`)
+    for (const [i, [a, x]] of boxed.entries()) for (const [b, y] of boxed.slice(0, i)) if (Math.min(right(x), right(y)) - Math.max(x.x, y.x) > .5 && Math.min(x.y + x.h, y.y + y.h) - Math.max(x.y, y.y) > .5) wrong(`${a} lies on ${b}`)
+  }
+  for (const [kind, found] of Object.entries(places)) {
+    if (kind === 'version' && w < 780) continue // stands alone on its line there
+    const [, first] = found[0]
+    // Two by two in the narrowest window, where one button fills the line
+    for (const [host, b] of found) if (Math.abs(right(b) - right(first)) > NEAR || (w >= 300 && Math.abs(b.x - first.x) > NEAR)) wrong(`${kind} of ${host} stands ${(b.x - first.x).toFixed(1)} px beside the one of ${found[0][0]}`)
   }
   page.close()
 }
