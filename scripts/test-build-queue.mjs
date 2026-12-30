@@ -384,6 +384,8 @@ async function fair(a, b) {
   await waiting('separate-pending')
   await hold(b, 'other-owner', 65536)
   await waiting('other-owner')
+  const notes = ['check oak', 'check maple']
+  for (const message of notes) await api('/api/agents/message', { target: a, mode: 'queue', message })
   await api('/api/agents/cancel', { target: a })
   const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
   try {
@@ -394,6 +396,10 @@ async function fair(a, b) {
     console.log('ok  stop ends only the cancelled agent’s running and waiting builds')
   } catch (e) { failures.push(e.message) }
   finally { for (const tag of ['separate-live', 'separate-pending', 'other-owner']) release(tag) }
+  const stopped = (await api('/api/workspace')).subagents.find(x => x.id === a)
+  assert.deepEqual(stopped.message_queue.map(m => m.body.split(']: ').pop()), notes)
+  assert.equal(stopped.status, 'paused')
+  console.log('ok  stop keeps both messages paused in order')
   assert.deepEqual(failures, [])
 }
 

@@ -461,7 +461,7 @@ pub fn orchestrator_spawn_for_provider(mut o: Orchestrator, req: SpawnAgentReq, 
     // History stays visible after work ends. Only live and queued work needs a place.
     let active_cnt = 0u64
     for a in o.subagents {
-        if a.status=="running" || a.status=="queued" || a.status=="waiting" || has_work_waiting(a) {
+        if a.status=="running" || a.status=="queued" || a.status=="waiting" || (a.status!="paused" && has_work_waiting(a)) {
             active_cnt += 1
         }
     }
@@ -785,6 +785,7 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
     if !o.subagents[idx].remote_id.is_empty() { return .Err("@${o.subagents[idx].handle} runs on another machine") }
 
     let was_archived = o.subagents[idx].status == "archived"
+    if o.subagents[idx].status == "paused" { o.subagents[idx].status = "idle" }
     if was_archived {
         o.subagents[idx].status = "idle"
         o.subagents[idx].logs.push("[auto-unarchived by message from @$sender_handle]")
@@ -932,7 +933,10 @@ pub fn orchestrator_cancel_agent_queue(mut o: Orchestrator, target: str, ids: Ve
         }
     }
     o.subagents[idx].message_queue = move next_q
-    if o.subagents[idx].message_queue.is_empty() { o.subagents[idx].front = 0 }
+    if o.subagents[idx].message_queue.is_empty() {
+        o.subagents[idx].front = 0
+        if o.subagents[idx].status == "paused" { o.subagents[idx].status = "idle" }
+    }
     o.subagents[idx].pending_prompt = if o.subagents[idx].message_queue.is_empty() {
         ""
     } else {
@@ -1108,6 +1112,7 @@ pub fn orchestrator_force_send_agent_queue(
 
     let promoted = o.subagents[idx].message_queue[pos].clone()
     let is_running = o.subagents[idx].status == "running"
+    if o.subagents[idx].status == "paused" { o.subagents[idx].status = "idle" }
     promoted.mode = "steer"
     if is_running {
         promoted.prev_prompt = o.subagents[idx].active_prompt.clone()
@@ -1330,15 +1335,24 @@ pub fn orchestrator_cancel_subagent(mut o: Orchestrator, target: str) -> Result<
     }
     stop_thread_builds(o,o.subagents[idx].id)
     o.subagents[idx].cancel_gen += 1u64
-    o.subagents[idx].message_queue = []
     o.subagents[idx].front = 0
     o.subagents[idx].active_prompt = ""
-    o.subagents[idx].pending_prompt = ""
     if o.subagents[idx].status == "running" {
         o.subagents[idx].status = "idle"
         finish_subagent_activity(mut o.subagents[idx])
     }
-    o.subagents[idx].logs.push("[stopped]")
+    // Stop only ends the current turn. Keep even a steer still on its way,
+    // but no longer treat it as a continuation of the cancelled process.
+    if has_work_waiting(o.subagents[idx]) {
+        o.subagents[idx].status = "paused"
+        for m in mut o.subagents[idx].message_queue {
+            m.mode = "queue"
+            m.prev_prompt = ""
+        }
+        o.subagents[idx].logs.push("[stopped · queue paused]")
+    } else {
+        o.subagents[idx].logs.push("[stopped]")
+    }
     let snap = o.subagents[idx].clone()
     record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
     .Ok(move snap)

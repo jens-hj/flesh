@@ -134,6 +134,22 @@ for (const w of [1300, 400]) {
   page.close()
 }
 
+// Stop holds the pending queue. Resume it explicitly from the agent's page.
+for (const w of [1300, 400]) {
+  const page = await openPage(wasm, w, 860)
+  page.send('flesh_apply_snapshot', snap({ subagents: [agent('oak', 'paused', waits)] }))
+  if (w < 780) page.press('Open menu')
+  page.press('Expand subagents')
+  page.press('@oak, Queue paused')
+  for (let k = 0; k < 20; k++) page.frame(40)
+  say(!page.draw().runs.some(r => r.text === 'Starts when an agent is done'), w + ': paused agent looks ready')
+  while (page.read('flesh_pop_outbound')) { /* discard opening requests */ }
+  page.press('Resume')
+  const rpc = JSON.parse(page.read('flesh_pop_outbound') || 'null')
+  say(rpc?.endpoint === '/api/agents/front' && JSON.parse(rpc.body_json).target === 'oak', w + ': wrong resume')
+  page.close()
+}
+
 // Why an agent has not started
 {
   const page = await openPage(wasm, 1300, 860)

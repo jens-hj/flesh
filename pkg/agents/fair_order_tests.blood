@@ -66,11 +66,38 @@ test "fair order finished failed and cancelled agents leave space" {
         let req = SpawnAgentReq { task:"last" }
         assert orchestrator_spawn_agent(mut o,req).is_err()
         for i in 0..3 {
-            let id = o.subagents[i].id.clone()
+            let .Some((id,_,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+            assert id==o.subagents[i].id
             assert orchestrator_cancel_subagent(mut o,id).is_ok()
+            orchestrator_finish_subagent_job(mut o,id,ended_run(false))
             o.subagents[i].status = ["failed","settled","idle"][i].clone()
             assert orchestrator_spawn_agent(mut o,req).is_ok()
             assert orchestrator_spawn_agent(mut o,req).is_err()
         }
+    }
+}
+
+test "fair order stop keeps pending messages without restarting the agent" {
+    provide { std.sys.MemFs, AgentRunner.Stub } {
+        let o = waiting_pair()
+        let .Some((id,_,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        for mode in ["steer","queue"] {
+            assert orchestrator_message_agent(mut o,MessageAgentReq { target:id.clone(),message:mode.clone(),mode:mode.clone() }).is_ok()
+        }
+        let .Ok(stopped) = orchestrator_cancel_subagent(mut o,id) else { assert false }
+        orchestrator_finish_subagent_job(mut o,id,ended_run(false))
+        assert stopped.message_queue.len()==2 && agent_arriving(stopped)==0
+        assert agent_state([],o.subagents[0])=="paused" && agent_place(o.subagents,id)==0
+        let .Some((other,_,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        assert other!=id && orchestrator_begin_next_subagent_job(mut o,"").is_none()
+        assert agent_front(mut o,id)
+        let .Some((first,req,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        assert first==id && req.prompt==stopped.message_queue[0].body
+        assert o.subagents[0].message_queue[0].id==stopped.message_queue[1].id
+        assert orchestrator_cancel_subagent(mut o,id).is_ok()
+        orchestrator_finish_subagent_job(mut o,id,ended_run(false))
+        assert orchestrator_message_agent(mut o,MessageAgentReq { target:id.clone(),message:"continue",mode:"queue" }).is_ok()
+        let .Some((again,next,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        assert again==id && next.prompt==stopped.message_queue[1].body
     }
 }
