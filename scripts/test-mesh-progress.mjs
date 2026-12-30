@@ -93,6 +93,7 @@ try {
   old = true
   await a.api('/api/mesh/check',{machine_id:away})
   assert.ok(await until(async () => (await snapshot()).news_note.includes('too old')), 'legacy worker')
+  assert.equal((await tool('flesh_read_agent')).status,'running','last worker status')
   old = false
   await link('Full access')
   assert.ok(await until(async () => live(await snapshot())), 'upgraded')

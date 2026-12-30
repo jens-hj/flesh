@@ -21,6 +21,8 @@ const thread = (id, more) => ({ id, project_id: 'alpha', title: 'Main', status: 
 
 /** Name, own state, agents, questions, and what the row, the project card and the line in the chat say ('' for no line). */
 const cases = [
+  ['quiet question', 'idle', [agent('a', 'running', { environment_id:'m2', remote_id:'p', news_note:'No news from desk for 3 min' })], [question('a')], 'Main, Waiting for you, 1 agent waits for you', 'alpha, Waiting for you', '1 agent waits for you'],
+  ['older worker asks', 'idle', [agent('a', 'waiting', { environment_id:'m2', remote_id:'p', news_note:'FLESH on desk is too old to show progress' })], [], 'Main, Waiting for you, 1 agent waits for you', 'alpha, Waiting for you', '1 agent waits for you'],
   ['nothing below', 'idle', [agent('a', 'idle')], [], 'Main, Idle', 'alpha, Idle', ''],
   ['four agents', 'idle', ['a', 'b', 'c', 'd'].map(x => agent(x, 'running')), [], 'Main, 4 agents working', 'alpha, Agents working', '4 agents working'],
   ['one agent', 'idle', [agent('a', 'running'), agent('b', 'idle')], [], 'Main, 1 agent working', 'alpha, Agents working', '1 agent working'],
