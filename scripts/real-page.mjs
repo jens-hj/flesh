@@ -84,7 +84,12 @@ export async function openRealPage({ browser, wasm: from, setUp, data, routes = 
     let seq = 0
     const waiting = new Map()
     ws.onmessage = ({ data }) => { const m = JSON.parse(data), w = waiting.get(m.id); waiting.delete(m.id); if (w) m.error ? w[1](Error(m.message ?? m.error.message)) : w[0](m.result) }
-    const call = (method, params) => new Promise((ok, no) => { waiting.set(++seq, [ok, no]); ws.send(JSON.stringify({ id: seq, method, params })) })
+    const call = (method, params) => new Promise((ok, no) => {
+      const id = ++seq
+      const timer = setTimeout(() => { waiting.delete(id); no(Error(`${browser} timed out on ${method}`)) }, 30000)
+      waiting.set(id, [v => { clearTimeout(timer); ok(v) }, e => { clearTimeout(timer); no(e) }])
+      ws.send(JSON.stringify({ id, method, params }))
+    })
     const wrap = code => `(async()=>JSON.stringify((await (${code})) ?? null))()`
     if (!gecko) {
       const resize = (width, height) => call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 0, mobile: false })
@@ -97,7 +102,9 @@ export async function openRealPage({ browser, wasm: from, setUp, data, routes = 
     }
     await call('session.new', { capabilities: {} })
     const { context } = (await call('browsingContext.getTree', {})).contexts[0]
-    const resize = (width, height) => call('browsingContext.setViewport', { context, viewport: { width, height } })
+    // Firefox waits for an exact viewport size. At fractional monitor scales some sizes never arrive.
+    const fit = n => Number.isInteger(n * monitor) ? n : Math.round(n / 4) * 4
+    const resize = (width, height) => call('browsingContext.setViewport', { context, viewport: { width: fit(width), height: fit(height) } })
     await resize(W, H)
     await call('browsingContext.navigate', { context, url, wait: 'complete' })
     return {
