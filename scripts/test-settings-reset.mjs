@@ -107,7 +107,12 @@ if (binary) {
       const after = await settings(a)
       assert.equal(after.blood_fade_reach_pct, 51)
       for (const k of ['permission_mode','interaction_mode','runtime_mode','agent_memory_gb','ui_scale_pct']) assert.equal(after[k], local[k])
-      console.log('ok  settings between current and v0.3.2 in both directions')
+      const sync = await a.api('/api/mesh/settings/push', { target_machine_id: to_id, from_cluster: true, settings_json: '', reset_to_cluster: true })
+      assert.equal(sync.ok, true)
+      const reset = await settings(b)
+      for (const k of ['permission_mode','interaction_mode','runtime_mode','agent_memory_gb']) assert.equal(reset[k], after[k])
+      assert.equal(reset.ui_scale_pct, before.ui_scale_pct)
+      console.log('ok  settings between current and v0.3.2 in both directions and deliberate cluster reset')
       await b.stop()
     }
     await a.stop()

@@ -311,13 +311,12 @@ fn sync_link_to_peers(
     }
 }
 
-/// Sends the current settings to every peer. They are read again for each peer: an offline peer can hold
-/// this loop for seconds, and a newer edit saved meanwhile must not be overwritten with an older copy.
+/// Forward just the saved keys. Explicit cluster copies read the source again for each peer.
 fn fanout_cluster_settings(
     state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
     mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,
     reset_to_cluster: bool,
-    raw: str,
+    raw: str, from_cluster: bool = false,
 ) -> (u64, Vec<str>) needs { std.sys.Fs, flesh.mesh.Crypto, http.Client } {
     let (local_id, peers, rev) = std.sync.Shared.with_mutex(mesh, { mut m =>
         m.settings_rev += 1u64
@@ -327,7 +326,7 @@ fn fanout_cluster_settings(
     let failed: Vec<str> = []
     for i in 0..peers.len() {
         let sp = peers[i].clone()
-        let .Some(settings_json) = settings_for_peer(state, mesh, sp, raw) else {
+        let .Some(settings_json) = settings_for_peer(state, mesh, sp, raw, from_cluster) else {
             failed.push(sp.peer.hostname.clone())
             continue
         }
@@ -440,11 +439,19 @@ fn push_peer_settings(
     let (local_id, sp_opt, rev_now) = std.sync.Shared.with_mutex(mesh, { m =>
         (m.local.machine_id.clone(), flesh.mesh.mesh_find_stored_peer(m, target.clone()), m.settings_rev)
     })
-    if target.is_empty() || target == "all" {
+    if req.from_cluster {
+        if !req.settings_json.is_empty() || std.sync.Shared.with_mutex(state,{ o => o.settings_blocked }) {
+            return flesh.mesh.SettingsPushResp { ok: false, error: "Cannot copy cluster settings" }
+        }
+    } else if target.is_empty() || target=="all" || target==local_id {
         let saved = std.sync.Shared.with_mutex(state, { mut o => change_settings(mut o,req.settings_json,"",true,false,"",actor) })
         if saved is .Err(reason) { return flesh.mesh.SettingsPushResp { ok: false, error: reason } }
+    } else {
+        if settings_patch(req.settings_json,"") is .Err(reason) { return flesh.mesh.SettingsPushResp { ok: false, error: reason } }
+    }
+    if target.is_empty() || target == "all" {
         std.sync.Shared.with_mutex(mesh, { mut m => m.local_settings_override = false })
-        let (ok_cnt, failed) = fanout_cluster_settings(state, mesh, req.reset_to_cluster, req.settings_json)
+        let (ok_cnt, failed) = fanout_cluster_settings(state, mesh, req.reset_to_cluster, req.settings_json, req.from_cluster)
         return flesh.mesh.SettingsPushResp {
             ok: true
             target_machine_id: "all"
@@ -453,8 +460,6 @@ fn push_peer_settings(
         }
     }
     if target == local_id {
-        let saved = std.sync.Shared.with_mutex(state, { mut o => change_settings(mut o,req.settings_json,"",true,false,"",actor) })
-        if saved is .Err(reason) { return flesh.mesh.SettingsPushResp { ok: false, error: reason } }
         std.sync.Shared.with_mutex(mesh, { mut m => m.local_settings_override = !req.reset_to_cluster })
         let pv = fetch_peer_settings(state, mesh, local_id.clone())
         return flesh.mesh.SettingsPushResp {
@@ -467,8 +472,8 @@ fn push_peer_settings(
     let .Some(sp) = move sp_opt else {
         return flesh.mesh.SettingsPushResp { ok: false, error: "Unknown machine_id: $target" }
     }
-    let .Some(outgoing) = settings_for_peer(state, mesh, sp, req.settings_json) else {
-        return flesh.mesh.SettingsPushResp { ok: false, error: "Could not read the machine's display defaults" }
+    let .Some(outgoing) = settings_for_peer(state, mesh, sp, req.settings_json,req.from_cluster) else {
+        return flesh.mesh.SettingsPushResp { ok: false, error: "Could not read or apply settings on this machine" }
     }
     let sync_req = flesh.mesh.SettingsSyncReq {
         scope: if req.reset_to_cluster { "cluster" } else { "machine" }
