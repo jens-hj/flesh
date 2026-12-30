@@ -620,6 +620,8 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         if (b.disabled !== disabled) b.disabled = disabled
         const readOnly = !!(c.flags & A11Y_FLAG.readOnly)
         if (input) {
+          // The same field label is used on both phone and desktop.
+          if (c.name === 'Enter the secret' && b.type !== 'password') b.type = 'password'
           if (b.readOnly !== readOnly) b.readOnly = readOnly
           const managedByMd = isPromptControl(c)
           if (managedByMd) {
@@ -680,6 +682,12 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
       }
       for (const [id, b] of nodes) {
         if (live.has(id)) continue
+        if (b.type === 'password') {
+          b.cancelComposition?.(false)
+          b.value = ''
+          dropNode(id, b)
+          continue
+        }
         if (isInputElement(b) && frame.focus === id && frame.focusValue === null) {
           if (!b.readOnly) b.readOnly = true
           b.cancelComposition?.(false)
