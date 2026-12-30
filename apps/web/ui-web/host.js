@@ -8,7 +8,7 @@ import { createBloodFluid } from './blood_fluid.js'
 import { createRadialOverlay } from './radial_overlay.js'
 import { createTooltip } from './tooltip.js'
 import { createModifierTracker } from './modifiers.js'
-import { createEmbedHost, isEmbedTarget, surfaceStyle } from './embeds.js'
+import { createEmbedHost, isEmbedTarget, surfaceStyle, applySurfaceStyle } from './embeds.js'
 import { createFleetView } from './fleet.js'
 import { createFeedbackView } from './feedback.js'
 import { createAttachmentImages } from './attachments.js'
@@ -1059,6 +1059,27 @@ export async function start(opts = {}) {
   }
 
   let overlayHitRects = []
+  // Events inside a frame cannot bubble to the surface. Keep its exposed
+  // area interactive, but hit the surface first over the painted overlays.
+  const shield = document.createElement('div')
+  shield.style.cssText = 'position:absolute;inset:0;pointer-events:none'
+  const chat = document.createElement('div')
+  chat.style.cssText = 'position:absolute;cursor:pointer'
+  accessOverlay.before(shield, chat)
+  cleanups.push(() => { shield.remove(); chat.remove() })
+  const chatStyle = {}
+  let lastPath = ''
+  function syncShield(frame) {
+    const bar = frame.controls.find(c => c.overlay && c.value === 'Open raw chat')
+    chat.hidden = !bar
+    if (bar) applySurfaceStyle(chat, chatStyle, surfaceStyle(bar, uiScale, devicePixelRatio))
+    const path = surface.querySelector('.flesh-embed') ? overlayHitRects.map(([l, t, r, b]) =>
+      `M${l * uiScale} ${t * uiScale}H${r * uiScale}V${b * uiScale}H${l * uiScale}Z`).join('') : ''
+    if (path === lastPath) return
+    lastPath = path
+    shield.style.pointerEvents = path ? 'auto' : 'none'
+    shield.style.clipPath = path ? `path("${path}")` : 'none'
+  }
 
   function collectOverlayHitRects(frame) {
     const rects = []
@@ -1115,13 +1136,13 @@ export async function start(opts = {}) {
         rects.push([x, y, x + w, y + h])
       }
     }
-    // 2. Interactive overlay controls (excluding full-height non-blocking `footer` wrapper groups)
+    // 2. Interactive overlay controls (leave gaps between painted panels in transparent groups open)
     if (Array.isArray(frame.controls)) {
       for (const c of frame.controls) {
         if (!(c.overlay || (c.flags & CTRL_OVERLAY))) continue
         const [x, y, w, h] = c.rect
         if (!(w > 0 && h > 0)) continue
-        if (c.role === ROLE.group && w >= vw * 0.55 && h >= vh * 0.65) continue
+        if (c.role === ROLE.group) continue
         rects.push([x, y, x + w, y + h])
       }
     }
@@ -1359,6 +1380,7 @@ export async function start(opts = {}) {
       paint(frame)
       sync(frame, type === ev.down)
       syncEmbedsAndFleet(frame)
+      syncShield(frame)
       mdPrompt?.sync(frame, uiScale)
       syncCursor()
       syncBloodConfig()
