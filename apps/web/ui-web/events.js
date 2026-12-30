@@ -21,6 +21,17 @@ const REQUEST_TIMEOUT_MS = 20_000
 const REFRESH_ATTEMPTS = 6
 const BUFFER_MAX = 4096
 
+// Before 0.3.3 only the bootstrap envelope identified the queue. A proxy
+// can drop the query, so require confirmation before attributing extra rows.
+export function bootstrapSnapshot(boot, thread) {
+  const snap = boot?.snapshot
+  if (!snap || !thread) return snap
+  if (boot.thread_id && boot.thread_id !== thread) return null
+  if (snap.queue_thread_id) return snap.queue_thread_id === thread ? snap : null
+  if (!boot.thread_id && !thread.startsWith('main/')) return null
+  return { ...snap, queue_thread_id: thread }
+}
+
 // The page can change destination while an action waits in the outbox or
 // while its reply is being read. The epoch covers machine, project, chat and agent.
 export function queueRequest(rpc, epoch, release, notify) {
@@ -246,7 +257,7 @@ const isEph = ev => ev.eph === true || ev.eph === 1
  *
  * @param getQuery   () => ({ thread, ... }) added to every request
  * @param onEvent    (event) for each event in order, exactly once per durable `seq`
- * @param onSnapshot (bootstrapJson, { reason }) after every bootstrap, including the first
+ * @param onSnapshot (bootstrapJson, { reason, thread }) after every bootstrap, including the first
  * @param onResync   ({ scope, reason, thread_id }) when local state can no longer be patched.
  *                   scope "all": a new snapshot follows. scope "thread": refetch only that thread.
  * @param onStatus   ({ state, fallbackToPolling?, ... }); states: connecting, open, live, reconnecting,
@@ -299,7 +310,8 @@ export function createEventStream({ apiFetch, onEvent, onSnapshot, onResync, onS
     mode = 'hello'
     buffer = []
     if (!needBootstrap) return true
-    const res = await apiFetch(`/api/bootstrap${query()}`, { signal })
+    const scope = query()
+    const res = await apiFetch(`/api/bootstrap${scope}`, { signal })
     if (signal.aborted) return false
     if (!res.ok) {
       if (res.status === 404) {
@@ -315,7 +327,7 @@ export function createEventStream({ apiFetch, onEvent, onSnapshot, onResync, onS
     epoch = String(snapshot.epoch ?? '')
     cursor = Number(snapshot.head_seq ?? 0)
     needBootstrap = false
-    onSnapshot?.(snapshot, { reason: bootReason })
+    onSnapshot?.(snapshot, { reason: bootReason, thread: new URLSearchParams(scope).get('thread') })
     return true
   }
 

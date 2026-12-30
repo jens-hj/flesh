@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { MESH, openPage, control } from './page.mjs'
-import { queueRequest } from '../apps/web/ui-web/events.js'
+import { bootstrapSnapshot, queueRequest } from '../apps/web/ui-web/events.js'
 
 const wasm = readFileSync(process.argv[2] ?? 'apps/web/surface.wasm')
 const fixture = JSON.parse(readFileSync(new URL('fixtures/corners.json', import.meta.url)))
@@ -21,6 +21,11 @@ function snapshot(thread, ids, project = 'alpha') {
     queue: ids.map(id => ({ ...fixture.queue[0], id, mode: 'queue', prompt: 'Waiting ' + id })),
   }
 }
+const legacy = snapshot('', [4, 5])
+assert.equal(bootstrapSnapshot({ snapshot: legacy }, 'extra'), null)
+assert.equal(bootstrapSnapshot({ thread_id: 'main/alpha', snapshot: legacy }, 'extra'), null)
+assert.equal(bootstrapSnapshot({ thread_id: 'extra', snapshot: fixture }, 'extra').queue_thread_id, 'extra')
+assert.equal(bootstrapSnapshot({ thread_id: 'extra', snapshot: snapshot('main/alpha', []) }, 'extra'), null)
 
 const actions = [['Cancel (2)', 'cancel'], ['Merge (2)', 'merge'], ['Steer now with 2 selected', 'force-send']]
 const answers = ['false 200', 'merged', '409', 'unreadable', 'timeout', 'lost']

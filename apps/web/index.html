@@ -740,7 +740,7 @@
   <pre id="error" hidden></pre>
 
   <script type="module">
-    import { createEventStream, createRefresher, createTurnWatch, queueRequest } from './ui-web/events.js';
+    import { createEventStream, createRefresher, createTurnWatch, queueRequest, bootstrapSnapshot } from './ui-web/events.js';
     import { createAttention, createAlertTracker } from './ui-web/attention.js';
     import { daemonClock } from './ui-web/step_time.js';
     import { createPageRefresh } from './ui-web/fresh.js';
@@ -1461,7 +1461,7 @@
         const tid = readActiveThreadIdFromWasm();
         const res = await apiFetch(`/api/bootstrap${tid ? `?thread=${encodeURIComponent(tid)}` : ''}`);
         if (res.status >= 500) throw new Error(`HTTP ${res.status}`);
-        return res.ok ? (await res.json()).snapshot : null;
+        return res.ok ? bootstrapSnapshot(await res.json(), tid) : null;
       },
       apply: (snap, { full }) => {
         if (remotePeerActive) return;
@@ -1560,11 +1560,13 @@
             const tid = readActiveThreadIdFromWasm();
             return tid ? { thread: tid } : {};
           },
-          onSnapshot: boot => {
+          onSnapshot: (boot, { thread }) => {
+            if (thread && thread !== readActiveThreadIdFromWasm()) return;
             bootstrapped = true;
-            if (boot && boot.snapshot) {
+            const snap = bootstrapSnapshot(boot, thread);
+            if (snap) {
               lastWorkspaceSnapText = '';
-              applyWorkspaceSnapshotText(JSON.stringify(boot.snapshot));
+              applyWorkspaceSnapshotText(JSON.stringify(snap));
               tellClock();
               if (resumeAt) {
                 pushJsonToWasm('flesh_resume', resumeAt);
@@ -1752,8 +1754,11 @@
       const seq = rpcSeq;
       let overtaken = false;
       const guard = setTimeout(() => ctl.abort(), 12000);
-      const getText = async url => {
-        const res = await apiFetch(url, { signal: ctl.signal });
+      const epoch = queueEpoch();
+      const tid = readActiveThreadIdFromWasm();
+      const extra = remotePeerActive && tid && !tid.startsWith('main/');
+      const getText = async (url, headers) => {
+        const res = await apiFetch(url, { signal: ctl.signal, headers });
         if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
         return res.text();
       };
@@ -1762,19 +1767,24 @@
         const wantMesh = now - lastMeshPollMs >= 3000;
         if (wantMesh) { lastMeshPollMs = now; drafts.refresh(); }
         const [wsText, meshText] = await Promise.all([
-          getText('/api/workspace'),
+          // Peer polling uses the snapshot only. Its event cursor stays on the peer.
+          extra ? getText(`/api/bootstrap?thread=${encodeURIComponent(tid)}`, { 'X-Flesh-Proxy': '1' }) : getText('/api/workspace'),
           wantMesh ? getText('/api/mesh/status').catch(() => '') : '',
         ]);
         if (pollCtl !== ctl) return; // superseded by a resume or a newer reply
         pollFails = 0;
         // An RPC started or ended meanwhile, so this may be the state from before it: fetch again
-        overtaken = seq !== rpcSeq;
+        overtaken = seq !== rpcSeq || epoch !== queueEpoch();
         if (overtaken) {
           if (wantMesh) lastMeshPollMs = 0;
           return;
         }
-        applyWorkspaceSnapshotText(wsText);
         applyMeshSnapshotText(meshText);
+        if (epoch !== queueEpoch()) { overtaken = true; return; }
+        if (extra) {
+          const snap = bootstrapSnapshot(JSON.parse(wsText), tid);
+          if (snap) applyWorkspaceSnapshotText(JSON.stringify(snap));
+        } else applyWorkspaceSnapshotText(wsText);
       } catch (err) {
         if (pollCtl === ctl && pollFails++ === 0) console.warn('flesh-daemon unreachable; retrying', err);
       } finally {
