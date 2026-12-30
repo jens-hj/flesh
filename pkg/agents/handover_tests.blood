@@ -247,3 +247,65 @@ test "the open chat follows one step at a time, and nobody else hears of it" {
         }
     }
 }
+
+test "reply_lines preserves fenced code blocks while hiding A2UI updates" {
+    let bare = "Check the garden:\n\n```\necho garden\n```\n\nThe roses are ready."
+    assert reply_lines(bare) == [
+        "Check the garden:",
+        "```\necho garden\n```",
+        "The roses are ready.",
+    ]
+
+    let bash = "Run this:\n\n```bash\necho garden\n```\n\nDone."
+    assert reply_lines(bash) == [
+        "Run this:",
+        "```bash\necho garden\n```",
+        "Done.",
+    ]
+
+    let json_code = "Config:\n```json\n{\n  \"ok\": true\n\n}\n```\nDone."
+    assert reply_lines(json_code) == [
+        "Config:",
+        "```json\n{\n  \"ok\": true\n\n}\n```",
+        "Done.",
+    ]
+
+    // Unclosed fence (e.g. steered mid-block) closes itself so later replies stay prose
+    assert unfinished_lines([], "Wait:\n```bash\necho hi") == ["Wait:", "```bash\necho hi\n```"]
+
+    // Inline triple-backtick code is not mistaken for a fenced block
+    assert reply_lines("```inline```\nAfter.") == ["```inline```", "After."]
+
+    // ```a2ui, ```jsonl, <a2ui>, and bare A2UI lines still edit the workspace and stay hidden from chat logs
+    let create = "{\"createSurface\":{\"surfaceId\":\"demo-s\",\"title\":\"Demo\"}}"
+    for marker in ["```a2ui", "```jsonl", "<a2ui>"] {
+        let partial = "$marker\n$create\nSome text."
+        assert reply_lines(partial) == ["Some text."]
+        assert unfinished_lines([], partial) == ["Some text."]
+    }
+    let mixed = "Before.\n\n```a2ui\n$create\n```\n\n```jsonl\n$create\n```\n\n<a2ui>\n$create\n</a2ui>\n\n```\necho garden\n```\n\n$create\n\nAfter."
+    let extracted = flesh.a2ui.extract_a2ui_lines(mixed)
+    assert extracted == [create.clone(), create.clone(), create.clone(), create.clone()]
+    assert reply_lines(mixed) == [
+        "Before.",
+        "```\necho garden\n```",
+        "After.",
+    ]
+
+    // Persisted agent-console /agent/logs keeps the fenced block intact across reload
+    let store = flesh.a2ui.store_new()
+    flesh.project.store_add_console(mut store, [], "Ready")
+    let logs: Vec<str> = []
+    let res = AgentRunResult { ok: true, exit_code: 0, stdout: mixed, stderr: "", extracted_a2ui: extracted, summary: "Claude finished" }
+    let applied = apply_agent_result(mut store, "Claude Code", res, mut logs)
+    assert applied == 4u64 && flesh.a2ui.store_get_surface(store, "demo-s").is_some()
+    let reloaded = flesh.a2ui.store_new()
+    let _ = flesh.a2ui.store_apply_jsonl(mut reloaded, flesh.a2ui.store_export_jsonl(store))
+    let .Some(console) = flesh.a2ui.store_get_surface(reloaded, "agent-console") else { assert false }
+    let shown = chat_lines(flesh.a2ui.surface_resolve_str_list(console, "/agent/logs", []), false, [])
+    assert shown == [
+        "Before.",
+        "```\necho garden\n```",
+        "After.",
+    ]
+}
