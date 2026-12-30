@@ -776,6 +776,9 @@ fn perform_remote_ping(
     std.sync.Shared.with_mutex(mesh, { m => flesh.mesh.mesh_snapshot(m) })
 }
 
+/// False while an update waits for its restart and while the daemon stops: what is queued then waits for the next start.
+fn takes_work(o: flesh.agents.Orchestrator) -> bool { o.installer.is_empty() && !o.stopping }
+
 pub fn run_one_main_job(
     state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>,
     cancel_gen: std.sync.Shared<std.sync.Atomic<u64>>,
@@ -784,7 +787,7 @@ pub fn run_one_main_job(
     let (picked,my_gen,drained) = std.sync.Shared.with_mutex(state, { mut o =>
         let gen_now = std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) })
         let before = o.message_queue.len()
-        let next: Option<flesh.agents.PreparedJob> = if o.installer.is_empty() { flesh.agents.orchestrator_begin_next_job(mut o) } else { Option.None }
+        let next: Option<flesh.agents.PreparedJob> = if takes_work(o) { flesh.agents.orchestrator_begin_next_job(mut o) } else { Option.None }
         (move next,gen_now,before!=o.message_queue.len())
     })
     // With no run to persist, save the messages that went straight to the log.
@@ -805,8 +808,10 @@ pub fn run_one_main_job(
             if !cached { revoke_run(mut o, prep.req.run_token) }
             flesh.agents.orchestrator_finish_job(mut o, prep.job, res, flesh.mesh.Crypto.now_unix_sec())
         })
-        capture_run(prep.req.thread_id,prep.req.run_id,"end",env)
+        // The end checkpoint can block in Git. Commit the interrupted
+        // answer and workspace while the store is still available.
         persist_finish(prep.req,res)
+        capture_run(prep.req.thread_id,prep.req.run_id,"end",env)
         if !res.interrupted { refresh_usage(state) }
         return true
     }
@@ -819,7 +824,7 @@ pub fn run_one_subagent_job(
     let (sub_picked,changed) = std.sync.Shared.with_mutex(state, { mut o =>
         let before = o.store.revision
         let url = o.daemon_url.clone()
-        let next: Option<(str,flesh.agents.AgentRequest,u64)> = if o.installer.is_empty() { flesh.agents.orchestrator_begin_next_subagent_job(mut o,url) } else { Option.None }
+        let next: Option<(str,flesh.agents.AgentRequest,u64)> = if takes_work(o) { flesh.agents.orchestrator_begin_next_subagent_job(mut o,url) } else { Option.None }
         (move next,before!=o.store.revision)
     })
     if changed && sub_picked.is_none() { let _ = Store.call(DbCommand { op: "sync",event: "thread_update" }) }
@@ -943,10 +948,71 @@ pub fn main() -> u8 {
     }
 }
 
-layer Shutdown(signals: std.sys.SignalWatcher): http.Ticker needs { std.sys.Signals } {
+layer Shutdown(asked: std.sync.Shared<std.sync.Atomic<u64>>): http.Ticker {
     fn on_tick(_now: u64) -> http.TickAction {
-        if (std.sys.Signals.try_recv(signals) ?? .None).is_some() { .Stop } else { .Continue }
+        if std.sync.Shared.with(asked,{ a => a.load(std.sync.Ordering.Acquire) })!=0 { .Stop } else { .Continue }
     }
+}
+
+// A managed service can spend longer saving. Older CLIs give a direct
+// listener only five seconds and a launchd job ten.
+const STOP_LIMIT_NS: u64 = 13_000_000_000
+const SAVE_LIMIT_NS: u64 = 7_000_000_000
+
+/// Waits for the signal to stop, and ends the daemon if that takes too long: an update must never wait for a request, a
+/// program or a lock that does not come back. Everything a turn has saved until then is in the database.
+fn watch_stop(watching: std.sync.Channel<std.sys.SignalWatcher>,asked: std.sync.Shared<std.sync.Atomic<u64>>,ended: std.sync.Channel<u64>,
+    cursor: std.sync.Shared<std.sync.Mutex<CursorState>>,env: Vec<(str,str)>) needs { std.sys.Signals,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.os.Libc,std.tasks.Tasks } {
+    let signals = watching.recv() ?? return
+    defer { let _ = try signals.close() }
+    loop {
+        if ended.is_closed() { return }
+        let signal = std.sys.Signals.wait(signals,.Some(250_000_000)) catch { std.sys.IoError { .. } => {
+            if ended.recv_timeout(250_000_000) is .Err(.Closed) { return }
+            .None
+        }}
+        if signal.is_some() { break }
+    }
+    std.sync.Shared.with(asked,{ a => a.store(1,std.sync.Ordering.Release) })
+    let pid_text = "${std.sys.Process.pid()}"
+    let managed = env.any { entry => entry.0=="SYSTEMD_EXEC_PID" && entry.1==pid_text }
+    let save = if managed { SAVE_LIMIT_NS } else { 3_000_000_000u64 }
+    let limit = if managed { STOP_LIMIT_NS } else { 4_500_000_000u64 }
+    if ended.recv_timeout(save) is .Err(.Closed) { return }
+    // Never let an unresponsive service manager or a busy cursor extend
+    // the deadline. The timer does no I/O and waits on no shared mutex.
+    let cleaned = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.release(move cleaned)
+    scope {
+        let timer = fork {
+            if cleaned.recv_timeout(limit - save) is .Err(.Timeout) { std.os.exit(0) }
+        }
+        std.sys.Stdio.eprintln("flesh-daemon is still stopping, ending remaining agents")
+        let found = std.sync.Shared.with_mutex(cursor,{ h => h.pids.clone() })
+        let killed: Vec<u32> = []
+        for run in found.keys_view() {
+            if found.lookup(run) is .Some(pid) {
+                if flesh.agents.kill_agent_group(pid) { killed.push(pid) }
+                else { std.sys.Stdio.eprintln("Could not end agent group $pid") }
+            }
+        }
+        // Signal delivery is asynchronous. Let the runner reap its own
+        // child, sharing one short grace period across all killed groups.
+        let until = std.sys.Clock.now() + 200_000_000
+        while std.sys.Clock.now()<until {
+            let alive = false
+            for pid in killed {
+                let (born,_) = build_process(pid.to_u64())
+                if !born.is_empty() { alive = true; break }
+            }
+            if !alive { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        flesh.agents.stop_agent_slice(env)
+        std.sync.Channel.close(cleaned)
+        timer.join_ok()
+    }
+    std.os.exit(0)
 }
 
 fn serve() -> u8 needs { pty.PtySys, std.os.Libc, std.tasks.Tasks, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { std.sys.IoError } {
@@ -1010,8 +1076,19 @@ fn serve() -> u8 needs { pty.PtySys, std.os.Libc, std.tasks.Tasks, std.sys.Signa
 
         let listener = http.listen(if export_dir.is_empty() { port } else { 0 })?
         defer { let _ = try std.sys.Net.close(move listener) }
-        let signals = std.sys.Signals.open([.Term,.Int])?
-        defer { let _ = try signals.close() }
+        // Opened before the first thread, which hands it on to `watch_stop`
+        let watching = std.sync.Channel.new<std.sys.SignalWatcher>(1)
+        defer { std.sync.Channel.close_drain(move watching) { move left => let _ = try left.close() } }
+        if !export_dir.is_empty() {
+            std.sync.Channel.close(watching)
+        } else if move watching.send(std.sys.Signals.open([.Term,.Int])?) is .Err(refused) {
+            match move refused { .Closed { item } | .Full { item } => { let _ = try item.close() } }
+        }
+        let asked = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move asked)
+        let ended = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move ended)
+        let env = if export_dir.is_empty() { flesh.agents.with_agent_slice(build_environment(base_env,home_dir),port) } else { base_env.clone() }
         let inbox = std.sync.Channel.new<Envelope>(128)
         defer { std.sync.Channel.close_drain(move inbox) { move item => drop_envelope(move item) } }
         let ready = std.sync.Channel.new<str>(1)
@@ -1024,6 +1101,7 @@ fn serve() -> u8 needs { pty.PtySys, std.os.Libc, std.tasks.Tasks, std.sys.Signa
         defer std.sync.Channel.release(move bell)
         provide { Nudged(bell) } { scope {
             let nudging = fork { nudge_loop(cursor,bell) }
+            let limit = fork { watch_stop(watching,asked,ended,cursor,env) }
             let owner = fork {
                 try {
                     serve_store(home_dir,export_dir,shared,inbox,ready,cursor)?
@@ -1045,8 +1123,7 @@ fn serve() -> u8 needs { pty.PtySys, std.os.Libc, std.tasks.Tasks, std.sys.Signa
             } else {
                 let sessions = std.sync.Shared.new_mutex(flesh.agents.WarmSessionPool {})
                 defer { std.sync.Shared.release_mutex_with(move sessions,{ move pool => flesh.agents.close_session_pool(move pool) }) }
-                let env = flesh.agents.with_agent_slice(build_environment(base_env,home_dir),port)
-                provide { StoreClient(inbox), RunEvents(cursor), flesh.agents.SessionCache.Live(sessions,shared), flesh.agents.AgentRunner.Live(env), Shutdown(signals) } {
+                provide { StoreClient(inbox), RunEvents(cursor), flesh.agents.SessionCache.Live(sessions,shared), flesh.agents.AgentRunner.Live(env), Shutdown(asked) } {
                     serve_live(port,listener,home_dir,mesh_dir,project_paths,endpoint_override,pair_uri,env,shared,cursor,web_root)
                 }
             }
@@ -1054,6 +1131,8 @@ fn serve() -> u8 needs { pty.PtySys, std.os.Libc, std.tasks.Tasks, std.sys.Signa
             let stored = owner.join_ok()
             std.sync.Channel.close(bell)
             nudging.join_ok()
+            std.sync.Channel.close(ended)
+            limit.join_ok()
             if stored { status } else { 1u8 }
         } }
     }
@@ -1151,21 +1230,10 @@ fn serve_live(port: u16,listener: std.os.Fd,home_dir: str,mesh_dir: str,project_
             let readers = fork { terminals.run(shell) }
             defer { terminals.shutdown()
                 readers.join_ok() }
-            let updates = fork { updates_loop(shared_mesh,shared,home_dir,web_root,base_env,stop) }
-            let health = fork { peer_health_loop(shared_mesh,stop) }
-            let progress = fork { progress_loop(shared,shared_mesh,cursor,stop) }
-            let sending = fork { outbox_loop(shared_mesh,stop,base_env) }
-            let inhibit = fork { sleep_loop(stop,base_env) }
-            let memory = fork { memory_loop(home_dir,port,cursor,shared,stop,base_env) }
-            let sampling = fork { fleet_loop(shared,fleet,cursor,shared_mesh,home_dir,stop) }
-            let watches = fork { watch_loop(stop,wakeup_sink) }
-            let feedback = fork { feedback_loop(shared,stop,wakeup_sink,base_env) }
-            let serving = fork { pool.run() }
             let thread_a = fork { thread_worker(shared,shared_mesh,threads,base_env) }
             let thread_b = fork { thread_worker(shared,shared_mesh,threads,base_env) }
             let thread_c = fork { thread_worker(shared,shared_mesh,threads,base_env) }
             let thread_d = fork { thread_worker(shared,shared_mesh,threads,base_env) }
-            let relay = fork { relay_loop(shared_mesh,stop) }
             // Wakeup router + 1s scheduler tick (routes tag 1 -> main+sub, 2 -> sub)
             let router = fork {
                 let last_tick = std.sys.Clock.now()
@@ -1206,6 +1274,7 @@ fn serve_live(port: u16,listener: std.os.Fd,home_dir: str,mesh_dir: str,project_
                         if quiet { progress_notice(cursor) }
                         let fired = std.sync.Shared.with_mutex(shared, { mut o =>
                             let _ = flesh.agents.orchestrator_cleanup_expired_secrets(mut o, now_u)
+                            if !takes_work(o) { return 0u64 }
                             let scheduled = flesh.agents.orchestrator_tick_schedules(mut o, now_u)
                             scheduled + flesh.agents.tick_goal_waits(mut o, now_u)
                         })
@@ -1235,39 +1304,58 @@ fn serve_live(port: u16,listener: std.os.Fd,home_dir: str,mesh_dir: str,project_
             let sub_w3 = fork { run_subagent_worker(shared, sub_wakeup_ch, wakeup_sink) }
             let sub_w4 = fork { run_subagent_worker(shared, sub_wakeup_ch, wakeup_sink) }
 
-            let code = {
-                try {
-                    // An 8 MiB attachment expands to nearly 11 MiB as base64 JSON.
-                    let options = http.ServeOptions { tick_ms: .Some(250), config: http.Config { max_body: 12582912u64 } }
-                    http.serve_exchange_on(listener,options)?
-                    0u8
-                } catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("flesh-daemon I/O error (port $port)")
-                        1u8
-                    }
-                    _ => {
-                        std.sys.Stdio.eprintln("flesh-daemon route conflict")
-                        1u8
+            // `Task.cancel` cancels the whole scope around it, so the agents above stay outside: a turn that ends in a
+            // cancelled scope can neither hand over its reply nor save it.
+            let code = scope {
+                let updates = fork { updates_loop(shared_mesh,shared,home_dir,web_root,base_env,stop) }
+                let health = fork { peer_health_loop(shared_mesh,stop) }
+                let progress = fork { progress_loop(shared,shared_mesh,cursor,stop) }
+                let sending = fork { outbox_loop(shared_mesh,stop,base_env) }
+                let inhibit = fork { sleep_loop(stop,base_env) }
+                let memory = fork { memory_loop(home_dir,port,cursor,shared,stop,base_env) }
+                let sampling = fork { fleet_loop(shared,fleet,cursor,shared_mesh,home_dir,stop) }
+                let watches = fork { watch_loop(stop,wakeup_sink) }
+                let feedback = fork { feedback_loop(shared,stop,wakeup_sink,base_env) }
+                let serving = fork { pool.run() }
+                let relay = fork { relay_loop(shared_mesh,stop) }
+                let served = {
+                    try {
+                        // An 8 MiB attachment expands to nearly 11 MiB as base64 JSON.
+                        let options = http.ServeOptions { tick_ms: .Some(250), config: http.Config { max_body: 12582912u64 } }
+                        http.serve_exchange_on(listener,options)?
+                        0u8
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Stdio.eprintln("flesh-daemon I/O error (port $port)")
+                            1u8
+                        }
+                        _ => {
+                            std.sys.Stdio.eprintln("flesh-daemon route conflict")
+                            1u8
+                        }
                     }
                 }
-            }
 
-            std.sync.Channel.close(threads)
-            std.sync.Shared.with_mutex(cursor,{ mut h => h.stopping = true })
-            std.sync.Channel.close(stop)
-            std.tasks.Task.cancel(move relay)
-            inhibit.join_ok()
-            memory.join_ok()
-            progress.join_ok()
-            sending.join_ok()
-            updates.join_ok()
-            health.join_ok()
-            sampling.join_ok()
-            watches.join_ok()
-            feedback.join_ok()
-            pool.close()
-            serving.join_ok()
+                std.sync.Channel.close(threads)
+                std.sync.Shared.with_mutex(shared,{ mut o => o.stopping = true
+                    o.stop_requested = true })
+                std.sync.Shared.with_mutex(cursor,{ mut h => h.stopping = true })
+                std.sync.Channel.close(stop)
+                // Ends every wait for the network in this scope
+                std.tasks.Task.cancel(move relay)
+                inhibit.join_ok()
+                memory.join_ok()
+                progress.join_ok()
+                sending.join_ok()
+                updates.join_ok()
+                health.join_ok()
+                sampling.join_ok()
+                watches.join_ok()
+                feedback.join_ok()
+                pool.close()
+                serving.join_ok()
+                served
+            }
             bump_cancel_gen(cancel_gen)
             std.sync.Shared.with_mutex(shared,{ mut o => for n in mut o.subagents { n.cancel_gen += 1 } })
             std.sync.Sink.close(wakeup_sink)

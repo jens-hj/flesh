@@ -280,6 +280,9 @@ fn check_peer_streams(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,cu
 }
 
 layer RunEvents(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>): flesh.agents.RunObserver needs { http.SseHub, flesh.mesh.Crypto, Store } {
+    fn released(req: flesh.agents.AgentRequest) {
+        std.sync.Shared.with_mutex(cursor,{ mut h => let _ = h.pids.remove(req.run_id) })
+    }
     fn steering(req: flesh.agents.AgentRequest) -> bool {
         std.sync.Shared.with_mutex(cursor,{ h => !h.stopping && h.steering.contains(req.run_id) })
     }
@@ -297,7 +300,6 @@ layer RunEvents(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>): flesh.age
                 delta.data = "{\"pid\":$pid}"
             }
             .Frame { text, activities, phase, thinking, final_frame, settled, live } => {
-                if final_frame { std.sync.Shared.with_mutex(cursor,{ mut h => let _ = h.pids.remove(req.run_id) }) }
                 // Pages show what every agent does, not only the one they have open. They hear the kind of step, never its text.
                 if !req.agent_id.is_empty() {
                     let step = if final_frame { "" } else { flesh.agents.agent_step(activities,phase,thinking,settled) }
@@ -324,14 +326,14 @@ layer RunEvents(cursor: std.sync.Shared<std.sync.Mutex<CursorState>>): flesh.age
             }
             .HandedOver { text, work, logs } => {
                 end_live(cursor,epoch,seq,req.thread_id,req.run_id)
-                // The page shows it from this event. Saving it comes second, since a busy disk can take seconds.
-                if !logs.is_empty() {
+                // Do not announce a reply the database has not accepted.
+                let finish = flesh.store.RunFinish { status: "running", final_text: text.clone(), activities_json: work.clone(), ended_at: 0 }
+                let saved = Store.call(DbCommand { op: "reply", event: if logs.is_empty() { "thread_update" } else { "a2ui_delta" }, thread: req.thread_id.clone(), run: req.run_id.clone(), finish: .Some(finish) })
+                if saved.status==200 && !logs.is_empty() {
                     delta.event = "reply"
                     delta.data = "{\"logs\":${std.json.encode(logs)}}"
                     publish_delta(epoch,delta,db_now(),true)
                 }
-                let finish = flesh.store.RunFinish { status: "running", final_text: text.clone(), activities_json: work.clone(), ended_at: 0 }
-                let _ = Store.call(DbCommand { op: "reply", event: if logs.is_empty() { "thread_update" } else { "a2ui_delta" }, thread: req.thread_id.clone(), run: req.run_id.clone(), finish: .Some(finish) })
                 return
             }
             .Ask(_) | .Withdraw(_) => {

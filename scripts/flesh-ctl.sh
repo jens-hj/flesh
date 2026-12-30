@@ -49,6 +49,7 @@ Environment=PATH=$PATH:$HOME/.opencode/bin
 ExecStart=$ROOT/flesh-daemon --port $PORT --web-root $ROOT/apps/web --endpoint $ep $PROJECT_PATH
 Restart=on-failure
 RestartSec=1
+TimeoutStopSec=30
 
 [Install]
 WantedBy=default.target
