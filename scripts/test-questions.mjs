@@ -126,6 +126,17 @@ for (const w of [393, 1250]) {
   assert.equal(page.read('flesh_pop_outbound'), '')
   secret('first')
   assert.ok(!find(/^Enter (the secret|Sample)/).value)
+  for (const decline of [false, true]) {
+    const id = decline ? 'declined' : 'saved'
+    secret(id)
+    page.press('Enter the secret')
+    for (const c of 'Example') page.event(EV.text, 0, 0, c.codePointAt(0) / 16)
+    page.press(decline ? 'Decline' : /^Save/)
+    const req = JSON.parse(JSON.parse(page.read('flesh_pop_outbound')).body_json)
+    assert.ok(req.prompt_id === id && req.decline === decline && req.value === (decline ? '' : 'Example'))
+    secret(id)
+    assert.ok(!find('Enter the secret').value)
+  }
   show({ ...card, id: 'empty', questions: [] })
   assert.ok(disabled() && page.draw().runs.some(r => r.text.includes('No questions')))
 

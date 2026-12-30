@@ -97,7 +97,7 @@ try {
   }
   const show = async (id, kind = 'async_question', busy = false) => {
     await js(`showCard('${id}', '${kind}', ${busy})`)
-    await sleep(300)
+    await sleep(650)
   }
   const touch = (type, { x, y }) => call('Input.dispatchTouchEvent', {
     type, touchPoints: type === 'touchEnd' ? [] : [{ x, y, id: 1 }],
@@ -116,6 +116,7 @@ try {
       } else {
         const option = await button('Small')
         await down(option)
+        await sleep(60)
         await up(option)
       }
       await sleep(200)
@@ -160,6 +161,7 @@ try {
     assert.equal(await js('changed'), device === 'touch' ? 2 : 4)
     if (device === 'touch') {
       await down(approve)
+      await sleep(60)
       await up(approve)
       await sleep(180)
       const accepted = await js('pop()')
@@ -167,12 +169,13 @@ try {
     }
   }
   await show('secret', 'secret')
-  assert(await js(`!!(window.field = document.querySelector('input[type=password]'))`))
+  assert(await js(`!!(window.field = document.querySelector('input[type=password][placeholder="Enter the secret"]'))`))
   await js('field.focus()')
   await call('Input.insertText', { text: 'Sample' })
+  await sleep(200)
   assert(await js('field.value.length > 0'))
   await show('next', 'secret')
-  assert(await js(`!field.value && !document.querySelector('input[type=password]').value`))
+  assert(await js(`!field.value && !document.querySelector('input[type=password][placeholder="Enter the secret"]').value`))
   ws.close()
   console.log('ok: held Submit across keyboard resize, redraw, replacement, scroll and mouse movement, masked fields')
 } finally { server.close(); await end() }
