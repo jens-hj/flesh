@@ -141,7 +141,7 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
             // Steering MUST bump cancel_gen to abort the active run
             assert std.sync.Shared.with(cancel_gen, { a => a.load(std.sync.Ordering.Acquire) }) == gen_before + 1u64
 
-            // "Steer now" goes behind the message that is on its way already. Then remove that one
+            // "Steer now" goes behind the message that is on its way already. Neither can be removed now
             let q_id = snap_s.queue[1].id
             let s_id = snap_s.queue[0].id
             let prom_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/agent/queue/promote").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.QueueItemReq { id: q_id }))?
@@ -150,9 +150,14 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
             assert snap_p.queue[0].id == s_id && snap_p.queue[1].id == q_id && snap_p.queue[1].mode == "steer"
 
             let rem_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/agent/queue/remove").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.QueueItemReq { id: s_id }))?
-            assert rem_resp.status == 200u16
-            let snap_r = rem_resp.json<flesh.agents.WorkspaceSnapshot>()?
-            assert snap_r.queue.len() == 1
+            assert rem_resp.status == 409u16
+            let waiting = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/agent/prompt").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.PromptReq {
+                prompt: "remove me", agent: "claude", mode: "queue"
+            }))?.json<flesh.agents.WorkspaceSnapshot>()?
+            assert waiting.queue.len()==3
+            let removed = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/agent/queue/remove").with_header("Authorization", "Bearer ${test_auth().token}")?.with_json(flesh.agents.QueueItemReq { id: waiting.queue[2].id }))?
+            assert removed.status==200u16
+            assert removed.json<flesh.agents.WorkspaceSnapshot>()?.queue.map { m => m.id } == [s_id,q_id]
 
             let cancel_resp = http.Call.execute(http.ClientRequest.post("http://127.0.0.1:8787/api/agent/cancel").with_header("Authorization", "Bearer ${test_auth().token}")?)?
             assert cancel_resp.status == 200u16
@@ -215,7 +220,8 @@ test "daemon routes workspace, model switch, settings, skills, and cryptographic
             }))?
             assert pa_resp.status == 200u16
             let snap_att = pa_resp.json<flesh.agents.WorkspaceSnapshot>()?
-            assert snap_att.queue.len() == 2
+            assert snap_att.queue.len() == 3
+            assert snap_att.queue[1].id == s_id && snap_att.queue[2].id == q_id
             assert snap_att.queue[0].attachments.len() == 1
             assert snap_att.queue[0].attachments[0].name == "notes.md"
         }
@@ -985,7 +991,13 @@ test "run MCP grants bind identity project and permissions and support persisten
                 o.message_queue[0].id
             })
             let force = r#"{"target":"@workspace","ids":[ID]}"#.replace("ID", "$qid")
-            assert http.Call.execute(run_tool(token, "flesh_force_send_agent_queue", force)?)?.text()?.contains("urgent")
+            assert http.Call.execute(run_tool(token, "flesh_force_send_agent_queue", force)?)?.text()?.contains("queue changed")
+            let wait = r#"{"target":"@workspace","message":"later","mode":"queue"}"#
+            assert http.Call.execute(run_tool(token, "flesh_message_agent", wait)?)?.text()?.contains("workspace")
+            let next = std.sync.Shared.with_mutex(state, { o => o.message_queue[1].id })
+            let send = force.replace("$qid", "$next")
+            let _ = http.Call.execute(run_tool(token, "flesh_force_send_agent_queue", send)?)?
+            assert std.sync.Shared.with_mutex(state, { o => o.message_queue[1].id==next && o.message_queue[1].mode=="steer" })
             assert std.sync.Shared.with(cancel, { a => a.load(std.sync.Ordering.Acquire) }) == 0
             let question = r#"{"agent_id":"ag-2","questions":[{"question":"choose?"}]}"#
             assert http.Call.execute(run_tool(token, "flesh_ask_user_async", question)?)?.text()?.contains("ask-1")

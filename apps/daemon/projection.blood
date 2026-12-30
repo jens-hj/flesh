@@ -163,6 +163,7 @@ fn sync_state(c: DbCommand, state: std.sync.Shared<std.sync.Mutex<flesh.agents.O
             }
             continue
         }
+        m.id = next_thread_number()?
         let key = db_uuid()?
         if m.private_delivery {
             out.private_jobs.insert(key.clone(),m.prompt.clone())
@@ -225,6 +226,9 @@ fn save_answer(thread: str, run: str, text: str, now: i64) needs { sql.Db } fail
 // exposed by bootstrap. A restart cannot convert one into a new submission.
 fn restore_state(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply needs { sql.Db } fails { sql.Error } {
     let o = std.sync.Shared.with_mutex(state,{ current => current.clone() })
+    // Give restored main and agent rows fresh handles too. Keep each agent's
+    // inbox copy linked to its waiting message for later edits.
+    o.next_queue_id = std.num.max(o.next_queue_id,queue_high()?+1)
     let paths = sql.scalar_opt<str>("SELECT value FROM kv WHERE key='open_paths'",[])?
     let previous = paths.is_some()
     o.harness_sessions = []
@@ -309,6 +313,21 @@ fn restore_state(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator
         if r.kind!="secret" && r.status=="pending" {
             let item = std.json.decode<flesh.agents.UserPromptItem>(r.request_json) ?? fail sql.Error.Decode
             if item.run_id==0 && item.source!="acp" { o.user_prompts.push(move item) }
+        }
+    }
+    for m in mut o.message_queue {
+        m.id = o.next_queue_id
+        o.next_queue_id += 1
+    }
+    for agent in mut o.subagents {
+        for m in mut agent.message_queue {
+            // Fair order uses the original arrival sequence, never the refreshed handle.
+            if m.wait_id==0 { m.wait_id = m.id }
+            for copy in mut agent.inbox {
+                if copy.id==m.id { copy.id = o.next_queue_id }
+            }
+            m.id = o.next_queue_id
+            o.next_queue_id += 1
         }
     }
     std.sync.Shared.with_mutex(state,{ mut current => current = o.clone() })

@@ -18,6 +18,7 @@ pub struct WorkspaceSnapshot {
     pub settings_patches: bool = false
     pub settings_blocked: bool = false
     pub settings_bad_files: Vec<str> = []
+    pub queue_thread_id: str = ""
     pub builds: Vec<Build> = []
     pub project_id: str
     pub project_name: str
@@ -3185,6 +3186,7 @@ pub fn orchestrator_submit_capped(mut o: Orchestrator, req: PromptReq, ceiling: 
 }
 
 pub fn orchestrator_promote_queued(mut o: Orchestrator, id: u64) -> SubmitOutcome {
+    if !valid_waiting_ids(o.message_queue.map { m => m.id },0,[id]) { return SubmitOutcome { handled_sync: true } }
     let found_idx: Option<u64> = .None
     for i in 0..o.message_queue.len() {
         if o.message_queue[i].id == id {
@@ -3224,6 +3226,7 @@ pub fn orchestrator_promote_queued(mut o: Orchestrator, id: u64) -> SubmitOutcom
 }
 
 pub fn orchestrator_remove_queued(mut o: Orchestrator, id: u64) -> bool {
+    if !valid_waiting_ids(o.message_queue.map { m => m.id },0,[id]) { return false }
     let next_q: Vec<QueuedMessage> = []
     let removed = false
     for i in 0..o.message_queue.len() {
@@ -3266,7 +3269,26 @@ pub fn orchestrator_move_queued(mut o: Orchestrator, id: u64, move_up: bool) -> 
     }
 }
 
+// Every requested id must name exactly one waiting message. Check the entire request
+// before copying, deleting or reordering anything.
+pub fn valid_waiting_ids(queue: Vec<u64>, arriving: u64, ids: Vec<u64>) -> bool {
+    if ids.is_empty() || ids.len()>queue.len()-arriving { return false }
+    let waiting: Set<u64> = Set.new()
+    let seen: Set<u64> = Set.new()
+    for i in 0..queue.len() {
+        if !seen.insert(queue[i]) { return false }
+        if i>=arriving { let _ = waiting.insert(queue[i]) }
+    }
+    for id in ids { if !waiting.remove(id) { return false } }
+    true
+}
+
+pub fn valid_queue_ids(o: Orchestrator, ids: Vec<u64>) -> bool {
+    valid_waiting_ids(o.message_queue.map { m => m.id },main_arriving(o),ids)
+}
+
 pub fn orchestrator_reorder_queued(mut o: Orchestrator, ids: Vec<u64>) -> bool {
+    if !valid_queue_ids(o,ids) { return false }
     if o.message_queue.len() < 2u64 || ids.is_empty() {
         return false
     }
@@ -3301,6 +3323,7 @@ pub fn orchestrator_reorder_queued(mut o: Orchestrator, ids: Vec<u64>) -> bool {
 }
 
 pub fn orchestrator_cancel_queued_many(mut o: Orchestrator, ids: Vec<u64>) -> u64 {
+    if !valid_queue_ids(o,ids) { return 0u64 }
     if ids.is_empty() || o.message_queue.is_empty() {
         return 0u64
     }
@@ -3326,6 +3349,7 @@ pub const QUEUE_EDIT_LATE: str = "This message was already sent"
 
 /// Changes a waiting message and keeps its place. `who` must be the person who typed it.
 pub fn orchestrator_edit_queued(mut o: Orchestrator, req: QueueEditReq, who: str) -> Result<(), str> {
+    if !valid_queue_ids(o,[req.id]) { return .Err(QUEUE_EDIT_LATE) }
     let text = req.prompt.trim()
     if text.is_empty() && req.attachments.is_empty() && req.citations.is_empty() { return .Err("Write something, or remove the message") }
     for i in 0..o.message_queue.len() {
@@ -3350,6 +3374,7 @@ pub fn orchestrator_edit_queued(mut o: Orchestrator, req: QueueEditReq, who: str
 /// Atomically merges 2+ queued messages (in the exact order of `ids`) into a single
 /// queued message positioned at the earliest selected slot.
 pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: str) -> Option<QueuedMessage> {
+    if !valid_queue_ids(o,ids) { return .None }
     if ids.len() < 2u64 || o.message_queue.len() < 2u64 {
         return .None
     }
@@ -3439,6 +3464,7 @@ pub fn orchestrator_merge_queued(mut o: Orchestrator, ids: Vec<u64>, separator: 
 /// - 2+ messages: atomically merges them (in selection order) into ONE single message
 ///   and steers immediately, interrupting any active run.
 pub fn orchestrator_force_send_queued(mut o: Orchestrator, ids: Vec<u64>) -> SubmitOutcome {
+    if !valid_queue_ids(o,ids) { return SubmitOutcome { handled_sync: true } }
     if ids.is_empty() {
         return SubmitOutcome { handled_sync: true }
     }
