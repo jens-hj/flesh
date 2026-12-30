@@ -36,10 +36,11 @@ async function setup(fixture) {
     const agent = { id: 'ag-1', handle: 'helper', title: 'helper', project_id: 'alpha', project_path: '/home/me/alpha',
       workspace_thread_id: 'main/alpha', status: 'running', task: 'Sample', message_queue: rows.map(({ id, prompt }) =>
         ({ id, from_handle: 'user', to_handle: 'helper', body: prompt, mode: 'queue', timestamp: 0 })) }
-    const snap = { ...fixture, schedules: [], is_running: true, finishing: false, waits_for: '',
+    const snap = { ...fixture, queue_thread_id: view === 'thread' ? 'extra' : 'main/alpha', queue_paused: ids.length === 120, schedules: [], is_running: true, finishing: false, waits_for: '',
       queue: view === 'agent' ? [] : rows, subagents: view === 'agent' ? [agent] : [] }
     send(first ? 'flesh_apply_snapshot' : 'flesh_apply_queue', snap)
     if (first && view !== 'agent') send('flesh_resume', { project_id: 'alpha', raw_chat: true, thread_id: view === 'thread' ? 'extra' : '' })
+    if (first && view === 'thread') send('flesh_apply_queue', snap)
   }
   window.controls = () => [...document.querySelectorAll('button')].map(b => {
     const { x, y, width, height } = b.getBoundingClientRect()
@@ -139,6 +140,26 @@ try {
     await check('false', [0, 0, 0])
     await key('Enter', 13)
     await check('true', [1, 2, 3])
+    if (view === 'main') {
+      const dozen = Array.from({ length: 12 }, (_, i) => i + 1)
+      await load(dozen)
+      await click(await check('mixed'))
+      const pressOverUpdate = async ({ x, y }, next) => {
+        for (const type of ['mousePressed', 'mouseReleased']) {
+          await call('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 })
+          if (type === 'mousePressed') await load(next)
+        }
+        await sleep(200)
+      }
+      await pressOverUpdate(await check('true'), [...dozen, 13])
+      await check('mixed')
+      await click(await check('mixed'))
+      await click(await check('true'))
+      await pressOverUpdate((await rows())[0], [99, ...dozen])
+      await check('false')
+      await load([8, 3, 5])
+      await click(await check('false'))
+    }
     await load([8, 3, 5, 9])
     await check('mixed', [1, 2, 3, 0])
     await load([8, 5, 9])
@@ -163,9 +184,9 @@ try {
       if (view === 'main') {
         await call('Input.dispatchMouseEvent', { type: 'mouseWheel', x: width / 2, y: 180, deltaX: 0, deltaY: -1200 })
         await sleep(600)
-        for (const count of [1, 12]) {
+        for (const count of [1, 12, 120]) {
           await load(Array.from({ length: count }, (_, i) => i + 1))
-          assert((await buttons()).some(b => b.name === `Fold queue, ${count} queued`))
+          assert((await buttons()).some(b => b.name === `Fold queue, ${count} queued${count === 120 ? " · paused" : ""}`))
           await shot(`heading-${count}-${width}-${pct}-${light}`)
         }
       }
