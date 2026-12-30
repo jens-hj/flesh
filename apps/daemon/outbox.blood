@@ -120,8 +120,37 @@ fn fail_task(row: RemoteTask,reason: str,now: i64,state: std.sync.Shared<std.syn
     back
 }
 
+const LINK_REQUIRED: str = "Full access required to control a remote agent"
+
+fn link_refusal() -> DbReply {
+    DbReply { status: 403,json: r#"{"code":"task_link_required","error":"Full access required to control a remote agent"}"# }
+}
+
+fn full_outbound(m: flesh.mesh.State,peer: str) -> bool {
+    flesh.mesh.mesh_access_rank(flesh.mesh.mesh_link_access(m,m.local.machine_id,peer))>=5
+}
+
+// Drop all waiting follow-ups together so that restoring the link cannot replay them.
+// The stop itself remains deliverable even if a different control is backing off.
+fn return_controls(row: RemoteTask,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    let refused: Vec<Delivery> = []
+    for d in waiting_deliveries(row.id)? {
+        if d.path!=CONTROL_PATH { continue }
+        let action = (std.json.decode<TaskWire>(d.payload) ?? TaskWire {}).action
+        if action=="cancel" { continue }
+        refused.push(d.clone())
+        let _ = sql"DELETE FROM mesh_outbox WHERE id=${d.id}".exec()?
+    }
+    give_back(row,refused,now,state)?
+}
+
 /// Whether repeating the same request can never succeed. An event is always retried, since a gap would block later ones.
-fn permanent_rejection(path: str,status: u16) -> bool {
+fn permanent_rejection(path: str,status: u16,body: str = "") -> bool {
+    if path==CONTROL_PATH && status==403 {
+        let reply = flesh.a2ui.parse_json_val(body) ?? return false
+        return arg(reply,"code")=="task_link_required" || arg(reply,"error")==LINK_REQUIRED
+    }
     if path==SUBMIT_PATH { return status==400 || status==403 || status==404 || status==409 || status==413 }
     path==CONTROL_PATH && (status==400 || status==404 || status==409 || status==413)
 }
@@ -149,7 +178,7 @@ fn delivery_failed(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<f
         let over = action=="cancel" && (row.state=="archived" || row.state=="settled" || row.state=="failed")
         if (submit || c.route==404) && !over { back = fail_task(row,reason,now,state)? }
         else {
-            back = give_back(row,[d.clone()],now,state)?
+            back = if c.route==403 { return_controls(row,now,state)? } else { give_back(row,[d.clone()],now,state)? }
             let _ = sql"DELETE FROM mesh_outbox WHERE id=${d.id}".exec()?
             note_delivery(row,"[$action not applied] $reason",false,state)
         }
@@ -186,8 +215,14 @@ fn outbox_loop(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,stop: std
         let _ = Store.call(DbCommand { op: "remote_poll" })
         let rows = std.json.decode<Vec<Delivery>>(Store.call(DbCommand { op: "remote_due" }).json) ?? continue
         for row in rows {
-            let (local,peer) = std.sync.Shared.with_mutex(mesh,{ m =>
-                (m.local.machine_id.clone(),flesh.mesh.mesh_find_stored_peer(m,row.peer)) })
+            let (local,peer,full) = std.sync.Shared.with_mutex(mesh,{ m =>
+                (m.local.machine_id.clone(),flesh.mesh.mesh_find_stored_peer(m,row.peer),full_outbound(m,row.peer)) })
+            let action = if row.path==CONTROL_PATH { (std.json.decode<TaskWire>(row.payload) ?? TaskWire {}).action } else { "" }
+            if !full && (row.path==SUBMIT_PATH || action=="message" || action=="answer") {
+                let _ = Store.call(DbCommand { op: "remote_reject",revision: row.id,route: 403,payload: LINK_REQUIRED })
+                continue
+            }
+            let refused = false
             let status = 0u16
             let reason = "Not delivered yet, retrying: ${row.peer} is not paired"
             if peer is .Some(sp) {
@@ -209,10 +244,11 @@ fn outbox_loop(mesh: std.sync.Shared<std.sync.Mutex<flesh.mesh.State>>,stop: std
                         }
                     }
                     let error = if status>=200 && status<300 { "" } else { refusal(status,resp.text() ?? "") }
-                    reason = if permanent_rejection(row.path,status) { "$host refused: $error" } else { "Not delivered yet, retrying: $host answered $error" }
+                    refused = permanent_rejection(row.path,status,resp.text() ?? "")
+                    reason = if refused { "$host refused: $error" } else { "Not delivered yet, retrying: $host answered $error" }
                 } else { reason = "Not delivered yet, retrying: $host is unreachable" }
             }
-            let op = if status>=200 && status<300 { "remote_ack" } else if permanent_rejection(row.path,status) { "remote_reject" } else { "remote_retry" }
+            let op = if status>=200 && status<300 { "remote_ack" } else if refused { "remote_reject" } else { "remote_retry" }
             let _ = Store.call(DbCommand { op,revision: row.id,route: status.to_u32(),payload: reason })
         }
     }

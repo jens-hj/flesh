@@ -17,6 +17,9 @@ struct RemoteTask {
 struct TaskWire {
     task_id: str = ""
     control_id: str = ""
+    // 0.3.0–2 retry every control 403. Only newer senders recognize link refusals.
+    @std.Json(omit_empty)
+    link_errors: Option<bool> = .None
     environment_id: str = ""
     project_id: str = ""
     remote_project_id: str = ""
@@ -71,6 +74,7 @@ fn task_snapshot(o: flesh.agents.Orchestrator,row: RemoteTask) -> Option<TaskWir
 fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply
     needs { sql.Db,std.sys.Random,std.sys.Fs } fails { sql.Error } {
     let op = c.op
+    if op=="remote_links" { return changed_links(now,state)? }
     if op=="remote_due" { return pending_delivery(now,state)? }
     if op=="remote_ack" {
         let _ = sql"DELETE FROM mesh_outbox WHERE id=${c.revision}".exec()?
@@ -174,10 +178,14 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
     let row = rows[0]
     if op=="remote_send" {
         if row.direction!="out" || (!c.scope_id.is_empty() && c.scope_id!=row.project) { return db_error(403,"task outside scope") }
+        if (w.action=="message" || w.action=="answer") && !std.sync.Shared.with_mutex(state,{ o => o.task_targets.contains(row.peer) }) {
+            return link_refusal()
+        }
         if w.action=="answer" && (w.decision!="approve_once" && w.decision!="deny") { return db_error(400,"invalid decision") }
         if w.action!="answer" && w.action!="cancel" && w.action!="message" && w.action!="status" { return db_error(400,"invalid control") }
         if row.seq==0 && (row.state=="canceled" || row.state=="failed") { return db_error(409,"This task never started on the peer. ${row.detail}".trim()) }
         w.control_id = db_uuid()?
+        w.link_errors = .Some(true)
         let unsent = sql"SELECT count(*) FROM mesh_outbox WHERE task=$id AND path=$SUBMIT_PATH".scalar_opt<i64>()? ?? 0
         if w.action=="cancel" && row.seq==0 && unsent>0 {
             let reason = "Cancelled before it was delivered"
@@ -241,6 +249,7 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
             .Err(reason) => return db_error(400,reason) }
         let ok = std.sync.Shared.with_mutex(state,{ mut o =>
             if w.action=="cancel" { return flesh.agents.orchestrator_cancel_subagent(mut o,row.agent).is_ok() }
+            if !o.task_origins.contains(row.peer) { return false }
             if w.action=="message" && (!w.message.is_empty() || !files.is_empty() || !w.citations.is_empty()) {
                 return flesh.agents.orchestrator_message_agent(mut o,flesh.agents.MessageAgentReq { target: row.agent.clone(),message: w.message.clone(),mode: "queue",attachments: files.clone(),citations: w.citations.clone() },"",if w.shell_command { "full-access" } else { "" }).is_ok()
             }
