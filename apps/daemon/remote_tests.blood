@@ -481,11 +481,46 @@ test "a local downgrade drops queued approvals and returns retrying messages bef
             assert db_apply(answer,epoch,4,state)?.status==200
             std.sync.Shared.with_mutex(state,{ mut o => o.task_targets = [] })
             assert send("remote_links","[]",epoch,5,state)?==200
+            let notices = agent_of(state).logs
+            assert notices[notices.len()-2]=="[message not applied] $LINK_REQUIRED"
+            assert notices[notices.len()-1]=="[answer not applied] $LINK_REQUIRED"
             assert draft_of(state)?.shown.draft.text=="still here"
             assert db_apply(answer,epoch,6,state)?.status==403
             assert waiting_deliveries(TASK)?.is_empty()
             assert db_apply(cancel_of(TASK),epoch,7,state)?.status==200
             assert std.json.decode<TaskWire>(wire()?)?.action=="cancel"
+        }
+    }
+}
+
+test "stopping forwarded work reports each waiting control once" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("forwarded")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let w = TaskWire { task_id: TASK,task: "work",project_id: "demo",remote_project_id: "demo" }
+            assert send("remote_new",std.json.encode(w),epoch,1,state)?==200
+            let _ = sql.exec("DELETE FROM mesh_outbox",[])?
+            let _ = say_to("first","elm",[],epoch,2,state)?
+            let _ = say_to("second","elm",[],epoch,3,state)?
+            let answer = TaskWire { task_id: TASK,action: "answer",decision: "deny" }
+            assert send("remote_send",std.json.encode(answer),epoch,4,state)?==200
+            let n = agent_of(state).logs.len()
+            let stops: Vec<str> = [TASK]
+            let ticks: Vec<i64> = [5,6]
+            for now in ticks {
+                assert send("remote_links",std.json.encode(stops),epoch,now,state)?==200
+                let logs = agent_of(state).logs
+                assert logs.len()==n+3
+                assert logs[n]=="[message not applied] $LINK_REQUIRED" && logs[n+1]==logs[n]
+                assert logs[n+2]=="[answer not applied] $LINK_REQUIRED"
+                assert waiting_deliveries(TASK)?.len()==1 && std.json.decode<TaskWire>(wire()?)?.action=="cancel"
+            }
         }
     }
 }
