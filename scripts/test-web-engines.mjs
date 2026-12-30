@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 
 const DIR = new URL('../apps/web/ui-web/', import.meta.url)
 const RENDERERS = ['diff', 'file', 'html', 'chart', 'table', 'image', 'terminal', 'component']
-const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', 'fresh.js', 'tooltip.js', 'drafts.js', ...RENDERERS.map(x => `embeds/${x}.js`), 'embeds/component_frame.js', 'embeds/component_rules.js']
+const JS = ['icons.js', 'events.js', 'attention.js', 'embeds.js', 'fleet.js', 'feedback.js', 'attachments.js', 'fresh.js', 'tooltip.js', 'drafts.js', 'toasts.js', ...RENDERERS.map(x => `embeds/${x}.js`), 'embeds/component_frame.js', 'embeds/component_rules.js']
 const CSS = ['embeds.css', 'fleet.css', 'feedback.css']
 const read = file => readFileSync(new URL(file, DIR), 'utf8')
 /** The stylesheet as it is at this interface size, with plain lengths. */
@@ -1757,6 +1757,95 @@ test('the composer measures its height in window points at every interface size'
     assert.equal(sent.length, n) // nothing changed
   } finally { globalThis.window = win }
 })
+
+/** Toasts on a clock that only `pass` moves. */
+async function withToasts(run) {
+  const { createToasts, createUndoToast } = await import(new URL('toasts.js', DIR))
+  const real = [globalThis.setTimeout, globalThis.clearTimeout], timers = new Map(), page = new Node()
+  let now = 0, n = 0
+  globalThis.setTimeout = (fn, ms) => { timers.set(++n, { fn, at: now + ms }); return n }
+  globalThis.clearTimeout = id => timers.delete(id)
+  const pass = ms => {
+    for (const end = now + ms; ;) {
+      const [id, t] = [...timers].filter(([, t]) => t.at <= end).sort((a, b) => a[1].at - b[1].at)[0] ?? []
+      if (!t) { now = end; return }
+      now = t.at; timers.delete(id); t.fn()
+    }
+  }
+  const host = page.appendChild(new Element('div')), closed = [], toasts = createToasts({ host, onClose: id => closed.push(id) })
+  const hide = on => { document.hidden = on; document.fire('visibilitychange') }
+  try { await run({ createUndoToast, toasts, host, closed, pass, hide }) } finally { [globalThis.setTimeout, globalThis.clearTimeout] = real; document.hidden = false }
+}
+
+test('a toast leaves by itself, but not while someone is at it or the page is hidden', () => withToasts(({ toasts, host, closed, pass, hide }) => {
+  const cards = () => host.children.length
+  toasts.show({ id: 'n1', title: 'Built' })
+  toasts.show({ id: 'bad', level: 'error', title: 'Broken' })
+  toasts.show({ id: 'warn', level: 'warning', title: 'Careful' })
+  pass(8900); assert.equal(cards(), 3)
+  pass(300); assert.equal(cards(), 2)
+  assert.deepEqual(closed, ['n1'])
+  pass(1e6); assert.equal(cards(), 2) // errors and warnings wait to be closed
+  toasts.close('bad', false); toasts.close('warn'); pass(200)
+  assert.deepEqual([cards(), closed], [0, ['n1', 'warn']])
+
+  const go = (enter, leave) => {
+    toasts.show({ id: 'l', local: true, title: 'x', ms: 12000, action: { label: 'Undo', run() {} } })
+    pass(11900); enter(host.children[0]); pass(60000)
+    assert.equal(cards(), 1)
+    leave(host.children[0]); pass(11900); assert.equal(cards(), 1)
+    pass(300); assert.equal(cards(), 0)
+  }
+  go(c => c.fire('pointerenter', { pointerType: 'mouse' }), c => c.fire('pointerleave'))
+  go(() => hide(true), () => hide(false))
+  const button = c => c.querySelector('.flesh-toast-action')
+  const byKeys = el => { el.matches = sel => sel === ':focus-visible' || Element.prototype.matches.call(el, sel); el.fire('focusin') }
+  go(c => { byKeys(button(c)) }, c => button(c).fire('focusout', { relatedTarget: null }))
+  // From one of its buttons to the other is still there
+  toasts.show({ id: 'l', local: true, title: 'x', action: { label: 'Undo', run() {} } })
+  const c = host.children[0]
+  byKeys(button(c)); button(c).fire('focusout', { relatedTarget: c.querySelector('.flesh-toast-close') })
+  pass(60000); assert.equal(cards(), 1)
+  c.querySelector('.flesh-toast-close').onclick(); pass(200)
+  // A finger that lifted, or a click, does not hold it
+  toasts.show({ id: 'l', local: true, title: 'x', action: { label: 'Undo', run() {} } })
+  host.children[0].fire('pointerenter', { pointerType: 'touch' }); button(host.children[0]).fire('focusin')
+  pass(9200)
+  assert.deepEqual([cards(), closed], [0, ['n1', 'warn']]) // the daemon hears nothing of a local one
+}))
+
+test('there is one undo toast, once for each change', () => withToasts(({ createUndoToast, toasts, host, closed, pass }) => {
+  let notice = null, pressed = 0
+  const sync = createUndoToast({ toasts, read: () => notice, press: () => pressed++ })
+  const text = () => host.children.map(c => c.querySelector('.flesh-toast-title').textContent + '|' + (c.querySelector('.flesh-toast-text')?.textContent ?? '') + '|' + c.querySelector('.flesh-toast-action').textContent)
+  sync(); assert.deepEqual(text(), [])
+  notice = { id: '1', title: 'This workspace was reset', body: '', action: 'Undo' }
+  sync(); sync()
+  assert.deepEqual(text(), ['This workspace was reset||Undo'])
+  const card = host.children[0]
+  card.querySelector('.flesh-toast-action').onclick()
+  assert.equal(pressed, 1)
+  // Undone while it is open: the same toast says so and starts its time anew
+  pass(11000)
+  notice = { id: '2', title: 'The earlier workspace is back', body: '', action: 'Redo' }
+  sync(); pass(11000)
+  assert.deepEqual([text(), host.children[0] === card], [['The earlier workspace is back||Redo'], true])
+  notice = { id: '3', title: 'This workspace now uses the template Minimal', body: 'Your other tabs were left alone', action: 'Undo' }
+  sync()
+  assert.deepEqual(text(), ['This workspace now uses the template Minimal|Your other tabs were left alone|Undo'])
+  // Closed: the next polls do not bring it back
+  card.querySelector('.flesh-toast-close').onclick(); sync(); pass(500); sync()
+  assert.deepEqual(text(), [])
+  // The next change does, even while the last one still fades, and leaving the project takes it along
+  notice = { ...notice, id: '4' }; sync()
+  toasts.close('workspace-undo'); notice = { ...notice, id: '5' }; sync()
+  assert.equal(host.children.length, 1)
+  pass(200); assert.equal(host.children.length, 1)
+  const last = notice
+  notice = null; sync(); pass(200); assert.deepEqual(text(), [])
+  notice = last; sync(); assert.deepEqual(text(), [])
+  assert.deepEqual(closed, [])
+}))
 
 const SIZES = [0.75, 1, 1.5, 2]
 /** `[selector, declarations]` of every rule, also those inside @media. */
