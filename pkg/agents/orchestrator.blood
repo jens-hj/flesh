@@ -15,6 +15,7 @@ pub struct ProjectDto {
 pub struct WorkspaceSnapshot {
     pub settings_patches: bool = false
     pub settings_blocked: bool = false
+    pub settings_bad_files: Vec<str> = []
     pub builds: Vec<Build> = []
     pub project_id: str
     pub project_name: str
@@ -215,6 +216,7 @@ pub struct HealthResp {
 
 pub struct Orchestrator {
     pub settings_blocked: bool = false
+    pub settings_bad_files: Vec<str> = []
     pub focused_window: str = ""
     pub build_queue: Vec<BuildRequest> = []
     pub daemon_url: str = ""
@@ -1558,11 +1560,14 @@ fn project_configs_disk_path(home_dir: str) -> str {
     if home_dir.is_empty() { "" } else { std.path.join(home_dir, ".config/flesh/project-configs.json") }
 }
 
-fn load_project_configs(home_dir: str) -> Result<Vec<ProjectConfig>,str> needs { std.sys.Fs } {
+// The second value identifies a zero-byte file left by older versions.
+fn load_project_configs(home_dir: str) -> Result<(Vec<ProjectConfig>,bool),str> needs { std.sys.Fs } {
     let p = project_configs_disk_path(home_dir)
-    if p.is_empty() || !(std.sys.Fs.exists(p) ?? return .Err("Cannot inspect project-configs.json")) { return .Ok([]) }
+    if p.is_empty() || !(std.sys.Fs.exists(p) ?? return .Err("Cannot inspect project-configs.json")) { return .Ok(([],false)) }
     let raw = try_read_text(p) ?? return .Err("Cannot read project-configs.json")
-    .Ok(std.json.decode<Vec<ProjectConfig>>(raw) ?? return .Err("Cannot parse project-configs.json"))
+    if raw.is_empty() { return .Ok(([],true)) }
+    let configs = std.json.decode<Vec<ProjectConfig>>(raw) ?? return .Err("Cannot parse project-configs.json")
+    .Ok((move configs,false))
 }
 
 fn save_project_configs_disk(home_dir: str, cfgs: Vec<ProjectConfig>) -> bool needs { std.sys.Fs } {
@@ -1975,7 +1980,10 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str, stored
     let loaded = load_saved_settings(home_dir)
     let configs = load_project_configs(home_dir)
     // An unreadable per-project Plan override must not fall through to full global access.
-    let settings_blocked = loaded.is_err() || configs.is_err()
+    let settings_bad_files: Vec<str> = []
+    if loaded.is_err() { settings_bad_files.push(settings_file_path(home_dir)) }
+    if configs.is_err() { settings_bad_files.push(project_configs_disk_path(home_dir)) }
+    let settings_blocked = !settings_bad_files.is_empty()
     let settings = match move loaded {
         .Ok(.Some(saved)) if !settings_blocked => move saved
         _ => settings_default()
@@ -2020,7 +2028,7 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str, stored
         }
     }
     let migration_saved = !migrated_projects || projects.is_empty() || save_projects_disk(home_dir, projects)
-    let project_configs = configs.ok() ?? []
+    let (project_configs,empty_configs) = configs.ok() ?? ([],false)
     let identified: Vec<flesh.project.Profile> = []
     let reserved: Set<str> = Set.new()
     for path in stored_ids.keys_view() {
@@ -2061,6 +2069,7 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str, stored
         "Available vessels: ${std.text.join(avail, ", ")} · default model: $model_lbl"
         "Discovered ${skills.len()} skills (invoke with $$skill or /skill:<name>)"
     ]
+    if empty_configs { logs.push("${project_configs_disk_path(home_dir)} is empty. Starting without project overrides.") }
     record_save(mut logs, "migrated projects", migration_saved)
     let project_workspaces: Vec<ProjectWorkspaceState> = []
     for pi in 0..projects.len() {
@@ -2159,6 +2168,7 @@ pub fn orchestrator_new_with_home(initial_paths: Vec<str>, home_dir: str, stored
         active_agent
         settings: move settings
         settings_blocked
+        settings_bad_files: move settings_bad_files
         skills: move skills
         home_dir: home_dir.clone()
         store: move store
@@ -3899,6 +3909,7 @@ pub fn orchestrator_snapshot(o: Orchestrator) -> WorkspaceSnapshot {
         active_model: orchestrator_active_model(o)
         settings: o.settings.clone()
         settings_blocked: o.settings_blocked
+        settings_bad_files: o.settings_bad_files.clone()
         settings_patches: true
         skills: o.skills.clone()
         revision: o.store.revision
