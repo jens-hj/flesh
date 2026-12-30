@@ -75,6 +75,8 @@ const screens = [
   ['open schedule, 1300 px', 1300, 860, p => { p.press(schedules); p.press('Cancel', 300) }],
   ['scheduled messages, 1300 px', 1300, 860, p => p.press(schedules)],
   ['scheduled messages, phone', 400, 820, p => p.press(schedules)],
+  ['queue selected', 1300, 860, p => p.press('Select all queued messages')],
+  ['queue selected, phone', 400, 820, p => p.press('Select all queued messages')],
   ['editing a queued message, 1300 px', 1300, 860, p => p.press('Edit queued message')],
   ['open template, 1300 px', 1300, 860, openTemplate('Adaptive')],
   ['live cards, 1300 px', 1300, 1400, openTemplate('Live')],
