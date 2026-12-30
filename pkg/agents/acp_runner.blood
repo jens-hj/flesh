@@ -84,6 +84,7 @@ pub struct AcpTurn {
     mcp_servers: Vec<McpServer> = []
     client_requests: Vec<flesh.a2ui.JsonVal> = []
     pending_ops: Vec<AcpPending> = []
+    remote_child: bool = false
     pub step: AcpStep = AcpStep.Initialize
     pub parser: StreamParserState
     /// Encoded frames waiting to be written, without the trailing newline
@@ -195,6 +196,7 @@ pub fn acp_turn_new(req: AgentRequest) -> AcpTurn {
 fn acp_turn_for(req: AgentRequest) -> AcpTurn {
     AcpTurn {
         parser: stream_parser_for(req)
+        remote_child: req.remote_child
         daemon_url: req.daemon_url.clone()
         run_token: req.run_token.clone()
         private_env: req.acp_env.clone()
@@ -1176,6 +1178,26 @@ fn agy_acp_command(mut run: AgentRequest) {
     }
 }
 
+// A normal chat can wait for its user. All unattended permissions share a two-minute
+// budget per turn, even when the overall command has no timeout.
+fn approval_budget(req: AgentRequest) -> Option<u64> {
+    if req.remote_child { return .Some(0) }
+    if !req.background && (req.agent_id.is_empty() || req.agent_id=="workspace") { return .None }
+    .Some((if req.timeout_ms==0 { 120000u64 } else { std.num.min(req.timeout_ms,120000u64) })*1000000)
+}
+
+fn refuse_unanswered(mut t: AcpTurn,reason: str,withdraw: str -> ()) {
+    while !t.permissions.is_empty() {
+        if !t.permissions[0].prompt_id.is_empty() { withdraw(t.permissions[0].prompt_id) }
+        acp_answer_permission(mut t,0,"denied")
+    }
+    for op in move std.mem.replace(mut t.pending_ops,[]) {
+        if !op.prompt_id.is_empty() { withdraw(op.prompt_id) }
+        client_error(mut t,acp_sub(op.frame,"id"),-32001,reason)
+    }
+    acp_fail(mut t,reason)
+}
+
 /// Runs one prompt turn. `ask` shows a permission to the user and returns `(prompt id, decision)`;
 /// `decision_of` is "" while the user has not answered; `withdraw` drops an unanswered question.
 fn run_acp(
@@ -1230,6 +1252,8 @@ fn run_acp(
     let interrupted = false
     let timed_out = false
     let last = std.sys.Clock.now()
+    let budget = approval_budget(req)
+    let waiting_ns = 0u64
     let active_ns: u64 = 0u64
     let step_ns: u64 = 0u64
     let cancel_ns: u64 = 0u64
@@ -1260,7 +1284,7 @@ fn run_acp(
         }
 
         let i: u64 = 0u64
-        while i < t.permissions.len() {
+        while !req.remote_child && i < t.permissions.len() {
             let decision = if t.permissions[i].prompt_id.is_empty() {
                 let (prompt_id, now) = ask(t.permissions[i])
                 t.permissions[i].prompt_id = prompt_id
@@ -1284,6 +1308,16 @@ fn run_acp(
         }
         // The user's thinking time is not the agent's
         if t.permissions.is_empty() && t.pending_ops.is_empty() { active_ns += dt }
+        else if budget is .Some(limit) {
+            waiting_ns += dt
+            if waiting_ns>=limit {
+                let reason = if req.remote_child { "Permission denied because a remote child cannot forward approval requests" }
+                    else { "Permission denied because nobody answered within ${limit/1000000} ms" }
+                refuse_unanswered(mut t,reason,withdraw)
+                acp_flush(mut session.child,mut session.pipe,mut t)
+                break
+            }
+        }
         step_ns = if t.step == step { step_ns + dt } else { 0u64 }
         step = t.step
         let limit = if step == AcpStep.Authenticate { ACP_AUTH_NS } else { ACP_SETUP_NS }

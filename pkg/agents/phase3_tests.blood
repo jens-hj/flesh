@@ -499,3 +499,42 @@ test "agy uses the new model thinking choices without notifications" {
     assert acp_talk(mut opus,[r#"{"id":4,"result":{"configOptions":[]}}"#]).contains("session/prompt")
     assert opus.meta.options.is_empty()
 }
+
+
+@timeout(ms: 15000)
+test "an unanswered background ACP approval is refused and explained" {
+    provide { std.sys.Host,SessionCache.Off } {
+        let dir = std.r#test.TempDir.with_prefix("acp-approval")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = dir.join("agent.py")?
+        let log = dir.join("log")?
+        std.sys.write_text(script,FAKE_ACP)?
+        let req = AgentRequest { kind: .Claude,provider_id: "fake",agent_id: "ag-42",cwd: dir.path(),prompt: "go",
+            acp_command: test_python(),acp_args: [script,log.clone()],timeout_ms: 600 }
+        let start = std.sys.Clock.now()
+        let r = run_acp(req,std.sys.Env.vars(),false,{ _ => () },{ => std.sys.Clock.now()-start>3000000000 },{ => false },
+            { (_,_,_) => () },{ _ => ("waiting","") },{ _ => "" },{ _ => () })
+        assert !r.ok && r.summary.contains("Permission denied") && std.sys.Fs.read_text(log)?.contains(r#""optionId":"no""#)
+    }
+}
+
+test "ACP leaves chat open and refuses an unreachable remote terminal immediately" {
+    provide { std.sys.Host } {
+        let req = AgentRequest { kind: .Antigravity,cwd: "/tmp",prompt: "go",agent_id: "workspace",timeout_ms: 0 }
+        assert approval_budget(req).is_none()
+        req.background = true
+        assert approval_budget(req)==.Some(120000000000)
+        req.remote_child = true
+        assert approval_budget(req)==.Some(0)
+        if std.os.windows() { return }
+        let t = acp_prompting("accept-edits")
+        t.remote_child = true
+        t.cwd = "/tmp"
+        let terms = Vec.new_linear<AcpTerminal>()
+        defer { for term in move terms { close_terminal(move term) } }
+        assert test_client(mut t,mut terms,"terminal/create",r#""command":"sleep","args":["1"]"#,"").is_empty()
+        assert t.pending_ops.len()==1 && t.pending_ops[0].prompt_id.is_empty()
+        refuse_unanswered(mut t,"Permission denied",{ _ => assert false })
+        assert acp_talk(mut t,[]).contains("-32001") && terms.is_empty_linear()
+    }
+}
