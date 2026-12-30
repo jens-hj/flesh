@@ -8,7 +8,7 @@ import { THUMB_RADIUS } from '../apps/web/ui-web/attachments.js'
 import { EV } from '../apps/web/ui-web/abi.js'
 import { boxes, MESH, openPage } from './page.mjs'
 import { openFleet, switchTab, updateMachines } from './fleet-fixture.mjs'
-import { STATUS_MARK_SLOT, THUMB_SLOT_BASE, ZOOM_SLOT_BASE } from '../apps/web/ui-web/embeds.js'
+import { isEmbedSlot, STATUS_MARK_SLOT, THUMB_SLOT_BASE, ZOOM_SLOT_BASE } from '../apps/web/ui-web/embeds.js'
 
 const here = file => fileURLToPath(new URL(file, import.meta.url))
 const args = process.argv.slice(2), list = args.includes('--list')
@@ -223,6 +223,27 @@ for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`a message on its 
   p.send('flesh_apply_snapshot', { ...busy, queue: [{ ...snapshot.queue[0], mode: 'steer', project_id: snapshot.project_id }, ...snapshot.queue.slice(1)] }); p.send('flesh_radial_commit', 'glob_raw')
 }])
 for (const [w, h] of [[1300, 860], [400, 820]]) screens.push([`the settings for looks, ${w} px`, w, h, p => { p.press('Settings'); p.press(w < 780 ? 'Style' : 'Appearance & Layout') }])
+// A custom component stands in its column like any other card, and only its menu says who made it
+const beside = p => {
+  const cards = [live[2], { id: 'custom', component: 'Custom', props: { name: 'burndown' } }, live[3], live[4]]
+  const a2ui_jsonl = snapshot.a2ui_jsonl.split('\n').map(line => {
+    const m = JSON.parse(line)
+    if (m.updateComponents?.surfaceId === 'workspace') m.updateComponents.components = [{ id: 'root', component: 'Column', children: cards.map(c => c.id) }, ...cards]
+    return JSON.stringify(m)
+  }).join('\n')
+  p.send('flesh_apply_snapshot', { ...snapshot, a2ui_jsonl })
+  const frame = p.draw(), part = frame.surfaces.find(s => isEmbedSlot(s.slotId))
+  // The part lies inside the border of its card, or it covers the line in the corners
+  const [x, y, w, h] = part.rect.map((v, i) => v + [-1, -1, 2, 2][i])
+  if (part.radii.some(r => r !== 19)) throw Error(`The part has corners of ${part.radii} in a card of 20 with a border of 1`)
+  const column = boxes(frame).filter(b => b.r[0] === 20 && b.x === x && b.w === w).sort((a, b) => a.y - b.y)
+  const gaps = column.slice(1).map((b, i) => b.y - column[i].y - column[i].h)
+  if (column.length !== 4 || column[1].y !== y || column[1].h !== h || new Set(gaps).size !== 1) throw Error(`The custom component does not stand like the other cards: ${gaps}`)
+  if (frame.runs.some(r => /by an agent/.test(r.text))) throw Error('The card says who made it')
+  const words = at => { const { title, note } = p.menuAt(x + 40, at); return `${title}, ${note}` }
+  if (words(y + 40) !== 'burndown, by an agent' || words(column[0].y + 20) !== 'git, ') throw Error('The menu does not say who made the component')
+}
+for (const [what, w, h] of [['1300 px', 1300, 1400], ['phone', 400, 1600], ['phone at 150%', 267, 1600]]) screens.push([`a custom component between other cards, ${what}`, w, h, beside])
 let bad = 0, checked = 0
 for (const [name, w, h, act, only = () => true] of screens) {
   const page = await openPage(wasm, w, h)
