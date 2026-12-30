@@ -360,7 +360,7 @@ export function bridge(nonce, L, rulebook) {
     if (!e.isTrusted || e.button !== 0 || e.isPrimary === false || (held && e.type === 'mousedown')) return
     forwarding = false
     const start = action(e)
-    held = { ...start, until: start.kind === 'none' ? 0 : performance.now() + L.holdMs }
+    held = { ...start, pointerType: e.pointerType, until: start.kind === 'none' ? 0 : performance.now() + L.holdMs }
   }
   // After a right-click WebKit leaves out the next pointerdown.
   for (const name of ['pointerdown', 'mousedown']) addEventListener(name, hold)
@@ -393,6 +393,13 @@ export function bridge(nonce, L, rulebook) {
   }, true)
   root.addEventListener('click', e => {
     if (!e.isTrusted || forwarding) return
+    // Firefox can send a tap's compatibility mouse events to a replacement
+    // frame. Only the frame that saw the touch begin may accept its click.
+    if (e.pointerType === 'touch' && held?.pointerType !== 'touch') {
+      held = null
+      e.preventDefault()
+      return
+    }
     // Assistive clicks have no preceding pointer or key event.
     const start = held ?? (e.detail === 0 ? keyPress?.start ?? action(e) : null)
     held = null
@@ -403,6 +410,7 @@ export function bridge(nonce, L, rulebook) {
   // release check for both, without synthesising clicks or trusting the worker.
   root.addEventListener('keydown', e => {
     if (!e.isTrusted || (e.key !== ' ' && e.key !== 'Enter')) return
+    forwarding = false // Space can arrive before the label's timer runs.
     if (e.target.localName === 'button') e.preventDefault()
     else if (!['checkbox', 'radio'].includes(e.target.type)) return
     if (!e.repeat) keyPress = { key: e.key, button: e.target, start: action(e) }

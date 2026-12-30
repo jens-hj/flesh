@@ -50,6 +50,7 @@ const CODE = {
     '<label><span class="nested">Pick</span><button id="local" data-on="pick">${state.picked ? "clicked" : "Choose"}</button></label>',
     'flesh.on("pick", (v, c) => { c.state.picked = true })') },
   change: { script: show('${inputs.kind === "press" ? html`<button class="swap" style="width:160px;height:60px" data-press>press</button>` : html`<button class="swap" style="width:160px;height:60px" data-agent="${inputs.kind}">${inputs.kind}</button>`}') },
+  choice: { script: show('<label><input type="${inputs.kind}" data-press><span class="words">Print copies</span></label>') },
   labelled: { script: show('<label><input type="checkbox" data-on="tick"><span class="words">Print copies</span></label><p class="value">${state.checked ? "yes" : "no"}</p>', 'flesh.on("tick", (v, c) => { c.state.checked = v })') },
   good: { script: show('<h2 class="t">${inputs.title}</h2><p class="l">${live ? live.headline : "none"}</p><i class="m">${theme.mode}/${theme.style}</i><b class="s">${state.q ?? ""}</b><button class="go" data-press>Go</button><button class="on" data-on="pick" data-value="one">Pick</button>', 'flesh.on("pick", (v, c) => { c.state.q = v })') },
   // A list that puts another agent in the first place, and then a much shorter one, whenever its number changes
@@ -472,7 +473,73 @@ const tests = {
     await press('a', '.swap')
     assert.equal(await js('log.events.filter(e => e.type === "press").length'), 1)
   },
+  ...(gecko && {
+    async 'a touch must start in the frame that handles the tap'() {
+      await open('flowers')
+      const touch = (...actions) => call('input.performActions', { context, actions: [
+        { type: 'pointer', id: 'finger', parameters: { pointerType: 'touch' }, actions },
+      ] })
+      const data = actionKey => ({ action: true, actionKey, inputs: { title: actionKey } })
+      const presses = {}
+      for (const start of ['daisy', 'gap', 'rose']) {
+        await only('a', 'flower', data('daisy'))
+        await until('daisy', async () => await text('a', '.go') === 'daisy')
+        // A recent interaction with the page keeps the host's user activation
+        // check from hiding a press mistakenly accepted by the replacement frame.
+        await mouse(360, 40)
+        const rose = () => until('rose', async () => await text('a', '.go') === 'rose')
+        if (start === 'gap') {
+          // Keep the new frame out until the finger is on the empty card.
+          await js(`(() => {
+            const get = window.fetch
+            window.fetch = (...args) => new Promise(resolve => {
+              window.resumeLoad = () => { window.fetch = get; resolve(get(...args)) }
+            })
+          })()`)
+        }
+        if (start !== 'daisy') await place('a', 'flower', data('rose'))
+        if (start === 'rose') await rose()
+        if (start === 'gap') assert.equal(await js('frames_()'), 0)
+        await touch({ type: 'pointerMove', x: 60, y: 30, duration: 0 }, { type: 'pointerDown', button: 0 })
+        const down = Date.now()
+        if (start === 'daisy') await place('a', 'flower', data('rose'))
+        if (start === 'gap') await js('resumeLoad()')
+        await rose()
+        await sleep(Math.max(0, down + 140 - Date.now()))
+        assert.equal(await js('navigator.userActivation.isActive'), true)
+        await touch({ type: 'pointerUp', button: 0 })
+        await sleep(250)
+        assert.deepEqual(await js('log.heard.filter(s => s.includes("flower"))'), start === 'gap' ? [] : [JSON.stringify({ flower: start })])
+        presses[start] = await js('log.events.filter(e => e.type === "press").length')
+      }
+      assert.deepEqual(presses, { daisy: 0, gap: 0, rose: 1 })
+    },
+  }),
   ...(!gecko && !webkit && {
+    async 'Space immediately after a label click still presses the control'() {
+      const presses = {}
+      for (const kind of ['checkbox', 'radio']) {
+        await only('a', 'choice', { action: true, inputs: { kind } })
+        await until('label', () => text('a', '.words'))
+        // Exercise Blink's ordering deterministically. Let keyboard input run
+        // before any zero-delay timers queued by the label click.
+        await inside('a', `(() => {
+          const later = window.setTimeout
+          window.setTimeout = (fn, ms, ...args) => later(fn, ms === 0 ? 200 : ms, ...args)
+        })()`)
+        // A selected radio ignores Space. Clear the selection after its native label click.
+        if (kind === 'radio') await inside('a', 'document.querySelector("input").addEventListener("change", e => { e.target.checked = false }, { once: true })')
+        const mouseEvent = type => call('Input.dispatchMouseEvent', { type, x: 75, y: 28, button: 'left', clickCount: 1 })
+        const keyEvent = type => call('Input.dispatchKeyEvent', { type, key: ' ', code: 'Space', windowsVirtualKeyCode: 32 })
+        await mouseEvent('mousePressed')
+        await mouseEvent('mouseReleased')
+        await Promise.all([keyEvent('rawKeyDown'), keyEvent('keyUp')])
+        await sleep(250)
+        assert.equal(await inside('a', 'document.querySelector("input").checked'), kind === 'radio', kind)
+        presses[kind] = await js('log.events.filter(e => e.type === "press").length')
+      }
+      assert.deepEqual(presses, { checkbox: 1, radio: 1 })
+    },
     async 'Space and Enter keep their original action until release'() {
       const results = []
       for (const [key, code, virtual] of [[' ', 'Space', 32], ['Enter', 'Enter', 13]]) {
@@ -570,6 +637,9 @@ const tests = {
     await js('edit(false) ?? 1')
     await press('a', '.t', 2)
     assert.equal((await js('log.menu')).length, 1)
+    // WebKit can omit pointerdown on the first click after a context menu.
+    await press('a', '.go')
+    assert.equal(await presses(), 'a,a')
   },
   async 'a component follows the interface size, and still fills its card'() {
     await only('a', 'fresh')
