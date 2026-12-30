@@ -18,6 +18,8 @@ fn send(op: str,payload: str,epoch: str,now: i64,state: std.sync.Shared<std.sync
 fn machine(home: str) -> std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>> needs { std.sys.Fs,flesh.agents.AgentRunner } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$home/demo")?
     let o = flesh.agents.orchestrator_new(["$home/demo"])
+    o.task_origins = ["peer"]
+    o.task_targets = ["peer"]
     o.attachment_dir = "$home/files"
     std.sync.Shared.new_mutex(move o)
 }
@@ -434,6 +436,34 @@ test "cancel overtakes a retry and returns queued user text" {
             let due = std.json.decode<Vec<Delivery>>(db_apply(DbCommand { op: "remote_due" },epoch,6,state)?.json)?
             assert due.len()==1 && std.json.decode<TaskWire>(due[0].payload)?.action=="cancel"
             assert waiting_deliveries(TASK)?.len()==1 && draft_of(state)?.shown.draft.text=="still mine"
+        }
+    }
+}
+
+test "a local downgrade drops queued approvals and returns retrying messages before a new grant" {
+    provide { std.sys.Host,flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("rights-out")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        let db = flesh.store.database_path(dir.path())?
+        provide { sql.sqlite.Open(db,readers: 0,trusted: true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op: "sync" },epoch,1,state)?
+            let w = TaskWire { task_id: TASK,task: "work",project_id: "demo",remote_project_id: "demo" }
+            assert send("remote_new",std.json.encode(w),epoch,1,state)?==200
+            let _ = sql.exec("DELETE FROM mesh_outbox",[])?
+            let id = say_to("still here","user",[],epoch,2,state)?
+            let _ = db_apply(DbCommand { op: "remote_retry",revision: id,route: 403 },epoch,3,state)?
+            let answer = DbCommand { op: "remote_send",payload: std.json.encode(TaskWire { task_id: TASK,action: "answer",decision: "approve_once" }) }
+            assert db_apply(answer,epoch,4,state)?.status==200
+            std.sync.Shared.with_mutex(state,{ mut o => o.task_targets = [] })
+            assert send("remote_links","[]",epoch,5,state)?==200
+            assert draft_of(state)?.shown.draft.text=="still here"
+            assert db_apply(answer,epoch,6,state)?.status==403
+            assert waiting_deliveries(TASK)?.is_empty()
+            assert db_apply(cancel_of(TASK),epoch,7,state)?.status==200
+            assert std.json.decode<TaskWire>(wire()?)?.action=="cancel"
         }
     }
 }

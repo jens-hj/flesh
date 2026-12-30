@@ -1,0 +1,49 @@
+namespace flesh.daemon
+
+/// Called with the mesh locked. Publish directional grants and stop affected workers
+/// under the same lock used to take a turn, before accepting another link change.
+fn task_links(m: flesh.mesh.State,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> bool needs { std.sys.Fs,Store } {
+    let incoming: Vec<str> = []
+    let outgoing: Vec<str> = []
+    for sp in m.stored_peers {
+        let id = sp.peer.machine_id
+        if flesh.mesh.mesh_access_rank(flesh.mesh.mesh_peer_access_to_local(m,id))>=5 { incoming.push(id.clone()) }
+        if full_outbound(m,id) { outgoing.push(id.clone()) }
+    }
+    let stops = std.sync.Shared.with_mutex(state,{ mut o =>
+        o.task_origins = incoming.clone()
+        o.task_targets = outgoing.clone()
+        flesh.agents.stop_unlinked_agents(mut o)
+    })
+    Store.call(DbCommand { op: "remote_links",payload: std.json.encode(stops) }).status==200
+}
+
+fn stop_forwarded(tasks: Vec<str>,mut out: DbReply,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>)
+    needs { sql.Db,std.sys.Random } fails { sql.Error } {
+    for id in tasks {
+        for row in sql"SELECT * FROM remote_tasks WHERE id=$id AND direction='out'".query_as<RemoteTask>()? {
+            if return_controls(row,now,state)? { out.drafts.push(row.agent.clone()) }
+            let _ = sql"DELETE FROM mesh_outbox WHERE task=$id".exec()?
+            let stop = TaskWire { task_id: id.clone(),action: "cancel",control_id: db_uuid()? }
+            enqueue(id,CONTROL_PATH,std.json.encode(stop),now)?
+        }
+    }
+}
+
+// Also sweep controls sleeping in backoff. Restoring access must not replay old text.
+fn changed_links(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply
+    needs { sql.Db,std.sys.Random,std.sys.Fs } fails { sql.Error } {
+    let out = DbReply {}
+    let stops = std.json.decode<Vec<str>>(c.payload) ?? return db_error(400,"invalid stops")
+    stop_forwarded(stops,mut out,now,state)?
+    let granted = std.sync.Shared.with_mutex(state,{ o => o.task_targets.clone() })
+    for row in sql"SELECT * FROM remote_tasks WHERE direction='out' AND id IN (SELECT task FROM mesh_outbox)".query_as<RemoteTask>()? {
+        if granted.contains(row.peer) { continue }
+        let pending = waiting_deliveries(row.id)?
+        if (pending.any { d => d.path==SUBMIT_PATH }) {
+            if fail_task(row,LINK_REQUIRED,now,state)? { out.drafts.push(row.agent.clone()) }
+        } else if return_controls(row,now,state)? { out.drafts.push(row.agent.clone()) }
+    }
+    let _ = sync_state(DbCommand { op: "sync" },state,now)?
+    out
+}
