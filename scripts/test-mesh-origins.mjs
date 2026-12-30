@@ -64,6 +64,7 @@ for (const [cut,mode] of [['lower','full-access'],['unlink','accept-edits'],['re
     const active = (snap,title) => snap.schedules.some(t=>t.title===title && t.status==='active')
     const left = [active(s,'remote fruit'),s.is_running,s.queue.some(q=>q.prompt.includes('queue-orchard')),!!local(s).message_queue.length]
     assert.ok(active(s,'local fruit') && local(s).status==='running','owner work survives')
+    assert.ok(s.a2ui_jsonl.includes('originating machine lost Full access. Cancelled work'),'owner sees cancellation reason')
     await b.stop()
     await b.start()
     await sleep(11000)

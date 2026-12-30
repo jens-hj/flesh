@@ -625,6 +625,7 @@ test "remote schedules and waiting messages belong to the originating tree" {
         assert o.schedules[3].status=="cancelled" && o.message_queue.len()==3 && o.subagents[4].message_queue.len()==4
         for i in 0u64..3u64 { assert o.schedules[i].status=="active" }
         assert !o.subagents[4].pending_prompt.contains(c.id)
+        assert orchestrator_snapshot(o).a2ui_jsonl.contains("Cancelled work requested by the stopped agents")
     }
 }
 
@@ -680,4 +681,29 @@ test "saved remote counts are bounded before summing" {
     restore_proxy_mode(mut a)
     assert a.below==WorkBelow { working: 10000,queued: 10000,asking: 10000,unknown: .Some(10000) }
     assert work_goes_on(a.below)
+}
+
+test "agent queue rechecks a scheduled sender before running a restored message" {
+    provide { std.sys.MemFs,AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/project"],"")
+        o.settings.runtime_mode = "full-access"
+        o.task_origins = ["north"]
+        let .Ok(local) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "local",permission_mode: "full-access" }) else { assert false }
+        let .Ok(remote) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "remote",permission_mode: "full-access" }) else { assert false }
+        o.subagents[0].message_queue = []
+        o.subagents[0].pending_prompt = ""
+        o.subagents[1].remote_origin = "north"
+        let caller = RunScope { agent_id: remote.id.clone(),run_id: 1,effective_permission_mode: "full-access" }
+        let _ = orchestrator_create_schedule(mut o,CreateScheduleReq { prompt: "visit",target_agent: local.id.clone(),interval_seconds: 10 },1,caller)
+        assert orchestrator_tick_schedules(mut o,11)==1
+        let lower = o.clone()
+        lower.subagents[1].permission_mode = "plan"
+        assert orchestrator_tick_schedules(mut lower,21)==0
+        assert lower.schedules[0].status=="cancelled"
+        assert orchestrator_message_agent(mut o,MessageAgentReq { target: local.id.clone(),message: "keep me",mode: "queue" },"owner").is_ok()
+        o.subagents = std.json.decode<Vec<AgentNode>>(std.json.encode(o.subagents))?
+        o.task_origins = []
+        let .Some((id,req,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        assert id==local.id && req.prompt.contains("keep me") && !req.prompt.contains("visit")
+    }
 }
