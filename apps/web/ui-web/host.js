@@ -1591,6 +1591,47 @@ export async function start(opts = {}) {
     setText('status', `Blood / Wasm / ${kind}`)
     setText('renderer', kind === 'WebGPU' ? 'WebGPU uses the shared WGSL shader' : 'Canvas 2D draws the shapes here')
     let touchScroll = null
+    let held = null
+    // Blood scopes button ids to their card (including the prompt id). Keep the
+    // meaning too: a toggle or a reused row can change under a stationary finger.
+    const containsPoint = ([x, y, w, h], [px, py]) =>
+      px >= x * 16 && px < (x + w) * 16 && py >= y * 16 && py < (y + h) * 16
+    const buttonAt = pt => {
+      let hit = null
+      for (const c of lastFrame?.controls ?? []) {
+        if (c.role !== ROLE.button && c.role !== ROLE.switch) continue
+        if (!containsPoint(c.rect, pt)) continue
+        if (!hit || (c.flags & CTRL_OVERLAY) || !(hit.flags & CTRL_OVERLAY)) hit = c
+      }
+      return hit
+    }
+    const finishButton = (start, e, touch) => {
+      const { button, pt, x, y } = start
+      const now = buttonAt(pt)
+      // A deferred Down on empty space must never press a newly arrived button.
+      if (!button && !(touch && now)) return false
+      const away = Math.hypot(e.clientX - x, e.clientY - y) > 8
+      const end = readPoint(e)
+      if (!end || (away && (touch || !button || !containsPoint(button.rect, end)))) {
+        if (!touch) send(ev.cancel)
+        return true
+      }
+      const current = button && lastFrame?.controls.find(c => c.id === button.id)
+      if (!current || current.role !== button.role || current.name !== button.name ||
+          current.value !== button.value || current.flags !== button.flags ||
+          (current.flags & A11Y_FLAG.disabled) || current.rect[2] <= 0 || current.rect[3] <= 0) {
+        if (!touch) send(ev.cancel)
+        if (!(button?.flags & A11Y_FLAG.disabled)) window.dispatchEvent(new Event('flesh-press-changed'))
+        return true
+      }
+      // Preserve the usual Down/Up pair (including controls that act on Down).
+      // After a reflow use the same id-based activation as keyboard navigation.
+      if (now?.id === button.id && buttonAt(end)?.id === button.id) return false
+      if (!touch) send(ev.cancel)
+      const id = button.id
+      send(ev.access, A11Y_ACT.press, Number(id & 0xffffffffn), Number(id >> 32n))
+      return true
+    }
     let rightDragId = null
     let rightDragCaptured = false
     let rightDragWindowCleanup = null
@@ -1661,6 +1702,7 @@ export async function start(opts = {}) {
     }
     const onPointerUp = e => {
       if (pointer === e.pointerId && textSel?.onPointerUp(e)) {
+        held = null
         const pressed = !touchScroll || touchScroll.dragging
         touchScroll = null
         releasePointer()
@@ -1673,9 +1715,12 @@ export async function start(opts = {}) {
       }
       if (pointer === null || pointer !== e.pointerId) return
       const touch = touchScroll
+      const start = held
+      held = null
       touchScroll = null
       releasePointer()
       if (touch?.scrolling) return
+      if (start && !touch?.dragging && finishButton(start, e, touch)) return
       if (touch && !touch.dragging) press(touch.pt, touch.target)
       if (!point(ev.up, e)) send(ev.cancel)
     }
@@ -1692,6 +1737,7 @@ export async function start(opts = {}) {
       }
       if (pointer === null || e.pointerId !== pointer) return
       textSel?.clear()
+      held = null
       touchScroll = null
       releasePointer()
       send(ev.cancel)
@@ -1785,6 +1831,8 @@ export async function start(opts = {}) {
       // Some Blood controls apply a value immediately on Down, even if a
       // subsequent Cancel arrives. Defer touch Down until tap or drag intent.
       const pressTarget = fromOverlayCapture ? surface : e.target
+      const hit = buttonAt(pt)
+      held = { button: hit, pt, x: e.clientX, y: e.clientY }
       touchScroll = e.pointerType === 'touch'
         ? { x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, target: pressTarget, pt }
         : null

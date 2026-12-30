@@ -1,10 +1,10 @@
-// node scripts/test-questions.mjs [surface.wasm]
+// node scripts/test-questions.mjs [surface.wasm] [--browser]
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { openPage, control } from './page.mjs'
 import { EV, A11Y_FLAG } from '../apps/web/ui-web/abi.js'
 
-const wasm = readFileSync(process.argv[2] ?? new URL('../apps/web/surface.wasm', import.meta.url))
+const wasm = readFileSync(process.argv[2] && process.argv[2] !== '--browser' ? process.argv[2] : new URL('../apps/web/surface.wasm', import.meta.url))
 const fixture = JSON.parse(readFileSync(new URL('fixtures/corners.json', import.meta.url)))
 const questions = [
   { id: 'memory', question: 'How much memory?', options: ['48 GB', '24 GB', '8 GB'].map(label => ({ label, description: 'Build allowance' })) },
@@ -138,3 +138,4 @@ for (const w of [393, 1250]) {
   page.close()
 }
 console.log('ok: question choices, typed answers, open questions, retry and scrolling on phone and desktop')
+if (process.argv.includes('--browser')) await import('./test-question-press.mjs')
