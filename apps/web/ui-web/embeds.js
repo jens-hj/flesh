@@ -10,6 +10,7 @@
 // (stays mounted off-screen for as long as its descriptor exists).
 
 export const EMBED_SLOT_MIN = 0x10000 // lower slots are layout probes (chat scroll 9001-9003, footer 9004-9006, live card 9007, activity bar 9008)
+const EMBED_SLOT_A2UI_BASE = 0x10010 // framed cards, after the dedicated diff, file and terminal panes
 export const FLEET_SLOT = 0xF0001 // owned by fleet.js
 export const FEEDBACK_SLOT = 0xF0002 // owned by feedback.js
 export const STATUS_MARK_SLOT = 0xF0003 // owned by status_marks.js; every running mark uses it
@@ -47,7 +48,13 @@ export function surfaceStyle(surface, uiScale = 1, dpr = 1) {
   const snap = v => Math.round(v * uiScale * dpr) / dpr
   const [x, y, w, h] = surface.rect
   const left = snap(x), top = snap(y)
-  const width = Math.max(0, snap(x + w) - left), height = Math.max(0, snap(y + h) - top)
+  // Scrolling a card by a fraction of a pixel must not resize its iframe or change the terminal grid.
+  // draw_embed_slot leaves clearance inside the border for rounding. Other surfaces share edges.
+  const card = surface.slotId >= EMBED_SLOT_A2UI_BASE && isEmbedSlot(surface.slotId)
+  // A fractional viewport can shrink the backing canvas by another pixel at its far edge.
+  const fit = v => Math.floor(v * uiScale * dpr + 0.001) / dpr
+  const width = Math.max(0, card ? fit(w) : snap(x + w) - left)
+  const height = Math.max(0, card ? fit(h) : snap(y + h) - top)
   const [cx, cy, cw, ch] = surface.clip ?? [0, 0, 0, 0]
   let clip = 'none'
   if (cx || cy || cw || ch) { // an all-zero clip means unclipped
@@ -127,7 +134,11 @@ export function createEmbedHost({
   const report = (rec, height) => {
     if (rec.dead || rec.hidden || !(height > 0) || Math.abs(height - rec.measured) < MEASURE_EPS) return
     rec.measured = height
-    onMeasured?.(rec.descriptor.slot, Math.round(height / uiScale * 16))
+    // Round up before converting to sixteenths so fitting a measured card cannot cut off its last row.
+    const dpr = globalThis.devicePixelRatio || 1
+    const slot = rec.descriptor.slot
+    const h16 = slot >= EMBED_SLOT_A2UI_BASE ? Math.ceil(Math.ceil(height * dpr) / dpr / uiScale * 16) : Math.round(height / uiScale * 16)
+    onMeasured?.(slot, h16)
   }
   const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(entries => {
     for (const e of entries) {

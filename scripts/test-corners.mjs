@@ -233,9 +233,10 @@ const beside = p => {
   }).join('\n')
   p.send('flesh_apply_snapshot', { ...snapshot, a2ui_jsonl })
   const frame = p.draw(), part = frame.surfaces.find(s => isEmbedSlot(s.slotId))
-  // The part lies inside the border of its card, or it covers the line in the corners
-  const [x, y, w, h] = part.rect.map((v, i) => v + [-1, -1, 2, 2][i])
-  if (part.radii.some(r => r !== 19)) throw Error(`The part has corners of ${part.radii} in a card of 20 with a border of 1`)
+  // The page has its full height, with a point of clearance and a point of border on each side
+  const [x, y, w, h] = part.rect.map((v, i) => v + [-2, -2, 4, 4][i])
+  if (part.rect[3] !== snapshot.components[0].height) throw Error('The frame took part of the component height')
+  if (part.radii.some(r => r !== 18)) throw Error(`The part has corners of ${part.radii} in a card of 20 with an inset of 2`)
   const column = boxes(frame).filter(b => b.r[0] === 20 && b.x === x && b.w === w).sort((a, b) => a.y - b.y)
   const gaps = column.slice(1).map((b, i) => b.y - column[i].y - column[i].h)
   if (column.length !== 4 || column[1].y !== y || column[1].h !== h || new Set(gaps).size !== 1) throw Error(`The custom component does not stand like the other cards: ${gaps}`)
