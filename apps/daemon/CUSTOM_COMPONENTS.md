@@ -112,8 +112,8 @@ The code is untrusted: the agent that wrote it may have followed instructions fr
 
 | Attack | What stops it |
 |---|---|
-| Network: fetch, sockets, images, styles, imports | CSP `default-src 'none'`, inherited by the worker |
-| Network by navigating, WebRTC, preconnect, nested frames | A worker has none of these, and such tags are not rebuilt. The page's own policy (`frame-src about:`) also stops any frame from leaving |
+| Network: fetch, sockets, images, styles, imports | FLESH's code takes these away from the worker before the component starts, and rebuilds no address. CSP `default-src 'none'`, inherited by the worker, stops `import()` and is a second lock for the rest, except that Firefox 140 ESR lets `EventSource` and `FontFace` in a worker past it |
+| Network by navigating, WebRTC, preconnect, nested frames | A worker has none of these, and such tags are not rebuilt. Nothing else stops them fully: the page's own policy (`frame-src about:`) keeps a frame from opening another page, but Chromium looks up the host name and connects before it refuses. So only FLESH's own code may run in the frame |
 | Token, cookies, storage, page, other frames, API | `sandbox="allow-scripts"` without `allow-same-origin`; a worker has no `parent` |
 | Pretending a press, or another action | The worker has no message for it; see above |
 | Opening something else than the user pressed | Only the page of an agent of the project can be opened. The label may still mislead, see "Known limits" |

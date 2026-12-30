@@ -238,6 +238,8 @@ async function start() {
   for (let i = 0; i < 200 && !ws; i++) {
     try { ws = await connect(gecko ? `ws://127.0.0.1:${port}/session` : (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find(t => t.type === 'page').webSocketDebuggerUrl) } catch { await sleep(100) }
   }
+  if (!ws) throw new Error(`${browser} did not open its port for tests within 20 seconds`)
+  ws.onclose = () => { for (const [, no] of waiting.values()) no(new Error('the browser closed its connection')); waiting.clear() }
   ws.onmessage = e => {
     const m = JSON.parse(e.data), w = waiting.get(m.id)
     if (m.method === 'Target.attachedToTarget' && m.params.targetInfo.type === 'iframe') sessions.add(m.params.sessionId)
@@ -287,29 +289,33 @@ const js = async code => {
   if (bad) throw new Error(`${code}: ${bad.text ?? ''} ${bad.exception?.description ?? ''}`)
   return r.result.value === undefined ? undefined : JSON.parse(r.result.value)
 }
-/** Runs code inside a component's frame, which the page itself cannot do. */
+/** What `inside` gives back when the right frame answered null or undefined, so that no failure can pass for it. */
+const NOTHING = 'nothing there'
+const answer = v => (v == null ? null : JSON.parse(v)) ?? NOTHING
+/** Runs code inside a component's frame, which the page itself cannot do. Without an answer from exactly that frame it throws. */
 const inside = async (id, code) => {
   const text = `(()=>JSON.stringify(${code}))()`, index = await js(`(()=>{const f=[...document.querySelectorAll('iframe')];return f.indexOf(document.querySelector('[data-slot="'+slots.get(${JSON.stringify(id)}).d.slot+'"] iframe'))})()`)
-  if (index < 0) return null
+  if (index < 0) throw new Error(`${id} has no frame`)
+  const nonce = await js(`document.querySelectorAll('iframe')[${index}].srcdoc.match(/nonce-([0-9a-f]+)/)[1]`)
+  const expression = `document.scripts[0]?.nonce === '${nonce}' ? ${text} : 'other'`, failed = []
   if (webkit) {
     // WebKit numbers frames in the order in which they came, so this one is named by its element
     await wd('/frame', { id: await wd('/execute/sync', { script: `return document.querySelectorAll('iframe')[${index}]`, args: [] }) })
-    try { const v = await wd('/execute/sync', { script: `return ${text}`, args: [] }); return v == null ? null : JSON.parse(v) } finally { await wd('/frame', { id: null }) }
+    try {
+      const v = await wd('/execute/sync', { script: `return ${expression}`, args: [] })
+      if (v !== 'other') return answer(v)
+    } finally { await wd('/frame', { id: null }) }
   }
-  if (gecko) {
-    const kids = (await call('browsingContext.getTree', { root: context })).contexts[0].children
-    const r = await call('script.evaluate', { expression: text, target: { context: kids[index].context }, awaitPromise: false })
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.text)
-    return r.result.value === undefined ? null : JSON.parse(r.result.value)
+  // The others list frames in the order in which they came, or in none. So each is asked for its number
+  const frames = webkit ? [] : gecko ? (await call('browsingContext.getTree', { root: context })).contexts[0].children.map(kid => kid.context) : sessions
+  for (const frame of frames) {
+    // One that is just going away cannot answer. That is only fine if it was another one
+    const r = await (gecko ? call('script.evaluate', { expression, target: { context: frame }, awaitPromise: false }) : call('Runtime.evaluate', { expression, returnByValue: true }, frame)).catch(e => { failed.push(e.message) })
+    if (!r || r.result?.value === 'other') continue
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text)
+    return answer(r.result.value)
   }
-  const nonce = await js(`document.querySelectorAll('iframe')[${index}].srcdoc.match(/nonce-([0-9a-f]+)/)[1]`)
-  for (const session of sessions) {
-    const r = await call('Runtime.evaluate', { expression: `document.scripts[0]?.nonce === '${nonce}' ? ${text} : 'other'`, returnByValue: true }, session).catch(() => null)
-    if (!r || r.result.value === 'other') continue
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description)
-    return r.result.value === undefined ? null : JSON.parse(r.result.value)
-  }
-  return null
+  throw new Error(`no frame answered for ${id}${failed.length ? `: ${failed.join('; ')}` : ', none has its number'}`)
 }
 const mouse = async (x, y, button = 0) => {
   if (webkit) await wd('/actions', { actions: [{ type: 'pointer', id: 'm', parameters: { pointerType: 'mouse' }, actions: [{ type: 'pointerMove', x, y, duration: 0 }, { type: 'pointerDown', button }, { type: 'pointerUp', button }] }] })
@@ -333,8 +339,10 @@ const press = async (id, sel, button) => {
   })()`)
   await mouse(Math.round(l + x), Math.round(t + y), button)
 }
-const until = async (what, f, ms = 6000) => { const end = Date.now() + ms; for (;;) { const v = await f().catch(() => null); if (v) return v; if (Date.now() > end) throw new Error(`timed out: ${what}`); await sleep(60) } }
+const until = async (what, f, ms = 6000) => { const end = Date.now() + ms; for (;;) { let why = ''; const v = await f().catch(e => { why = ` (${e.message})` }); if (v && v !== NOTHING) return v; if (Date.now() > end) throw new Error(`timed out: ${what}${why}`); await sleep(60) } }
 const text = (id, sel) => inside(id, `document.querySelector(${JSON.stringify(sel)})?.textContent ?? ''`)
+/** The frame's own code tries to leave, after it has answered: so it is sure that it tried. */
+const leave = async id => assert.equal(await inside(id, `(setTimeout(() => { location.href = ${JSON.stringify(`${E}/leave?secret`)} }, 50), 1)`), 1)
 const place = (...a) => js(`place(${a.map(x => JSON.stringify(x)).join(',')}) ?? 1`)
 /** Only one half of a click, for what happens in between. */
 const button = async (half, x, y) => {
@@ -697,7 +705,7 @@ const tests = {
   async 'the frame cannot leave, even if its own code tried'() {
     await only('a', 'good', { inputs: { title: 'x' } })
     await until('drawing', () => text('a', '.t'))
-    await inside('a', `(location.href = ${JSON.stringify(`${E}/leave?secret`)}, 1)`).catch(() => {})
+    await leave('a')
     await sleep(1500)
   },
   async 'an endless loop does not hold up the page, and is ended'() {
@@ -767,7 +775,7 @@ const tests = {
       await place('a', 'fields', { inputs: { kind } })
       await until(kind, async () => await text('a', '.t') === kind)
       assert.equal(await js("!!document.querySelector('.fcu-origin')"), false, kind)
-      const expected = ['checkbox', 'radio', 'range'].includes(kind) ? kind : null
+      const expected = ['checkbox', 'radio', 'range'].includes(kind) ? kind : NOTHING
       assert.equal(await inside('a', "document.querySelector('input')?.type ?? null"), expected, kind)
     }
   },
@@ -1094,7 +1102,7 @@ const control = async () => {
   assert.ok(leaks.includes('GET /control HTTP/1.1'), 'the outside server hears nothing')
   await only('a', 'good', { inputs: { title: 'x' } })
   await until('drawing', () => text('a', '.t'))
-  await inside('a', `(location.href = ${JSON.stringify(`${E}/leave?secret`)}, 1)`).catch(() => {})
+  await leave('a')
   await until('the leak', async () => leaks.some(l => l.includes('/leave?secret')))
   assert.match(await until('the note', () => js('note("a")')), /another page/, 'the second load ends it')
   leaks.length = 0
