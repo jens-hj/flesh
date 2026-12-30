@@ -110,14 +110,38 @@ for (const [w, h] of [[1300, 860], [400, 820]]) {
   page.close()
 }
 
+// Creation order differs from queue order. A promotion changes no running row.
+for (const w of [1300, 400]) {
+  const page = await openPage(wasm, w, 860)
+  const waiting = (name, id) => agent(name, 'idle', { message_queue: [{ id, mode: 'queue', body: 'wait' }] })
+  page.send('flesh_apply_snapshot', snap({ subagents: [
+    ...['a', 'b', 'c', 'd'].map(x => agent(x, 'running')), waiting('oak', 30), waiting('ash', 10), waiting('elm', 20),
+  ] }))
+  if (w < 780) page.press('Open menu')
+  page.press('Expand subagents')
+  const rows = page.draw()
+  const oak = control(rows, '@oak, Queued, Waiting · 2 ahead')
+  say(oak && control(rows, '@ash, Queued, Waiting · next') && control(rows, '@elm, Queued, Waiting · 1 ahead'), w + ': waiting order')
+  say(rows.runs.some(r => r.text === 'Waiting · 2 ahead'), w + ': missing place in list')
+  while (page.read('flesh_pop_outbound')) { /* discard opening requests */ }
+  if (oak) {
+    const [x, y, , h] = oak.rect
+    const menu = page.menuAt(x + 33, y + h/2, 'sub_front')
+    say(JSON.stringify(menu)?.includes('sub_front'), w + ': no move to front')
+    const rpc = JSON.parse(page.read('flesh_pop_outbound') || 'null')
+    say(rpc?.endpoint === '/api/agents/front' && JSON.parse(rpc.body_json).target === 'oak', w + ': wrong promotion')
+  }
+  page.close()
+}
+
 // Why an agent has not started
 {
   const page = await openPage(wasm, 1300, 860)
   const four = ['a', 'b', 'c', 'd'].map(x => agent(x, 'running'))
   page.send('flesh_apply_snapshot', snap({ subagents: [...four, agent('late', 'idle', waits)] }))
   page.press('Expand subagents')
-  say(control(page.draw(), '@late, Queued'), 'the row of an agent in the queue does not say so')
-  page.press('@late, Queued')
+  say(control(page.draw(), '@late, Queued, Waiting · next'), 'the row of an agent in the queue does not say so')
+  page.press('@late, Queued, Waiting · next')
   // A message on its way gets no word at first
   for (let k = 0; k < 20; k++) page.frame(40)
   say(page.draw().runs.some(r => r.text === 'Starts when an agent is done'), 'its page does not say what it waits for')
@@ -133,8 +157,8 @@ for (const [w, h] of [[1300, 860], [400, 820]]) for (const mode of ['steer', 'qu
   page.send('flesh_apply_snapshot', snap({ subagents: [...['a', 'b', 'c', 'd'].map(x => agent(x, 'running')), late] }))
   if (w < 780) page.press('Open menu')
   page.press('Expand subagents')
-  say(names(page).includes('@late, Queued'), `${what}: the row says ${names(page).filter(x => /late/.test(x))}`)
-  page.press('@late, Queued')
+  say(names(page).includes('@late, Queued, Waiting · next'), `${what}: the row says ${names(page).filter(x => /late/.test(x))}`)
+  page.press('@late, Queued, Waiting · next')
   for (let k = 0; k < 20; k++) page.frame(40)
   const said = page.draw().runs.map(r => r.text)
   say(said.includes('Starts when an agent is done'), `${what}: its page does not say what it waits for`)
