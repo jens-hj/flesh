@@ -96,6 +96,27 @@ port=0
 if [[ $FLESH_DAEMON_URL =~ ^http://127\.0\.0\.1:([0-9]+)$ ]]; then port=${BASH_REMATCH[1]}; fi
 ticket="$dir/wait-$port-$$-$key-$gb"
 
+stop="$dir/stop-$$-$key"
+
+# Only the monitor knows its own leader. Include workers in separate
+# process groups, without signalling the provider or any sibling job.
+stop_tree() {
+  local stamp children
+  children=$(ps -A -o pid= -o ppid= | awk -v root="$$" '
+    { parent[$1]=$2 }
+    END { for (pid in parent) {
+      p=pid
+      for(i=0; i<256 && parent[p]>1; i++) {
+        p=parent[p]
+        if (p==root) { print pid; break }
+      }
+    }}')
+  stamp=$(birth "$$")
+  if [[ -n $stamp && $stamp == "$born" && $stamp != '?' ]]; then
+    kill -KILL "$$" $children 2>/dev/null
+  fi
+}
+
 monitor() {
   trap '' INT TERM HUP
   unset FLESH_HEAVY_TURN
@@ -103,12 +124,16 @@ monitor() {
   while kill -0 "$$" 2>/dev/null; do
     stamp=$(birth "$$")
     [[ $stamp == '?' || ( -n $stamp && ( $born == '?' || $stamp == "$born" ) ) ]] || break
+    if [[ -e $stop ]]; then stop_tree; fi
     sleep 0.5
   done
   # The offline lock belongs only to the foreground job. Online, also
   # account for surviving workers that did not start a separate session.
   if [[ $1 == online && -n $session ]]; then
-    while pgrep -u "$UID" -s "$session" --env "FLESH_HEAVY_TURN=$$-$key" >/dev/null 2>&1; do sleep 1; done
+    while pgrep -u "$UID" -s "$session" --env "FLESH_HEAVY_TURN=$$-$key" >/dev/null 2>&1; do
+      if [[ -e $stop ]]; then pkill -KILL -u "$UID" -s "$session" --env "FLESH_HEAVY_TURN=$$-$key"; fi
+      sleep 1
+    done
   fi
 }
 
@@ -148,6 +173,7 @@ unavailable=-1
 while :; do
   reply=; status=7
   if [[ $port != 0 ]]; then reply=$(request ask); status=$?; fi
+  if [[ -e $stop || $reply == 'cancelled 200' ]]; then exit 130; fi
   case $reply in
     'different process 200'|*' 401'|*' 403'|'gone 200')
       # A replaced daemon can reject an old credential. The build remains

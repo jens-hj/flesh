@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// node scripts/test-build-queue.mjs <daemon> [web root] [--scopes | --review | --failures]
+// node scripts/test-build-queue.mjs <daemon> [web root] [--fair | --review | --failures]
 // Only the stand-in CLI sees its own run credential. All commands are tiny.
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -35,18 +35,31 @@ if (process.argv.includes('--version')) { console.log('2.1.0 (Claude Code)'); pr
 const out = m => console.log(JSON.stringify({ ...m, session_id: 's-' + id }))
 out({ type: 'system', subtype: 'init', model: 'x', tools: [] })
 require('readline').createInterface({ input: process.stdin }).on('line', line => {
-  try { const m = JSON.parse(line); if (m.type === 'user') out({ ...m, isReplay: true }) } catch {}
+  let m
+  try { m = JSON.parse(line) } catch { return }
+  if (m.type !== 'user') return
+  out({ ...m, isReplay: true })
+  if (id === 'workspace') {
+    const text = JSON.stringify(m.message.content)
+    const buttons = [...text.matchAll(/component '(oak|ash|elm)'/g)].map(hit => hit[1])
+    fs.appendFileSync(HOME + '/turns', JSON.stringify(buttons) + '\n')
+  }
 })
 const put = (name, value) => fs.writeFileSync(HOME + '/' + name, String(value))
 put('ready-' + id, process.pid)
 const next = HOME + '/do-' + id
 setInterval(() => {
+  if (id === 'workspace' && fs.existsSync(HOME + '/finish')) {
+    fs.unlinkSync(HOME + '/finish')
+    out({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Handled.' }] } })
+    out({ type: 'result', subtype: 'success', is_error: false, result: 'Handled.' })
+  }
   if (!fs.existsSync(next)) return
   const { tag, args, bad } = JSON.parse(fs.readFileSync(next, 'utf8'))
   fs.unlinkSync(next)
   const env = { ...process.env }
   if (bad) env.FLESH_RUN_TOKEN = '0'.repeat(64)
-  const p = spawn(args[0], args.slice(1), { env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const p = spawn(args[0], args.slice(1), { env, detached: tag.startsWith('separate-'), stdio: ['ignore', 'pipe', 'pipe'] })
   put('pid-' + tag, p.pid)
   p.stdout.on('data', data => fs.appendFileSync(HOME + '/out-' + tag, data))
   p.stderr.on('data', data => fs.appendFileSync(HOME + '/err-' + tag, data))
@@ -64,7 +77,10 @@ async function api(path, body) {
 const queue = async () => (await api('/api/workspace')).builds
 const empty = () => until('empty queue', async () => !(await queue()).length)
 async function start() {
-  const env = { HOME: home, PATH: file('bin') + ':' + process.env.PATH, XDG_RUNTIME_DIR: home }
+  // Under flesh heavy the caller already has an agent-bin on PATH. Two
+  // flock shims would pass unrelated locks back and forth forever.
+  const path = process.env.PATH.split(':').filter(p => !p.endsWith('/.cache/flesh/agent-bin'))
+  const env = { HOME: home, PATH: [file('bin'), ...path].join(':'), XDG_RUNTIME_DIR: home }
   proc = spawn(daemon, ['--port', String(port), '--endpoint', url, '--web-root', web, file('alpha'), file('beta')], { cwd: home, detached: true, env, stdio: 'ignore' })
   await until('private daemon', () => fetch(url + '/api/health').then(r => r.ok, () => false))
   // The outer test runner may itself hold the machine lock.
@@ -350,7 +366,10 @@ PATH=\${PATH#*"$HOME/bin:"} exec curl "$@"
   const settings = (await api('/api/workspace')).settings
   await api('/api/settings', { ...settings, permission_mode: 'full-access', runtime_mode: 'full-access', interaction_mode: 'default' })
   const a = await agent('hammer'), b = await agent('reader', 'beta'), c = await agent('tester')
-  if (process.argv.includes('--failures')) {
+  if (process.argv.includes('--fair')) {
+    await panelAnswers()
+    await fair(a, b)
+  } else if (process.argv.includes('--failures')) {
     await failures(a, b, c)
   } else if (process.argv.includes('--review')) {
     await review(a, b, c)
@@ -360,6 +379,63 @@ PATH=\${PATH#*"$HOME/bin:"} exec curl "$@"
 } finally {
   if (proc?.exitCode === null && !proc.signalCode) proc.kill('SIGKILL')
   await end()
+}
+
+async function panelAnswers() {
+  const turns = () => seen('turns') ? read('turns').trim().split('\n').map(line => JSON.parse(line)) : []
+  await api('/api/agent/prompt', { prompt: 'wait for answers', agent: 'claude', mode: 'steer' })
+  await until('workspace turn', () => turns().length === 1)
+  for (const component_id of ['oak', 'ash', 'elm']) {
+    await api('/api/a2ui/action', { surface_id: 'workspace', component_id, action: 'choose' })
+  }
+  assert.deepEqual((await api('/api/workspace')).queue.map(m => m.mode), ['queue', 'queue', 'queue'])
+  assert.deepEqual(turns(), [[]])
+  save('finish', 'go')
+  await until('next workspace turn', () => turns().length >= 2)
+  assert.deepEqual(turns(), [[], ['oak', 'ash', 'elm']])
+  save('finish', 'go')
+  await until('workspace done', async () => !(await api('/api/workspace')).is_running)
+  assert.equal((await api('/api/workspace')).queue.length, 0)
+  console.log('ok  three card answers waited and started one turn in order')
+}
+
+// Separate process groups survive the provider's ordinary group stop.
+async function fair(a, b) {
+  const d = await agent('leaf')
+  const spawnWaiting = async name => (await api('/api/agents/spawn', { name, project: 'alpha', task: 'wait', harness: 'claude' })).subagents.find(x => x.handle === name).id
+  const older = await spawnWaiting('birch'), promoted = await spawnWaiting('fern')
+  const failures = []
+  try {
+    await api('/api/agents/front', { target: promoted })
+    assert.ok(!seen('ready-' + promoted))
+    await api('/api/agents/cancel', { target: d })
+    await until('promoted agent', () => seen('ready-' + promoted))
+    assert.ok(!seen('ready-' + older))
+    console.log('ok  a promoted agent gets the next free slot without interrupting anyone')
+  } catch (e) { failures.push(e.message) }
+  const live = await hold(a, 'separate-live', 65536)
+  await running('separate-live')
+  const pending = await hold(a, 'separate-pending', 65536)
+  await waiting('separate-pending')
+  await hold(b, 'other-owner', 65536)
+  await waiting('other-owner')
+  const notes = ['check oak', 'check maple']
+  for (const message of notes) await api('/api/agents/message', { target: a, mode: 'queue', message })
+  await api('/api/agents/cancel', { target: a })
+  const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
+  try {
+    await until('both builds stopped', async () => !alive(live) && !alive(pending) &&
+      !(await queue()).some(j => j.thread === a), 9000)
+    await running('other-owner')
+    assert.ok(!seen('on-separate-pending'))
+    console.log('ok  stop ends only the cancelled agent’s running and waiting builds')
+  } catch (e) { failures.push(e.message) }
+  finally { for (const tag of ['separate-live', 'separate-pending', 'other-owner']) release(tag) }
+  const stopped = (await api('/api/workspace')).subagents.find(x => x.id === a)
+  assert.deepEqual(stopped.message_queue.map(m => m.body.split(']: ').pop()), notes)
+  assert.equal(stopped.status, 'paused')
+  console.log('ok  stop keeps both messages paused in order')
+  assert.deepEqual(failures, [])
 }
 
 async function scenarios(a, b, c) {

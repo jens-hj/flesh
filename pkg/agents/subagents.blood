@@ -6,6 +6,8 @@ pub const MAX_ACTIVE_SUBAGENTS: u64 = 16u64
 @derive(std.Json, Eq)
 pub struct AgentMessage {
     pub id: u64
+    /// A merge gets a fresh id for edits but keeps the oldest input's place.
+    pub wait_id: u64 = 0
     pub private_delivery: bool = false
     pub from_id: str = ""
     pub from_handle: str = "user"
@@ -64,6 +66,8 @@ pub struct AgentNode {
     pub cancel_gen: u64 = 0
     /// A CLI process or worktree setup still owns this agent; no new turn may start until it ends
     pub worker_busy: bool = false
+    /// A one-turn promotion, newest first. Cleared on claim or cancellation.
+    pub front: u64 = 0
     /// The main chat does not hear about its results
     pub no_report: bool = false
     /// When the current turn began, in Unix seconds
@@ -456,11 +460,12 @@ pub fn orchestrator_spawn_for_provider(mut o: Orchestrator, req: SpawnAgentReq, 
         return .Err("spawn_agent requires a non-empty task")
     }
 
-    // Count active (non-archived) subagents against safety cap
-    let active_cnt: u64 = 0u64
-    for i in 0..o.subagents.len() {
-        if o.subagents[i].status != "archived" {
-            active_cnt += 1u64
+    // History stays visible after work ends. Only live and queued work needs a place.
+    let active_cnt = 0u64
+    for a in o.subagents {
+        let state = agent_state(o.user_prompts,a)
+        if state=="running" || state=="queued" || state=="waiting" {
+            active_cnt += 1
         }
     }
     if active_cnt >= MAX_ACTIVE_SUBAGENTS {
@@ -783,6 +788,7 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
     if !o.subagents[idx].remote_id.is_empty() { return .Err("@${o.subagents[idx].handle} runs on another machine") }
 
     let was_archived = o.subagents[idx].status == "archived"
+    if o.subagents[idx].status == "paused" && req.from_id != "scheduler" { o.subagents[idx].status = "idle" }
     if was_archived {
         o.subagents[idx].status = "idle"
         o.subagents[idx].logs.push("[auto-unarchived by message from @$sender_handle]")
@@ -930,6 +936,10 @@ pub fn orchestrator_cancel_agent_queue(mut o: Orchestrator, target: str, ids: Ve
         }
     }
     o.subagents[idx].message_queue = move next_q
+    if o.subagents[idx].message_queue.is_empty() {
+        o.subagents[idx].front = 0
+        if o.subagents[idx].status == "paused" { o.subagents[idx].status = "idle" }
+    }
     o.subagents[idx].pending_prompt = if o.subagents[idx].message_queue.is_empty() {
         ""
     } else {
@@ -1016,6 +1026,7 @@ pub fn orchestrator_merge_agent_queue(
     o.next_queue_id += 1u64
     let merged = AgentMessage {
         id: merged_id
+        wait_id: oldest_wait(picked)
         from_id: base.from_id
         from_handle: base.from_handle
         typed_by
@@ -1105,6 +1116,7 @@ pub fn orchestrator_force_send_agent_queue(
 
     let promoted = o.subagents[idx].message_queue[pos].clone()
     let is_running = o.subagents[idx].status == "running"
+    if o.subagents[idx].status == "paused" { o.subagents[idx].status = "idle" }
     promoted.mode = "steer"
     if is_running {
         promoted.prev_prompt = o.subagents[idx].active_prompt.clone()
@@ -1307,9 +1319,11 @@ pub fn orchestrator_archive_agent(mut o: Orchestrator, target: str) -> Result<Ag
     let .Some(idx) = find_agent_idx(o.subagents, target) else {
         return .Err("agent not found: $target")
     }
+    stop_thread_builds(o,o.subagents[idx].id)
     finish_subagent_activity(mut o.subagents[idx])
     o.subagents[idx].status = "archived"
     o.subagents[idx].message_queue = []
+    o.subagents[idx].front = 0
     o.subagents[idx].active_prompt = ""
     o.subagents[idx].pending_prompt = ""
     o.subagents[idx].cancel_gen += 1u64
@@ -1323,15 +1337,26 @@ pub fn orchestrator_cancel_subagent(mut o: Orchestrator, target: str) -> Result<
     let .Some(idx) = find_agent_idx(o.subagents, target) else {
         return .Err("agent not found: $target")
     }
+    stop_thread_builds(o,o.subagents[idx].id)
     o.subagents[idx].cancel_gen += 1u64
-    o.subagents[idx].message_queue = []
+    o.subagents[idx].front = 0
     o.subagents[idx].active_prompt = ""
-    o.subagents[idx].pending_prompt = ""
     if o.subagents[idx].status == "running" {
         o.subagents[idx].status = "idle"
         finish_subagent_activity(mut o.subagents[idx])
     }
-    o.subagents[idx].logs.push("[stopped]")
+    // Stop only ends the current turn. Keep even a steer still on its way,
+    // but no longer treat it as a continuation of the cancelled process.
+    if has_work_waiting(o.subagents[idx]) {
+        o.subagents[idx].status = "paused"
+        for m in mut o.subagents[idx].message_queue {
+            m.mode = "queue"
+            m.prev_prompt = ""
+        }
+        o.subagents[idx].logs.push("[stopped · queue paused]")
+    } else {
+        o.subagents[idx].logs.push("[stopped]")
+    }
     let snap = o.subagents[idx].clone()
     record_save(mut o.logs, "agents", try_save_agents_disk(o.home_dir, o.subagents))
     .Ok(move snap)
@@ -1369,10 +1394,10 @@ pub fn orchestrator_begin_next_subagent_job(
     daemon_url: str,
 ) -> Option<(str, AgentRequest, u64)> needs { std.sys.Fs } {
     if o.command_pending { return .None }
-    for i in 0..o.subagents.len() {
+    for i in waiting_order(o.subagents) {
         let has_q = !o.subagents[i].message_queue.is_empty()
-        let has_legacy = !o.subagents[i].pending_prompt.is_empty()
-        if o.subagents[i].environment_id.is_empty() && o.subagents[i].status != "running" && !o.subagents[i].worker_busy && (has_q || has_legacy) {
+        if ready_agent(o.subagents[i]) {
+            o.subagents[i].front = 0
             if !isolation_ready(o.subagents[i]) {
                 fail_isolation(mut o.subagents[i])
                 queue_agent_result(mut o, i)

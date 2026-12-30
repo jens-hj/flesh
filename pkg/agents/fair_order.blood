@@ -1,0 +1,58 @@
+namespace flesh.agents
+
+fn ready_agent(a: AgentNode) -> bool {
+    a.environment_id.is_empty() && a.status!="running" && a.status!="paused" && !a.worker_busy && has_work_waiting(a)
+}
+
+fn oldest_wait(messages: Vec<AgentMessage>) -> u64 {
+    let oldest = 0u64
+    for m in messages {
+        let id = if m.wait_id==0 { m.id } else { m.wait_id }
+        if oldest==0 || id<oldest { oldest = id }
+    }
+    oldest
+}
+
+// Queue ids are the machine's enqueue sequence, restored from the saved messages.
+// An interrupted agent is continuing a turn it already had. An ordinary steer
+// to an idle agent only changes the order inside that agent's queue.
+fn precedes(a: AgentNode, b: AgentNode) -> bool {
+    let resume_a = !a.message_queue.is_empty() && !a.message_queue[0].prev_prompt.is_empty()
+    let resume_b = !b.message_queue.is_empty() && !b.message_queue[0].prev_prompt.is_empty()
+    if resume_a!=resume_b { return resume_a }
+    if a.front!=b.front { return a.front>b.front }
+    oldest_wait(a.message_queue)<oldest_wait(b.message_queue)
+}
+
+fn waiting_order(agents: Vec<AgentNode>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..agents.len() {
+        if !ready_agent(agents[i]) { continue }
+        let at = order.len()
+        order.push(i)
+        while at>0 && precedes(agents[i],agents[order[at-1]]) {
+            order[at] = order[at-1]
+            at -= 1
+        }
+        order[at] = i
+    }
+    order
+}
+
+pub fn agent_place(agents: Vec<AgentNode>, id: str) -> u64 {
+    let order = waiting_order(agents)
+    for i in 0..order.len() { if agents[order[i]].id==id { return i+1 } }
+    0
+}
+
+pub fn agent_front(mut o: Orchestrator, target: str) -> bool needs { std.sys.Fs } {
+    let i = find_agent_idx(o.subagents,target) ?? return false
+    if o.subagents[i].status=="paused" && o.subagents[i].environment_id.is_empty() && has_work_waiting(o.subagents[i]) {
+        o.subagents[i].status = "idle"
+    } else if !ready_agent(o.subagents[i]) { return false }
+    let last = 0u64
+    for a in o.subagents { last = std.num.max(last,a.front) }
+    o.subagents[i].front = last+1
+    save_agents_disk(o.home_dir,o.subagents)
+    true
+}

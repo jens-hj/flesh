@@ -1,0 +1,151 @@
+namespace flesh.daemon
+
+@timeout(ms: 30000)
+test "fair order remote spawn reports the limit on both machines" {
+    provide { std.sys.Host, flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("agent-cap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        provide { sql.sqlite.Open(flesh.store.database_path(dir.path())?,readers:0,trusted:true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op:"sync" },epoch,1,state)?
+            std.sync.Shared.with_mutex(state,{ mut o =>
+                for i in 0..flesh.agents.MAX_ACTIVE_SUBAGENTS {
+                    assert flesh.agents.orchestrator_spawn_agent(mut o,flesh.agents.SpawnAgentReq { task:"work $i" }).is_ok()
+                }
+            })
+            let task = std.json.encode(TaskWire { task_id:TASK,task:"work",project_id:"demo",remote_project_id:"demo" })
+            for op in ["remote_new","remote_submit"] {
+                let r = db_apply(DbCommand { op:op.clone(),scope_id:"peer",payload:task.clone() },epoch,2,state)?
+                assert r.status==409 && r.json.contains("active subagent limit reached (16)")
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "fair order keeps the waiting order and a promotion across SQLite restore" {
+    provide { std.sys.Host, flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("wait-order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        provide { sql.sqlite.Open(flesh.store.database_path(dir.path())?,readers:0,trusted:true) } {
+            let epoch = flesh.store.initialize()?
+            std.sync.Shared.with_mutex(state,{ mut o =>
+                for name in ["elm","oak","fir","ash"] {
+                    assert flesh.agents.orchestrator_spawn_agent(mut o,flesh.agents.SpawnAgentReq { task:name.clone(),name:name.clone() }).is_ok()
+                }
+                let .Some((id,_,_)) = flesh.agents.orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+                assert flesh.agents.orchestrator_cancel_subagent(mut o,id).is_ok()
+                assert flesh.agents.orchestrator_cancel_subagent(mut o,"oak").is_ok()
+                assert flesh.agents.orchestrator_message_agent(mut o,flesh.agents.MessageAgentReq { target:"elm",message:"later",mode:"queue" }).is_ok()
+                assert flesh.agents.agent_front(mut o,"ash")
+            })
+            assert db_apply(DbCommand { op:"sync" },epoch,1,state)?.status==200
+            std.sync.Shared.with_mutex(state,{ mut o => o.subagents = []
+                o.next_queue_id = 1 })
+            assert db_apply(DbCommand { op:"restore" },epoch,2,state)?.status==200
+            std.sync.Shared.with_mutex(state,{ mut o =>
+                assert flesh.agents.orchestrator_spawn_agent(mut o,flesh.agents.SpawnAgentReq { task:"new",name:"birch" }).is_ok()
+                let .Some(k) = flesh.agents.find_agent_idx(o.subagents,"oak") else { assert false }
+                assert o.subagents[k].status=="paused" && o.subagents[k].message_queue[0].body=="oak"
+                assert flesh.agents.agent_place(o.subagents,o.subagents[k].id)==0
+                for name in ["ash","fir","elm","birch","oak"] {
+                    if name=="oak" { assert flesh.agents.agent_front(mut o,"oak") }
+                    let .Some(i) = flesh.agents.find_agent_idx(o.subagents,name) else { assert false }
+                    let .Some((id,_,_)) = flesh.agents.orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+                    assert id==o.subagents[i].id
+                }
+            })
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "fair order panel answers join in an extra thread" {
+    provide { std.sys.Host, flesh.agents.AgentRunner.Stub } {
+        let dir = std.r#test.TempDir.with_prefix("panel-answers")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = machine(dir.path())?
+        defer std.sync.Shared.release_mutex(move state)
+        provide { sql.sqlite.Open(flesh.store.database_path(dir.path())?,readers:0,trusted:true) } {
+            let epoch = flesh.store.initialize()?
+            let _ = db_apply(DbCommand { op:"sync" },epoch,1,state)?
+            let created = db_apply(DbCommand { route:ROUTE_THREAD_CREATE,args:flesh.a2ui.parse_json_val(r#"{"project_id":"demo","title":"Choices"}"#)? },epoch,2,state)?
+            assert created.status==200
+            for name in ["oak","ash","elm"] {
+                let press = flesh.agents.action_prompt(flesh.agents.ActionReq { surface_id:"workspace",component_id:name.clone(),action:"choose" },"")
+                let args = flesh.a2ui.json_obj_set(flesh.a2ui.parse_json_val(std.json.encode(press))?,"thread_id",.Str(created.thread.clone()))
+                let r = db_apply(DbCommand { route:ROUTE_PROMPT,args },epoch,3,state)?
+                assert r.status==200 && r.interrupt.is_empty()
+            }
+            let .Some(work) = db_apply(DbCommand { op:"claim" },epoch,4,state)?.work else { assert false }
+            for name in ["oak","ash","elm"] { assert work.job.prompt.contains("component '$name'") }
+        }
+    }
+}
+
+test "fair order review only the registering run can change or release a build" {
+    provide { std.sys.MemFs, flesh.agents.AgentRunner.Stub } {
+        let o = flesh.agents.orchestrator_new_with_home(["/first"],"/h")
+        let owner = flesh.agents.RunScope { run_id:1,thread_id:"elm" }
+        let other = flesh.agents.RunScope { run_id:2,thread_id:"ash" }
+        let r = Heavy { op:"ask",pid:42,key:123,gb:1 }
+        let paused: Set<u64> = Set.new()
+        assert build_request(mut o,owner,r,4096,100,"10",paused)=="go"
+        for op in ["ask","grow","live","done"] {
+            r.op = op.clone()
+            r.gb = 2
+            let reply = build_request(mut o,other,r,4096,101,"10",paused)
+            assert reply=="different process" && o.build_queue.len()==1 && o.build_queue[0].job.gb==1
+        }
+        r.op = "done"
+        r.gb = 1
+        assert build_request(mut o,owner,r,4096,102,"",paused)=="done" && o.build_queue.is_empty()
+        assert build_request(mut o,owner,r,4096,103,"",paused)=="gone"
+    }
+}
+
+test "fair order review a card answer stays with the named main chat" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, http.Client.Stub(.empty()),
+        flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a","box",1700000000u64),
+    } {
+        let o = flesh.agents.orchestrator_new_with_home(["/first","/second"],"/h")
+        flesh.agents.orchestrator_select_project(mut o,1)
+        let state = std.sync.Shared.new_mutex(move o)
+        defer std.sync.Shared.release_mutex(move state)
+        let auth = test_auth()
+        auth.port = 9881
+        let mesh = std.sync.Shared.new_mutex(flesh.mesh.mesh_init("",auth.endpoint,auth.port))
+        defer std.sync.Shared.release_mutex(move mesh)
+        let cancel = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch = std.sync.Channel.new<u64>(16)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        provide { std.sys.SystemProcess, DaemonApp(state,mesh,cancel,sink,"/web",auth), http.Call.Loopback } {
+            let path = "http://127.0.0.1:9881/api/a2ui/action"
+            for (project,name) in [("second","elm"),("first","ash")] {
+                let body = flesh.agents.ActionReq { surface_id:"workspace",component_id:name.clone(),action:"choose" }
+                let reply = http.Call.execute(http.ClientRequest.post("$path?thread=main/$project").with_header("Authorization","Bearer ${auth.token}")?.with_json(body))?
+                if project=="first" { assert reply.status==409 && reply.text()?.contains("select this project") }
+                else { assert reply.status==200 }
+            }
+            let raw = r#"{"surface_id":"workspace","component_id":"ash","action":"choose","thread_id":"main/first"}"#
+            for suffix in ["","?thread=main/second"] {
+                let reply = http.Call.execute(http.ClientRequest.post("$path$suffix").with_header("Authorization","Bearer ${auth.token}")?.with_text_body(raw))?
+                assert reply.status==409
+            }
+            let malformed = raw.replace(r#""main/first""#,"42")
+            let bad = http.Call.execute(http.ClientRequest.post(path).with_header("Authorization","Bearer ${auth.token}")?.with_text_body(malformed))?
+            assert bad.status==400
+            std.sync.Shared.with_mutex(state,{ s =>
+                assert s.message_queue.len()==1 && s.message_queue[0].project_id=="second" && s.message_queue[0].prompt.contains("component 'elm'")
+            })
+        }
+    }
+}

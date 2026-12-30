@@ -119,6 +119,7 @@ fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_post_route(mut b, "/api/agents/unarchive", ROUTE_AGENTS_UNARCHIVE)?
         add_post_route(mut b, "/api/agents/archive", ROUTE_AGENTS_ARCHIVE)?
         add_post_route(mut b, "/api/agents/cancel", ROUTE_AGENTS_CANCEL)?
+        add_post_route(mut b, "/api/agents/front", ROUTE_AGENTS_FRONT)?
         worker_get(mut b, "/api/mesh/status", ROUTE_MESH_STATUS)?
         add_post_route(mut b, "/api/mesh/invite", ROUTE_MESH_INVITE)?
         add_post_route(mut b, "/api/mesh/pair", ROUTE_MESH_PAIR)?
@@ -397,7 +398,17 @@ fn dispatch(
         let thread_id = if rid==ROUTE_PROMPT || rid==ROUTE_CANCEL {
             let raw = std.json.Cursor.new(req.body_bytes())
             try { raw.field("thread_id")?.as_str()? } catch { _ => arg(query_args(req),"thread") }
-        } else if rid==ROUTE_ACTION || rid==ROUTE_MUTATE || changes_queue(rid) { arg(query_args(req),"thread") } else { "" }
+        } else if rid==ROUTE_ACTION {
+            let query = arg(query_args(req),"thread")
+            let raw = std.json.Cursor.new(req.body_bytes())
+            let named = if (try raw.field("thread_id")) is .Ok(field) {
+                field.as_str() ?? return db_response(db_error(400,"The card needs a chat id in text"))
+            } else { query.clone() }
+            if !named.is_empty() && !query.is_empty() && query!=named {
+                return db_response(db_error(409,"The card names two different chats"))
+            }
+            if named.is_empty() { query } else { named }
+        } else if rid==ROUTE_MUTATE || changes_queue(rid) { arg(query_args(req),"thread") } else { "" }
         let typed_by = if caller.run_id!=0 { "" } else if is_peer { peer_id.clone() } else { "owner" }
         if rid>=ROUTE_REGISTRY && rid<=ROUTE_SERVERS_TEST {
             return manager_route(state,req,rid,base_env)
@@ -437,7 +448,10 @@ fn dispatch(
             let result = Store.call(move cmd)
             if result.status==200 && !archive.is_empty() { flesh.agents.AgentRunner.evict_sessions(archive,false) }
             if targeted && result.status==200 {
-                if rid==ROUTE_CANCEL { flesh.agents.AgentRunner.evict_sessions(thread_id,false) }
+                if rid==ROUTE_CANCEL {
+                    std.sync.Shared.with_mutex(state,{ o => flesh.agents.stop_thread_builds(o,thread_id) })
+                    flesh.agents.AgentRunner.evict_sessions(thread_id,false)
+                }
                 let _ = wakeup.try_send(3)
             }
             return db_response(result)
@@ -804,6 +818,15 @@ fn legacy(
                 }
                 .Err(e) => protected_response(http.Response.error_json(404u16, "archive_failed", e))
             }
+        }
+        if rid == ROUTE_AGENTS_FRONT {
+            let body = req.json<flesh.agents.CancelAgentReq>() ?? return db_response(db_error(400,"Expected an agent id or handle"))
+            let result = std.sync.Shared.with_mutex(state,{ mut o =>
+                if !flesh.agents.agent_front(mut o,body.target) { return db_response(db_error(409,"This agent is not waiting on this machine")) }
+                json_ok(flesh.agents.orchestrator_snapshot(o))
+            })
+            if result.status==200 { let _ = wakeup.try_send(1) }
+            return result
         }
         if rid == ROUTE_AGENTS_CANCEL {
             let body = try { req.json<flesh.agents.CancelAgentReq>()? } catch {
@@ -1222,16 +1245,16 @@ fn legacy(
                 return db_response(queued)
             }
             let action = std.sync.Shared.with_mutex(state, { mut o =>
-                if body.action == "run_command" && !flesh.agents.shell_action_allowed(o) { return Option.None }
-                let out = flesh.agents.orchestrator_submit_message(mut o, preq.clone())
-                if out.interrupt_active {
-                    bump_cancel_gen(cancel_gen)
+                if !thread_id.is_empty() && thread_id!="main/${flesh.agents.orchestrator_active_profile(o).id}" {
+                    return Result.Err(db_error(409,"select this project before answering its card"))
                 }
-                Option.Some((flesh.agents.orchestrator_snapshot(o), out.wake_worker))
+                if body.action == "run_command" && !flesh.agents.shell_action_allowed(o) {
+                    return Result.Err(db_error(403,"run_command requires full-access"))
+                }
+                let out = flesh.agents.orchestrator_submit_message(mut o, preq.clone())
+                Result.Ok((flesh.agents.orchestrator_snapshot(o), out.wake_worker))
             })
-            let .Some((snap, should_wake)) = move action else {
-                return protected_response(http.Response.error_json(403u16, "access_denied", "run_command requires full-access"))
-            }
+            let (snap,should_wake) = match move action { .Ok(v) => v, .Err(e) => return db_response(e) }
             if should_wake {
                 let _ = wakeup.try_send(1u64)
             }

@@ -264,6 +264,23 @@ test "flesh_control changes FLESH for agents, keeps secrets back and says who di
                 let raw = flesh.agents.shared_settings_json(std.json.encode(s.settings))
                 assert !raw.contains("ui_scale_pct") && !raw.contains("theme_mode") && raw.contains("show_event_logs")
             })
+
+            std.sync.Shared.with_mutex(state,{ mut s =>
+                for name in ["elm","ash"] {
+                    assert flesh.agents.orchestrator_spawn_agent(mut s,flesh.agents.SpawnAgentReq { task:name.clone(),name:name.clone() }).is_ok()
+                }
+            })
+            assert http.Call.execute(control(auto,"agents.front",r#"{"target":"ash"}"#)?)?.text()?.contains("needs full access")
+            assert http.Call.execute(control(full,"agents.front",r#"{"target":"@ash"}"#)?)?.text()?.contains("Done")
+            std.sync.Shared.with_mutex(state,{ s =>
+                let .Some(i) = flesh.agents.find_agent_idx(s.subagents,"ash") else { assert false }
+                assert flesh.agents.agent_place(s.subagents,s.subagents[i].id)==1
+            })
+            assert http.Call.execute(run_tool(full,"flesh_cancel_agent",r#"{"target":"ash"}"#)?)?.text()?.contains("paused")
+            std.sync.Shared.with_mutex(state,{ s =>
+                let .Some(i) = flesh.agents.find_agent_idx(s.subagents,"ash") else { assert false }
+                assert s.subagents[i].status=="paused" && s.subagents[i].message_queue[0].body=="ash"
+            })
         }
     }
 }
@@ -277,7 +294,7 @@ layer FeedbackThreads: Store {
     }
 }
 
-test "a thread that works on a stranger's feedback cannot change FLESH, nor can the agents it starts" {
+test "fair order review a thread that works on a stranger's feedback cannot change FLESH, nor can the agents it starts" {
     provide {
         std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.SystemProcess, http.Client.Stub(.empty()), http.SseHub.None,
         flesh.agents.AgentRunner.Stub, flesh.mesh.Crypto.Stub("a","box",1700000000u64), flesh.terminal.Sessions.Off, flesh.agents.Browser.Off,
@@ -289,8 +306,14 @@ test "a thread that works on a stranger's feedback cannot change FLESH, nor can 
         let .Ok(child) = flesh.agents.orchestrator_spawn_agent(mut o,flesh.agents.SpawnAgentReq { task: "x", permission_mode: "full-access" }) else { assert false }
         let i = flesh.agents.find_agent_idx(o.subagents,child.id) ?? 9
         o.subagents[i].workspace_thread_id = "fix-thread"
+        let .Ok(nested) = flesh.agents.orchestrator_spawn_for_provider(mut o,flesh.agents.SpawnAgentReq {
+            parent_id:child.id.clone(),task:"nested",permission_mode:"full-access"
+        },"claude",child.id) else { assert false }
         let callers: Vec<(flesh.agents.RunScope,bool)> = []
-        for (thread,agent,allowed) in [("fix-thread","workspace",false),("",child.id.clone(),false),("other-thread","workspace",true)] {
+        for (thread,agent,allowed) in [
+            ("fix-thread","workspace",false),("",child.id.clone(),false),("other-thread","workspace",true),
+            (child.id.clone(),child.id.clone(),false),(nested.id.clone(),nested.id.clone(),false)
+        ] {
             let r = flesh.agents.AgentRequest {
                 kind: .Claude, provider_id: "claude", thread_id: thread.clone(), agent_id: agent.clone(), project_id: "first", prompt: "x", cwd: "/first", permission_mode: "full-access"
             }
@@ -318,6 +341,10 @@ test "a thread that works on a stranger's feedback cannot change FLESH, nor can 
         for (caller,allowed) in callers {
             let text = control_body(control_tool(fleet,gate,[],cursor,state,mesh,cancel,sink,"/web",test_auth(),caller,raw))
             assert text.contains("works on feedback")!=allowed && text.contains("Done")==allowed
+            if !allowed {
+                let front = r#"{"id":2,"params":{"arguments":{"action":"agents.front","args":{"target":"TARGET"}}}}"#.replace("TARGET",nested.id)
+                assert control_body(control_tool(fleet,gate,[],cursor,state,mesh,cancel,sink,"/web",test_auth(),caller,front)).contains("works on feedback")
+            }
         }
     }
 }

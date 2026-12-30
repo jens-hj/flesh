@@ -76,6 +76,7 @@ fn control_actions() -> Vec<ControlAction> {
         act("threads.rollback","/api/checkpoints/rollback","full","thread_id, and the checkpoint to return to"),
         act("threads.handoff","/api/mesh/handoff","full","thread_id, environment_id, remote_project_id, dry_run?"),
         own("builds.list","","full","current builds and waiters on this machine. Stop with agents.stop (target = ag-… thread) or threads.stop (thread_id)"),
+        act("agents.front","/api/agents/front","full","target: waiting agent id or handle. Resume it if paused and move it to the front for the next free place on this machine. Nobody is stopped"),
         act("agents.stop","/api/agents/cancel","full","target: agent id or handle"),
         act("agents.archive","/api/agents/archive","change","target"),
         act("queue.resume","/api/agent/queue/resume","full"),
@@ -437,7 +438,15 @@ fn control_tool(
     let scoped = caller.run_id!=0
     let (current,thread,home) = std.sync.Shared.with_mutex(state,{ o =>
         let t = caller.thread_id.clone()
-        if t.is_empty() { if flesh.agents.find_agent_idx(o.subagents,caller.agent_id) is .Some(i) { t = o.subagents[i].workspace_thread_id.clone() } }
+        // A worker's thread is its own id. The root agent records the
+        // workspace thread whose restrictions the whole branch inherits.
+        let id = caller.agent_id.clone()
+        for depth in 0..flesh.agents.MAX_SUBAGENT_DEPTH {
+            if id.is_empty() || id=="workspace" { break }
+            let .Some(i) = flesh.agents.find_agent_idx(o.subagents,id) else { break }
+            t = o.subagents[i].workspace_thread_id.clone()
+            id = o.subagents[i].parent_id.clone()
+        }
         (!scoped || run_is_current(o,caller),t,o.home_dir.clone())
     })
     if !current { return mcp_tool_text_result(id,"Run is no longer active",true) }
@@ -474,6 +483,8 @@ fn control_tool(
                 body = flesh.a2ui.json_obj_set(move body,"thread_id",.Str(caller.thread_id.clone()))
             } else if !std.sync.Shared.with_mutex(state,{ o => o.projects[o.active_idx].id==caller.project_id }) {
                 return mcp_tool_text_result(id,"The user has another project open. Pass thread_id",true)
+            } else if action.path=="/api/a2ui/action" {
+                body = flesh.a2ui.json_obj_set(move body,"thread_id",.Str("main/${caller.project_id}"))
             }
         }
         if !target.is_empty() && !shared { .Ok("Sent to the last focused window") } else {
