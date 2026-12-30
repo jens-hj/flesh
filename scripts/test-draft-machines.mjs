@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// node scripts/test-draft-machines.mjs <daemon> [remote|local|reload]
+// node scripts/test-draft-machines.mjs <daemon> [remote|local|reload|use]
 import assert from 'node:assert/strict'
 import { resolve } from 'node:path'
 import { openRig, until, sleep } from './drafts-rig.mjs'
 
+const warning = "document.getElementById('flesh-toasts').textContent.includes('Another window switched machines')"
 const draft = async m => (await m.api('/api/drafts?thread=main/alpha')).shown.draft.text
 const key = (a, id) => a.js(`window.__fleshDrafts.openKey() === '${id}|main/alpha'`)
 
@@ -25,6 +26,47 @@ async function test(which) {
     assert(await until(async () => (await desk.api('/api/mesh/status')).links.some(l => l.to_id === away && l.access === 'Full access')))
     await desk.api('/api/mesh/check', { machine_id: away })
     const selected = id => until(async () => (await desk.api('/api/mesh/status')).active_machine_id === id)
+    if (which === 'use') {
+      for (const [m, name, n] of [[desk, 'desk', 1], [bench, 'bench', 2]]) {
+        await m.api('/api/drafts/save', { thread_id: 'main/alpha', line: name, n: 1, draft: { text: name } })
+        assert.equal(await draft(m), name)
+        for (let i = 0; i <= n; i++) {
+          await m.api('/api/agent/prompt', { prompt: i ? name + i : 'stay busy', mode: 'queue', agent: 'claude' })
+          if (!i) assert(await until(() => m.turns().length))
+        }
+      }
+      const a = await rig.device(desk)
+      await a.js(`(() => {
+        const send = window.fetch
+        window.conflicts = []
+        window.fetch = async (url, opts) => {
+          const path = new URL(url).pathname
+          if (path === '/api/mesh/select') await new Promise(r => setTimeout(r, 450))
+          const res = await send(url, opts)
+          if (res.status === 409) conflicts.push(path)
+          return res
+        }
+      })()`)
+      for (let i = 0; i < 5; i++) {
+        const local = i % 2 === 1
+        await use(a)
+        assert(await selected(local ? home : away))
+        await sleep(350)
+        assert.deepEqual(await a.js('conflicts'), [])
+        assert(!await a.js(warning))
+        await a.press('Close fleet view')
+        assert(await a.shows(local ? 'desk' : 'bench'))
+        assert(await until(() => a.js(`[...document.querySelectorAll('#access button, #access-overlay button')].filter(b =>
+          [b.ariaLabel,b.getAttribute('aria-description'),b.textContent].join(' ').includes('Select queued message')).length === ${local ? 1 : 2}`)))
+      }
+      const b = await rig.device(desk)
+      await use(b)
+      assert(await selected(home))
+      await a.js("window.__fleshApiFetch('/api/workspace').then(r => r.status)")
+      assert(await until(() => a.js(warning)))
+      console.log('ok: five Use presses load the right draft and rows, only a second window warns')
+      return
+    }
     const remote = which !== 'local'
     const [source, other, origin, next] = remote ? [bench, desk, away, home] : [desk, bench, home, away]
     if (remote) await desk.api('/api/mesh/select', { machine_id: away })
@@ -69,4 +111,4 @@ async function test(which) {
     console.log('ok: ' + which + ' draft stays on its machine across a delayed save and switch')
   } finally { await rig.stop() }
 }
-for (const name of process.argv[3] ? [process.argv[3]] : ['remote', 'local', 'reload']) await test(name)
+for (const name of process.argv[3] ? [process.argv[3]] : ['remote', 'local', 'reload', 'use']) await test(name)

@@ -24,12 +24,13 @@ const defaultEnv = () => ({
 
 /**
  * @param apiFetch the page's fetch
+ * @param selected whether the relay confirmed this machine
  * @param read     (exportName, ...args) => string from WASM
  * @param push     (exportName, json) => void to WASM
  * @param settled  (id, ok) => 0 | 1 | 2, see flesh_draft_settled
  * @param field    () => the composer's text field, or null
  */
-export function createDrafts({ apiFetch, read, push, settled, field, env: envIn }) {
+export function createDrafts({ apiFetch, selected = () => true, read, push, settled, field, env: envIn }) {
   const env = { ...defaultEnv(), ...envIn }
   const chats = new Map() // key -> what this page knows about the chat's draft
   const locks = new Map() // line -> release
@@ -146,7 +147,8 @@ export function createDrafts({ apiFetch, read, push, settled, field, env: envIn 
       throw err
     } finally { env.clearTimeout(timer) }
   }
-  const reachable = c => c.key && machineOf(c.key) === active && draftMachine(c)
+  // Use changes the open key immediately, before the relay confirms the selection.
+  const reachable = c => c.key && machineOf(c.key) === active && draftMachine(c) && selected(draftMachine(c))
   const failed = (c, err) => {
     c.fails++
     c.retry = env.now() + (err.wait ? 60000 : Math.min(60000, 2000 * 2 ** Math.min(c.fails, 5)))
