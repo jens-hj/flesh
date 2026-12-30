@@ -19,11 +19,72 @@ fn settings_machine_label(raw: str) -> str {
     if text.is_empty() { "A machine" } else { text }
 }
 
-pub fn remember_missed_settings(mut s: FleshState, failed: Vec<str>) {
-    for raw in failed {
-        let name = settings_machine_label(raw)
-        if !s.settings_missed.contains(name) { s.settings_missed.push(move name) }
+// A workspace poll is never a receipt. The two hosts pair a successful HTTP
+// reply with its own request, even if newer edits are already on screen.
+@derive(std.Json)
+pub struct SettingsDelivery {
+    pub endpoint: str = ""
+    pub body_json: str = ""
+    pub ok: bool = true
+    pub settings_failed_peers: Option<Vec<str>> = .None
+    pub failed_peers: Vec<str> = []
+}
+
+pub struct MissedSetting {
+    machine: str
+    label: str
+    key: str
+}
+
+fn settings_machine_id(s: FleshState, name: str) -> str {
+    let matches = s.mesh.peers.filter { p => !p.is_local && p.hostname==name }
+    if matches.len()==1 { matches[0].machine_id.clone() } else { "" }
+}
+
+fn settings_result(mut s: FleshState, keys: Vec<str>, target: str, ok: bool, failed: Vec<str>) {
+    let all = target.is_empty() || target=="all"
+    for key in keys {
+        if key!="permission_mode" && key!="runtime_mode" && key!="interaction_mode" && key!="agent_memory_gb" { continue }
+        // A broadcast reports failures by name only. Clear a previous miss
+        // only if that peer is still paired and can be identified.
+        if ok {
+            s.settings_missed = s.settings_missed.filter { miss =>
+                if miss.key!=key || miss.machine.is_empty() { true }
+                else if !all { miss.machine!=target }
+                else { !(s.mesh.peers.any { p => p.machine_id==miss.machine && !failed.contains(p.hostname) }) }
+            }
+        }
+        for name in failed {
+            let machine = if all { settings_machine_id(s,name) } else { target.clone() }
+            let label = settings_machine_label(name)
+            if !(s.settings_missed.any { m => m.machine==machine && m.label==label && m.key==key }) {
+                s.settings_missed.push(MissedSetting { machine, label, key: key.clone() })
+            }
+        }
     }
+}
+
+pub fn settings_saved(mut s: FleshState, receipt: SettingsDelivery) {
+    let body = receipt.body_json.clone()
+    let target = "all"
+    let failed = receipt.failed_peers.clone()
+    if receipt.endpoint=="/api/settings" {
+        // Old daemons return no delivery information.
+        failed = receipt.settings_failed_peers.clone() ?? return
+    } else if receipt.endpoint=="/api/mesh/settings/push" {
+        let req = std.json.decode<flesh.mesh.SettingsPushReq>(body) ?? return
+        target = req.target_machine_id
+        if req.from_cluster {
+            settings_result(mut s,["permission_mode","interaction_mode","runtime_mode","agent_memory_gb"],target,receipt.ok,failed)
+            return
+        }
+        body = req.settings_json
+    } else { return }
+    let val = flesh.a2ui.parse_json_val(body) ?? return
+    let .Obj(fields) = val else { return }
+    let keys: Vec<str> = []
+    for field in fields { keys.push(field.key.clone()) }
+    settings_result(mut s,keys,target,receipt.ok,failed)
 }
 
 fn settings_notice(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
@@ -36,9 +97,12 @@ fn settings_notice(s: FleshState, mut v: ui.View<Msg>, th: Theme) {
         flesh_note(mut v, th, "settings_notice", s.settings_notice.clone(), 0.0f32)
     }
     if !s.settings_missed.is_empty() {
-        let names = std.text.join(s.settings_missed,", ")
-        let verb = if s.settings_missed.len()==1 { "was" } else { "were" }
-        let text = "$names $verb not reached for a settings change. Check the access level there."
+        let labels: Vec<str> = []
+        for miss in s.settings_missed {
+            if !labels.contains(miss.label) { labels.push(miss.label.clone()) }
+        }
+        let names = std.text.join(labels,", ")
+        let text = "$names did not take the change."
         measured_text(mut v,th,"settings_missed",text,room,FACE_BODY_REG,12.0f32,th.fg_primary)
     }
 }
