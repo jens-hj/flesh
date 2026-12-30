@@ -178,6 +178,23 @@ for (const [name, code] of [['Enter', 13], ['Space', 32], ['a screen reader', 0]
   check(p.draw().runs.some(r => r.text === 'Crew'), 'a row from a command opens something')
   p.close()
 }
+// A bound component action keeps its definition across data changes, but a different path replaces it.
+{
+  const components = [{ owner: 'alpha', name: 'flowers', version: 1, description: '', inputs: [], height: 160, hash: 'h' }]
+  const p = await open(1300, 860)
+  const props = (flower, path) => {
+    const action = { name: 'print', context: [{ key: 'flower', value: { path } }] }
+    const model = { updateDataModel: { surfaceId: 'workspace', path: '/', value: { flower, other: flower } } }
+    const a2ui_jsonl = a2ui([{ id: 'x', component: 'Custom', props: { name: 'flowers' }, action }]) + '\n' + JSON.stringify(model)
+    p.send('flesh_apply_snapshot', snapshot({ components, a2ui_jsonl }))
+    p.draw()
+    return JSON.parse(p.read('flesh_get_embeds'))[0].props
+  }
+  const a = props('daisy', '/flower'), b = props('rose', '/flower'), c = props('rose', '/other')
+  check(a.bindingKey && a.bindingKey === b.bindingKey && a.actionKey !== b.actionKey, 'a value change replaces the binding')
+  check(b.bindingKey !== c.bindingKey && b.actionKey === c.actionKey, 'a changed path with the same value keeps the binding')
+  p.close()
+}
 // While the workspace is edited a press belongs to the editor
 {
   const p = await open(1300, 860), at = p.at('proof-reader') ?? [0, 0]

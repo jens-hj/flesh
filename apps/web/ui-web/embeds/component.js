@@ -145,6 +145,7 @@ export function openAllowed(message, { visible, last, now, activation = globalTh
 
 export function mount(root, ctx) {
   let d = ctx.descriptor, frame = null, port = null, hash = '', visible = true, last = -PRESS_GAP_MS, sent = '', fonts = '', abort = null, counted = null, resting = false, seen = false, silent = 0, ticker = 0, size = 1
+  let pendingChanges = 0
   const note = h('div', { class: 'fcu-note' })
   const wrap = h('div', { class: 'fcu' }, note)
   root.append(wrap)
@@ -191,6 +192,7 @@ export function mount(root, ctx) {
     if (port) { port.onmessage = null; port.close(); port = null }
     frame?.remove()
     frame = null
+    pendingChanges = 0
     sent = fonts = ''
     if (counted !== null) count(null)
   }
@@ -213,7 +215,9 @@ export function mount(root, ctx) {
     silent = 0
     const at = ({ x, y }) => placeIn(frame.getBoundingClientRect(), x, y)
     const far = v => Math.min(Math.max(Number(v) || 0, -4000), 4000)
+    if (m.cancelledPress && pendingChanges) { pendingChanges--; return }
     if (m.press) {
+      if (pendingChanges) return
       const now = performance.now()
       if (!pressAllowed(m, { action: d.props?.action, visible, last, now })) return
       last = now
@@ -291,8 +295,14 @@ export function mount(root, ctx) {
       seen = paused
       // A different workspace action or thread must not inherit an in-flight press.
       if (turned || d.props?.hash !== was.props?.hash || d.props?.project !== was.props?.project ||
-          d.thread_id !== was.thread_id || d.props?.actionKey !== was.props?.actionKey || d.props?.action !== was.props?.action) load()
-      else send()
+          d.thread_id !== was.thread_id || d.props?.bindingKey !== was.props?.bindingKey || d.props?.action !== was.props?.action) return load()
+      if (d.props?.actionKey !== was.props?.actionKey) {
+        if (!d.props?.bindingKey) return load()
+        // The binding is unchanged. Reject queued presses until the frame has
+        // cancelled the old gesture, without discarding the worker's local state.
+        if (port) { pendingChanges++; port.postMessage({ cancelPress: true }) }
+      }
+      send()
     },
     setVisible(on) { visible = on },
     themeChanged: () => send(),
