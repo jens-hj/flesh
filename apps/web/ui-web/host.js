@@ -1333,7 +1333,7 @@ export async function start(opts = {}) {
   function failRuntime(err, forceTeardown = false) {
     const isTrap = !!ui?.dead
     if (isTrap && typeof window !== 'undefined') {
-      try { window.__fleshDrafts?.preserve?.(mdPrompt?.textarea?.value) } catch {}
+      try { window.__fleshDrafts?.preserve?.() } catch {}
     }
     lastFrame = null
     lastInterleaved = false
@@ -2521,7 +2521,7 @@ function fail(err, { isTrap = false } = {}) {
   }
   const msg = document.createElement('span')
   msg.className = 'flesh-error-msg'
-  msg.textContent = 'Something went wrong on this page. Your draft is kept.'
+  msg.textContent = 'This page stopped working. Recent typing may be lost.'
   const btn = document.createElement('button')
   btn.type = 'button'
   btn.className = 'flesh-error-reload'

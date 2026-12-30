@@ -2041,7 +2041,8 @@ test('embeds: modal option makes custom embeds inert and blocks frame menu while
   host.destroy()
 })
 
-test('drafts: preserve saves unsaved composer text and releases locks without touching WASM', async () => {
+for (const timing of ['mesh before paint', 'paint before collection', 'editing a queued message'])
+test('drafts: trap during ' + timing + ' restores only the last collected draft', async () => {
   const { createDrafts } = await import(new URL('drafts.js', DIR))
   const store = new Map(), released = [], saved = []
   const env = {
@@ -2064,8 +2065,8 @@ test('drafts: preserve saves unsaved composer text and releases locks without to
       },
     },
   }
-  let wasmDead = false
-  const drafts = createDrafts({
+  let wasmDead = false, active = '', changed = [], restored
+  const make = () => createDrafts({
     env,
     apiFetch: async (path, opts) => {
       if (path === '/api/drafts/save') { saved.push(JSON.parse(opts.body)); return { ok: false, status: 503 } }
@@ -2073,19 +2074,39 @@ test('drafts: preserve saves unsaved composer text and releases locks without to
     },
     read: () => {
       if (wasmDead) throw Error('WASM is dead')
-      return JSON.stringify({ local: 'm1', active: '', open: '|main/alpha', changed: [], swap: false })
+      return JSON.stringify({ local: 'm1', active, open: active + '|main/alpha', changed: changed.splice(0), swap: false })
     },
-    push() { if (wasmDead) throw Error('WASM is dead') },
+    push(name, json) {
+      if (wasmDead) throw Error('WASM is dead')
+      if (name === 'flesh_draft_arrived' && JSON.parse(json).draft) restored = JSON.parse(json)
+    },
     settled: () => 0,
     field: () => null,
   })
+  const drafts = make()
   await drafts.start()
-  wasmDead = true
-  drafts.preserve('Unsaved note before trap')
+  const draft = { text: 'Original draft', attachments: [], citations: [] }
+  changed.push({ key: '|main/alpha', draft })
+  drafts.refresh()
   await settle()
-  const keys = [...store.keys()].filter(k => k.startsWith('flesh.draft:|main/alpha:'))
-  assert.equal(keys.length, 1)
-  assert.equal(JSON.parse(store.get(keys[0])).draft.text, 'Unsaved note before trap')
-  assert.equal(released.length, 1, 'web lock must be released so reload restores immediately')
-  assert.equal(saved.at(-1)?.draft?.text, 'Unsaved note before trap')
+  if (timing === 'mesh before paint') {
+    active = 'm2'
+    drafts.refresh()
+  }
+  const copies = [...store], requests = saved.length
+  wasmDead = true
+  // The field may already belong to another chat or contain a queue edit.
+  drafts.preserve(timing === 'mesh before paint' ? draft.text : timing === 'paint before collection' ? 'Other machine' : 'Waiting 2')
+  await settle()
+  assert.deepEqual([...store], copies)
+  assert.equal(saved.length, requests)
+  assert.equal(released.length, 1)
+  active = ''
+  wasmDead = false
+  const reload = make()
+  await reload.start()
+  reload.preserve()
+  assert.equal(restored.key, '|main/alpha')
+  assert.deepEqual(restored.draft, draft)
+  assert.ok(saved.every(s => s.machine === 'm1' && s.draft.text === draft.text))
 })
