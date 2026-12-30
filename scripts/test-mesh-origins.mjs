@@ -21,6 +21,27 @@ require('readline').createInterface({input:process.stdin}).on('line',async line=
   if (m.type!=='user') return
   out({...m,isReplay:true})
   const text = JSON.stringify(m.message)
+  // Read only the newest instruction, even when the harness gets chat history.
+  const op = [...text.matchAll(/orchid-(far|main|side|done|late|fire)-(wait|run)/g)].at(-1)
+  if (op) {
+    const [,step,mode] = op
+    const finish = reply => {
+      out({type:'assistant',message:{id:'m',role:'assistant',content:[{type:'text',text:reply}]}})
+      out({type:'result',subtype:'success',is_error:false,result:reply,num_turns:1})
+    }
+    if (step==='far') await call('flesh_message_agent',{target:'@workspace',message:'orchid-main-'+mode,mode:'queue'})
+    if (step==='main') {
+      await call('flesh_spawn_agent',{name:'side',task:'orchid-side-'+mode})
+      if (mode==='run') finish('started')
+    }
+    if (step==='side') finish('orchid-done-'+mode)
+    if (step==='done' || step==='late') {
+      await call('flesh_schedule_task',{title:step,prompt:'orchid-fire-'+mode,interval_seconds:10})
+      if (step==='done') await call('flesh_spawn_agent',{name:'late',task:'orchid-late-'+mode})
+    }
+    if (step==='fire') require('node:fs').writeFileSync(process.env.HOME+'/fired','yes')
+    return
+  }
   if (text.includes('resume-orchard')) return
   if (text.includes('start-orchard')) {
     await call('flesh_schedule_task',{title:'remote fruit',prompt:'fire-orchard',interval_seconds:10})
@@ -37,12 +58,16 @@ require('readline').createInterface({input:process.stdin}).on('line',async line=
   }
   if (text.includes('grow-bud')) {
     await call('flesh_schedule_task',{title:'bud fruit',prompt:'fire-orchard',interval_seconds:10})
+    require('node:fs').writeFileSync(process.env.HOME+'/bud-ready','yes')
   }
   if (text.includes('fire-orchard')) require('node:fs').writeFileSync(process.env.HOME+'/fired','yes')
 })
 `
 const port = 27000 + process.pid % 9000
-for (const restart of [false,true]) for (const [cut,mode] of [['lower','full-access'],['unlink','accept-edits'],['revoke','full-access']]) {
+const cases = []
+for (const cut of ['unlink','revoke']) for (const result of ['run','wait']) cases.push({cut,result,mode:'full-access'})
+for (const restart of [false,true]) for (const [cut,mode] of [['lower','full-access'],['unlink','accept-edits'],['revoke','full-access']]) cases.push({cut,mode,restart})
+for (const {cut,mode,restart,result} of cases) {
   const {machine,stop} = await openRig({daemon:resolve(process.argv[2]),web:resolve('apps/web'),agent,browser:false})
   try {
     const a = await machine('here',port,'garden'), b = await machine('there',port+1,'grove')
@@ -60,9 +85,41 @@ for (const restart of [false,true]) for (const [cut,mode] of [['lower','full-acc
     const state = () => b.api('/api/workspace')
     const local = s => s.subagents.find(n => n.handle==='local')
     assert.ok(await until(async()=> local(await state())?.status==='running'),'local worker')
+    const restartWorker = async () => {
+      const gone = once(b.proc,'exit')
+      b.proc.kill('SIGKILL')
+      await gone
+      await b.start()
+    }
+    const withdraw = async () => {
+      if (cut==='lower') await b.api('/api/mesh/link',{from_id,to_id,access:'Read-only'})
+      else if (cut==='unlink') await b.api('/api/mesh/unlink',{from_id,to_id})
+      else await b.api('/api/mesh/revoke',{machine_id:from_id})
+    }
     const r = await a.api('/api/mesh/delegate',{environment_id:to_id,project_id:'garden',remote_project_id:'grove',
-      name:'remote',task:'start-orchard',harness:'claude',permission_mode:mode})
+      name:'remote',task:result?'orchid-far-'+result:'start-orchard',harness:'claude',permission_mode:mode})
     assert.equal(r.status_code,200)
+    if (result) {
+      await b.api('/api/agents/message',{target:'@local',message:'owner work',mode:'queue'})
+      const waiting = s => s.queue.some(q=>q.prompt.includes('orchid-done'))
+      const late = s => s.subagents.find(n=>n.handle==='late')
+      const own = s => s.schedules.some(t=>t.title==='local fruit' && t.status==='active')
+      assert.ok(await until(async()=>{
+        const s = await state()
+        return result==='wait' ? waiting(s) : late(s)?.status==='running' && s.schedules.length===3
+      }),'side result reached the workspace')
+      await withdraw()
+      const stopped = s => !s.is_running && !waiting(s) && own(s) && (result==='wait' ? !late(s) :
+        late(s)?.status==='failed' && s.schedules.filter(t=>t.status==='cancelled' && !t.run_count).length===2)
+      assert.ok(await until(async()=>stopped(await state()),4000),'withdrawal stopped result work')
+      const owner = local(await state())
+      assert.ok(owner.status==='running' && owner.message_queue.some(m=>m.body.includes('owner work')))
+      await restartWorker()
+      await sleep(11000)
+      assert.ok(stopped(await state()) && !existsSync(join(b.home,'fired')),'result work stayed stopped')
+      console.log('ok: '+cut+' removed '+result+' result work across restart')
+      continue
+    }
     assert.ok(await until(async()=>{
       const s = await state()
       return s.is_running && s.active_prompt.includes('run-orchard') && s.queue.some(q=>q.prompt.includes('queue-orchard')) &&
@@ -71,12 +128,10 @@ for (const restart of [false,true]) for (const [cut,mode] of [['lower','full-acc
     const active = (snap,title) => snap.schedules.some(t=>t.title===title && t.status==='active')
     const spawned = ['branch','bud']
     const ready = s => spawned.every(name => active(s,name+' fruit'))
-    assert.ok(await until(async()=>ready(await state())),'main chat spawn and child scheduled work')
+    // Wait for the MCP reply (database commit), not just the in-memory snapshot.
+    assert.ok(await until(async()=>existsSync(join(b.home,'bud-ready')) && ready(await state())),'main chat spawn and child scheduled work')
     if (restart) {
-      const gone = once(b.proc,'exit')
-      b.proc.kill('SIGKILL')
-      await gone
-      await b.start()
+      await restartWorker()
       assert.ok(ready(await state()),'schedules restored before withdrawal')
       // Start fresh turns on the restored agents so the cut must stop live work.
       for (const name of spawned) await b.api('/api/agents/message',{target:'@'+name,message:'resume-orchard',mode:'queue'})
@@ -85,9 +140,7 @@ for (const restart of [false,true]) for (const [cut,mode] of [['lower','full-acc
         return spawned.every(name => s.subagents.some(n=>n.handle===name && n.status==='running'))
       }),'spawned agents running after restart')
     }
-    if (cut==='lower') await b.api('/api/mesh/link',{from_id,to_id,access:'Read-only'})
-    else if (cut==='unlink') await b.api('/api/mesh/unlink',{from_id,to_id})
-    else await b.api('/api/mesh/revoke',{machine_id:from_id})
+    await withdraw()
     await sleep(1800)
     const s = await state()
     const stopped = snap => spawned.every(name => snap.subagents.some(n=>n.handle===name &&

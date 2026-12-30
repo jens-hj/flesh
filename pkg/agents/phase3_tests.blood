@@ -527,6 +527,10 @@ test "an unanswered background ACP approval is refused and explained" {
         let r = run_acp(req,std.sys.Env.vars(),false,{ _ => () },{ => std.sys.Clock.now()-start>3000000000 },{ => false },
             { _parser,_text,_final => () },{ _ => ("waiting","") },{ _ => "" },{ _ => () })
         assert !r.ok && r.summary.contains("Permission denied") && std.sys.Fs.read_text(log)?.contains(r#""optionId":"no""#)
+        req.remote_child = true
+        let child = run_acp(req,std.sys.Env.vars(),false,{ _ => () },{ => std.sys.Clock.now()-start>5000000000 },{ => false },
+            { _parser,_text,_final => () },{ _ => ("unexpected","") },{ _ => "" },{ _ => () })
+        assert !child.ok && child.summary.contains("cannot forward approval requests")
     }
 }
 
@@ -742,6 +746,51 @@ test "self schedules use current rights at fire and dequeue without cancelling" 
                 o.settings.runtime_mode = "full-access"
                 assert orchestrator_tick_schedules(mut o,21)==1 && o.schedules[0].status=="active"
             }
+        }
+    }
+}
+
+test "a returned remote result keeps its sender through the main queue and another turn" {
+    provide { std.sys.MemFs,AgentRunner.Stub } {
+        for failure in [false,true] {
+            let o = orchestrator_new_with_home(["/project"],"")
+            o.task_origins = ["north"]
+            let .Ok(far) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "far" }) else { assert false }
+            o.subagents[0].remote_origin = "north"
+            let _ = orchestrator_message_agent(mut o,MessageAgentReq { target: "workspace",from_id: far.id.clone(),message: "start" })
+            let .Some(first) = orchestrator_begin_next_job(mut o) else { assert false }
+            let thread = "main/${o.active_job_project_id}"
+            let .Ok(side) = orchestrator_spawn_for_provider(mut o,SpawnAgentReq { task: "side" },"claude",thread) else { assert false }
+            orchestrator_finish_job(mut o,first.job,AgentRunResult { ok: true,exit_code: 0,stdout: "",stderr: "",summary: "ok",extracted_a2ui: [] })
+            if failure {
+                o.subagents[1].remote_id = "third-machine-task"
+                orchestrator_fail_remote_agent(mut o,side.id,"failed elsewhere")
+            } else {
+                let _ = orchestrator_return_result(mut o,ReturnResultReq { agent_id: side.id.clone(),summary: "done" })
+            }
+            for name in ["one","two"] {
+                let .Ok(local) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: name.clone() }) else { assert false }
+                let _ = orchestrator_return_result(mut o,ReturnResultReq { agent_id: local.id.clone(),summary: "local" })
+            }
+            o.message_queue = std.json.decode<Vec<QueuedMessage>>(std.json.encode(o.message_queue))?
+            let mixed: Vec<u64> = [o.message_queue[0].id,o.message_queue[1].id]
+            assert orchestrator_merge_queued(mut o,mixed," ").is_none()
+            let joined = o.clone()
+            let owner = orchestrator_submit_capped(mut joined,asked("mine","queue"),"full-access","owner")
+            assert orchestrator_merge_queued(mut joined,[owner.job_id,mixed[0],mixed[1]]," ").is_none()
+            assert orchestrator_merge_queued(mut joined,[owner.job_id,mixed[0]]," ").is_some()
+            let locals: Vec<u64> = [o.message_queue[1].id,o.message_queue[2].id]
+            assert orchestrator_merge_queued(mut o,locals," ").is_some()
+            let waiting = o.clone()
+            waiting.task_origins = []
+            let _ = stop_unlinked_agents(mut waiting)
+            assert waiting.message_queue.len()==1 && waiting.message_queue[0].prompt.contains("local")
+            assert orchestrator_begin_next_job(mut o).is_some() && o.active_from_id==side.id
+            let _ = orchestrator_spawn_for_provider(mut o,SpawnAgentReq { task: "late" },"claude",thread)
+            let _ = orchestrator_create_schedule(mut o,CreateScheduleReq { prompt: "visit",interval_seconds: 10 },1,RunScope { thread_id: thread.clone(),run_id: 2 })
+            o.task_origins = []
+            let _ = stop_unlinked_agents(mut o)
+            assert o.origin_cancelled && o.schedules[0].status=="cancelled" && o.subagents[4].status=="failed"
         }
     }
 }
