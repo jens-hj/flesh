@@ -26,11 +26,14 @@ fn queue_thread(c: DbCommand, now: i64) -> DbReply needs { sql.Db, std.sys.Rando
     let qid = db_uuid()?
     let mode = if steer { "steer" } else { "queue" }
     let number = sql.scalar<i64>("SELECT coalesce(max(rowid),0)+1 FROM queue_items",[])?
+    let agent = if req.agent.is_empty() { t.harness } else { req.agent }
+    let command = flesh.agents.shell_selected(agent) && !req.prompt.trim().is_empty() &&
+        (!arg(c.args,"typed_by").is_empty() || !req.agent.is_empty())
     let msg = flesh.agents.QueuedMessage {
         project_id: t.project_id.clone(), id: number.to_u64(), prompt: flesh.agents.text_or_default(req.prompt.trim(),req.citations), permission_ceiling: t.permission_ceiling,
-        agent: if req.agent.is_empty() { t.harness } else { req.agent },
+        agent, shell_command: command,
         model: if req.model.is_empty() { t.model } else { req.model }, mode: mode.clone(), typed_by: arg(c.args,"typed_by"),
-        panel_answer: req.panel_answer && arg(c.args,"typed_by").is_empty(), attachments: req.attachments, citations: req.citations
+        panel_answer: !command && req.panel_answer && arg(c.args,"typed_by").is_empty(), attachments: req.attachments, citations: req.citations
     }
     // Behind the steering messages that are on their way already, in front of everything that waits
     let first = sql"SELECT coalesce((SELECT min(position) FROM queue_items WHERE thread_id=$id AND mode<>'steer'),(SELECT max(position)+1 FROM queue_items WHERE thread_id=$id),0)".scalar<i64>()?
@@ -43,12 +46,24 @@ fn queue_thread(c: DbCommand, now: i64) -> DbReply needs { sql.Db, std.sys.Rando
     out
 }
 
-fn claim_thread(now: i64) -> DbReply needs { sql.Db, std.sys.Random } fails { sql.Error } {
+fn save_shell_note(thread: str,m: flesh.agents.QueuedMessage,now: i64) needs { sql.Db,std.sys.Random } fails { sql.Error } {
+    let _ = flesh.store.Message.insert(flesh.store.Message { id: db_uuid()?,thread_id: thread.clone(),
+        role: "assistant",text: flesh.agents.shell_note(m),created_at: now })?
+    let _ = sql"UPDATE threads SET last_activity_at=$now,settled_at=NULL WHERE id=$thread".exec()?
+}
+
+fn claim_thread(now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>) -> DbReply needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let .Some(item) = sql.query_opt<flesh.store.QueueItem>("SELECT q.* FROM queue_items q JOIN threads t ON t.id=q.thread_id WHERE t.kind='main' AND t.id NOT LIKE 'main/%' AND t.status='queued' AND t.archived_at IS NULL AND q.state='queued' ORDER BY q.position,q.rowid LIMIT 1",[])? else { return DbReply {} }
     let t = flesh.store.Thread.find(item.thread_id)? ?? fail sql.Error.NotFound
     let key = "rollback/${checkout_path(t)?}"
     if sql"SELECT value FROM kv WHERE key=$key".scalar_opt<str>()?.is_some() { return DbReply {} }
     let m = std.json.decode<flesh.agents.QueuedMessage>(item.message_json) ?? fail sql.Error.Decode
+    if std.sync.Shared.with_mutex(state,{ o => flesh.agents.shell_blocks(o,m.agent,m.shell_command && !m.private_delivery) }) {
+        save_shell_note(t.id,m,now)?
+        let _ = sql"DELETE FROM queue_items WHERE id=${item.id}".exec()?
+        let _ = sql"UPDATE threads SET status='idle' WHERE id=${t.id} AND NOT EXISTS (SELECT 1 FROM queue_items WHERE thread_id=${t.id} AND state='queued')".exec()?
+        return DbReply { claimed: if m.private_delivery { item.id } else { "" },thread: t.id,event: "thread_update" }
+    }
     // Consecutive steers or panel answers start one turn together
     let parts: Vec<flesh.agents.QueuedMessage> = [m.clone()]
     if m.mode=="steer" || flesh.agents.panel_answer(m) {
@@ -236,6 +251,7 @@ fn thread_worker(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator
         let _ = jobs.recv() ?? break
         while !jobs.is_closed() {
             let picked = Store.call(DbCommand { op: "claim" })
+            if picked.work.is_none() && picked.event=="thread_update" { continue }
             let .Some(work) = picked.work else { break }
             execute_thread(state,mesh,picked.run,work,env)
         }

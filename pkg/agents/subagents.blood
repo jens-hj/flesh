@@ -14,6 +14,8 @@ pub struct AgentMessage {
     /// Who typed it: "owner" on this machine, else the id of the machine it came from. Empty when no person did
     /// (agents, schedules, panel buttons). Only that person may change it.
     pub typed_by: str = ""
+    /// Set only at direct Shell submission. Older rows default to chat text.
+    pub shell_command: bool = false
     pub body: str
     /// "steer" (default: interrupt active turn & jump to front) | "queue" (FIFO append without interrupting)
     pub mode: str = "steer"
@@ -528,6 +530,7 @@ pub fn orchestrator_spawn_for_provider(mut o: Orchestrator, req: SpawnAgentReq, 
     o.next_queue_id += 1u64
     let init_msg = AgentMessage {
         id: init_msg_id
+        shell_command: shell_selected(req.harness)
         from_id: resolved_parent_id.clone()
         from_handle: if resolved_parent_id.is_empty() { "user" } else { resolved_parent_id.clone() }
         body: task.clone()
@@ -738,6 +741,7 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
             permission_ceiling: ceiling
             id: qid
             prompt: formatted_ws.clone()
+            private_delivery: req.private_delivery
             agent: provider.clone()
             model: model.clone()
             mode: mode.clone()
@@ -747,7 +751,9 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
             prev_prompt: if !is_q && o.is_running && prof.id == o.active_job_project_id { o.active_prompt.clone() } else { "" }
         }
         let ws_interrupt = false
-        if is_q {
+        if shell_blocks(o,provider) {
+            keep_shell_note(mut o,ws_item)
+        } else if is_q {
             o.message_queue.push(move ws_item)
             o.logs.push("+ QUEUED [from @$sender_handle] $body")
             sync_console_logs(mut o, if o.is_running { "Running · ${o.message_queue.len()} queued" } else { "Queued message from @$sender_handle" })
@@ -787,6 +793,13 @@ pub fn orchestrator_message_agent(mut o: Orchestrator, req: MessageAgentReq, typ
     // Nothing here would ever read its queue
     if !o.subagents[idx].remote_id.is_empty() { return .Err("@${o.subagents[idx].handle} runs on another machine") }
 
+    if shell_blocks(o,o.subagents[idx].harness) {
+        let line = if req.private_delivery { "[Private reply]" } else { "[Message from @$sender_handle]: ${message_with_quotes(body,req.citations)}${attachment_note(req.attachments)}" }
+        o.subagents[idx].logs.push(line)
+        o.store.revision += 1
+        record_save(mut o.logs,"agents",try_save_agents_disk(o.home_dir,o.subagents))
+        return .Ok((o.subagents[idx].clone(),false))
+    }
     let was_archived = o.subagents[idx].status == "archived"
     if o.subagents[idx].status == "paused" && req.from_id != "scheduler" { o.subagents[idx].status = "idle" }
     if was_archived {
@@ -1001,6 +1014,7 @@ pub fn orchestrator_merge_agent_queue(
     let same_author = true
     let typed_by = base.typed_by.clone()
     for pi in 0..picked.len() {
+        if picked[pi].shell_command { return .Err("Shell commands must run separately") }
         if picked[pi].private_delivery { return .Err("Private replies must be delivered separately") }
         if picked[pi].typed_by != typed_by { typed_by = "" }
         if picked[pi].from_handle != base.from_handle {
@@ -1194,9 +1208,14 @@ pub fn orchestrator_return_result(mut o: Orchestrator, req: ReturnResultReq) -> 
     o.subagents[idx].result_summary = if summary.is_empty() { "Completed" } else { summary.clone() }
     o.subagents[idx].result_details = details.clone()
     finish_subagent_activity(mut o.subagents[idx])
-    o.subagents[idx].status = "archived"
-    o.subagents[idx].pending_prompt = ""
-    o.subagents[idx].logs.push("[returned result & auto-archived] ${o.subagents[idx].result_summary}")
+    // A result racing with Stop must not make the saved queue runnable again.
+    if o.subagents[idx].status == "paused" && has_work_waiting(o.subagents[idx]) {
+        o.subagents[idx].logs.push("[returned result · queue paused] ${o.subagents[idx].result_summary}")
+    } else {
+        o.subagents[idx].status = "archived"
+        o.subagents[idx].pending_prompt = ""
+        o.subagents[idx].logs.push("[returned result & auto-archived] ${o.subagents[idx].result_summary}")
+    }
     if !details.is_empty() {
         o.subagents[idx].logs.push(details.clone())
     }
@@ -1209,7 +1228,7 @@ pub fn orchestrator_return_result(mut o: Orchestrator, req: ReturnResultReq) -> 
 
 /// Shared delivery path for normal completion and failed isolation. Persist
 /// the failure and the parent inbox together, with no intermediate archive.
-fn queue_agent_result(mut o: Orchestrator, idx: u64) {
+fn queue_agent_result(mut o: Orchestrator, idx: u64) needs { std.sys.Fs } {
     if o.subagents[idx].no_report { return }
     let details = o.subagents[idx].result_details.clone()
     let child_handle = o.subagents[idx].handle.clone()
@@ -1224,6 +1243,8 @@ fn queue_agent_result(mut o: Orchestrator, idx: u64) {
 
     if !parent_id.is_empty() {
         if find_agent_idx(o.subagents, parent_id) is .Some(pidx) {
+            o.subagents[pidx].logs.push(result_payload.clone())
+            if shell_blocks(o,o.subagents[pidx].harness) { return }
             if o.subagents[pidx].status == "archived" {
                 o.subagents[pidx].status = "idle"
                 o.subagents[pidx].logs.push("[auto-unarchived by result from @$child_handle]")
@@ -1240,7 +1261,6 @@ fn queue_agent_result(mut o: Orchestrator, idx: u64) {
             }
             o.subagents[pidx].inbox.push(res_msg.clone())
             o.subagents[pidx].message_queue.push(move res_msg)
-            o.subagents[pidx].logs.push(result_payload.clone())
             if o.subagents[pidx].pending_prompt.is_empty() {
                 o.subagents[pidx].pending_prompt = result_payload.clone()
             }
@@ -1293,7 +1313,9 @@ pub fn orchestrator_unarchive_agent(mut o: Orchestrator, req: UnarchiveAgentReq)
         o.subagents[idx].logs.push("[unarchived]")
     }
     let follow = req.message.trim()
-    if !follow.is_empty() {
+    if !follow.is_empty() && shell_blocks(o,o.subagents[idx].harness) {
+        o.subagents[idx].logs.push("[Message from @user]: $follow")
+    } else if !follow.is_empty() {
         let mid = o.next_queue_id
         o.next_queue_id += 1u64
         let umsg = AgentMessage {
@@ -1415,6 +1437,28 @@ pub fn orchestrator_begin_next_subagent_job(
                     continue
                 }
             }
+            // Drain old or redirected chat rows before choosing a command. pending_prompt
+            // mirrors the queue head, except on older versions with no queue at all.
+            if shell_blocks(o,def.id) {
+                let ag = o.subagents[i].clone()
+                if !has_q { ag.logs.push("[FLESH] Shell skipped this message.\n${ag.pending_prompt}") }
+                ag.message_queue = []
+                for m in o.subagents[i].message_queue {
+                    if shell_blocks(o,def.id,m.shell_command && !m.private_delivery) {
+                        if !m.private_delivery && !ag.logs.contains(m.body) && message_line_at(ag.logs,m.body).is_none() {
+                            ag.logs.push(agent_message_shown(m))
+                        }
+                        for seen in mut ag.inbox { if seen.id==m.id { seen.delivered = true } }
+                    } else { ag.message_queue.push(m.clone()) }
+                }
+                ag.pending_prompt = ""
+                o.subagents[i] = move ag
+                if o.subagents[i].message_queue.is_empty() {
+                    o.store.revision += 1
+                    record_save(mut o.logs,"agents",try_save_agents_disk(o.home_dir,o.subagents))
+                    continue
+                }
+            }
             let mode = effective_mode(o, o.subagents[i].project_id, o.subagents[i].permission_mode)
             if !provider_allowed_under_ceiling(def, mode) {
                 o.subagents[i].message_queue = []
@@ -1432,7 +1476,7 @@ pub fn orchestrator_begin_next_subagent_job(
                 let first = o.subagents[i].message_queue[0].clone()
                 o.subagents[i].message_queue = o.subagents[i].message_queue.slice(1u64, o.subagents[i].message_queue.len())
                 take_agent_steers(mut o.subagents[i], mut first)
-                prompt = if first.mode == "steer" && !first.prev_prompt.is_empty() {
+                prompt = if !first.shell_command && first.mode == "steer" && !first.prev_prompt.is_empty() {
                     "[Steering note: @${first.from_handle} interrupted your previous in-flight work (\"${mark_earlier_quotes(first.prev_prompt)}\") to redirect you now.]\n${first.body}"
                 } else {
                     first.body.clone()
@@ -1471,7 +1515,7 @@ pub fn orchestrator_begin_next_subagent_job(
                 agent_id: node.id.clone()
                 cwd: if !node.worktree_path.is_empty() { node.worktree_path.clone() } else { node.project_path.clone() }
                 prompt
-                system_prompt: subagent_system_prompt(node, daemon_url)
+                system_prompt: if kind==.Shell { "" } else { subagent_system_prompt(node, daemon_url) }
                 model: node.model.clone()
                 effort_level: node.effort.clone()
                 permission_mode: node.permission_mode.clone()

@@ -38,6 +38,8 @@ struct TaskWire {
     /// What the agents it started there are doing
     below: flesh.agents.WorkBelow = flesh.agents.WorkBelow {}
     isolated_copy: bool = false
+    /// Older senders may have appended project notes to isolated tasks.
+    shell_command: bool = false
     commits: Option<flesh.gitops.Transfer> = .None
     files: Vec<TransferFile> = []
     citations: Vec<flesh.agents.CitationRef> = []
@@ -113,6 +115,9 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         let project = if proxy { w.project_id.clone() } else { w.remote_project_id.clone() }
         let .Some(p) = flesh.store.Project.find(project)? else { return db_error(404,"unknown project") }
         if p.archived_at.is_some() || w.task.is_empty() || w.task.len()>262144 { return db_error(400,"invalid project or task") }
+        if !proxy && w.isolated_copy && flesh.agents.shell_selected(w.harness) && !w.shell_command {
+            return db_error(409,"Send the Shell task again from an updated machine")
+        }
         let isolated = ""
         if w.isolated_copy {
             if proxy {
@@ -248,6 +253,11 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         })
         if !ok { return db_error(409,"control refused") }
         if !w.control_id.is_empty() { let _ = sql"INSERT INTO kv(key,value) VALUES($receipt,'ok')".exec()? }
+        // A message recorded only in the chat starts no new remote turn.
+        if w.action=="message" && std.sync.Shared.with_mutex(state,{ o =>
+            let .Some(i) = flesh.agents.find_agent_idx(o.subagents,row.agent) else { return false }
+            flesh.agents.shell_blocks(o,o.subagents[i].harness)
+        }) { return sync_state(DbCommand { op: "sync" },state,now)? }
         // Even a follow-up that finishes between polls starts a distinct turn.
         if w.action=="message" && final_report(row.state) {
             let queued = TaskWire { task_id: id.clone(),status: "queued",seq: row.seq+1 }
@@ -256,8 +266,7 @@ fn remote_db(c: DbCommand,now: i64,state: std.sync.Shared<std.sync.Mutex<flesh.a
         }
         let _ = sql"UPDATE remote_tasks SET state='running',detail='',updated=$now WHERE id=$id".exec()?
     }
-    let _ = sync_state(DbCommand { op: "sync" },state,now)?
-    DbReply {}
+    sync_state(DbCommand { op: "sync" },state,now)?
 }
 
 @derive(std.Json)
@@ -349,15 +358,17 @@ fn distributed(state: std.sync.Shared<std.sync.Mutex<flesh.agents.Orchestrator>>
         if w.remote_project_id.is_empty() {
             if caller.run_id!=0 && caller.effective_permission_mode!="full-access" { return db_error(403,"Sharing a project requires full access") }
             if w.task.trim().is_empty() || w.task.len()>262144 { return db_error(400,"Invalid agent task") }
+            let (provider,model,effort) = project_defaults(state,w.project_id,w.harness)
+            w.shell_command = flesh.agents.shell_selected(w.harness)
+            if !w.shell_command && flesh.agents.shell_selected(provider) { return db_error(400,"Select Shell explicitly to send a command") }
             let ready = prepare_project(state,local,sp,env,ProjectPacket { action: "",id: w.task_id.clone(),project_id: w.project_id.clone() })
             if ready.status!=200 { return ready }
-            let (provider,model,effort) = project_defaults(state,w.project_id,w.harness)
             w.harness = provider
             if w.model.is_empty() { w.model = model }
             if w.effort.is_empty() { w.effort = effort }
             w.remote_project_id = w.project_id.clone()
             w.isolated_copy = true
-            w.task.push(ready.data)
+            if !w.shell_command { w.task.push(ready.data) }
             let started = Store.call(DbCommand { op: "remote_new",scope_id: target,payload: std.json.encode(w),run: caller.agent_id.clone(),
                 thread: caller.thread_id.clone(),session: ready.root.clone(),event: ready.run.clone() })
             return local_files(started,flesh.gitops.Repo { root: ready.root.clone(),env: env.clone() })
