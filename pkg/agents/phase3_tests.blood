@@ -500,6 +500,18 @@ test "agy uses the new model thinking choices without notifications" {
     assert opus.meta.options.is_empty()
 }
 
+test "remote turns fail closed without a current grant even below a restored root" {
+    provide { std.sys.MemFs,AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/project"],"")
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "root" }) else { assert false }
+        let .Ok(b) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "child",parent_id: a.id.clone() }) else { assert false }
+        let _ = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "leaf",parent_id: b.id.clone() })
+        o.subagents[0].remote_origin = "other"
+        let _ = orchestrator_archive_agent(mut o,a.id)
+        assert orchestrator_begin_next_subagent_job(mut o,"").is_none()
+        assert o.subagents[1].message_queue.is_empty() && o.subagents[2].message_queue.is_empty()
+    }
+}
 
 @timeout(ms: 15000)
 test "an unanswered background ACP approval is refused and explained" {
@@ -513,7 +525,7 @@ test "an unanswered background ACP approval is refused and explained" {
             acp_command: test_python(),acp_args: [script,log.clone()],timeout_ms: 600 }
         let start = std.sys.Clock.now()
         let r = run_acp(req,std.sys.Env.vars(),false,{ _ => () },{ => std.sys.Clock.now()-start>3000000000 },{ => false },
-            { (_,_,_) => () },{ _ => ("waiting","") },{ _ => "" },{ _ => () })
+            { _parser,_text,_final => () },{ _ => ("waiting","") },{ _ => "" },{ _ => () })
         assert !r.ok && r.summary.contains("Permission denied") && std.sys.Fs.read_text(log)?.contains(r#""optionId":"no""#)
     }
 }
@@ -536,5 +548,34 @@ test "ACP leaves chat open and refuses an unreachable remote terminal immediatel
         assert t.pending_ops.len()==1 && t.pending_ops[0].prompt_id.is_empty()
         refuse_unanswered(mut t,"Permission denied",{ _ => assert false })
         assert acp_talk(mut t,[]).contains("-32001") && terms.is_empty_linear()
+    }
+}
+
+test "losing one incoming grant stops only that tree and removes pending approvals" {
+    provide { std.sys.MemFs,AgentRunner.Stub } {
+        let o = orchestrator_new_with_home(["/project"],"")
+        o.task_origins = ["north","south"]
+        let .Ok(a) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "root" }) else { assert false }
+        o.subagents[0].remote_origin = "north"
+        let .Ok(b) = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "child",parent_id: a.id.clone() }) else { assert false }
+        let _ = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "leaf",parent_id: b.id.clone() })
+        let _ = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "other" })
+        o.subagents[3].remote_origin = "south"
+        let _ = orchestrator_spawn_agent(mut o,SpawnAgentReq { task: "local" })
+        let .Some((_,root,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        let .Some((_,child,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        assert !root.remote_child && child.remote_child
+        let _ = orchestrator_message_agent(mut o,MessageAgentReq { target: a.id.clone(),message: "later",mode: "queue" })
+        o.user_prompts.push(UserPromptItem { id: "q",agent_id: a.id.clone(),title: "Wait",kind: "approval" })
+        o.task_origins = ["south"]
+        let _ = stop_unlinked_agents(mut o)
+        for i in 0..3u64 {
+            assert o.subagents[i].cancel_gen==1 && o.subagents[i].status=="failed"
+            assert o.subagents[i].message_queue.is_empty() && o.subagents[i].pending_prompt.is_empty()
+        }
+        assert o.user_prompts.is_empty()
+        for i in 3u64..5u64 { assert o.subagents[i].cancel_gen==0 && o.subagents[i].message_queue.len()==1 }
+        let .Some((_,next,_)) = orchestrator_begin_next_subagent_job(mut o,"") else { assert false }
+        assert next.agent_id==o.subagents[3].id
     }
 }
