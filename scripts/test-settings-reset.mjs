@@ -61,7 +61,10 @@ for (const w of [1250, 390, 260]) {
     }
     const save = (patch, failed, target = '') => {
       const endpoint = target ? '/api/mesh/settings/push' : '/api/settings'
-      const body_json = JSON.stringify(target ? { target_machine_id: target, settings_json: JSON.stringify(patch) } : patch)
+      const body_json = JSON.stringify(target ? {
+        target_machine_id: target, settings_json: patch ? JSON.stringify(patch) : '',
+        from_cluster: !patch, reset_to_cluster: !patch && target !== 'all'
+      } : patch)
       const reply = target ? { ok: !failed.length, target_machine_id: target, failed_peers: failed } : { settings_failed_peers: failed }
       assert.equal(page.send('flesh_settings_saved', { endpoint, body_json, ...reply }), 1)
       if (target) page.send('flesh_apply_settings_push', reply)
@@ -74,25 +77,29 @@ for (const w of [1250, 390, 260]) {
     absent('appearance', 'laptop')
     absent('appearance', 'tablet')
     absent('appearance', 'studio')
-    save({ interaction_mode: 'plan' }, ['laptop'])
-    save({ runtime_mode: 'supervised' }, ['tablet'], 'tablet-id')
-    sync('agent_memory_gb', ['studio'])
+    save({ runtime_mode: 'supervised' }, ['laptop'])
+    check('local failure', ['laptop did not take the change'])
+    assert.equal(page.send('flesh_apply_mesh_snapshot', { ...MESH, peers, active_machine_id: 'studio-id' }), 1)
+    save({ runtime_mode: 'supervised' }, [])
+    check('proxied save', ['laptop did not take the change'])
+    sync('permission_mode', ['tablet'])
+    save({ agent_memory_gb: 12 }, ['studio'], 'studio-id')
+    save({ interaction_mode: 'plan' }, ['desk'])
+    save({ permission_mode: 'plan' }, ['phone'])
+    save(null, ['cabin'], 'cabin-id')
+    save(null, ['office'], 'all')
+    const missed = ['laptop', 'tablet', 'studio', 'desk', 'phone', 'cabin', 'office']
+    check('all protected routes', missed)
     snap({})
     save({ no_gore: false }, [])
-    check('unrelated success', ['laptop', 'tablet', 'studio', 'did not take the change'])
-    save({ interaction_mode: 'default' }, [])
-    absent('work mode delivered', 'laptop')
-    check('other fields', ['tablet', 'studio'])
-    save({ runtime_mode: 'auto' }, [], 'studio-id')
-    check('wrong target', ['tablet', 'studio'])
-    save({ runtime_mode: 'auto' }, [], 'tablet-id')
-    sync('agent_memory_gb', [])
-    absent('recovered', 'did not take')
-    save({ interaction_mode: 'plan', runtime_mode: 'supervised' }, ['laptop'])
-    save({ interaction_mode: 'default' }, [])
-    check('second missed field', ['laptop', 'did not take the change'])
+    save({ interaction_mode: 'default', runtime_mode: 'auto', agent_memory_gb: 8 }, [])
     sync('permission_mode', [])
-    absent('group recovered', 'laptop')
+    save({ agent_memory_gb: 8 }, [], 'studio-id')
+    save(null, [], 'cabin-id')
+    save(null, [], 'all')
+    check('later successes', [...missed, 'did not take the change', 'until reload'])
+    sync('permission_mode', ['laptop', 'laptop'])
+    assert.equal(compact(page.draw().runs.map(r => r.text).join('')).split('laptop').length, 2)
     const hostile = 'lab\r\n\t\x7f\x85\u061c\u200e\u2028\u2029\u202e\u2066\u2069' + '\n'.repeat(60) + '界'.repeat(3000)
     sync('agent_memory_gb', [hostile, '\n\u202e\t '])
     check('clean name', ['lab界', 'A machine', 'did not take the change'])
@@ -106,7 +113,7 @@ for (const w of [1250, 390, 260]) {
   } finally { page.close() }
 }
 assert.deepEqual(notices, [])
-console.log('ok  protected settings only, matching retries and safe names at 1250, 390 and 260 px')
+console.log('ok  protected settings only, warnings survive switches and retries, safe names at 1250, 390 and 260 px')
 console.log('ok  settings warnings in workspace, Settings and Usage at 1250, 390 and 260 px')
 
 if (binary) {
