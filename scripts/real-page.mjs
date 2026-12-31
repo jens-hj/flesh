@@ -110,7 +110,9 @@ export async function openRealPage({ browser, wasm: from, setUp, data, routes = 
           for (const type of ['mousePressed', 'mouseReleased']) await call('Input.dispatchMouseEvent', { type, x, y, button: button === 2 ? 'right' : 'left', clickCount: 1 })
           await sleep(200)
           for (const letter of text) for (const type of ['keyDown', 'keyUp']) {
-            await call('Input.dispatchKeyEvent', { type, key: letter, text: type === 'keyDown' ? letter : '' })
+            // The other two know Enter by its WebDriver letter
+            const enter = letter === '\uE007' && { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }
+            await call('Input.dispatchKeyEvent', { type, key: letter, text: type === 'keyUp' ? '' : enter ? '\r' : letter, ...enter })
           }
         },
         shot: async () => (await call('Page.captureScreenshot', { format: 'png' })).data,

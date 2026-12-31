@@ -3,7 +3,7 @@
 // hidden #access-overlay input focus hijack). Composition, undo and paste in editor.js stay as they are.
 // Usage:
 //   node scripts/test-input-stuck.mjs              # headless unit tests only
-//   node scripts/test-input-stuck.mjs webkit [wasm] # headless + real WebKitGTK at 150%
+//   node scripts/test-input-stuck.mjs webkit|firefox|brave [wasm] # headless + the real page at 150%
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { EDIT_OP } from '../apps/web/ui-web/abi.js'
@@ -101,7 +101,7 @@ function runEditorUnitTests() {
 }
 
 // ---------------------------------------------------------------------------
-// Part 2: Real WebKitGTK at 150% scale
+// Part 2: The real page at 150% scale, in WebKitGTK, Firefox or Brave
 // ---------------------------------------------------------------------------
 async function setUpWeb(snapshot) {
   await import('/ui-web/host.js')
