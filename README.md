@@ -1,209 +1,161 @@
-<div align="center">
-
-<a href="https://flesh.sh">
-  <img src="assets/readme-banner.svg?v=2" alt="FLESH — Dynamic multi-device agent orchestrator" width="100%" />
-</a>
-
-<br />
-<br />
-
-<a href="https://flesh.sh"><img src="https://img.shields.io/badge/site-flesh.sh-0B0A0B?style=flat-square&labelColor=181416&color=9E2638" alt="flesh.sh" /></a>
-<a href="https://github.com/jens-hj/flesh/releases/latest"><img src="https://img.shields.io/github/v/release/jens-hj/flesh?style=flat-square&label=release&labelColor=181416&color=EFE8DF" alt="Latest release" /></a>
-<a href="https://blood-lang.org"><img src="https://img.shields.io/badge/engine-Blood%20v0.0.23-0B0A0B?style=flat-square&labelColor=181416&color=2A2326" alt="Blood v0.0.23" /></a>
-<img src="https://img.shields.io/badge/targets-macOS%20Metal%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20WebGPU-0B0A0B?style=flat-square&labelColor=181416&color=2A2326" alt="Targets" />
-
-<br />
-<br />
-
-**An adaptive workspace where every project shapes its own UI — orchestrated across all your machines from one native GPU app and zero-import WASM surface.**
-
-<p>
-  <a href="https://flesh.sh"><strong>flesh.sh</strong></a> ·
-  <a href="#install">Install</a> ·
-  <a href="#features">Features</a> ·
-  <a href="#cli">CLI</a> ·
-  <a href="#architecture">Architecture</a> ·
-  <a href="#development">Development</a>
-</p>
-
-</div>
+<h1 align="center">
+  <a href="https://flesh.sh"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/flesh-dark.svg">
+    <img src="assets/readme/flesh-light.svg" alt="FLESH" width="260">
+  </picture></a>
+</h1>
 
 <p align="center">
-  <img src="assets/readme-divider.svg" alt="" width="100%" />
+  <b>FLESH is one app for all the coding agents you use.</b><br>
+  Claude Code, Codex, Gemini and others work side by side on your projects,
+  on your own computers, and build the screen you follow them on.
 </p>
-
-## Install
-
-One command installs the native desktop app, background `flesh-daemon`, and the `flesh` CLI.
-
-macOS and Linux:
 
 ```sh
 curl -fsSL https://flesh.sh/install.sh | sh
 ```
 
-Windows (PowerShell):
+<p align="center">
+  <a href="#install">Windows and requirements</a> ·
+  <a href="#your-first-agent">First agent</a> ·
+  <a href="#what-works-where">What works where</a> ·
+  <a href="#before-you-let-agents-loose">Safety</a> ·
+  <a href="#more">Docs</a>
+</p>
+
+<p align="center">
+  <a href="assets/readme/film-still-dark.webp"><picture>
+    <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="assets/readme/film-still-dark.webp">
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/film-still-light.webp">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/film-dark.webp">
+    <img src="assets/readme/film-light.webp" width="800" alt="Film, 14 seconds: someone asks for a tide chart in one message. Three more agents appear under the project in the sidebar, a chart appears in the workspace, and one after the other the agents report that the tests pass, that the chart fits a phone and that the review is clean.">
+  </picture></a>
+</p>
+
+## Install
+
+The line at the top is for macOS (Apple Silicon) and Linux (x86_64). On Windows 10 and 11, run this in PowerShell:
 
 ```powershell
 irm https://flesh.sh/install.ps1 | iex
 ```
 
-Before updating from 0.3.0 through 0.3.2, let agents finish and close the FLESH windows. Run `flesh update` once and wait for it to finish before reopening FLESH. Machines paired with **Full access** can be updated from **Settings → Environments**.
+You get the app, the `flesh` command and a small program that keeps working in the background. The installer checks the download. It needs no administrator rights and no FLESH account. On Linux, `openssl` and `git` must be there ([details](docs/linux.md)).
 
-| Platform | Delivered artifact | Runtime |
+## Your first agent
+
+1. **Have an AI tool ready.** FLESH uses the tools and accounts you already have. Install at least one, such as [Claude Code](https://code.claude.com/docs), [Codex](https://github.com/openai/codex) or [Antigravity](https://antigravity.google), and sign in to it in a terminal.
+2. **Open FLESH** from your apps, or run `flesh`. If it opens in a browser, it asks once for your key: paste the contents of `~/.config/flesh/mesh/owner.header`.
+3. **Add a project first.** Press **+** beside the project search and enter a folder or the address of a Git repository. **Import** finds projects you already have in other tools.
+4. **Pick a tool and model** in the list at the bottom right of the message box.
+5. **Say what you want** and press Enter.
+
+FLESH starts in **Plan** mode: agents read and propose, and change nothing. To let them work, open the same list, switch **Plan** to **Default**, and choose beside it how much they may do, from **Supervised** to **Full access**.
+
+While an agent works, Enter sends it a correction right away. Ctrl+Enter (⌘+Enter on a Mac) lets the message wait its turn.
+
+## What you get
+
+### Agents that work together
+
+Ask one agent, and it can bring in others, also from another maker. Each has its own chat. You can read along, correct any of them, or stop them.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/agents-dark.webp">
+  <img src="assets/readme/agents-light.webp" alt="The app with three agents, tests, phone and review, listed under the project tidewater. On the right is the chat in which they were started, in the middle the workspace with a tide chart and what Codex, Claude and Gemini are doing.">
+</picture>
+
+### A workspace that fits the project
+
+The middle of the window belongs to the project. Agents put there what helps right now: a chart, test results, a button for the command you keep typing. You decide what stays. Press the pen, and lock a part, like it, have it changed or remove it.
+
+### Several computers as one
+
+Pair your machines, and agents on one can start work on another. You see all of them in one place.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/machines-dark.webp">
+  <img src="assets/readme/machines-light.webp" alt="Two machines, studio and attic, with their processor, memory and disk use. Lines lead from Claude Code, Antigravity and Codex to the agents that run on each machine.">
+</picture>
+
+### The same app on your phone
+
+Open FLESH in the phone's browser, over your own [Tailscale](https://tailscale.com) network. [How to set it up](docs/access.md#your-phone-or-another-browser)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/phone-work-dark.webp">
+    <img src="assets/readme/phone-work-light.webp" width="44%" alt="FLESH on a phone: the workspace with the tide chart, and the message box below it.">
+  </picture>
+  &nbsp;
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/phone-agents-dark.webp">
+    <img src="assets/readme/phone-agents-light.webp" width="44%" alt="FLESH on a phone: the list of projects, with four agents at work under tidewater.">
+  </picture>
+</p>
+
+### Your limits at a glance
+
+What is left of your Claude and Codex plans, and whether it will last. The small bone marks where you would be at an even pace.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/usage-dark.webp">
+  <img src="assets/readme/usage-light.webp" alt="Usage: Claude Code has 66 percent of its session and 42 percent of its week left, both on pace. Codex has 29 percent of its session left and is above pace.">
+</picture>
+
+### And also
+
+- Schedules, and goals that an agent keeps working towards
+- Questions and approvals from agents, collected in one place
+- Files, pictures and quotes in messages; `$skills` and `/commands`
+- Changes, files and a terminal beside the chat
+- Pull requests and their checks, through GitHub's `gh` command
+- Dark and light, and a calm **Business** style without the blood
+
+<sub>The pictures show the real app, v0.3.4, with a made-up project. Small stand-ins play the AI tools, so they answer faster than real ones.</sub>
+
+## What works where
+
+| | App | Good to know |
 |---|---|---|
-| **macOS (Apple Silicon)** | `/Applications/FLESH.app` + `flesh` CLI + `LaunchAgent` | Native Blood Metal GPU app + local daemon + mobile/web surface |
-| **Linux (`x86_64`)** | `flesh-desktop` + `flesh-daemon` + `surface.wasm` + `flesh` CLI + `systemd --user` | Wayland/X11 window with GTK 4 and WebKitGTK 6.0 |
-| **Windows 10/11 (`x86_64`)** | `flesh-desktop.exe` + `flesh-daemon.exe` + `surface.wasm` + `flesh` CLI + Start Menu and login shortcuts | Native Blood Direct3D 12 app + local daemon |
-| **Phone / Tablet / Browser** | Served directly from your daemon (loopback or Tailscale HTTPS) | Responsive zero-import WASM PWA (`manifest.webmanifest` + icons) |
+| **macOS**, Apple Silicon | native window | Not notarised by Apple. The installer clears the warning for you |
+| **Windows** 10 and 11, x86_64 | native window | No queue for heavy builds |
+| **Linux**, x86_64 | window with GTK 4 and WebKitGTK 6.0 | Without these two it opens in your browser |
+| **Phone, tablet, browser** | web page, can go on the home screen | Needs one of the systems above |
+| **Intel Mac, Linux on ARM** | no app | Can [join as an extra machine](docs/access.md#machines-without-a-native-build) |
 
-<p align="center">
-  <img src="assets/readme-divider.svg" alt="" width="100%" />
-</p>
+**AI tools:** Claude Code, Codex and Antigravity work in every mode. OpenCode, Cursor, Gemini CLI, GitHub Copilot, Goose, Amp, Aider and [others](docs/access.md#ai-tools-and-modes) need **Full access**, because FLESH cannot hold them to less.
 
-## Owner access and upgrades
+## Before you let agents loose
 
-The daemon creates a private, mode 0600 header file at `~/.config/flesh/mesh/owner.header` on first start. The local desktop and CLI read it automatically on port 8787. For a browser or phone, open `http://127.0.0.1:8787` locally or the daemon’s exact Tailscale HTTPS address and paste the file contents into **Connect to FLESH**. Only select **Remember on this device** on trusted devices. This stores the credential in that origin’s local storage. Never share it as a pairing invite. To rotate it, remove the file while the daemon is stopped, then start the daemon again.
+**Agents run commands as you.** With Full access they can change or delete whatever you can. The other modes ask first or limit them. FLESH is not a sealed box, so keep your work in Git and give access step by step.
 
-For a remote native desktop, place that server’s header file in `~/.config/flesh/owners/<hostname>:8787.header` with mode 0600 and use the exact HTTPS URL. Local REST and MCP clients can pass `curl -q -H "@$HOME/.config/flesh/mesh/owner.header"` to the loopback daemon. Only UI requests with `X-Flesh-Proxy: 1` follow the selected machine.
+**A paired machine starts with Full access, in both directions.** Pair only your own, and [lower it](docs/access.md#access-levels) if you want less.
 
-The upgrade preserves existing links and creates missing v0.1.1 directions as **Read-only**. Grant higher access in **Environments** on the machine being accessed. Settings, shell, OpenCode, subagent management, and scheduling require **Full access**. Use trusted HTTPS for remote pairing. Fingerprint checks do not encrypt a plain HTTP handshake.
+**What stays:** chats, settings and keys are on your computer. FLESH answers only on the computer itself, unless you open it to your Tailscale network, and asks for your key.
 
-Lowering a link below **Full access**, removing it or revoking the machine stops its agents and their descendants. FLESH cancels their schedules, waiting messages and main chat turns, except turns joined with the owner’s own message. Schedules and main chat messages saved without a sender by v0.3.2 stay in place because they could be the owner’s. Review these after upgrading. FLESH cannot undo actions or stop independent work that an agent with Full access started outside FLESH.
+**What leaves:**
+- The AI tools send your messages and code to their makers, as they do without FLESH.
+- FLESH asks GitHub whether there is a new version, and loads a public list of AI tools when you open that page.
+- **Send feedback** opens a public GitHub issue, only when you send it.
+- FLESH sends no usage data to its makers.
 
-## Features
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>Adaptive Project Workspaces</strong><br />
-      Detects project stacks (<code>Blood</code>, <code>Rust</code>, <code>TypeScript</code>, <code>Python</code>, <code>Nix</code>, <code>Generic</code>) and synthesizes live, persistent workspaces that agents evolve incrementally as you work.
-    </td>
-    <td width="50%" valign="top">
-      <strong>Multi-Harness Agent Orchestration</strong><br />
-      Runs <strong>Claude Code</strong>, <strong>Antigravity (<code>agy</code>)</strong>, <strong>Codex</strong>, <strong>OpenCode</strong>, and shell tasks side by side with inline model switching, skills (<code>$skill</code>), slash commands, and file attachments.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>Steer-First Composer &amp; Live Curation</strong><br />
-      <code>Enter</code> interrupts and steers the active run immediately; <code>Ctrl/Cmd+Enter</code> queues FIFO. Edit Mode lets you <strong>Lock</strong>, <strong>Like</strong>, <strong>Change</strong> (<code>@ui[...]</code>), or <strong>Remove</strong> any workspace element.
-    </td>
-    <td width="50%" valign="top">
-      <strong>Zero-Account Ed25519 Peer Mesh</strong><br />
-      Pair unlimited laptops, desktops, and servers with single-use 256-bit key-pinned <code>flesh-pair://</code> invites and constant-time HMAC-SHA256 authentication — no cloud account required.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>Pure Native GPU + Zero-Import WASM</strong><br />
-      One shared Blood UI codebase compiles straight to Apple Metal (<code>FLESH.app</code>) and a zero-import WebGPU/Canvas2D WASM surface (<code>surface.wasm</code>) with real-time Oklab viscous fluid dynamics.
-    </td>
-    <td width="50%" valign="top">
-      <strong>Built-In Usage, Subagents &amp; Approvals</strong><br />
-      Track provider limits and pace with Bayer-dithered gauges, spawn isolated worktree subagents, schedule recurring prompts, and gate high-risk actions with human-in-the-loop approvals.
-    </td>
-  </tr>
-</table>
-
-<p align="center">
-  <img src="assets/readme-divider.svg" alt="" width="100%" />
-</p>
-
-## CLI
+## Commands
 
 ```sh
-flesh                     # Open the FLESH desktop app
-flesh .                   # Open the current directory as a project
-flesh status              # Inspect daemon health, agents, and mesh peers
-flesh invite              # Generate a single-use flesh-pair://v1/... invite URI
-flesh join <uri>          # Pair this machine with another FLESH node
-flesh daemon logs         # Tail background daemon logs
-flesh update              # Update to the latest release (--check only looks, --version <ver> pins)
-flesh uninstall           # Remove FLESH but keep ~/.flesh/projects and ~/.config/flesh
-flesh uninstall --purge   # Remove everything, including projects, settings, and mesh keys
+flesh                  # open the app
+flesh ~/code/harbour   # open it with this project
+flesh status           # is it running, and at which address
+flesh invite           # an invite for another machine, valid once, for 5 minutes
+flesh join '<invite>'  # accept it there
+flesh update           # install the newest version
+flesh uninstall        # remove FLESH, keep projects and settings
 ```
 
-The commands are the same in PowerShell, Windows Terminal, and Command Prompt. On Windows, FLESH installs into `%USERPROFILE%\.flesh` without administrator rights, and settings and mesh keys live in `%USERPROFILE%\.config\flesh`.
+Add `--dry-run` to see what a command would do.
 
-<p align="center">
-  <img src="assets/readme-divider.svg" alt="" width="100%" />
-</p>
+## More
 
-## Architecture
-
-FLESH is structured as an 8-package **Blood** workspace with strict capability isolation (`caps: []` on all core libraries):
-
-| Package | Crate | Role |
-|---|---|---|
-| [`pkg/a2ui`](pkg/a2ui/model.blood) | `flesh.a2ui` | Streaming JSONL UI protocol parser/encoder, RFC 6901 JSON Pointer store, and lock/like curation guards. |
-| [`pkg/project`](pkg/project/detect.blood) | `flesh.project` | Stack detector, starter workspace synthesizer (`adaptive`, `minimal`, `agent-first`), and curation-aware prompts. |
-| [`pkg/agents`](pkg/agents/protocol.blood) | `flesh.agents` | Effect-isolated `AgentRunner`, process-group cancelable steer/queue `Orchestrator`, subagents, schedules, usage, and skills. |
-| [`pkg/mesh`](pkg/mesh/store.blood) | `flesh.mesh` | Zero-account peer mesh (`flesh-pair://v1/...`), Ed25519 identity, constant-time HMAC-SHA256 request signing. |
-| [`pkg/ui`](pkg/ui/app.blood) | `flesh.ui` | Shared responsive MVU app, workspace renderer, Environments map/list, Usage view, radial menus, and pure-Blood Oklab fluid sim. |
-| [`apps/daemon`](apps/daemon/main.blood) | `flesh.daemon` | Native HTTP + MCP + static server (`flesh-daemon`), async worker pool, persistent per-project workspaces, and mesh API. |
-| [`apps/web`](apps/web/main.blood) | `flesh.web` | Zero-import WASM cdylib (`surface.wasm`) bridged to WebGPU/Canvas2D + WebGL2 fluid (`apps/web/ui-web/`). |
-| [`apps/desktop`](apps/desktop/main.blood) | `flesh.desktop` | Native Metal GPU desktop app (`FLESH.app`) with bundled fonts, unified titlebar, and live daemon sync. |
-
-<p align="center">
-  <img src="assets/readme-divider.svg" alt="" width="100%" />
-</p>
-
-## Development
-
-Enter the Nix FHS shell (provides Clang 21, `lld`/`wasm-ld`, OpenSSL, and `wgpu-native`) or install [Blood `v0.0.23`](https://blood-lang.org):
-
-```sh
-nix develop
-
-# Typecheck, lint, and run all unit & loopback tests
-blood check
-blood lint
-scripts/test.sh
-
-# Build daemon + WebAssembly surface
-blood build flesh.daemon.main -o ./flesh-daemon
-blood build flesh.web --emit cdylib --target wasm32-unknown-unknown -o apps/web/surface.wasm
-
-# macOS Apple Silicon native Metal GPU app
-blood build flesh.desktop.main -o ./flesh-desktop
-./scripts/package-macos-app.sh ./flesh-desktop ./flesh-daemon ./apps/web ./dist 0.3.0
-```
-
-### Sharing build memory
-
-Agents on the same daemon share a build queue across projects. In an agent shell, use
-`flesh heavy --gb 6 -- make test` for a build, full test run or browser session. Give
-the expected peak memory in whole GB. The default is 4. `scripts/test.sh` already asks
-for a turn, and wrapping it again is safe. Regular terminal commands run directly.
-
-On Linux with systemd, all agents share 8 GB by default; change it under **Agent memory limit** in Settings. The queue uses available memory and that limit when present. A build larger
-than the budget runs alone. Two smaller builds can go ahead of a large one. While
-waiting, keep the same session open or extend its timeout. Stop a stuck run from its
-live card. With full access, `flesh_control` provides `builds.list`, `agents.stop`
-(with `target`) and `threads.stop` (with `thread_id`).
-
-On Linux and macOS the launcher uses Bash and curl. A connection failure before
-admission prints a warning and runs the command directly. A rejected credential
-stops it. Windows runs the command directly. To exercise the queue on Linux, run
-`node scripts/test-build-queue.mjs ./flesh-daemon` with a freshly built daemon.
-
-### Linux desktop
-
-Linux releases try the Blood desktop first. While Blood v0.0.23 rejects inline assembly in `ui_linux.h`, CI builds [the Rust shell](apps/linux-shell) with GTK 4 and WebKitGTK 6.0. It displays the daemon's WASM UI in a native window. Ubuntu 24.04 needs `libwebkitgtk-6.0-4`, `libgtk-4-1` and `xdg-utils` at runtime.
-
-From the repository root, outside the Blood FHS shell, build and run against an existing daemon with
-
-```sh
-nix develop .#linux-shell -c cargo build --release --locked --manifest-path apps/linux-shell/Cargo.toml
-apps/linux-shell/target/release/flesh-desktop
-```
-
-`--server URL` saves the server in `~/.config/flesh/desktop.json`. Set `FLESH_SERVER_URL` for a temporary override or `FLESH_DEVTOOLS=1` to enable WebKit developer tools.
-
-<div align="center">
-  <br />
-  <img src="assets/icon.svg" width="36" height="36" alt="FLESH" />
-  <br />
-  <sub>Obsidian · Boney White · Arterial Crimson — <a href="https://flesh.sh">flesh.sh</a></sub>
-</div>
+- **Using it:** [access, phone and pairing](docs/access.md) · [updating and removing](docs/updating.md) · [Linux](docs/linux.md) · [memory for heavy builds](docs/build-queue.md)
+- **Looking inside:** [architecture](docs/architecture.md) · [building FLESH](docs/developing.md). It is written in [Blood](https://blood-lang.org).
+- **Something wrong?** Use **Send feedback** in the app, or [open an issue](https://github.com/jens-hj/flesh/issues).
