@@ -635,22 +635,24 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         b.style.transform = at.transform
         b.style.width = at.width
         b.style.height = at.height
-        const disabled = !!(c.flags & A11Y_FLAG.disabled)
+        const managedByMd = input && isPromptControl(c)
+        const disabled = !!(c.flags & A11Y_FLAG.disabled) || managedByMd
         if (b.disabled !== disabled) b.disabled = disabled
         const readOnly = !!(c.flags & A11Y_FLAG.readOnly)
         if (input) {
           // The same field label is used on both phone and desktop.
           if (c.name === 'Enter the secret' && b.type !== 'password') b.type = 'password'
           if (b.readOnly !== readOnly) b.readOnly = readOnly
-          const managedByMd = isPromptControl(c)
           if (managedByMd) {
             b.style.pointerEvents = 'none'
             b.tabIndex = -1
             b.setAttribute('aria-hidden', 'true')
+            b.dataset.mdProxy = '1'
           } else {
             b.style.pointerEvents = ''
             if (b.tabIndex === -1) b.removeAttribute('tabindex')
             b.removeAttribute('aria-hidden')
+            delete b.dataset.mdProxy
           }
         }
         // The queue header is a three-state checkbox. Blood exposes its label as the
@@ -659,9 +661,9 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         const label = queueCheck ? c.value : c.name || (c.role === ROLE.button ? c.value : '')
         if (b.ariaLabel !== label) b.ariaLabel = label
         // The canvas leaves an empty field blank. The composer shows its own hint (md_editor.js)
-        const hint = input && !isPromptControl(c) ? c.name : ''
+        const hint = input && !managedByMd ? c.name : ''
         if (input && b.placeholder !== hint) b.placeholder = hint
-        if (input) b.syncEditor(c, frame)
+        if (input && !managedByMd) b.syncEditor(c, frame)
         const isPlainButton = !input && c.role !== ROLE.switch
         if (isPlainButton && (c.flags & A11Y_FLAG.selectable)) b.ariaPressed = String(!!(c.flags & A11Y_FLAG.selected))
         else b.removeAttribute('aria-pressed')
@@ -1062,20 +1064,29 @@ export async function start(opts = {}) {
   let overlayHitRects = []
   // Events inside a frame cannot bubble to the surface. Keep its exposed
   // area interactive, but hit the surface first over the painted overlays.
+  // Mount `shield` below `#overlay` (and `.flesh-md-wrap`) so it intercepts
+  // iframes in `#embeds` without ever covering the real composer textarea.
   const shield = document.createElement('div')
   shield.style.cssText = 'position:absolute;inset:0;pointer-events:none'
   const chat = document.createElement('div')
   chat.style.cssText = 'position:absolute;cursor:pointer'
-  accessOverlay.before(shield, chat)
+  ;(el('overlay') ?? overlayLabels).before(shield)
+  accessOverlay.before(chat)
   cleanups.push(() => { shield.remove(); chat.remove() })
   const chatStyle = {}
   let lastPath = ''
+  const hasVisibleEmbed = () => {
+    for (const node of surface.querySelectorAll('.flesh-embed')) {
+      if (!node.hidden && node.style.display !== 'none') return true
+    }
+    return false
+  }
   function syncShield(frame) {
     const bar = frame.controls.find(c => c.overlay && (c.value === 'Open raw chat' || c.value === 'Show agent activity'))
     chat.hidden = !bar
     if (bar) applySurfaceStyle(chat, chatStyle, surfaceStyle(bar, uiScale, devicePixelRatio))
     const path = radialOverlay?.isOpen() ? 'inset(0)' :
-      surface.querySelector('.flesh-embed') && overlayHitRects.length ? `path("${overlayHitRects.map(hitPath).join('')}")` : ''
+      hasVisibleEmbed() && overlayHitRects.length ? `path("${overlayHitRects.map(hitPath).join('')}")` : ''
     if (path === lastPath) return
     lastPath = path
     shield.style.pointerEvents = path ? 'auto' : 'none'
@@ -2344,6 +2355,7 @@ export async function start(opts = {}) {
         }
         if (e.key === 'Enter') {
           e.preventDefault()
+          if (e.target === mdPrompt?.textarea) mdPrompt.syncIfDirty?.()
           if (!e.repeat) send(ev.key, modifiers.held ? 1 : 0, 13)
           return
         }

@@ -382,7 +382,7 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
     backdrop.scrollLeft = ta.scrollLeft
   }
 
-  let completing = false, completed = false
+  let completing = false, completed = false, lastPushedValue = ''
   const pushToWasm = () => {
     // execCommand fires input synchronously for the edit already made in Blood.
     if (completing) return
@@ -401,10 +401,14 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
         new Uint8Array(br.exports.memory.buffer, ptr, bytes.length).set(bytes)
       }
       br.exports.flesh_set_prompt(br.handle, ptr, bytes.length, h, encoder.encode(ta.value.slice(ta.selectionStart)).length)
+      lastPushedValue = ta.value
     } finally {
       br.exports.blood_free(ptr, allocLen)
     }
     onSyncToWasm?.()
+  }
+  const syncIfDirty = () => {
+    if (!completing && ta.value !== lastPushedValue) pushToWasm()
   }
 
   ta.addEventListener('input', pushToWasm)
@@ -483,6 +487,7 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
         ta.focus({ preventScroll: true })
         ta.setSelectionRange(caret, caret)
         updateBackdrop()
+        lastPushedValue = ta.value
       } finally { completing = false }
     } else if (ta.value !== nextText && how === 1) {
       const [start, end, text] = changedRange(ta.value, nextText)
@@ -490,6 +495,7 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
       pushToWasm()
     } else if (ta.value !== nextText) {
       ta.value = nextText
+      lastPushedValue = nextText
       updateBackdrop()
       const h = visible ? measureHeight() : 38
       if (h !== lastSentHeight) {
@@ -512,6 +518,8 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
         ta.focus({ preventScroll: true })
         ta.setSelectionRange(nextText.length, nextText.length)
       }
+    } else {
+      lastPushedValue = nextText
     }
   }
 
@@ -549,6 +557,7 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
   const sync = (frame, uiScale = 1) => {
     pullProgrammaticFromWasm()
     pullInlineInsertFromWasm()
+    syncIfDirty()
     const ctrl = frame?.controls?.find(c => c.role === ROLE.textField && !(c.flags & CTRL_OVERLAY) && isPromptControl(c))
       ?? frame?.controls?.find(c => c.role === ROLE.textField && isPromptControl(c))
     if (!ctrl || frame.modal) {
@@ -583,5 +592,5 @@ export function createMarkdownPromptOverlay(surface, afterNode, onSyncToWasm, on
     wrap.remove()
   }
 
-  return { wrap, textarea: ta, sync, destroy }
+  return { wrap, textarea: ta, sync, syncIfDirty, destroy }
 }
