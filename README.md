@@ -28,7 +28,7 @@ curl -fsSL https://flesh.sh/install.sh | sh
     <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="assets/readme/film-still-dark.webp">
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/film-still-light.webp">
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/film-dark.webp">
-    <img src="assets/readme/film-light.webp" width="800" alt="Film, 14 seconds: someone asks for a tide chart in one message. Three more agents appear under the project in the sidebar, a chart appears in the workspace, and one after the other the agents report that the tests pass, that the chart fits a phone and that the review is clean.">
+    <img src="assets/readme/film-light.webp" width="800" alt="Film, 14 seconds: someone asks for a tide chart in one message. Three more agents appear under the project in the sidebar, a chart appears in the workspace, and the agents report that the chart fits a phone and that 14 tests pass. The review is still running at the end.">
   </picture></a>
 </p>
 
@@ -40,7 +40,15 @@ The line at the top is for macOS (Apple Silicon) and Linux (x86_64). On Windows 
 irm https://flesh.sh/install.ps1 | iex
 ```
 
-You get the app, the `flesh` command and a small program that keeps working in the background. The installer checks the download. It needs no administrator rights and no FLESH account. On Linux, `openssl` and `git` must be there ([details](docs/linux.md)).
+To see first what it would do, on macOS or Linux:
+
+```sh
+curl -fsSL https://flesh.sh/install.sh | sh -s -- --dry-run
+```
+
+You get the app, the `flesh` command and a small program that starts when you log in and works in the background. The installer checks the download. It needs no administrator rights and no FLESH account. On Linux, `openssl` and `git` must be there ([details](docs/linux.md)).
+
+If macOS or Linux does not find `flesh` afterwards, `~/.local/bin` is missing from your `PATH`. The installer prints the line that adds it. Put that in your shell's profile and open a new terminal.
 
 ## Your first agent
 
@@ -50,7 +58,9 @@ You get the app, the `flesh` command and a small program that keeps working in t
 4. **Pick a tool and model** in the list at the bottom right of the message box.
 5. **Say what you want** and press Enter.
 
-FLESH starts in **Plan** mode: agents read and propose, and change nothing. To let them work, open the same list, switch **Plan** to **Default**, and choose beside it how much they may do, from **Supervised** to **Full access**.
+FLESH starts in **Plan** mode: agents read and propose, and change nothing. To let them change your project, open the same list, switch **Plan** to **Default** and choose **Full access** beside it. First read [what that means](#before-you-let-agents-loose).
+
+In v0.3.4 the modes in between hold agents back more than they should ([details](docs/access.md#in-v034)).
 
 While an agent works, Enter sends it a correction right away. Ctrl+Enter (⌘+Enter on a Mac) lets the message wait its turn.
 
@@ -96,7 +106,7 @@ Open FLESH in the phone's browser, over your own [Tailscale](https://tailscale.c
 
 ### Your limits at a glance
 
-What is left of your Claude and Codex plans, and whether it will last. The small bone marks where you would be at an even pace.
+What is left of your Claude and Codex plans, and whether it will last. The small bone shows how much would be left at an even pace.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/usage-dark.webp">
@@ -112,7 +122,7 @@ What is left of your Claude and Codex plans, and whether it will last. The small
 - Pull requests and their checks, through GitHub's `gh` command
 - Dark and light, and a calm **Business** style without the blood
 
-<sub>The pictures show the real app, v0.3.4, with a made-up project. Small stand-ins play the AI tools, so they answer faster than real ones.</sub>
+<sub>The pictures show the real app, v0.3.4, with a made-up project, made-up machines and made-up figures. Small stand-ins play the AI tools, so they answer faster than real ones.</sub>
 
 ## What works where
 
@@ -122,37 +132,39 @@ What is left of your Claude and Codex plans, and whether it will last. The small
 | **Windows** 10 and 11, x86_64 | native window | No queue for heavy builds |
 | **Linux**, x86_64 | window with GTK 4 and WebKitGTK 6.0 | Without these two it opens in your browser |
 | **Phone, tablet, browser** | web page, can go on the home screen | Needs one of the systems above |
-| **Intel Mac, Linux on ARM** | no app | Can [join as an extra machine](docs/access.md#machines-without-a-native-build) |
+| **Intel Mac, Linux on ARM** | no app | Can only [appear in the list of machines](docs/access.md#machines-without-a-native-build). Agents cannot run there |
 
-**AI tools:** Claude Code, Codex and Antigravity work in every mode. OpenCode, Cursor, Gemini CLI, GitHub Copilot, Goose, Amp, Aider and [others](docs/access.md#ai-tools-and-modes) need **Full access**, because FLESH cannot hold them to less.
+**AI tools:** Claude Code, Codex and Antigravity can be held to a mode. OpenCode, Cursor, Gemini CLI, GitHub Copilot, Goose, Amp, Aider and [others](docs/access.md#ai-tools-and-modes) cannot. Treat those as if they had **Full access**.
 
 ## Before you let agents loose
 
-**Agents run commands as you.** With Full access they can change or delete whatever you can. The other modes ask first or limit them. FLESH is not a sealed box, so keep your work in Git and give access step by step.
+**Agents run commands as you.** With Full access they can change or delete whatever you can. The other modes limit them, but how well depends on the AI tool ([details](docs/access.md#ai-tools-and-modes)). FLESH is not a sealed box, so keep your work in Git, with a copy somewhere else.
 
 **A paired machine starts with Full access, in both directions.** Pair only your own, and [lower it](docs/access.md#access-levels) if you want less.
 
-**What stays:** chats, settings and keys are on your computer. FLESH answers only on the computer itself, unless you open it to your Tailscale network, and asks for your key.
+**What stays:** chats, settings and keys are on your computer. FLESH answers only there and asks for your key. If you use Tailscale, the macOS and Linux installer also opens FLESH to your Tailscale network, without asking ([how to close it](docs/access.md#your-phone-or-another-browser)).
 
 **What leaves:**
 - The AI tools send your messages and code to their makers, as they do without FLESH.
-- FLESH asks GitHub whether there is a new version, and loads a public list of AI tools when you open that page.
-- **Send feedback** opens a public GitHub issue, only when you send it.
+- Machines you pair get the projects, files and messages for the work you send there.
+- FLESH asks GitHub for new versions, and loads a public list of AI tools when you open that page. Updating and removing load the installer from flesh.sh.
+- **Send feedback** opens a public issue under your GitHub name, only when you send it.
 - FLESH sends no usage data to its makers.
 
 ## Commands
 
 ```sh
 flesh                  # open the app
-flesh ~/code/harbour   # open it with this project
+flesh .                # open it with this folder as the project
 flesh status           # is it running, and at which address
 flesh invite           # an invite for another machine, valid once, for 5 minutes
 flesh join '<invite>'  # accept it there
+flesh daemon logs      # follow the log
 flesh update           # install the newest version
-flesh uninstall        # remove FLESH, keep projects and settings
+flesh uninstall        # remove FLESH and attachments, keep projects and settings
 ```
 
-Add `--dry-run` to see what a command would do.
+The commands are the same in PowerShell and Command Prompt. Add `--dry-run` to see what a command would do.
 
 ## More
 
