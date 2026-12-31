@@ -72,7 +72,15 @@ Pair over the `https://` address from Tailscale. FLESH starts agents on another 
 
 ### Access levels
 
-Each direction has its own level. To raise it, use **Environments & Fleet** on the machine that is being accessed. The levels are **Blocked**, **Read-only**, **Supervised**, **Auto-accept edits**, **Auto** and **Full access**. With **Supervised**, agents from the other machine only read and propose. Changing settings, using a shell or OpenCode, managing agents and scheduling work all need **Full access**.
+Each direction has its own level. To raise it, use **Environments & Fleet** on the machine that is being accessed. Changing settings, using a shell or OpenCode, managing agents and scheduling work all need **Full access**.
+
+What the other machine can see and do on yours:
+
+- **Blocked:** no access.
+- **Read-only:** see your workspace, your projects and where they are, your agents with their tasks, results and open questions, your schedules and usage, and text you have typed but not sent. It cannot read the chats.
+- **Supervised:** also read the files and changes of your projects, and send messages. The agents that answer them only read and propose.
+- **Auto-accept edits** and **Auto:** the same, with agents at most in the mode of that name.
+- **Full access:** everything, also read your chats.
 
 Lowering a link below **Full access**, or removing the machine, stops its agents and everything they started. Their schedules, waiting messages and turns in the main chat are cancelled too, except turns that also hold a message of yours. FLESH cannot undo what an agent already did, or stop something it started outside FLESH.
 
@@ -99,19 +107,20 @@ FLESH starts the tools you installed and uses the account you are signed in to t
 Each tool applies the mode with its own means, so the exact limits differ. Only **Claude Code**, **Codex** and **Antigravity** can be held to a mode. The others cannot:
 
 - OpenCode, Pi, Amp, Roo Code and Aider start with **Full access** only.
-- Cursor, Gemini CLI, Kiro, Goose, GitHub Copilot, Factory Droid, fx, Cline, Qwen Code, Mistral Vibe, Auggie, and any tool you add that speaks the [Agent Client Protocol](https://agentclientprotocol.com) start in every mode except **Plan**. FLESH can only answer what they ask. What they do without asking, it cannot stop.
+- Cursor, Gemini CLI, Kiro, Goose, GitHub Copilot, Factory Droid, fx, Cline, Qwen Code, Mistral Vibe, Auggie, and any tool you add that speaks the [Agent Client Protocol](https://agentclientprotocol.com) also start below **Full access** when you write to them in a chat. FLESH can only answer what they ask. What they do without asking, it cannot stop. As agents of another agent they need **Full access**.
 
 An agent never gets more access than the one that started it.
 
 ### In v0.3.4
 
-The modes between **Plan** and **Full access** do not yet work as they should:
+The modes below **Full access** do not work as they should yet:
 
-- **Working folder:** agents start in `~/.flesh/projects/<name>`, not in your project folder. In **Accept edits** and **Auto**, Codex cannot change a project that lies elsewhere.
+- **Plan:** once you have changed the mode, tools with the Agent Client Protocol also start in **Plan**, and can change files there.
+- **Working folder:** the agent of a chat starts in `~/.flesh/projects/<name>`, so in **Accept edits** and **Auto** Codex cannot change a project that lies elsewhere. Agents it starts work in your project folder itself, unless they get their own working copy, and can change files there in these modes.
 - **Supervised:** Codex only reads. Claude Code cannot ask you. What it would have to ask about is refused, also in **Accept edits**.
 - **Auto:** FLESH says yes to everything that tools with the Agent Client Protocol ask, except Antigravity.
 
-If you do not want to give **Full access**, set your project folder as **Custom root override**, under **Advanced** in the project's settings. Agents then start there, and **Accept edits** covers its files. FLESH also makes a folder `worktrees` in it.
+If you do not want to give **Full access**, set your project folder as **Custom root override**, under **Advanced** in the project's settings. The agent of the chat then starts there too, and **Accept edits** covers its files. FLESH also makes a folder `worktrees` in it.
 
 ## Scripts and other tools
 
