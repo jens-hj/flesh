@@ -22,7 +22,7 @@ scripts/test.sh      # all unit tests, one part at a time
 
 Use `scripts/test.sh` instead of `blood test`. All daemon tests at once need up to 12 GB of memory; the script stays under 6 GB. Name packages to run only those: `scripts/test.sh pkg/ui pkg/mesh`.
 
-The `scripts/test-*.mjs` files test the finished interface and daemon. Each one says at its top how to run it.
+The `scripts/test-*.mjs` files test the finished interface and daemon. Most say at their top how to run them.
 
 ## Build
 

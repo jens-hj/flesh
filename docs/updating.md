@@ -6,6 +6,8 @@ flesh update                  # installs the latest release
 flesh update --version 0.3.4  # installs one specific release
 ```
 
+The installer comes from flesh.sh, the program from GitHub. FLESH also asks GitHub for a new version by itself, when it starts and every four hours. It only looks.
+
 Let your agents finish first: an update restarts FLESH. Afterwards close and reopen the desktop window. Open browser pages reload by themselves once nothing is half typed.
 
 Machines that you paired with **Full access** can be updated from **Settings → Environments**.
@@ -22,23 +24,25 @@ Existing links between machines stay. Directions that did not exist yet are adde
 
 ## Where things are
 
-| | macOS and Linux | Windows |
-|---|---|---|
-| Program | `~/.flesh`, on a Mac also `/Applications/FLESH.app` | `%USERPROFILE%\.flesh` |
-| Working copies made by agents | `~/.flesh/projects` | `%USERPROFILE%\.flesh\projects` |
-| Chats, settings and keys | `~/.config/flesh` | `%USERPROFILE%\.config\flesh` |
-| Attachments | `~/.cache/flesh/attachments` | `%USERPROFILE%\.cache\flesh\attachments` |
+On Windows, `~` stands for `%USERPROFILE%`.
+
+| What | Where |
+|---|---|
+| Program | `~/.flesh`, on a Mac also `/Applications/FLESH.app` |
+| Working copies, clones and projects from other machines | `~/.flesh/projects` |
+| Chats, settings and keys | `~/.config/flesh` |
+| Attachments and log | `~/.cache/flesh` |
 
 Your own projects stay where they are.
 
 ## Removing FLESH
 
 ```sh
-flesh uninstall           # keeps ~/.flesh/projects and ~/.config/flesh
+flesh uninstall           # keeps ~/.flesh/projects and ~/.config/flesh, deletes attachments
 flesh uninstall --purge   # also deletes projects in ~/.flesh/projects, settings and keys
 ```
 
-Add `--dry-run` to any `flesh` command to see what it would do. Nothing is changed then.
+Add `--dry-run` to any `flesh` command to see what it would do. Nothing is changed then. Removing loads the installer from flesh.sh too.
 
 > [!CAUTION]
-> `--purge` also deletes the working copies that agents made under `~/.flesh/projects`. Commit or copy what you want to keep.
+> `--purge` also deletes everything under `~/.flesh/projects`: working copies, clones that agents made, and projects received from other machines. It can be the only copy. Commit or copy what you want to keep.
