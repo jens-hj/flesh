@@ -77,8 +77,8 @@ Each direction has its own level. To raise it, use **Environments & Fleet** on t
 What the other machine can see and do on yours:
 
 - **Blocked:** no access.
-- **Read-only:** see your workspace, your projects and where they are, your agents with their tasks, results and open questions, your schedules and usage, and text you have typed but not sent. It cannot read the chats.
-- **Supervised:** also read the files and changes of your projects, and send messages. The agents that answer them only read and propose.
+- **Read-only:** see your workspace, your projects and where they are, your agents with their tasks, results and open questions, your schedules, goals, notifications, settings and usage, the names of your chats, and text you have typed but not sent. It does not get the chats themselves, but it does get passages you quoted in messages to agents.
+- **Supervised:** also read the files and changes of your projects and the files attached to messages, and send messages. The agents that answer only read and propose, but they know the chat and can show parts of it in the workspace.
 - **Auto-accept edits** and **Auto:** the same, with agents at most in the mode of that name.
 - **Full access:** everything, also read your chats.
 
