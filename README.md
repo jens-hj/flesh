@@ -58,9 +58,9 @@ If macOS or Linux does not find `flesh` afterwards, `~/.local/bin` is missing fr
 4. **Pick a tool and model** in the list at the bottom right of the message box.
 5. **Say what you want** and press Enter.
 
-FLESH starts in **Plan** mode: agents read and propose, and change nothing. To let them change your project, open the same list, switch **Plan** to **Default** and choose **Full access** beside it. First read [what that means](#before-you-let-agents-loose).
+FLESH starts in **Plan** mode: Claude Code, Codex and Antigravity then read and propose, and do not change your project. [Other tools](#what-works-where) cannot be held to that. To let agents change your project, open the same list, switch **Plan** to **Default** and choose **Full access** beside it. First read [what that means](#before-you-let-agents-loose).
 
-In v0.3.4 the modes in between hold agents back more than they should ([details](docs/access.md#in-v034)).
+In v0.3.4 the modes in between do not work as they should yet: some agents can do less than the mode says, others more ([details](docs/access.md#in-v034)).
 
 While an agent works, Enter sends it a correction right away. Ctrl+Enter (⌘+Enter on a Mac) lets the message wait its turn.
 
@@ -140,14 +140,14 @@ What is left of your Claude and Codex plans, and whether it will last. The small
 
 **Agents run commands as you.** With Full access they can change or delete whatever you can. The other modes limit them, but how well depends on the AI tool ([details](docs/access.md#ai-tools-and-modes)). FLESH is not a sealed box, so keep your work in Git, with a copy somewhere else.
 
-**A paired machine starts with Full access, in both directions.** Pair only your own, and [lower it](docs/access.md#access-levels) if you want less.
+**A paired machine starts with Full access, in both directions.** It can then run agents here and read your projects and chats. Pair only your own, and [lower it](docs/access.md#access-levels) if you want less. Even with **Read-only** it still sees your workspace and what your agents work on.
 
 **What stays:** chats, settings and keys are on your computer. FLESH answers only there and asks for your key. If you use Tailscale, the macOS and Linux installer also opens FLESH to your Tailscale network, without asking ([how to close it](docs/access.md#your-phone-or-another-browser)).
 
 **What leaves:**
 - The AI tools send your messages and code to their makers, as they do without FLESH.
 - Machines you pair get the projects, files and messages for the work you send there.
-- FLESH asks GitHub for new versions, and loads a public list of AI tools when you open that page. Updating and removing load the installer from flesh.sh.
+- FLESH asks GitHub for new versions and about pull requests it watches for you, and loads a public list of AI tools when you open that page. Updating and removing load the installer from flesh.sh.
 - **Send feedback** opens a public issue under your GitHub name, only when you send it.
 - FLESH sends no usage data to its makers.
 
