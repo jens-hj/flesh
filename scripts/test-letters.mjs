@@ -22,7 +22,7 @@ const chat = logs => snapshot.a2ui_jsonl.split('\n').map(line => {
   return JSON.stringify(m)
 }).join('\n')
 let bad = 0, checked = 0
-async function survives(what, logs, more = {}) {
+async function survives(what, logs, more = {}, then = () => {}) {
   checked++
   const page = await openPage(wasm, 1300, 1600)
   try {
@@ -30,6 +30,7 @@ async function survives(what, logs, more = {}) {
       live_stream_text: '', a2ui_jsonl: chat(logs), ...more })
     page.send('flesh_resume', { project_id: 'alpha', raw_chat: true })
     page.draw()
+    then(page)
     if (!page.draw().runs.some(r => r.text === 'The end')) throw Error('the last line is missing')
     page.close()
   } catch (e) { bad++; console.log('✖', what, '-', String(e.message).split('\n')[0]) }
@@ -37,6 +38,18 @@ async function survives(what, logs, more = {}) {
 for (const name of names) {
   for (const [place, line] of Object.entries(places)) await survives(`${JSON.stringify(name)} as ${place}`, [`> ${V} hello`, line(name), `> ${V} next`, 'The end'])
   await survives(`${JSON.stringify(name)} in a reply that grows`, [`> ${V} hello`, 'The end'], { is_running: true, active_phase: 'Thinking', live_stream_text: `Ask ${name}` })
+  // What the page sends for each key, with the caret at every place of the text
+  const text = `Ask ${name}, then 🙂 Zoë`
+  await survives(`typing ${JSON.stringify(text)}`, [`> ${V} hello`, 'The end'], {}, page => {
+    for (let to = 0; to <= text.length; to++) for (let at = 0; at <= to; at++) type(page, text.slice(0, to), at)
+  })
+}
+/** The message box after a key: its text, its height and how many bytes stand behind the caret. */
+function type(page, text, caret) {
+  const { exports: e, handle } = page, enc = new TextEncoder(), bytes = enc.encode(text), ptr = e.blood_alloc(Math.max(bytes.length, 1), 16) >>> 0
+  new Uint8Array(e.memory.buffer, ptr, bytes.length).set(bytes)
+  e.flesh_set_prompt(handle, ptr, bytes.length, 38, enc.encode(text.slice(caret)).length)
+  e.blood_free(ptr, Math.max(bytes.length, 1))
 }
 console.log(bad ? `${bad} of ${checked} checks failed` : `ok: ${checked} checks, names in any letters leave the page alive`)
 process.exit(bad ? 1 : 0)
